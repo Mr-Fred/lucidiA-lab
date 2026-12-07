@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import sqlite3
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -800,3 +801,125 @@ def test_s4_ec02_ssrf_redirect_guards_on_http_client_and_fake_fetcher() -> None:
         assert res[0].body == "fake ok" and fake.fetch_calls == 1
 
     asyncio.run(_run())
+
+
+def test_s4_ec04_robots_disallow_and_5mb_body_cap() -> None:
+    """S4 (`EC-04`): Skip disallowed URLs with 0 transport calls; abort `> 5 MB` bodies."""
+    from src.adapters.http_batch_client import (
+        CachedRobotsGuard,
+        HostRateLimiter,
+        HttpBatchClient,
+    )
+
+    class _ChunkedTooBigStream(httpx.AsyncByteStream):
+        """Async byte stream yielding > 5 MB without a Content-Length header."""
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            """Yield two 3 MB chunks totaling 6 MB to trigger mid-stream abort."""
+            yield b"a" * (3 * 1024 * 1024)
+            yield b"b" * (3 * 1024 * 1024)
+
+    def _body_handler(req: httpx.Request) -> httpx.Response:
+        """Serve Content-Length overflow, streamed chunk overflow, and valid responses."""
+        # Exercise both Content-Length upfront check and streaming chunk accumulator.
+        if req.url.path == "/header-too-big":
+            return httpx.Response(200, headers={"Content-Length": "5242881"}, content=b"tiny")
+        if req.url.path == "/stream-too-big":
+            return httpx.Response(200, stream=_ChunkedTooBigStream())
+        return httpx.Response(200, text="ok")
+
+    async def _robots_fetch(_url: str) -> tuple[int, str]:
+        """Disallow `/private/` in cached robots rules."""
+        return 200, "User-agent: *\nDisallow: /private/\n"
+
+    async def _dns(_host: str) -> tuple[str, ...]:
+        """Return a public IP for test requests."""
+        return ("142.250.190.78",)
+
+    robots = CachedRobotsGuard(robots_fetcher=_robots_fetch)
+    limiter = HostRateLimiter(min_interval_seconds=0.0)
+
+    async def _run() -> None:
+        """Verify 0 transport calls for disallowed URLs and PayloadTooLargeError > 5 MB."""
+        async with HttpBatchClient(
+            allowed_hosts=frozenset({"developer.chrome.com"}),
+            rate_limiter=limiter,
+            robots_guard=robots,
+            dns_resolver=_dns,
+            transport=httpx.MockTransport(_body_handler),
+        ) as client:
+            # Disallowed URL must return 403 with zero underlying HTTP sends.
+            skipped = await client.fetch_batch(
+                [FetchRequest("https://developer.chrome.com/private/secret")]
+            )
+            assert skipped[0].status_code == 403 and client.transport_calls == 0
+
+            # Both header-declared and chunked > 5 MB payloads raise PayloadTooLargeError.
+            with pytest.raises(PayloadTooLargeError):
+                await client.fetch_batch(
+                    [FetchRequest("https://developer.chrome.com/header-too-big")]
+                )
+            with pytest.raises(PayloadTooLargeError):
+                await client.fetch_batch(
+                    [FetchRequest("https://developer.chrome.com/stream-too-big")]
+                )
+
+    asyncio.run(_run())
+
+
+def test_s4_ec09_batch_concurrency_semaphore4_and_single_commit() -> None:
+    """S4 (`EC-09`): Fetch 12 URLs under `Semaphore(4)` and commit in 1 `FakeStorage` batch."""
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.http_batch_client import HostRateLimiter, HttpBatchClient
+
+    class _ConcurrencyTransport(httpx.AsyncBaseTransport):
+        """Custom async transport measuring peak concurrent HTTP requests."""
+
+        def __init__(self) -> None:
+            """Initialize active and peak concurrency counters."""
+            self.active = 0
+            self.max_seen = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            """Overlap tasks briefly to observe `Semaphore(4)` concurrency cap."""
+            # Measure peak concurrent requests running inside Semaphore(4).
+            self.active += 1
+            self.max_seen = max(self.max_seen, self.active)
+            try:
+                await asyncio.sleep(0.01)
+                return httpx.Response(200, text=f"body:{request.url.path}")
+            finally:
+                self.active -= 1
+
+    async def _dns(_host: str) -> tuple[str, ...]:
+        """Return a public IP without real DNS lookups."""
+        return ("142.250.190.78",)
+
+    transport = _ConcurrencyTransport()
+    # Zero min_interval lets Semaphore(4) govern peak parallelism across the 12 URLs.
+    limiter = HostRateLimiter(min_interval_seconds=0.0)
+
+    async def _run() -> list[FetchResponse]:
+        """Fetch 12 URLs in a single `fetch_batch` call."""
+        async with HttpBatchClient(
+            allowed_hosts=frozenset({"developer.chrome.com"}),
+            max_concurrency=4,
+            rate_limiter=limiter,
+            dns_resolver=_dns,
+            transport=transport,
+        ) as client:
+            reqs = [FetchRequest(f"https://developer.chrome.com/blog/p{i}") for i in range(12)]
+            res = await client.fetch_batch(reqs)
+            assert client.batch_calls == 1 and client.transport_calls == 12
+            return res
+
+    responses = asyncio.run(_run())
+    assert len(responses) == 12
+    assert 1 < transport.max_seen <= 4
+
+    # Persist all 12 items and 12 revisions in one O(1) FakeStorage commit.
+    storage = FakeStorage()
+    items = [_make_item(f"p{i}") for i in range(12)]
+    revs = [_make_revision(f"p{i}") for i in range(12)]
+    assert storage.save_discovery_batch(items, revs) == 24
+    assert storage.db_commit_calls == 1

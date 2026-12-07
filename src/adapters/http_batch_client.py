@@ -21,7 +21,7 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 
-from src.curation.exceptions import FetchError, UrlPolicyError
+from src.curation.exceptions import FetchError, PayloadTooLargeError, UrlPolicyError
 from src.curation.url_policy import validate_url
 from src.ports.fetcher_port import FetchRequest, FetchResponse, RobotsPolicyPort
 
@@ -86,6 +86,40 @@ async def _validate_with_dns(
         require_resolved_ips=True,
     )
     return canonical, host
+
+
+async def _read_bounded_body(resp: httpx.Response, *, url: str, max_bytes: int) -> str:
+    """Stream response chunks while enforcing `max_bytes` on header and body (`EC-04`).
+
+    Args:
+        resp: Open streaming `httpx.Response`.
+        url: Canonical target URL for error reporting.
+        max_bytes: Hard maximum byte size permitted.
+
+    Returns:
+        Decoded response text.
+
+    Raises:
+        PayloadTooLargeError: If `Content-Length` or streamed bytes exceed `max_bytes`.
+    """
+    raw_len = resp.headers.get("content-length")
+    # Reject oversized payloads upfront when an honest numeric Content-Length is sent.
+    if raw_len is not None and raw_len.strip().isdigit() and int(raw_len.strip()) > max_bytes:
+        raise PayloadTooLargeError(f"Content-Length {raw_len.strip()} > {max_bytes} for {url}.")
+    chunks: list[bytes] = []
+    total = 0
+    # Abort chunked/unbounded responses mid-stream as soon as byte count crosses cap.
+    async for chunk in resp.aiter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise PayloadTooLargeError(f"Response body exceeded {max_bytes} bytes for {url}.")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    # Fall back to UTF-8 if the origin advertises an unrecognized charset label.
+    try:
+        return raw.decode(resp.encoding or "utf-8", errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
 
 
 # Per-host pacing avoids bursting documentation origins during concurrent batches.
@@ -483,9 +517,12 @@ class HttpBatchClient:
                 # Resolve relative Location headers before hop + 1 policy validation.
                 redirect_target = urljoin(canonical_url, loc)
             else:
-                if status != 304:
-                    await resp.aread()
-                body = "" if status == 304 else resp.text
+                # Skip body streaming on 304 Not Modified while preserving validators.
+                body = (
+                    ""
+                    if status == 304
+                    else await _read_bounded_body(resp, url=canonical_url, max_bytes=max_bytes)
+                )
                 return FetchResponse(
                     url=canonical_url,
                     status_code=status,
