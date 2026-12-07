@@ -923,3 +923,114 @@ def test_s4_ec09_batch_concurrency_semaphore4_and_single_commit() -> None:
     revs = [_make_revision(f"p{i}") for i in range(12)]
     assert storage.save_discovery_batch(items, revs) == 24
     assert storage.db_commit_calls == 1
+
+
+# --- SLICE S5 ---
+# --- SLICE S5a ---
+
+
+def test_s5a_tier1_parses_rss_atom_sitemap_and_filters_offhost() -> None:
+    """S5a: Parse RSS 2.0, Atom 1.0, and Sitemap XML while filtering off-host links."""
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier1_feed_adapter import parse_feed_or_sitemap_xml
+
+    reg = SourceRegistry()
+    chrome = reg.get_source("chrome_blog")
+    # RSS 2.0 feed mixes valid, duplicate, and off-host entries to test filtering.
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><language>en-us</language>
+      <item>
+        <title>  WebGPU   Compute  </title>
+        <link>https://developer.chrome.com/blog/webgpu?utm_source=rss#top</link>
+        <pubDate>Mon, 07 Dec 2026 00:00:00 GMT</pubDate>
+        <description>&lt;p&gt;Shader guide.&lt;/p&gt;</description>
+      </item>
+      <item>
+        <title>Duplicate Link</title>
+        <link>https://developer.chrome.com/blog/webgpu</link>
+      </item>
+      <item>
+        <title>Offhost Escape</title>
+        <link>https://evil.example.com/blog/phish</link>
+      </item>
+    </channel></rss>"""
+    rss_entries = parse_feed_or_sitemap_xml(rss_xml, chrome)
+    assert len(rss_entries) == 1
+    assert rss_entries[0].url == "https://developer.chrome.com/blog/webgpu"
+    assert rss_entries[0].title == "WebGPU Compute"
+    assert rss_entries[0].source_locale == "en-US"
+
+    # Atom 1.0 prefers rel="alternate" over rel="self" and canonicalizes xml:lang.
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom" xml:lang="fr-fr">
+      <entry>
+        <title>Architecture WebGPU</title>
+        <link rel="self" href="https://developer.chrome.com/blog/feed.xml" />
+        <link rel="alternate" href="https://developer.chrome.com/blog/arch" />
+        <published>2026-12-07T00:00:00Z</published>
+        <summary type="html">&lt;p&gt;Guide complet&lt;/p&gt;</summary>
+      </entry>
+    </feed>"""
+    atom_entries = parse_feed_or_sitemap_xml(atom_xml, chrome)
+    assert len(atom_entries) == 1
+    assert atom_entries[0].url == "https://developer.chrome.com/blog/arch"
+    assert atom_entries[0].source_locale == "fr-FR"
+
+    # Sitemap XML maps <loc> and <lastmod> while dropping off-host URLs.
+    gblog = reg.get_source("google_developers_blog")
+    sitemap_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://developers.googleblog.com/post-1</loc><lastmod>2026-12-07</lastmod></url>
+      <url><loc>https://evil.example.com/post-2</loc></url>
+    </urlset>"""
+    sitemap_entries = parse_feed_or_sitemap_xml(sitemap_xml, gblog)
+    assert len(sitemap_entries) == 1
+    assert sitemap_entries[0].url == "https://developers.googleblog.com/post-1"
+    assert sitemap_entries[0].published_at == "2026-12-07"
+
+
+def test_s5a_tier1_poll_feed_304_robots_skip_and_rejects_dtd_xxe() -> None:
+    """S5a: Reject DTD/ENTITY XML, handle `304 Not Modified`, and skip robots-disallowed feeds."""
+    from src.adapters.fakes.fake_ports import FakeFetcher, FakeRobotsPolicy
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier1_feed_adapter import Tier1FeedAdapter, parse_feed_or_sitemap_xml
+
+    chrome = SourceRegistry().get_source("chrome_blog")
+    # Block <!DOCTYPE> and <!ENTITY> payloads to prevent billion-laughs/XXE attacks.
+    for hostile in (
+        '<!DOCTYPE lolz [<!ENTITY lol "lol">]><rss/>',
+        '<?xml version="1.0"?><!entity xxe SYSTEM "file:///etc/passwd"><rss/>',
+    ):
+        with pytest.raises(FetchError, match="DTD/entity"):
+            parse_feed_or_sitemap_xml(hostile, chrome)
+
+    feed_url = "https://developer.chrome.com/blog/feed.xml"
+    blocked_url = "https://developer.chrome.com/blog/private/feed.xml"
+    robots = FakeRobotsPolicy({"developer.chrome.com": ("/blog/private/",)})
+    fetcher = FakeFetcher(
+        routes={
+            feed_url: FetchResponse(
+                feed_url, 304, "", etag='"v2"', last_modified="Mon, 07 Dec 2026 00:00:00 GMT"
+            ),
+            "https://developer.chrome.com/blog/err.xml": FetchResponse(
+                "https://developer.chrome.com/blog/err.xml", 500, "err"
+            ),
+        },
+        allowed_hosts=chrome.allowed_hosts,
+    )
+    adapter = Tier1FeedAdapter(fetcher, robots_guard=robots)
+
+    async def _run() -> None:
+        """Test 304 cache hit, robots skip with 0 fetches, and HTTP 500 failure."""
+        # Robots disallow returns empty entries with zero HTTP fetch calls (EC-04).
+        skipped = await adapter.poll_feed(chrome, blocked_url)
+        assert skipped.entries == () and fetcher.fetch_calls == 0
+
+        # Conditional 304 Not Modified preserves updated ETag without parsing XML.
+        res_304 = await adapter.poll_feed(chrome, feed_url, etag='"v1"')
+        assert res_304.not_modified is True and res_304.etag == '"v2"' and res_304.entries == ()
+
+        with pytest.raises(FetchError, match="500"):
+            await adapter.poll_feed(chrome, "https://developer.chrome.com/blog/err.xml")
+
+    asyncio.run(_run())
