@@ -1892,13 +1892,142 @@ def test_s7_gemini_triage_chunks_15_items_into_10_plus_5_and_logs_usage(tmp_path
         assert repo.get_monthly_spend_usd("2026-12") > 0.0
 
 
-def test_pr2_review_budget_guard_split_reexport() -> None:
-    """Verify `MonthlyBudgetGuard` moves to `budget_guard.py` with compatible re-export."""
-    from src.adapters.budget_guard import MonthlyBudgetGuard as DirectBudgetGuard
-    from src.adapters.fakes.fake_ports import FakeStorage
-    from src.adapters.sqlite_repository import MonthlyBudgetGuard as ReexportedBudgetGuard
+def test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity(tmp_path: Path) -> None:
+    """Verify `budget_guard` extraction, `<=350` physical LOC, and atomic SQLite writes.
 
-    assert DirectBudgetGuard is ReexportedBudgetGuard
-    assert (
-        DirectBudgetGuard(FakeStorage()).check_can_spend("2026-12", estimated_next_usd=1.0) == 24.0
+    Args:
+        tmp_path: Pytest temporary directory for the SQLite WAL database.
+    """
+    import ast
+
+    from src.adapters.budget_guard import MonthlyBudgetGuard as DirectBudgetGuard
+    from src.adapters.sqlite_repository import (
+        MonthlyBudgetGuard as ReexportedBudgetGuard,
     )
+    from src.adapters.sqlite_repository import (
+        SqliteRepository,
+    )
+    from src.curation.content_normalizer import compute_content_sha256, compute_simhash64
+
+    # Re-export preserves backward compatibility while budget_guard owns the implementation.
+    assert DirectBudgetGuard is ReexportedBudgetGuard
+
+    # Every non-test module under src/ must stay <= 350 physical non-docstring code lines.
+    src_root = Path(__file__).resolve().parents[1]
+    for py_path in sorted(src_root.rglob("*.py")):
+        if py_path.name.startswith("test_"):
+            continue
+        text = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=str(py_path))
+        doc_lines: set[int] = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                expr = node.body[0]
+                doc_lines.update(range(expr.lineno, (expr.end_lineno or expr.lineno) + 1))
+        phys_code = sum(
+            1
+            for idx, ln in enumerate(text.splitlines(), 1)
+            if ln.strip() and not ln.lstrip().startswith("#") and idx not in doc_lines
+        )
+        assert phys_code <= 350, f"{py_path} has {phys_code} physical code lines (max 350)"
+
+    # Verify atomic update_item_state commits, rolls back cleanly, and uses Z brief timestamps.
+    db_path = tmp_path / "atomic_state.db"
+    body = "Atomic WAL state test body. " * 25
+    sha = compute_content_sha256(body)
+    item = ContentItem(
+        item_id="item-atom-1",
+        source_id="chrome_blog",
+        canonical_url="https://developer.chrome.com/blog/atomic-wal",
+        source_locale="en-US",
+        title="Atomic WAL State",
+        lifecycle_state=ContentState.TRIAGED_CANDIDATE,
+        latest_content_sha256=sha,
+        simhash_64=compute_simhash64(body),
+        attribution_text="Chrome Blog",
+        discovered_at="2026-12-07T00:00:00Z",
+        updated_at="2026-12-07T00:00:00Z",
+    )
+    rev = ContentRevision(
+        revision_id="rev-atom-1",
+        item_id="item-atom-1",
+        revision_number=1,
+        content_sha256=sha,
+        delta_ratio=1.0,
+        word_count=125,
+        markdown_body=body,
+        retrieved_at="2026-12-07T00:00:00Z",
+    )
+    with SqliteRepository(db_path) as repo:
+        from src.adapters.source_registry import SourceRegistry
+
+        repo.upsert_sources([SourceRegistry().get_source("chrome_blog")])
+        repo.save_discovery_batch([item], [rev])
+        commits_before = repo.commit_count
+        # Failed lookups and illegal transitions roll back so the connection never stays locked.
+        with pytest.raises(StorageError):
+            repo.update_item_state(
+                "missing-item", ContentState.APPROVED_FOR_SYNTHESIS, updated_at="2026-12-07T01Z"
+            )
+        assert repo._conn.in_transaction is False
+        with pytest.raises(ContentStateError):
+            repo.update_item_state(
+                "item-atom-1", ContentState.PUBLISHED, updated_at="2026-12-07T01:00:00Z"
+            )
+        assert repo._conn.in_transaction is False
+        assert repo.commit_count == commits_before
+        # Valid transition executes inside one BEGIN IMMEDIATE transaction and commits cleanly.
+        repo.update_item_state(
+            "item-atom-1",
+            ContentState.APPROVED_FOR_SYNTHESIS,
+            updated_at="2026-12-07T01:05:00Z",
+        )
+        assert repo._conn.in_transaction is False
+        assert repo.commit_count == commits_before + 1
+        assert repo.db_commit_calls == commits_before + 1
+
+        # save_synthesis_brief normalizes UTC created_at with trailing Z.
+        from src.curation.triage_scoring import TriageEvaluation, TriageScores
+
+        approved_item = repo.list_items_by_state(ContentState.APPROVED_FOR_SYNTHESIS)[0]
+        ev = TriageEvaluation(
+            eval_id="eval-atom-1",
+            revision_id="rev-atom-1",
+            item_id="item-atom-1",
+            audience_profile_id="francophone_africa_v1",
+            scores=TriageScores(
+                conceptual_depth=85,
+                visual_explainability=80,
+                learner_relevance=85,
+                language_gap=80,
+                hook_strength=80,
+            ),
+            weighted_score=82.5,
+            recommended_format=VideoFormat.DUAL_FUNNEL,
+            next_state=ContentState.TRIAGED_CANDIDATE,
+            learner_angles_by_locale={"fr-FR": "Angle atomique"},
+            rationale="Clear visual model.",
+            model_name="gemini-2.5-flash",
+            evaluated_at="2026-12-07T01:00:00Z",
+        )
+        brief = build_synthesis_brief(
+            brief_id="brief-atom-1",
+            primary_item=approved_item,
+            evaluation=ev,
+            clustered_items=[approved_item],
+            target_locales=("fr-FR",),
+            target_format=VideoFormat.DUAL_FUNNEL,
+            merged_source_markdown=body,
+            preserved_tech_terms=("WAL",),
+        )
+        repo.save_synthesis_brief("item-atom-1", brief, "out/brief.json")
+        row = repo._conn.execute(
+            "SELECT created_at FROM SYNTHESIS_BRIEFS WHERE brief_id = ?", ("brief-atom-1",)
+        ).fetchone()
+        assert row is not None and str(row["created_at"]).endswith("Z")
