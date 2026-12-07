@@ -45,6 +45,7 @@ _FENCED_RE = re.compile(
     r'^<untrusted_source_content\s+id="(?P<item_id>[^"]+)"(?:\s+[^>]*)?>.*</untrusted_source_content>$',
     re.DOTALL,
 )
+_FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_source_content\b[^>]*>", re.IGNORECASE)
 # Fallback 5-axis rubric scores used when FakeBatchTriageLlm has no item override.
 _DEFAULT_SCORES = TriageScores(
     conceptual_depth=80,
@@ -536,7 +537,7 @@ class FakeBatchTriageLlm:
         for raw_block in fenced_items:
             stripped = raw_block.strip()
             match = _FENCED_RE.fullmatch(stripped)
-            if match is None or stripped.count("</untrusted_source_content>") != 1:
+            if match is None or len(_FENCE_TAG_RE.findall(stripped)) != 2:
                 logger.warning("Rejected unfenced triage item in FakeBatchTriageLlm")
                 raise _exc.SchemaValidationError(
                     "Items must use <untrusted_source_content id='...'> fencing."

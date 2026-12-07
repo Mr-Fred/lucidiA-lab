@@ -7,7 +7,9 @@ JSON via `parse_llm_triage_batch()`, and logs usage via `StoragePort`.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import os
 import re
 import uuid
@@ -27,6 +29,7 @@ _logger = logging.getLogger(__name__)
 # Gemini 2.5 Flash pricing constants (USD per 1M tokens) for budget guards and ledger rows.
 _FLASH_IN_USD_M, _FLASH_OUT_USD_M, _EST_OUT_PER_ITEM = 0.30, 2.50, 160
 _FENCE_OPEN, _FENCE_CLOSE = "<untrusted_source_content ", "</untrusted_source_content>"
+_FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_source_content\b[^>]*>", re.IGNORECASE)
 _KEY_QUERY_RE = re.compile(r'(?i)(api[_-]?key|key)=([^\s&"\']+)')
 
 
@@ -138,13 +141,16 @@ def _validate_fenced_items(fenced_items: Sequence[str]) -> tuple[str, ...]:
         SchemaValidationError: If any item lacks outer or single closing fence tags.
     """
     validated: list[str] = []
-    # Reject unfenced or multi-close payloads before building the RPC prompt.
+    # Reject unfenced or case/whitespace fence escapes before building the RPC prompt.
     for idx, raw in enumerate(fenced_items):
         s = raw.strip()
+        tags = list(_FENCE_TAG_RE.finditer(s))
         if (
             not s.startswith(_FENCE_OPEN)
             or not s.endswith(_FENCE_CLOSE)
-            or s.count(_FENCE_CLOSE) != 1
+            or len(tags) != 2
+            or tags[0].start() != 0
+            or tags[1].end() != len(s)
         ):
             raise SchemaValidationError(
                 f"Item {idx} lacks valid <untrusted_source_content> fencing."
@@ -177,13 +183,20 @@ def _build_system_instruction(profile: AudienceProfile) -> str:
 class GoogleGenAiTransport:
     """Production `GeminiJsonTransport` backed by lazy `google.genai` SDK calls."""
 
-    def __init__(self, *, api_key: str | None = None) -> None:
-        """Initialize transport with optional explicit key overriding environment vars.
+    def __init__(self, *, api_key: str | None = None, timeout_seconds: float = 30.0) -> None:
+        """Initialize transport with explicit optional key and per-RPC timeout.
 
         Args:
             api_key: Optional explicit API key overriding `GEMINI_API_KEY`/`GOOGLE_API_KEY`.
+            timeout_seconds: Per-RPC timeout in seconds (must be finite and `> 0.0`).
+
+        Raises:
+            ValueError: If `timeout_seconds` is non-finite or `<= 0.0`.
         """
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0.0:
+            raise ValueError("timeout_seconds must be finite and > 0.0.")
         self._api_key = api_key
+        self._timeout_seconds = timeout_seconds
 
     async def generate_json(
         self, *, model_name: str, system_instruction: str, user_prompt: str
@@ -199,7 +212,8 @@ class GoogleGenAiTransport:
             `RawLlmResponse` carrying raw JSON text and token usage counters.
 
         Raises:
-            LlmError: If credentials are missing, import fails, SDK fails, or text is empty.
+            LlmError: If credentials are missing, import fails, RPC times out,
+                SDK fails, or text is empty.
         """
         # Resolve credentials at call time so zero secrets are embedded in source code.
         env_key = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
@@ -213,16 +227,28 @@ class GoogleGenAiTransport:
         except ImportError as err:
             raise LlmError(f"google-genai package is unavailable: {err}") from err
         client = genai.Client(api_key=key)
-        # Always close async SDK transport cleanly regardless of RPC outcome.
+        # Always close async SDK transport cleanly regardless of RPC outcome or timeout.
         try:
             cfg = types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 response_mime_type="application/json",
                 temperature=0.1,
             )
-            resp = await client.aio.models.generate_content(
-                model=model_name, contents=user_prompt, config=cfg
+            resp = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model_name, contents=user_prompt, config=cfg
+                ),
+                timeout=self._timeout_seconds,
             )
+        except TimeoutError as err:
+            _logger.warning(
+                "Gemini API call timed out after %.2fs on model %s",
+                self._timeout_seconds,
+                model_name,
+            )
+            raise LlmError(
+                f"Gemini API call timed out after {self._timeout_seconds:.2f}s for {model_name}."
+            ) from err
         except Exception as err:
             safe_err = _redact_secret(str(err), key)
             _logger.warning("Gemini API call failed on model %s: %s", model_name, safe_err)
@@ -315,12 +341,10 @@ class GeminiBatchTriageAdapter:
             # Pre-check monthly soft/hard cap before issuing any paid LLM RPC (EC-13).
             if self._budget_guard is not None:
                 self._budget_guard.check_can_spend(month, estimated_next_usd=est)
-            # Execute structured JSON generation and validate strictly via Pydantic v2.
+            # Execute structured JSON generation and bill RPC usage before schema validation.
             raw = await self._transport.generate_json(
                 model_name=self._model_name, system_instruction=sys_inst, user_prompt=prompt
             )
-            # Reject unexpected/injected keys via ConfigDict(extra="forbid") schema checks.
-            payload = parse_llm_triage_batch(raw.json_text)
             if self._storage is not None:
                 # Fall back to estimated cost when test transports report zero token counters.
                 in_t, out_t = raw.input_tokens, raw.output_tokens
@@ -332,6 +356,8 @@ class GeminiBatchTriageAdapter:
                         eid, month, "gemini", "batch_triage", usd, now_iso, in_t, out_t
                     )
                 )
+            # Reject unexpected/injected keys via ConfigDict(extra="forbid") schema checks.
+            payload = parse_llm_triage_batch(raw.json_text)
             _logger.debug("Evaluated LLM triage chunk of %d via %s", len(chunk), self._model_name)
             results.extend(payload.items)
         return results
