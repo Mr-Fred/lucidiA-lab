@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.0",
+  "design_doc": "0001-phase1-domain-ports.md",
+  "title": "Phase 1 PR #1 \u2014 Repo Scaffold, CI & Pure Hexagonal Domain",
+  "tier": "full",
+  "summary": {
+    "total_slices": 7,
+    "total_est_loc": 1800,
+    "max_slice_loc": 320,
+    "rubric_count": 5
+  },
+  "slices": [
+    {
+      "id": "S1",
+      "name": "Slice 1a: Scaffold, CI & Purity Gate",
+      "layer": "Infra",
+      "files_scope": "`pyproject.toml`, `.gitignore`, `.github/workflows/ci.yml`, `src/__init__.py`, `src/domain/__init__.py`, `src/domain/test_domain.py`",
+      "verification_command": "pytest -q src/domain/test_domain.py -k \"purity\"",
+      "est_loc": 160,
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "S2",
+      "name": "Slice 1b: Exceptions & Core Types",
+      "layer": "Domain",
+      "files_scope": "`src/domain/exceptions.py`, `src/domain/types.py`, `src/domain/test_domain.py`",
+      "verification_command": "pytest -q src/domain/test_domain.py -k \"types or purity\"",
+      "est_loc": 280,
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "S3",
+      "name": "Slice 2: FSM & URL Policy",
+      "layer": "Domain",
+      "files_scope": "`src/domain/state_machine.py`, `src/domain/url_policy.py`, `src/domain/test_domain.py`",
+      "verification_command": "pytest -q src/domain/test_domain.py -k \"ec01 or ec12\"",
+      "est_loc": 290,
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "S4",
+      "name": "Slice 3a: Multi-Lingual Locale Policy",
+      "layer": "Domain",
+      "files_scope": "`src/domain/locale_policy.py`, `src/domain/test_domain.py`",
+      "verification_command": "pytest -q src/domain/test_domain.py -k \"ec15\"",
+      "est_loc": 220,
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "S5",
+      "name": "Slice 3b: Content Normalizer & IPI Fence",
+      "layer": "Domain",
+      "files_scope": "`src/domain/content_normalizer.py`, `src/domain/test_domain.py`",
+      "verification_command": "pytest -q src/domain/test_domain.py -k \"ec03 or ec16\"",
+      "est_loc": 320,
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "S6",
+      "name": "Slice 4: Triage Scoring & Brief Renderer",
+      "layer": "Domain",
+      "files_scope": "`src/domain/triage_scoring.py`, `src/domain/brief_renderer.py`, `src/domain/test_domain.py`",
+      "verification_command": "pytest -q src/domain/test_domain.py -k \"ec11 or brief or stage0\"",
+      "est_loc": 320,
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "S7",
+      "name": "Slice 5: Hexagonal Ports & Full CI Gate",
+      "layer": "Ports",
+      "files_scope": "`src/ports/__init__.py`, `src/ports/storage_port.py`, `src/ports/fetcher_port.py`, `src/ports/llm_port.py`, `src/domain/test_domain.py`",
+      "verification_command": "pytest -q && ruff check . && ruff format --check . && mypy src",
+      "est_loc": 210,
+      "status": "pending",
+      "evidence": ""
+    }
+  ],
+  "rubric": [
+    {
+      "id": "R1",
+      "criterion": "AC-1 (Slice 1a/1b): AST purity and <=350-LOC gates pass; Pydantic models reject extra keys and bool/NaN coercion \u2014 verify via `pytest -q src/domain/test_domain.py -k \"types or purity\"`",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "R2",
+      "criterion": "AC-2 (Slice 2): EC-01 blocks non-HTTPS, userinfo, non-443, CGNAT/NAT64/private IPs, traversal, >3 hops; EC-12 blocks illegal transitions across 16 states \u2014 verify via `pytest -q src/domain/test_domain.py -k \"ec01 or ec12\"`",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "R3",
+      "criterion": "AC-3 (Slice 3a/3b): EC-03 strips scripts/comments/hidden DOM and neutralizes fence escapes; EC-15 validates BCP-47/RTL/path safety; EC-16 preserves Arabic ZWNJ/ZWJ/LRM/RLM and NFC==NFD SHA-256 \u2014 verify via `pytest -q src/domain/test_domain.py -k \"ec03 or ec15 or ec16\"`",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "R4",
+      "criterion": "AC-4 (Slice 4): EC-11 maps all score bands including >=65 fallback; Stage-0 drops <250w prose; SynthesisBrief emits deterministic canonical SHA-256 \u2014 verify via `pytest -q src/domain/test_domain.py -k \"ec11 or brief or stage0\"`",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "R5",
+      "criterion": "AC-5 (Slice 5): Full hermetic suite passes <2s with sockets blocked; ruff check/format, mypy --strict, and hb drift blocking pass with 0 errors \u2014 verify via `pytest -q && ruff check . && ruff format --check . && mypy src && hb drift --mode blocking docs/designs/0001-phase1-domain-ports.md src`",
+      "status": "pending",
+      "evidence": ""
+    }
+  ]
+}
