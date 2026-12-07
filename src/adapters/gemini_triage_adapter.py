@@ -8,6 +8,7 @@ JSON via `parse_llm_triage_batch()`, and logs usage via `StoragePort`.
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -99,6 +100,66 @@ def _build_system_instruction(profile: AudienceProfile) -> str:
     )
 
 
+class GoogleGenAiTransport:
+    """Production `GeminiJsonTransport` backed by lazy `google.genai` SDK calls."""
+
+    def __init__(self, *, api_key: str | None = None) -> None:
+        """Initialize transport with optional explicit key overriding environment vars."""
+        self._api_key = api_key
+
+    async def generate_json(
+        self, *, model_name: str, system_instruction: str, user_prompt: str
+    ) -> RawLlmResponse:
+        """Invoke Gemini `generate_content` asynchronously requesting JSON output.
+
+        Args:
+            model_name: Gemini model identifier (e.g., `gemini-2.5-flash`).
+            system_instruction: Rubric and IPI isolation instructions.
+            user_prompt: Prompt containing fenced untrusted article blocks.
+        Returns:
+            `RawLlmResponse` carrying raw JSON text and token usage counters.
+        Raises:
+            LlmError: If credentials are missing, import fails, SDK fails, or text is empty.
+        """
+        # Resolve credentials at call time so zero secrets are embedded in source code.
+        env_key = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
+        key = (self._api_key or "").strip() or env_key.strip()
+        if not key:
+            raise LlmError("Missing GEMINI_API_KEY or GOOGLE_API_KEY environment variable.")
+        # Import google.genai lazily so hermetic unit tests stay isolated from SDK setup.
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError as err:
+            raise LlmError(f"google-genai package is unavailable: {err}") from err
+        client = genai.Client(api_key=key)
+        # Always close async SDK transport cleanly regardless of RPC outcome.
+        try:
+            cfg = types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                temperature=0.1,
+            )
+            resp = await client.aio.models.generate_content(
+                model=model_name, contents=user_prompt, config=cfg
+            )
+        except Exception as err:
+            _logger.warning("Gemini API call failed on model %s: %s", model_name, err)
+            raise LlmError(f"Gemini API call failed for {model_name}: {err}") from err
+        finally:
+            await client.aio.aclose()
+        raw_text = resp.text if isinstance(resp.text, str) else ""
+        if not raw_text.strip():
+            raise LlmError(f"Gemini model {model_name} returned empty JSON response.")
+        # Extract token metadata defensively in case fields are omitted by the backend.
+        usage = getattr(resp, "usage_metadata", None)
+        in_t, out_t = (
+            int(getattr(usage, "prompt_token_count", 0) or 0),
+            int(getattr(usage, "candidates_token_count", 0) or 0),
+        )
+        return RawLlmResponse(raw_text, in_t, out_t)
+
+
 class GeminiBatchTriageAdapter:
     """Batched Stage-1 triage adapter enforcing IPI fencing, budget caps, and strict schemas."""
 
@@ -129,9 +190,9 @@ class GeminiBatchTriageAdapter:
             raise ValueError(f"max_batch_size must be in 1..10, got {max_batch_size}")
         if not model_name.strip():
             raise ValueError("model_name must be non-empty.")
-        if transport is None:
-            raise LlmError("GoogleGenAiTransport is not configured.")
-        self._transport: GeminiJsonTransport = transport
+        self._transport: GeminiJsonTransport = (
+            transport if transport is not None else GoogleGenAiTransport()
+        )
         self._storage, self._budget_guard = storage, budget_guard
         self._model_name, self._max_batch_size = model_name.strip(), max_batch_size
         # Allow deterministic month injection in tests without mutating system clock.

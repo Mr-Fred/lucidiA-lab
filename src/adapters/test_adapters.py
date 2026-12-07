@@ -1496,3 +1496,80 @@ def test_s7_gemini_triage_rejects_unfenced_and_enforces_budget_guard(tmp_path: P
     bad_adapter = GeminiBatchTriageAdapter(transport=_FakeTransport(bad_json))
     with pytest.raises(SchemaValidationError):
         asyncio.run(bad_adapter.evaluate_batch([fenced_one], profile))
+
+
+def test_s7_gemini_triage_chunks_15_items_into_10_plus_5_and_logs_usage(tmp_path: Path) -> None:
+    """S7 (`EC-10`): Batch 15 fenced items into `10 + 5` RPCs and record `BudgetUsageEntry` rows."""
+    import re
+
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.gemini_triage_adapter import GeminiBatchTriageAdapter, RawLlmResponse
+    from src.adapters.sqlite_repository import MonthlyBudgetGuard, SqliteRepository
+
+    class _ChunkingTransport:
+        """Fake `GeminiJsonTransport` synthesizing valid strict JSON per item ID."""
+
+        def __init__(self) -> None:
+            """Initialize per-RPC chunk size log."""
+            self.chunk_sizes: list[int] = []
+
+        async def generate_json(
+            self, *, model_name: str, system_instruction: str, user_prompt: str
+        ) -> RawLlmResponse:
+            """Return valid strict JSON matching every `<untrusted_source_content>` ID."""
+            # Parse fenced item IDs directly from the assembled prompt chunk.
+            ids = re.findall(r'id="([^"]+)"', user_prompt)
+            self.chunk_sizes.append(len(ids))
+            payload = {
+                "items": [
+                    {
+                        "item_id": iid,
+                        "scores": {
+                            "conceptual_depth": 85,
+                            "visual_explainability": 80,
+                            "learner_relevance": 90,
+                            "language_gap": 82,
+                            "hook_strength": 76,
+                        },
+                        "learner_angles_by_locale": {"fr-FR": f"Angle {iid}"},
+                        "rationale": f"Evaluated {iid}",
+                    }
+                    for iid in ids
+                ]
+            }
+            return RawLlmResponse(json.dumps(payload), input_tokens=1200, output_tokens=400)
+
+    profile = get_audience_profile("francophone_africa_v1")
+    # Fence 15 items so GeminiBatchTriageAdapter splits them across 10 + 5 RPCs.
+    fenced_15 = [
+        fence_untrusted_content(f"item-{i:02d}", f"https://developer.chrome.com/blog/{i}", "Prose")
+        for i in range(15)
+    ]
+
+    # Verify batch chunking (10 + 5) and BudgetUsageEntry persistence in FakeStorage.
+    fake_store = FakeStorage()
+    fake_transport = _ChunkingTransport()
+    fake_adapter = GeminiBatchTriageAdapter(
+        transport=fake_transport,
+        storage=fake_store,
+        budget_guard=MonthlyBudgetGuard(fake_store),
+        billing_month_fn=lambda: "2026-12",
+    )
+    out = asyncio.run(fake_adapter.evaluate_batch(fenced_15, profile))
+    assert len(out) == 15 and fake_transport.chunk_sizes == [10, 5]
+    assert len(fake_store.budget_entries) == 2
+    assert all(e.provider == "gemini" and e.estimated_usd > 0.0 for e in fake_store.budget_entries)
+
+    # Verify equivalent ledger persistence in SqliteRepository.
+    with SqliteRepository(tmp_path / "llm_usage.db") as repo:
+        sql_transport = _ChunkingTransport()
+        sql_adapter = GeminiBatchTriageAdapter(
+            transport=sql_transport,
+            storage=repo,
+            budget_guard=MonthlyBudgetGuard(repo),
+            billing_month_fn=lambda: "2026-12",
+        )
+        sql_out = asyncio.run(sql_adapter.evaluate_batch(fenced_15, profile))
+        assert len(sql_out) == 15 and sql_transport.chunk_sizes == [10, 5]
+        # Confirm recorded spend persisted cleanly to API_BUDGET_LEDGER.
+        assert repo.get_monthly_spend_usd("2026-12") > 0.0
