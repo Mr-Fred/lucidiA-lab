@@ -394,3 +394,114 @@ def test_ec16_unicode_nfc_preserves_french_and_arabic_rtl_and_dedup() -> None:
     text_b = "Gemini Nano brings fast on-device inference to Android developers offline today"
     assert is_near_duplicate(text_a, text_b, threshold=0.75) is True
     assert simhash_similarity(compute_simhash64(text_a), compute_simhash64(text_a)) == 1.0
+
+
+def test_ec11_and_stage0_triage_scoring_rubric_and_strict_parsing() -> None:
+    """EC-11 & Stage-0: Verify format mapping bands, pre-filter, and strict JSON rejection."""
+    import json
+
+    from src.curation.content_models import ContentState, VideoFormat
+    from src.curation.exceptions import SchemaValidationError
+    from src.curation.locale_policy import get_audience_profile
+    from src.curation.triage_scoring import (
+        TriageScores,
+        compute_weighted_score,
+        evaluate_triage_item,
+        map_recommended_format,
+        parse_llm_triage_batch,
+        run_stage0_prefilter,
+    )
+
+    profile = get_audience_profile("francophone_africa_v1")
+
+    # Stage-0 drops < 250 prose words and bugfix tables, passes substantive prose.
+    short = run_stage0_prefilter("Short post", "Only twenty words here.")
+    assert short.passed is False and short.next_state is ContentState.PREFILTERED_OUT
+    long_prose = " ".join(f"concept{i}" for i in range(280))
+    substantive = run_stage0_prefilter("Understanding WebGPU Shaders", long_prose)
+    assert substantive.passed is True and substantive.next_state is ContentState.TRIAGE_PENDING
+    bugfix_lines = "\n".join(f"- Fix issue {i} in component module" for i in range(60))
+    bugfix = run_stage0_prefilter("Minor release bug fixes", bugfix_lines)
+    assert bugfix.passed is False
+
+    # EC-11 format bands: DUAL_FUNNEL, SHORT_ONLY, >=65 fallback, and REJECTED_LOW_SIGNAL.
+    s_dual = TriageScores(
+        conceptual_depth=82,
+        visual_explainability=78,
+        learner_relevance=90,
+        language_gap=85,
+        hook_strength=85,
+    )
+    w_dual = compute_weighted_score(s_dual, profile)
+    assert w_dual >= 78.0
+    assert map_recommended_format(w_dual, s_dual, 1200) == (
+        VideoFormat.DUAL_FUNNEL,
+        ContentState.TRIAGED_CANDIDATE,
+    )
+
+    s_short = TriageScores(
+        conceptual_depth=70,
+        visual_explainability=65,
+        learner_relevance=70,
+        language_gap=65,
+        hook_strength=80,
+    )
+    assert map_recommended_format(70.0, s_short, 1200) == (
+        VideoFormat.SHORT_ONLY,
+        ContentState.TRIAGED_CANDIDATE,
+    )
+
+    # Dead-zone resolution: >=65 long-form with hook < 75 -> (None, TRIAGED_CANDIDATE).
+    s_mid = TriageScores(
+        conceptual_depth=80,
+        visual_explainability=65,
+        learner_relevance=75,
+        language_gap=70,
+        hook_strength=60,
+    )
+    assert map_recommended_format(73.25, s_mid, 1500) == (None, ContentState.TRIAGED_CANDIDATE)
+
+    assert map_recommended_format(58.0, s_mid, 1200) == (None, ContentState.REJECTED_LOW_SIGNAL)
+
+    # Strict Pydantic parsing rejects extra keys, bool coercion, and NaN.
+    good_payload = json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": "item-1",
+                    "scores": s_dual.model_dump(),
+                    "learner_angles_by_locale": {"fr-FR": "Inférence locale"},
+                    "rationale": "High conceptual depth and visual appeal.",
+                }
+            ]
+        }
+    )
+    batch = parse_llm_triage_batch(good_payload)
+    ev = evaluate_triage_item(
+        batch.items[0],
+        eval_id="eval-1",
+        revision_id="rev-1",
+        word_count=1200,
+        profile=profile,
+        model_name="gemini-2.5-flash",
+        evaluated_at="2026-12-07T00:00:00Z",
+    )
+    assert ev.recommended_format is VideoFormat.DUAL_FUNNEL
+
+    bad_extra = json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": "item-1",
+                    "scores": s_dual.model_dump(),
+                    "learner_angles_by_locale": {},
+                    "rationale": "ok",
+                    "weighted_score": 99.9,
+                }
+            ]
+        }
+    )
+    with pytest.raises(SchemaValidationError):
+        parse_llm_triage_batch(bad_extra)
+    with pytest.raises(SchemaValidationError):
+        parse_llm_triage_batch('{"items": [{"item_id": "x", "scores": NaN}]}')
