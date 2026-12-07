@@ -53,12 +53,27 @@ class FeedPollResult:
 
 
 def _tag_name(tag: str) -> str:
-    """Return lowercased local XML element name without namespace URI."""
+    """Return lowercased local XML element name without namespace URI.
+
+    Args:
+        tag: Qualified or unqualified XML tag name.
+
+    Returns:
+        Lowercased local element name.
+    """
     return tag.rsplit("}", 1)[-1].lower()
 
 
 def _resolve_locale(raw: str | None, fallback: str) -> str:
-    """Canonicalize a BCP-47 locale tag or return `fallback` on invalid values."""
+    """Canonicalize a BCP-47 locale tag or return `fallback` on invalid values.
+
+    Args:
+        raw: Optional raw XML language tag string.
+        fallback: Validated fallback BCP-47 locale string.
+
+    Returns:
+        Canonical BCP-47 locale string.
+    """
     if not raw or not raw.strip():
         return fallback
     try:
@@ -69,7 +84,16 @@ def _resolve_locale(raw: str | None, fallback: str) -> str:
 
 
 def _child_text(parent: ET.Element, names: tuple[str, ...], *, html_mode: bool = False) -> str:
-    """Return stripped text of the first non-empty direct child matching `names`."""
+    """Return stripped text of the first non-empty direct child matching `names`.
+
+    Args:
+        parent: Parent XML element whose direct children are inspected.
+        names: Ordered candidate local tag names to match.
+        html_mode: Preserve serialized child markup for HTML/XHTML summaries.
+
+    Returns:
+        Stripped element text or empty string if none match.
+    """
     for target in names:
         for child in parent:
             if _tag_name(child.tag) != target:
@@ -86,7 +110,15 @@ def _child_text(parent: ET.Element, names: tuple[str, ...], *, html_mode: bool =
 
 
 def _entry_link(node: ET.Element, kind: str) -> str:
-    """Extract candidate URL from an RSS `<item>`, Atom `<entry>`, or Sitemap `<url>`."""
+    """Extract candidate URL from an RSS `<item>`, Atom `<entry>`, or Sitemap `<url>`.
+
+    Args:
+        node: Feed or sitemap entry element.
+        kind: Element tag kind (`"item"`, `"entry"`, or `"url"`).
+
+    Returns:
+        Candidate URL string or empty string if absent.
+    """
     if kind == "url":
         return _child_text(node, ("loc",))
     # Prefer Atom `rel="alternate"` (or default omitted `rel`) over `self`/enclosures.
@@ -172,7 +204,13 @@ class Tier1FeedAdapter:
         robots_guard: RobotsPolicyPort | None = None,
         user_agent: str = _UA,
     ) -> None:
-        """Initialize Tier 1 feed adapter (`fetcher`, optional `robots_guard`, `user_agent`)."""
+        """Initialize Tier 1 feed adapter.
+
+        Args:
+            fetcher: Pooled async HTTP fetcher implementing `FetcherPort`.
+            robots_guard: Optional `RobotsPolicyPort` checked before polling feeds.
+            user_agent: Crawler User-Agent token supplied to `robots_guard`.
+        """
         self._fetcher, self._robots_guard, self._user_agent = fetcher, robots_guard, user_agent
 
     async def poll_feed(

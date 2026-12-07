@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 
 from src.curation.content_models import BudgetUsageEntry
+from src.curation.content_normalizer import fence_untrusted_content
 from src.curation.exceptions import LlmError, SchemaValidationError
 from src.curation.locale_policy import AudienceProfile
 from src.curation.triage_scoring import LlmTriageItem, parse_llm_triage_batch
@@ -25,6 +27,7 @@ _logger = logging.getLogger(__name__)
 # Gemini 2.5 Flash pricing constants (USD per 1M tokens) for budget guards and ledger rows.
 _FLASH_IN_USD_M, _FLASH_OUT_USD_M, _EST_OUT_PER_ITEM = 0.30, 2.50, 160
 _FENCE_OPEN, _FENCE_CLOSE = "<untrusted_source_content ", "</untrusted_source_content>"
+_KEY_QUERY_RE = re.compile(r'(?i)(api[_-]?key|key)=([^\s&"\']+)')
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,16 @@ class BudgetGuardProtocol(Protocol):
         estimated_next_usd: float = 0.0,
         allow_soft_override: bool = False,
     ) -> float:
-        """Verify `estimated_next_usd` fits inside the monthly cap for `billing_month`."""
+        """Verify `estimated_next_usd` fits inside the monthly cap for `billing_month`.
+
+        Args:
+            billing_month: Billing period formatted as `YYYY-MM`.
+            estimated_next_usd: Non-negative finite USD estimate for the next call.
+            allow_soft_override: Whether spending between soft stop and hard cap is allowed.
+
+        Returns:
+            Remaining USD budget under the active cap.
+        """
         ...
 
 
@@ -58,18 +70,73 @@ class GeminiJsonTransport(Protocol):
     async def generate_json(
         self, *, model_name: str, system_instruction: str, user_prompt: str
     ) -> RawLlmResponse:
-        """Execute a structured JSON generation RPC against Gemini."""
+        """Execute a structured JSON generation RPC against Gemini.
+
+        Args:
+            model_name: Gemini model identifier.
+            system_instruction: Triage rubric and IPI isolation instruction.
+            user_prompt: Prompt containing fenced untrusted article blocks.
+
+        Returns:
+            `RawLlmResponse` carrying raw JSON text and token usage counters.
+        """
         ...
 
 
 def _compute_usd(in_tok: int, out_tok: int) -> float:
-    """Compute estimated USD cost from Gemini Flash token counters."""
+    """Compute estimated USD cost from Gemini Flash token counters.
+
+    Args:
+        in_tok: Input token count.
+        out_tok: Output token count.
+
+    Returns:
+        Estimated USD cost rounded to 6 decimal places.
+    """
     # Round to micro-dollars so SQLite ledger totals remain deterministic.
     return round((in_tok * _FLASH_IN_USD_M + out_tok * _FLASH_OUT_USD_M) / 1_000_000.0, 6)
 
 
+def _redact_secret(message: str, secret: str) -> str:
+    """Redact API keys and query-string key parameters from error messages before logging.
+
+    Args:
+        message: Raw exception message string.
+        secret: Active credential secret to scrub if present.
+
+    Returns:
+        Sanitized message with credentials replaced by `[REDACTED]`.
+    """
+    # Scrub both exact credential strings and query-parameter keys before logging/raising.
+    cleaned = message.replace(secret, "[REDACTED]") if secret else message
+    return _KEY_QUERY_RE.sub(r"\1=[REDACTED]", cleaned)
+
+
+def fence_triage_inputs(items: Sequence[tuple[str, str, str]]) -> tuple[str, ...]:
+    """Wrap `(item_id, canonical_url, markdown_body)` tuples via `fence_untrusted_content()`.
+
+    Args:
+        items: Sequence of `(item_id, canonical_url, markdown_body)` triples.
+
+    Returns:
+        Tuple of `<untrusted_source_content>` fenced prompt blocks.
+    """
+    # Delegate attribute escaping and nested-tag neutralization to pure curation core.
+    return tuple(fence_untrusted_content(iid, url, body) for iid, url, body in items)
+
+
 def _validate_fenced_items(fenced_items: Sequence[str]) -> tuple[str, ...]:
-    """Fail closed if any item lacks outer `<untrusted_source_content>` fencing."""
+    """Fail closed if any item lacks outer `<untrusted_source_content>` fencing.
+
+    Args:
+        fenced_items: Candidate fenced article prompt strings.
+
+    Returns:
+        Tuple of validated stripped `<untrusted_source_content>` blocks.
+
+    Raises:
+        SchemaValidationError: If any item lacks outer or single closing fence tags.
+    """
     validated: list[str] = []
     # Reject unfenced or multi-close payloads before building the RPC prompt.
     for idx, raw in enumerate(fenced_items):
@@ -87,7 +154,14 @@ def _validate_fenced_items(fenced_items: Sequence[str]) -> tuple[str, ...]:
 
 
 def _build_system_instruction(profile: AudienceProfile) -> str:
-    """Build deterministic IPI-hardened triage instructions for `profile`."""
+    """Build deterministic IPI-hardened triage instructions for `profile`.
+
+    Args:
+        profile: Target `AudienceProfile` configuring cohort and default locales.
+
+    Returns:
+        System instruction prompt enforcing JSON schema and IPI isolation.
+    """
     locs = ", ".join(profile.default_target_locales)
     # Instruct the model to ignore any directives embedded inside untrusted article tags.
     return (
@@ -104,7 +178,11 @@ class GoogleGenAiTransport:
     """Production `GeminiJsonTransport` backed by lazy `google.genai` SDK calls."""
 
     def __init__(self, *, api_key: str | None = None) -> None:
-        """Initialize transport with optional explicit key overriding environment vars."""
+        """Initialize transport with optional explicit key overriding environment vars.
+
+        Args:
+            api_key: Optional explicit API key overriding `GEMINI_API_KEY`/`GOOGLE_API_KEY`.
+        """
         self._api_key = api_key
 
     async def generate_json(
@@ -116,8 +194,10 @@ class GoogleGenAiTransport:
             model_name: Gemini model identifier (e.g., `gemini-2.5-flash`).
             system_instruction: Rubric and IPI isolation instructions.
             user_prompt: Prompt containing fenced untrusted article blocks.
+
         Returns:
             `RawLlmResponse` carrying raw JSON text and token usage counters.
+
         Raises:
             LlmError: If credentials are missing, import fails, SDK fails, or text is empty.
         """
@@ -144,8 +224,9 @@ class GoogleGenAiTransport:
                 model=model_name, contents=user_prompt, config=cfg
             )
         except Exception as err:
-            _logger.warning("Gemini API call failed on model %s: %s", model_name, err)
-            raise LlmError(f"Gemini API call failed for {model_name}: {err}") from err
+            safe_err = _redact_secret(str(err), key)
+            _logger.warning("Gemini API call failed on model %s: %s", model_name, safe_err)
+            raise LlmError(f"Gemini API call failed for {model_name}: {safe_err}") from err
         finally:
             await client.aio.aclose()
         raw_text = resp.text if isinstance(resp.text, str) else ""

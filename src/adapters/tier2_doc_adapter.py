@@ -85,7 +85,11 @@ class _SemanticHtmlCollector(HTMLParser):
         self._cbuf: list[str] = []
 
     def _push(self, chunk: str) -> None:
-        """Append `chunk` to active landmarks, omitting `<body>` boilerplate tags."""
+        """Append `chunk` to active landmarks, omitting `<body>` boilerplate tags.
+
+        Args:
+            chunk: HTML text fragment emitted during landmark collection.
+        """
         active = {m for _, m in self._stack if m in self.bufs}
         # Strip navigation/footer boilerplate only during `<body>` fallback collection.
         if "body" in active and any(m == "boil" for _, m in self._stack):
@@ -94,7 +98,12 @@ class _SemanticHtmlCollector(HTMLParser):
             self.bufs[key].append(chunk)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Capture JSON scripts, visible `<a href>` links, `<html lang>`, and landmarks."""
+        """Capture JSON scripts, visible `<a href>` links, `<html lang>`, and landmarks.
+
+        Args:
+            tag: HTML start tag name.
+            attrs: Parsed `(name, value)` attribute tuples.
+        """
         low = tag.lower()
         am = {k.lower(): (v or "") for k, v in attrs}
         # Capture the document root language tag once from the opening `<html>` element.
@@ -132,7 +141,11 @@ class _SemanticHtmlCollector(HTMLParser):
         self._push(self.get_starttag_text() or f"<{low}>")
 
     def handle_endtag(self, tag: str) -> None:
-        """Unwind matching open elements and flush completed scripts and headings."""
+        """Unwind matching open elements and flush completed scripts and headings.
+
+        Args:
+            tag: HTML end tag name.
+        """
         if (low := tag.lower()) in _VOID:
             return
         stack = self._stack
@@ -156,7 +169,11 @@ class _SemanticHtmlCollector(HTMLParser):
         del stack[idx:]
 
     def handle_data(self, data: str) -> None:
-        """Buffer structured script payloads and re-escaped visible HTML prose."""
+        """Buffer structured script payloads and re-escaped visible HTML prose.
+
+        Args:
+            data: Decoded character data inside HTML elements.
+        """
         if self._script in ("ld", "nx"):
             self._sbuf.append(data)
         elif not any(m == "hid" for _, m in self._stack):
@@ -167,7 +184,15 @@ class _SemanticHtmlCollector(HTMLParser):
 
 
 def _resolve_locale(raw: str | None, fallback: str) -> str:
-    """Validate a BCP-47 locale tag or return `fallback` on invalid values."""
+    """Validate a BCP-47 locale tag or return `fallback` on invalid values.
+
+    Args:
+        raw: Optional raw language tag extracted from HTML or JSON metadata.
+        fallback: Validated fallback BCP-47 locale string.
+
+    Returns:
+        Canonical BCP-47 locale string.
+    """
     if not raw or not raw.strip():
         return fallback
     try:
@@ -179,11 +204,25 @@ def _resolve_locale(raw: str | None, fallback: str) -> str:
 def _extract_json(
     blobs: Sequence[str], url: str, unwrap_next: bool
 ) -> tuple[str, str, str, str | None, tuple[str, ...]]:
-    """Extract `(title, primary_md, fallback_md, locale, raw_links)` from JSON blobs."""
+    """Extract `(title, primary_md, fallback_md, locale, raw_links)` from JSON blobs.
+
+    Args:
+        blobs: Raw JSON-LD or `__NEXT_DATA__` text blobs.
+        url: Page canonical URL used for warning logs on malformed JSON.
+        unwrap_next: When True, descend into `props.pageProps` if present.
+
+    Returns:
+        Tuple `(title, primary_md, fallback_md, locale, raw_links)`.
+    """
     b: dict[str, list[str]] = {k: [] for k in ("title", "pri", "fb", "loc", "link")}
 
     def _walk(node: object, depth: int) -> None:
-        """Recursively collect JSON content fields up to bounded depth 12."""
+        """Recursively collect JSON content fields up to bounded depth 12.
+
+        Args:
+            node: Decoded JSON value (`dict`, `list`, or scalar).
+            depth: Current recursion depth (`0..12`).
+        """
         if depth > 12:
             return
         if isinstance(node, list):
@@ -217,7 +256,16 @@ def _extract_json(
 
 
 def _filter_links(hrefs: Sequence[str], base_url: str, source: SourceSpec) -> tuple[str, ...]:
-    """Resolve `hrefs` via `urljoin` and retain unique allowlisted/prefix-valid URLs."""
+    """Resolve `hrefs` via `urljoin` and retain unique allowlisted/prefix-valid URLs.
+
+    Args:
+        hrefs: Raw candidate href links collected from HTML or JSON.
+        base_url: Base page URL for relative resolution.
+        source: Source config supplying `allowed_hosts` and `path_prefixes`.
+
+    Returns:
+        Deduplicated tuple of validated HTTPS URLs.
+    """
     seen: set[str] = set()
     kept: list[str] = []
     hosts, pfx = source.allowed_hosts, source.path_prefixes
@@ -282,7 +330,19 @@ def extract_semantic_document(
 def _extract_escalated(
     resp: FetchResponse, orig: ExtractedDocument, source: SourceSpec
 ) -> ExtractedDocument:
-    """Build an escalated `ExtractedDocument` from XHR JSON or rendered Tier 3 HTML."""
+    """Build an escalated `ExtractedDocument` from XHR JSON or rendered Tier 3 HTML.
+
+    Args:
+        resp: Rendered `FetchResponse` from `BrowserFetcherPort`.
+        orig: Original Tier 2 `ExtractedDocument` carrying cache validators.
+        source: Source config governing allowlists and fallback locale.
+
+    Returns:
+        Updated `ExtractedDocument` marked `escalated_to_browser=True`.
+
+    Raises:
+        FetchError: If non-empty `resp.intercepted_json` contains malformed JSON.
+    """
     base_url = orig.canonical_url
     hdoc = extract_semantic_document(resp.body, base_url, source)
     if resp.intercepted_json and resp.intercepted_json.strip():
