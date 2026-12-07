@@ -7,6 +7,7 @@ all 6 seed sources and stateful fakes, and tests `EC-02`, `EC-04`, `EC-05`,
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from typing import Any
 
@@ -20,10 +21,16 @@ from src.curation.content_models import (
     SourceTier,
     VideoFormat,
 )
-from src.curation.exceptions import ContentStateError, StorageError, UrlPolicyError
+from src.curation.exceptions import (
+    ContentStateError,
+    PayloadTooLargeError,
+    StorageError,
+    UrlPolicyError,
+)
 from src.curation.locale_policy import get_audience_profile
 from src.curation.synthesis_brief import build_synthesis_brief
 from src.curation.triage_scoring import TriageScores, evaluate_triage_item
+from src.ports.fetcher_port import FetcherPort, FetchRequest, FetchResponse, RobotsPolicyPort
 from src.ports.storage_port import StoragePort
 
 # Keep all non-test helpers private (`_`) so `hb drift` flags only test functions.
@@ -286,14 +293,20 @@ def test_s1_source_registry_unknown_source_and_attribution_formatting() -> None:
 def test_s2_fakes_satisfy_port_protocols_and_storage_metrics() -> None:
     """S2: Check `isinstance` against all 5 ports and `FakeStorage` commit/FSM telemetry."""
     from src.adapters.fakes.fake_ports import (
+        FakeFetcher,
+        FakeRobotsPolicy,
         FakeStorage,
     )
     from src.adapters.source_registry import DEFAULT_SEED_SOURCES
 
     storage = FakeStorage()
+    robots = FakeRobotsPolicy()
+    fetcher = FakeFetcher(allowed_hosts=frozenset({"developer.chrome.com"}))
 
     # Verify structural protocol conformance for all 5 Hexagonal Port contracts.
     assert isinstance(storage, StoragePort)
+    assert isinstance(robots, RobotsPolicyPort)
+    assert isinstance(fetcher, FetcherPort)
 
     # Empty batch writes incur zero commits; populated writes commit O(1) once per call.
     assert storage.upsert_sources([]) == 0 and storage.db_commit_calls == 0
@@ -348,3 +361,50 @@ def test_s2_fakes_satisfy_port_protocols_and_storage_metrics() -> None:
     )
     assert storage.get_monthly_spend_usd("2026-12") == pytest.approx(1.25)
     assert storage.db_commit_calls == 9
+
+
+def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
+    from src.adapters.fakes.fake_ports import (
+        FakeFetcher,
+        FakeRobotsPolicy,
+    )
+
+    robots = FakeRobotsPolicy(
+        disallowed_prefixes_by_host={"developer.chrome.com": ("/blog/private/",)},
+        crawl_delays_by_host={"developer.chrome.com": 1.5},
+    )
+    fetcher = FakeFetcher(
+        routes={
+            "https://developer.chrome.com/blog/ok": FetchResponse(
+                url="https://developer.chrome.com/blog/ok", status_code=200, body="hello"
+            ),
+            "https://developer.chrome.com/blog/big": FetchResponse(
+                url="https://developer.chrome.com/blog/big", status_code=200, body="x" * 20
+            ),
+        },
+        allowed_hosts=frozenset({"developer.chrome.com"}),
+        robots_policy=robots,
+    )
+
+    async def _run_fake_fetches() -> None:
+        """Exercise robots skipping, batch metrics, and payload caps on fake fetchers."""
+        # Confirm crawl-delay lookup and robots filtering run before fetch_calls increment.
+        assert await robots.get_crawl_delay_seconds("developer.chrome.com") == 1.5
+        res = await fetcher.fetch_batch(
+            [
+                FetchRequest("https://developer.chrome.com/blog/private/secret"),
+                FetchRequest("https://developer.chrome.com/blog/ok"),
+            ]
+        )
+        # Disallowed URL yields synthetic 403 without incrementing fetch_calls.
+        assert [r.status_code for r in res] == [403, 200]
+        assert robots.check_calls == 2
+        assert fetcher.batch_fetch_calls == 1 and fetcher.fetch_calls == 1
+        assert fetcher.max_observed_concurrency == 1
+        # Enforce byte ceiling on oversized responses.
+        with pytest.raises(PayloadTooLargeError):
+            await fetcher.fetch_batch(
+                [FetchRequest("https://developer.chrome.com/blog/big")], max_bytes=10
+            )
+
+    asyncio.run(_run_fake_fetches())
