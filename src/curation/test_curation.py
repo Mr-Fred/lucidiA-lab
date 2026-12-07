@@ -136,3 +136,51 @@ def test_purity_non_test_modules_respect_350_logical_loc_cap() -> None:
     for py_file in _iter_non_test_python_files(_SRC_DIR):
         count = _count_logical_executable_lines(py_file.read_text(encoding="utf-8"))
         assert count <= 350, f"{py_file.name} has {count} logical LOC (max 350)"
+
+
+def test_models_exception_hierarchy_and_content_invariants() -> None:
+    """Verify exception inheritance, 16 FSM states, and dataclass bounds."""
+    from src.curation import exceptions as exc
+    from src.curation.content_models import (
+        BudgetUsageEntry,
+        ContentState,
+        SourceSpec,
+        SourceTier,
+    )
+
+    for err_cls in (
+        exc.UrlPolicyError,
+        exc.PayloadTooLargeError,
+        exc.ContentStateError,
+        exc.LocaleError,
+        exc.BudgetExceededError,
+        exc.SchemaValidationError,
+        exc.StorageError,
+        exc.FetchError,
+        exc.LlmError,
+    ):
+        assert issubclass(err_cls, exc.LucidiaError)
+
+    assert len(ContentState) == 16
+    # SourceSpec rejects unsafe crawl depths (> 2) and non-positive caps.
+    with pytest.raises(ValueError, match="max_depth"):
+        SourceSpec(
+            source_id="android",
+            seed_url="https://developer.android.com/ai-in-android",
+            source_locale="en-US",
+            primary_tier=SourceTier.TIER2_HTML,
+            allowed_hosts=frozenset({"developer.android.com"}),
+            path_prefixes=("/ai-in-android",),
+            license_type="CC-BY-4.0",
+            max_depth=3,
+        )
+    # BudgetUsageEntry rejects negative cost records.
+    with pytest.raises(ValueError, match="estimated_usd"):
+        BudgetUsageEntry(
+            entry_id="e1",
+            billing_month="2026-12",
+            provider="gemini",
+            operation="triage",
+            estimated_usd=-0.01,
+            recorded_at="2026-12-07T00:00:00Z",
+        )
