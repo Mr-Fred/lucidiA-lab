@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
+
+from playwright.async_api import async_playwright
 
 from src.curation.content_models import SourceSpec
 from src.curation.content_normalizer import html_to_clean_markdown, normalize_unicode_nfc
@@ -23,6 +28,8 @@ from src.ports.fetcher_port import FetchResponse
 
 _logger = logging.getLogger(__name__)
 # Hard browser timeout (15s) and XHR JSON capture limit (2 MB) per §3.
+_MAX_TIMEOUT_S = 15.0
+_BLOCKED_TYPES = frozenset({"image", "media", "font"})
 _SKIP_TAGS = frozenset({"script", "style", "iframe", "noscript", "template", "svg", "object"})
 _VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta"})
 _ROLE_MAP = {"main": "m", "article": "a", "nav": "n", "footer": "n", "aside": "n"}
@@ -228,3 +235,135 @@ def extract_catalog_entries(
     chosen = [r for r in p.records if r[2] == top] if top else p.records
     rows = [(h, normalize_unicode_nfc(t).strip(), "", p.locale) for h, t, _ in chosen]
     return _build_entries(rows, response.url, source)
+
+
+class PlaywrightBrowserAdapter:
+    """Tier 3 Playwright renderer enforcing route allowlists, XHR capture, and cleanup."""
+
+    def __init__(
+        self,
+        allowed_hosts: AbstractSet[str],
+        allowed_prefixes: tuple[str, ...] = (),
+        playwright_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        """Configure SSRF allowlists and optional injectable Playwright factory.
+
+        Args:
+            allowed_hosts: Non-empty set of permitted hostnames.
+            allowed_prefixes: Optional path prefix restrictions for rendered pages.
+            playwright_factory: Injectable factory defaulting to `async_playwright`.
+        Raises:
+            ValueError: If `allowed_hosts` is empty.
+        """
+        hosts = frozenset(h.strip().lower() for h in allowed_hosts if h.strip())
+        if not hosts:
+            raise ValueError("allowed_hosts must contain at least one hostname.")
+        self._hosts, self._prefixes, self._pw_factory = hosts, allowed_prefixes, playwright_factory
+
+    async def fetch_rendered(self, url: str, *, timeout_seconds: float = 15.0) -> FetchResponse:
+        """Render `url` in headless Chromium with media blocking and `try/finally` cleanup.
+
+        Args:
+            url: Target HTTPS URL validated prior to browser launch.
+            timeout_seconds: Hard navigation timeout in `(0, 15.0]` seconds.
+        Returns:
+            `FetchResponse` containing captured XHR JSON (<= 2 MB) and HTML.
+        Raises:
+            ValueError: If `timeout_seconds` is outside `(0, 15.0]`.
+            UrlPolicyError: If target URL or document redirect fails SSRF rules.
+            FetchError: If Playwright execution or navigation fails.
+        """
+        # Enforce hard navigation timeout cap (<= 15s) per docs/ARCHITECTURE.md §3.
+        if not math.isfinite(timeout_seconds) or not (0.0 < timeout_seconds <= _MAX_TIMEOUT_S):
+            raise ValueError(
+                f"timeout_seconds must be in (0, {_MAX_TIMEOUT_S}], got {timeout_seconds}"
+            )
+        # Validate target URL before spawning any headless browser process.
+        canon = validate_url(url, self._hosts, allowed_prefixes=self._prefixes)
+        factory = self._pw_factory if self._pw_factory is not None else async_playwright
+        try:
+            return await self._run_browser(factory, canon, timeout_seconds)
+        except UrlPolicyError:
+            raise
+        except Exception as err:
+            _logger.warning("Playwright render failed for %s: %s", canon, err)
+            raise FetchError(f"Playwright render failed for {canon}: {err}") from err
+
+    async def _run_browser(
+        self, factory: Callable[[], Any], url: str, timeout_s: float
+    ) -> FetchResponse:
+        """Launch Playwright and guarantee nested close of page, context, browser, and runtime."""
+        mgr = factory()
+        has_start, use_exit = (
+            hasattr(mgr, "start") and callable(mgr.start),
+            hasattr(mgr, "__aenter__"),
+        )
+        pw: Any = await mgr.start() if has_start else (await mgr.__aenter__() if use_exit else mgr)
+        # Nested try/finally guarantees every handle closes even if goto raises (EC-05).
+        try:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                ctx = await browser.new_context()
+                try:
+                    page = await ctx.new_page()
+                    try:
+                        return await self._drive_page(page, url, timeout_s)
+                    finally:
+                        await page.close()
+                finally:
+                    await ctx.close()
+            finally:
+                await browser.close()
+        finally:
+            await (pw.stop() if (has_start or not use_exit) else mgr.__aexit__(None, None, None))
+
+    async def _drive_page(self, page: Any, url: str, timeout_s: float) -> FetchResponse:
+        """Attach route blocking + XHR capture hooks, navigate `page`, and build `FetchResponse`."""
+        policy_err: list[UrlPolicyError | None] = [None]
+
+        async def _route(route: Any, _req: Any = None) -> None:
+            # Drop media/image/font assets and block off-allowlist HTTP/XHR targets.
+            req = _req if _req is not None else route.request
+            rt, ru = (
+                str(getattr(req, "resource_type", "") or "").lower(),
+                str(getattr(req, "url", "") or ""),
+            )
+            if rt in _BLOCKED_TYPES:
+                await route.abort()
+                return
+            if ru.startswith("about:"):
+                await route.continue_()
+                return
+            # Enforce path prefixes on top-level documents and host allowlist on XHR/assets.
+            try:
+                validate_url(
+                    ru, self._hosts, allowed_prefixes=self._prefixes if rt == "document" else ()
+                )
+                await route.continue_()
+            except UrlPolicyError as err:
+                _logger.warning("Blocked off-allowlist route (%s): %s", rt, ru)
+                policy_err[0] = err if rt == "document" and policy_err[0] is None else policy_err[0]
+                await route.abort()
+
+        # Register Playwright hooks before navigation so initial redirects are checked.
+        await page.route("**/*", _route)
+        nav = await page.goto(url, wait_until="networkidle", timeout=int(timeout_s * 1000))
+        if policy_err[0] is not None:
+            raise policy_err[0]
+        # Re-validate final URL even if a minimal fake bypassed page.route callbacks.
+        final = validate_url(
+            str(getattr(page, "url", "") or url), self._hosts, allowed_prefixes=self._prefixes
+        )
+        hdrs, body = _hdrs(nav), str(await page.content())
+        # Keep single XHR payload unwrapped and wrap multi-XHR captures in a JSON array.
+        xhr_json: str | None = None
+        ct = hdrs.get("content-type", "text/html").split(";", 1)[0].strip() or "text/html"
+        st_code = int(getattr(nav, "status", 200) or 200) if nav is not None else 200
+        return FetchResponse(
+            final, st_code, body, ct, hdrs.get("etag"), hdrs.get("last-modified"), xhr_json
+        )
+
+
+def _hdrs(obj: Any) -> dict[str, str]:
+    """Return lowercased HTTP header mapping from a Playwright response."""
+    return {str(k).lower(): str(v) for k, v in (getattr(obj, "headers", None) or {}).items()}

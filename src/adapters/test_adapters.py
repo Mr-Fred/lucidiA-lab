@@ -1142,6 +1142,40 @@ def test_s5b_tier2_bounded_bfs_enforces_max_depth_2_and_prefix_allowlist() -> No
 # --- SLICE S6 ---
 
 
+def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> None:
+    """S6 (`EC-05`): Auto-escalate `< 200`-char JS shells and close browser handles in `finally`."""
+    from src.adapters.fakes.fake_ports import FakeBrowserFetcher, FakeFetcher
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier2_doc_adapter import Tier2DocAdapter
+
+    antigravity = SourceRegistry().get_source("antigravity_blog")
+    post_url = "https://antigravity.google/blog/shaders"
+    # Tier 2 returns an empty JS shell (< 200 chars), triggering Tier 3 escalation.
+    fetcher = FakeFetcher(
+        routes={post_url: FetchResponse(post_url, 200, '<div id="root">Loading...</div>')},
+        allowed_hosts=antigravity.allowed_hosts,
+    )
+    rendered_html = (
+        "<main><h1>WebGPU Shaders</h1><p>" + ("Compute pipelines. " * 20) + "</p></main>"
+    )
+    fake_browser = FakeBrowserFetcher({post_url: FetchResponse(post_url, 200, rendered_html)})
+    t2 = Tier2DocAdapter(fetcher, browser_fetcher=fake_browser, js_shell_min_chars=200)
+    docs = asyncio.run(t2.fetch_documents(antigravity, [FetchRequest(post_url)]))
+    assert len(docs) == 1 and docs[0].escalated_to_browser is True
+    assert "WebGPU Shaders" in docs[0].markdown_body
+    assert fake_browser.render_calls == 1 and fake_browser.closed is True
+
+    # Verify FakeBrowserFetcher resets closed=True when rendering throws.
+    failing_browser = FakeBrowserFetcher({post_url: RuntimeError("renderer crash")})
+    with pytest.raises(RuntimeError, match="renderer crash"):
+        asyncio.run(
+            Tier2DocAdapter(fetcher, browser_fetcher=failing_browser).fetch_documents(
+                antigravity, [FetchRequest(post_url)]
+            )
+        )
+    assert failing_browser.closed is True
+
+
 def test_s6_ec06_solutions_catalog_extracts_xhr_json_before_dom_fallback() -> None:
     """S6 (`EC-06`): Extract `CatalogEntry` items from XHR JSON before HTML5 landmark fallback."""
     from src.adapters.source_registry import SourceRegistry
