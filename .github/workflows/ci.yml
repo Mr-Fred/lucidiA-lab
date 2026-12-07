@@ -13,6 +13,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Hygiene & Security Static Gate
+        run: |
+          for f in LICENSE README.md; do
+            test -f "$f" || { echo "::error::Missing $f"; exit 1; }
+          done
+          if grep -rnE --include='*.py' --exclude='test_*.py' \
+              -e 'pickle\.load' -e 'shell=True' -e '\beval\(' -e '\bexec\(' src/; then
+            echo "::error::Forbidden construct found in src/"
+            exit 1
+          fi
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
