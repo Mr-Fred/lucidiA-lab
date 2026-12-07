@@ -18,7 +18,7 @@
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"registry\"",
       "est_loc": 220,
       "status": "passed",
-      "evidence": "2 passed (SourceRegistry 6 seed sources, feed URLs, allowlists, attribution, MappingProxyType); 79 logical LOC, 8.8% # comments; commits 7e51b51 & d82783a"
+      "evidence": "2 passed (SourceRegistry 6 seed sources, feed URLs, allowlists, attribution_text & max_pages_per_run MappingProxyType); 93 logical LOC, 8.6% # comments; commits 7e51b51, d82783a & 43e2a6c"
     },
     {
       "id": "S2",
@@ -28,7 +28,7 @@
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"fake\"",
       "est_loc": 300,
       "status": "passed",
-      "evidence": "3 passed (5 stateful fakes satisfy src/ports protocols; db_commit_calls, fetch_calls, closed, llm_rpc_calls telemetry); 289 logical LOC, 7.6% # comments; commits 74c2bef, afbe6e1 & 784f611"
+      "evidence": "3 passed (5 stateful fakes satisfy src/ports protocols; db_commit_calls, robots_check_calls, browser_open_calls, browser_closed_calls, llm_rpc_calls telemetry); 295 logical LOC, 7.2% # comments; commits 74c2bef, afbe6e1, 784f611 & 43e2a6c"
     },
     {
       "id": "S3",
@@ -38,17 +38,17 @@
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"sqlite or budget or ec09\"",
       "est_loc": 340,
       "status": "passed",
-      "evidence": "4 passed (WAL + 7 tables, EC-09 O(1) commit_count==1 across 12 items+revs, FSM checks, MonthlyBudgetGuard USD 25/30 caps); 339 logical LOC, 7.6% # comments; commits 2ee0fb6, 1838c62 & 6816009"
+      "evidence": "4 passed (WAL + 7 tables, static parameterized SQL, EC-09 O(1) commit_count==1 & db_commit_calls==1 across 12 items+revs, FSM checks, MonthlyBudgetGuard USD 25/30 caps); 308 logical LOC, 7.8% # comments; commits 2ee0fb6, 1838c62, 6816009 & 43e2a6c"
     },
     {
       "id": "S4",
       "name": "Slice 3: Pooled HTTP Batch Client & Robots Guard",
       "layer": "Network",
-      "files_scope": "`src/adapters/http_batch_client.py`, `src/adapters/test_adapters.py`",
+      "files_scope": "`src/adapters/robots_adapter.py`, `src/adapters/http_batch_client.py`, `src/adapters/test_adapters.py`",
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"ec02 or ec04 or ec09\"",
       "est_loc": 330,
       "status": "passed",
-      "evidence": "4 passed (EC-02 pre-fetch SSRF/redirect/downgrade/metadata IP/>3 hops, EC-04 robots skip 0 sends & >5 MB cap, EC-09 Semaphore(4)); 300 logical LOC, 6.7% # comments; commits 91309bc, cc51877 & e18c14d"
+      "evidence": "4 passed (EC-02 pre-fetch SSRF/redirect/downgrade/metadata IP/>3 hops, EC-04 robots skip 0 sends, streamed /robots.txt & >5 MB cap, EC-09 Semaphore(4)); robots_adapter.py 168 logical LOC (6.5% # comments) + http_batch_client.py 177 logical LOC (6.2% # comments); commits 91309bc, cc51877, e18c14d, dfcfe07 & 40012b2"
     },
     {
       "id": "S5",
@@ -58,7 +58,7 @@
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"tier1 or feed\"",
       "est_loc": 250,
       "status": "passed",
-      "evidence": "3 passed (Tier 1 RSS 2.0/Atom 1.0/Sitemap XML, 304 Not Modified, robots skip, <!DOCTYPE>/<!ENTITY> rejection); 145 logical LOC, 7.3% # comments; commit 473d622"
+      "evidence": "3 passed (Tier 1 RSS 2.0/Atom 1.0/Sitemap XML, 304 Not Modified, robots skip, <!DOCTYPE>/<!ENTITY> rejection); 145 logical LOC, 6.3% # comments; commits 473d622 & 5508ee4"
     },
     {
       "id": "S6",
@@ -68,7 +68,7 @@
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"tier2 or bfs\"",
       "est_loc": 290,
       "status": "passed",
-      "evidence": "3 passed (JSON-LD, __NEXT_DATA__, HTML5 landmarks, EC-07 bounded BFS max_depth=2, prefix allowlist); 312 logical LOC, 6.8% # comments; commits d399818 & 30f0316"
+      "evidence": "3 passed (JSON-LD, __NEXT_DATA__, HTML5 landmarks, EC-07 bounded BFS max_depth=2, prefix allowlist); 312 logical LOC, 6.1% # comments; commits d399818, 30f0316 & 5508ee4"
     },
     {
       "id": "S7",
@@ -78,7 +78,7 @@
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"ec05 or ec06\"",
       "est_loc": 280,
       "status": "passed",
-      "evidence": "2 passed (EC-05 JS-shell escalation & nested try/finally cleanup + media/off-host route block, EC-06 XHR-first catalog extraction); 287 logical LOC, 6.3% # comments; commits 8ae9e23, c6ded6a & 2738a8a"
+      "evidence": "2 passed (EC-05 JS-shell escalation & nested try/finally cleanup + media/off-host route block, EC-06 XHR-first catalog extraction); 287 logical LOC, 6.0% # comments; commits 8ae9e23, c6ded6a, 2738a8a & e04f13b"
     },
     {
       "id": "S8",
@@ -88,7 +88,7 @@
       "verification_command": "pytest -q && ruff check . && ruff format --check . && mypy src",
       "est_loc": 270,
       "status": "passed",
-      "evidence": "34 passed in 0.96s (18 adapter + 16 curation/ports, 0 real sockets), ruff check/format clean (33 files), mypy --strict 0 errors (26 files), hb check/design-lint/drift blocking PASS (0 errors); 161 logical LOC, 7.1% # comments; commits 97ee268 & e27d50a"
+      "evidence": "34 passed (18 adapter + 16 curation/ports, 0 real sockets), ruff check/format clean (34 files), mypy --strict 0 errors (27 files), hb check/design-lint/drift blocking PASS (0 errors); 170 logical LOC, 6.3% # comments; commits 97ee268, e27d50a & 5508ee4"
     }
   ],
   "rubric": [
@@ -120,7 +120,7 @@
       "id": "R5",
       "criterion": "AC-5 (Slice 5b): GeminiBatchTriageAdapter rejects unfenced input, enforces budget, batches <=10 items/RPC; full pytest/ruff/mypy/hb checks pass with 0 errors \u2014 verify via `pytest -q && ruff check . && ruff format --check . && mypy src && hb drift --mode blocking docs/designs/0002-phase1-adapters-fakes.md src/adapters`",
       "status": "passed",
-      "evidence": "34 passed in 0.96s; ruff check/format clean (33 files); mypy --strict 0 errors (26 files); hb check PASS; hb design-lint PASS; hb drift blocking PASS (0002: 60/164; 0001: 74/299; 0 errors); security grep 0 matches"
+      "evidence": "34 passed; ruff check/format clean (34 files); mypy --strict 0 errors (27 files); hb check PASS; hb design-lint PASS; hb drift blocking PASS (0002: 61/166; 0001: 74/301; 0 errors); security grep 0 matches"
     }
   ]
 }
