@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Hygiene & Security Static Gate
+        run: |
+          for f in LICENSE README.md; do
+            test -f "$f" || { echo "::error::Missing $f"; exit 1; }
+          done
+          if grep -rnE --include='*.py' --exclude='test_*.py' \
+              -e 'pickle\.load' -e 'shell=True' -e '\beval\(' -e '\bexec\(' src/; then
+            echo "::error::Forbidden construct found in src/"
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format check
+        run: ruff format --check .
+
+      - name: Strict mypy typecheck
+        run: mypy src
+
+      - name: Hermetic pytest suite (domain purity & edge cases)
+        run: pytest -q

@@ -1,0 +1,126 @@
+{
+  "schema_version": "1.0",
+  "design_doc": "0001-phase1-domain-ports.md",
+  "title": "Phase 1 PR #1 — Repo Scaffold, CI & Pure Curation Core",
+  "tier": "full",
+  "summary": {
+    "total_slices": 8,
+    "total_est_loc": 1930,
+    "max_slice_loc": 330,
+    "rubric_count": 5
+  },
+  "slices": [
+    {
+      "id": "S1",
+      "name": "Slice 1a: Scaffold, CI & Purity Gate",
+      "layer": "Infra",
+      "files_scope": "`pyproject.toml`, `.gitignore`, `.github/workflows/ci.yml`, `src/__init__.py`, `src/curation/__init__.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q src/curation/test_curation.py -k \"purity\"",
+      "est_loc": 160,
+      "status": "passed",
+      "evidence": "3 passed (AST deps=[] purity, <=350 logical LOC, >=5% inline comments); commits 5f2b610 & 84006ac & f187ea8; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
+    },
+    {
+      "id": "S2",
+      "name": "Slice 1b: Exceptions & Content Models",
+      "layer": "Curation",
+      "files_scope": "`src/curation/exceptions.py`, `src/curation/content_models.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q src/curation/test_curation.py -k \"models or purity\"",
+      "est_loc": 210,
+      "status": "passed",
+      "evidence": "4 passed (LucidiaError hierarchy, 16 states, SourceSpec/BudgetUsageEntry finite bounds); commits c82bb5f & 63fe57f"
+    },
+    {
+      "id": "S3",
+      "name": "Slice 2: Lifecycle FSM & URL Policy",
+      "layer": "Curation",
+      "files_scope": "`src/curation/lifecycle_fsm.py`, `src/curation/url_policy.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q src/curation/test_curation.py -k \"ec01 or ec12\"",
+      "est_loc": 290,
+      "status": "passed",
+      "evidence": "EC-01 & EC-12 passed incl. multicast/Teredo/6to4/CGNAT/NAT64/traversal regressions; commits 1d6232f & 63fe57f"
+    },
+    {
+      "id": "S4",
+      "name": "Slice 3a: Multi-Lingual Locale Policy",
+      "layer": "Curation",
+      "files_scope": "`src/curation/locale_policy.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q src/curation/test_curation.py -k \"ec15\"",
+      "est_loc": 240,
+      "status": "passed",
+      "evidence": "EC-15 passed (BCP-47 casing, RTL Noto Sans Arabic, low-resource QA flags, path safety, finite weights); commits aeaa437 & 63fe57f"
+    },
+    {
+      "id": "S5",
+      "name": "Slice 3b: Content Normalizer & IPI Fence",
+      "layer": "Curation",
+      "files_scope": "`src/curation/content_normalizer.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q src/curation/test_curation.py -k \"ec03 or ec16\"",
+      "est_loc": 330,
+      "status": "passed",
+      "evidence": "EC-03 & EC-16 passed incl. void-tag & stray-closing-tag IPI hardening, Arabic ZWNJ/ZWJ/LRM/RLM preservation, NFC subheading diff; commits 299d5e0 & 63fe57f; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
+    },
+    {
+      "id": "S6",
+      "name": "Slice 4a: Triage Scoring & Stage-0",
+      "layer": "Curation",
+      "files_scope": "`src/curation/triage_scoring.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q src/curation/test_curation.py -k \"ec11 or stage0\"",
+      "est_loc": 290,
+      "status": "passed",
+      "evidence": "EC-11 & Stage-0 passed incl. >=65 fallback, JSON bool/NaN/extra-key rejection; commits 7870011 & 63fe57f"
+    },
+    {
+      "id": "S7",
+      "name": "Slice 4b: Synthesis Brief & Gate 1 Digest",
+      "layer": "Curation",
+      "files_scope": "`src/curation/synthesis_brief.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q src/curation/test_curation.py -k \"brief\"",
+      "est_loc": 220,
+      "status": "passed",
+      "evidence": "SynthesisBrief v1 deterministic SHA-256, attribution merge, immutability, and Gate 1 Markdown digest passed; commit 5f45c95; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
+    },
+    {
+      "id": "S8",
+      "name": "Slice 5: Hexagonal Ports & Full CI Gate",
+      "layer": "Ports",
+      "files_scope": "`src/ports/__init__.py`, `src/ports/storage_port.py`, `src/ports/fetcher_port.py`, `src/ports/llm_port.py`, `src/curation/test_curation.py`",
+      "verification_command": "pytest -q && ruff check . && ruff format --check . && mypy src",
+      "est_loc": 210,
+      "status": "passed",
+      "evidence": "13 passed in 0.47s (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files), hb drift blocking PASS (65/65 designed symbols, 0 errors); commit d187026; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
+    }
+  ],
+  "rubric": [
+    {
+      "id": "R1",
+      "criterion": "AC-1 (Slice 1a/1b): AST purity and <=350-LOC gates pass; exceptions and content models enforce strict invariants — verify via `pytest -q src/curation/test_curation.py -k \"models or purity\"`",
+      "status": "passed",
+      "evidence": "4 passed; 0 forbidden imports/calls, max logical LOC <= 200 (<= 350 cap), >= 5% inline comments on all non-test modules"
+    },
+    {
+      "id": "R2",
+      "criterion": "AC-2 (Slice 2): EC-01 blocks non-HTTPS, userinfo, non-443, CGNAT/NAT64/private IPs, traversal, >3 hops; EC-12 blocks illegal transitions across 16 states — verify via `pytest -q src/curation/test_curation.py -k \"ec01 or ec12\"`",
+      "status": "passed",
+      "evidence": "EC-01 & EC-12 + zero-trust multicast/Teredo/6to4/IPv6-literal/negative-hop regressions passed"
+    },
+    {
+      "id": "R3",
+      "criterion": "AC-3 (Slice 3a/3b): EC-03 strips scripts/comments/hidden DOM and neutralizes fence escapes; EC-15 validates BCP-47/RTL/path safety; EC-16 preserves Arabic ZWNJ/ZWJ/LRM/RLM and NFC==NFD SHA-256 — verify via `pytest -q src/curation/test_curation.py -k \"ec03 or ec15 or ec16\"`",
+      "status": "passed",
+      "evidence": "EC-03, EC-15, EC-16 + void-tag/stray-closing-tag IPI & NFD subheading regressions passed"
+    },
+    {
+      "id": "R4",
+      "criterion": "AC-4 (Slice 4a/4b): EC-11 maps all score bands including >=65 fallback; Stage-0 drops <250w prose; Pydantic rejects extra keys/bools; SynthesisBrief emits deterministic SHA-256 — verify via `pytest -q src/curation/test_curation.py -k \"ec11 or stage0 or brief\"`",
+      "status": "passed",
+      "evidence": "EC-11, Stage-0, JSON bool/NaN/extra-key rejection, and SynthesisBrief v1 SHA-256 tests passed"
+    },
+    {
+      "id": "R5",
+      "criterion": "AC-5 (Slice 5): Full hermetic suite passes <2s with sockets blocked; ruff check/format, mypy --strict, and hb drift blocking pass with 0 errors — verify via `pytest -q && ruff check . && ruff format --check . && mypy src && hb drift --mode blocking docs/designs/0001-phase1-domain-ports.md src`",
+      "status": "passed",
+      "evidence": "13 passed in 0.47s; ruff check/format 0 errors; mypy --strict 0 errors (15 files); hb drift blocking PASS (65 designed symbols, 0 errors); PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
+    }
+  ]
+}

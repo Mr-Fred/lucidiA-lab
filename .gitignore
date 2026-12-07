@@ -1,0 +1,31 @@
+# Runtime artifacts & local SQLite WAL databases
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Python build & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

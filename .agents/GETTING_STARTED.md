@@ -38,7 +38,7 @@ Configured in `.agents/harness.json`:
 - **Format:** `ruff format {file}` (or `ruff format --check .` in CI)
 - **Type Check (once `src/` exists in PR #1):** `mypy src`
 
-> **Greenfield Note (Pre-PR #1):** The repository currently contains only `docs/ARCHITECTURE.md` and the harness scaffold. `ruff check .` exits `0` ("No Python files found"), while `pytest -q` exits `5` ("no tests ran") until PR #1 introduces `pyproject.toml` and `src/domain/test_domain.py`. Once PR #1 lands, `pytest -q` must pass in `< 2s` with zero real sockets.
+> **Greenfield Note (Pre-PR #1):** The repository currently contains only `docs/ARCHITECTURE.md` and the harness scaffold. `ruff check .` exits `0` ("No Python files found"), while `pytest -q` exits `5` ("no tests ran") until PR #1 introduces `pyproject.toml` and `src/curation/test_curation.py`. Once PR #1 lands, `pytest -q` must pass in `< 2s` with zero real sockets.
 
 ## Planned Local Runtime Workflow (After PR #3)
 
