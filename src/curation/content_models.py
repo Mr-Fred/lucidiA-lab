@@ -15,6 +15,7 @@ from enum import StrEnum
 class ContentState(StrEnum):
     """16-state lifecycle FSM spanning Context A curation and Context B studio."""
 
+    # Context A discovery, deduplication, pre-filter, LLM triage, and Gate 1 states.
     DISCOVERED = "DISCOVERED"
     UNCHANGED_SKIPPED = "UNCHANGED_SKIPPED"
     FETCH_FAILED_RETRYABLE = "FETCH_FAILED_RETRYABLE"
@@ -27,6 +28,7 @@ class ContentState(StrEnum):
     TRIAGED_CANDIDATE = "TRIAGED_CANDIDATE"
     ARCHIVED_BY_HUMAN = "ARCHIVED_BY_HUMAN"
     APPROVED_FOR_SYNTHESIS = "APPROVED_FOR_SYNTHESIS"
+    # Context B multi-lingual Manim studio states preserved for end-to-end FSM checks.
     STORYBOARD_DRAFTED = "STORYBOARD_DRAFTED"
     STORYBOARD_APPROVED = "STORYBOARD_APPROVED"
     RENDERED_PREVIEW = "RENDERED_PREVIEW"
@@ -36,13 +38,16 @@ class ContentState(StrEnum):
 class VideoFormat(StrEnum):
     """Supported target video formats for the dual-format publishing funnel."""
 
+    # 16:9 5-8 min deep dive paired with a 9:16 60-90s Shorts hook.
     DUAL_FUNNEL = "DUAL_FUNNEL"
+    # Standalone 9:16 60-90s vertical explainer for timely updates.
     SHORT_ONLY = "SHORT_ONLY"
 
 
 class SourceTier(StrEnum):
     """Adaptive scraping strategy tier assigned to an allowlisted seed source."""
 
+    # Tier ordering mirrors cost: RSS/Atom -> Static HTML -> Playwright XHR.
     TIER1_FEED = "TIER1_FEED"
     TIER2_HTML = "TIER2_HTML"
     TIER3_BROWSER = "TIER3_BROWSER"
@@ -63,10 +68,15 @@ class SourceSpec:
     max_depth: int = 1
 
     def __post_init__(self) -> None:
-        """Validate positive run limits and non-negative crawl depth bounds."""
+        """Validate positive run limits and non-negative crawl depth bounds.
+
+        Raises:
+            ValueError: If `max_items_per_run <= 0` or `max_depth` is outside `0..2`.
+        """
         # Guard against unbounded scraping configurations at construction time.
         if self.max_items_per_run <= 0:
             raise ValueError("SourceSpec.max_items_per_run must be > 0.")
+        # Cap evergreen BFS depth at 2 hops per docs/ARCHITECTURE.md §3.
         if self.max_depth < 0 or self.max_depth > 2:
             raise ValueError("SourceSpec.max_depth must be between 0 and 2.")
 

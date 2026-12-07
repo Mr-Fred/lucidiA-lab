@@ -225,7 +225,14 @@ def compute_delta_ratio(previous_text: str, current_text: str) -> float:
 
 
 def _tokenize_words(text: str) -> list[str]:
-    """Extract lowercase Unicode word tokens from NFC-normalized text."""
+    """Extract lowercase Unicode word tokens from NFC-normalized text.
+
+    Args:
+        text: Raw or normalized document text.
+
+    Returns:
+        Ordered list of lowercase Unicode word tokens.
+    """
     return _WORD_RE.findall(normalize_unicode_nfc(text).lower())
 
 
@@ -241,6 +248,7 @@ def compute_simhash64(text: str) -> str:
     tokens = _tokenize_words(text)
     if not tokens:
         return "0" * 16
+    # Accumulate signed bit votes across all 64 positions for locality-sensitive hashing.
     weights = [0] * 64
     for token in tokens:
         # Use unkeyed blake2b rather than Python's process-salted hash().
@@ -271,16 +279,26 @@ def simhash_similarity(hash_a: str, hash_b: str) -> float:
     """
     if not _HEX64_RE.fullmatch(hash_a) or not _HEX64_RE.fullmatch(hash_b):
         raise ValueError("SimHash inputs must be 16-character lowercase hex strings.")
+    # Count differing bits via XOR popcount and normalize over 64 bits.
     distance = (int(hash_a, 16) ^ int(hash_b, 16)).bit_count()
     return (64 - distance) / 64.0
 
 
 def _trigram_jaccard(text_a: str, text_b: str) -> float:
-    """Compute word-trigram Jaccard similarity with safe handling for short inputs."""
+    """Compute word-trigram Jaccard similarity with safe handling for short inputs.
+
+    Args:
+        text_a: First document text.
+        text_b: Second document text.
+
+    Returns:
+        Jaccard overlap ratio in `[0.0, 1.0]`.
+    """
     tokens_a = _tokenize_words(text_a)
     tokens_b = _tokenize_words(text_b)
     if not tokens_a or not tokens_b:
         return 0.0
+    # Fall back to single full-token tuple when document has fewer than 3 tokens.
     grams_a = (
         {tuple(tokens_a[i : i + 3]) for i in range(len(tokens_a) - 2)}
         if len(tokens_a) >= 3
@@ -320,6 +338,7 @@ def fence_untrusted_content(item_id: str, url: str, body: str) -> str:
     Returns:
         Fenced prompt block with escaped attributes and neutralized nested tags.
     """
+    # Strip control chars and HTML-escape attributes to block tag-attribute breakout.
     safe_id = html.escape(_ATTR_CTRL_RE.sub("", item_id).strip(), quote=True)
     safe_url = html.escape(_ATTR_CTRL_RE.sub("", url).strip(), quote=True)
     clean_body = normalize_unicode_nfc(body)
@@ -332,7 +351,14 @@ def fence_untrusted_content(item_id: str, url: str, body: str) -> str:
 
 
 def _extract_subheadings(markdown: str) -> tuple[str, ...]:
-    """Extract normalized H2 and H3 heading texts in document order."""
+    """Extract normalized H2 and H3 heading texts in document order.
+
+    Args:
+        markdown: Normalized Markdown document string.
+
+    Returns:
+        Ordered tuple of H2/H3 heading strings.
+    """
     return tuple(m.group(1).strip() for m in _SUBHEADING_RE.finditer(markdown))
 
 

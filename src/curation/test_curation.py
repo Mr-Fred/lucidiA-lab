@@ -797,3 +797,15 @@ def test_regressions_zero_trust_security_and_edge_cases() -> None:
     )
     with pytest.raises(ValidationError):
         SynthesisBrief.model_validate({"brief_id": "b1", "extra_key": 1})
+
+
+def test_purity_non_test_modules_meet_5_percent_comment_density() -> None:
+    """Verify every non-test `.py` file under `src/` has >= 5% explanatory `#` comments."""
+    for py_file in _iter_non_test_python_files(_SRC_DIR):
+        text = py_file.read_text(encoding="utf-8")
+        logical = _count_logical_executable_lines(text)
+        comments = sum(1 for ln in text.splitlines() if ln.strip().startswith("#"))
+        if logical == 0:
+            continue
+        ratio = comments / logical
+        assert ratio >= 0.05, f"{py_file.name}: {comments}/{logical} ({ratio:.1%}) < 5%"

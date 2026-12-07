@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 
+# Transport DTOs keep HTTP headers and XHR payloads decoupled from domain models.
 @dataclass(frozen=True)
 class FetchRequest:
     """Conditional HTTP fetch request supporting ETag and If-Modified-Since."""
@@ -34,6 +35,7 @@ class FetchResponse:
     intercepted_json: str | None = None
 
 
+# Adapters enforce pooled httpx.AsyncClient + asyncio.Semaphore(4) + 5 MB cap.
 @runtime_checkable
 class FetcherPort(Protocol):
     """Structural protocol for pooled async HTTP batch fetching (`Semaphore(4)`)."""

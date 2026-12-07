@@ -68,7 +68,14 @@ def _check_single_ip(raw_ip: str) -> None:
 
 
 def _is_ip_literal(hostname: str) -> bool:
-    """Return True if `hostname` parses as an IPv4 or IPv6 address literal."""
+    """Return True if `hostname` parses as an IPv4 or IPv6 address literal.
+
+    Args:
+        hostname: Lowercased URL hostname without brackets or port.
+
+    Returns:
+        True when `hostname` is an IP literal, False for DNS hostnames.
+    """
     try:
         ipaddress.ip_address(hostname)
     except ValueError:
@@ -77,21 +84,41 @@ def _is_ip_literal(hostname: str) -> bool:
 
 
 def _normalize_path(raw_path: str) -> str:
-    """Normalize a URL path while rejecting encoded traversal sequences."""
+    """Normalize a URL path while rejecting encoded traversal sequences.
+
+    Args:
+        raw_path: Raw URL path component from `urlsplit`.
+
+    Returns:
+        Normalized POSIX path beginning with `/`.
+
+    Raises:
+        UrlPolicyError: If percent-encoded dot or slash traversal appears.
+    """
     if _ENCODED_TRAVERSAL_RE.search(raw_path):
         raise UrlPolicyError(f"Blocked percent-encoded path traversal in {raw_path!r}")
     if not raw_path:
         return "/"
+    # Collapse `..` segments before prefix matching so `/a/../b` cannot escape.
     norm = posixpath.normpath(raw_path)
     return norm if norm.startswith("/") else f"/{norm}"
 
 
 def _matches_prefix(normalized_path: str, allowed_prefixes: tuple[str, ...]) -> bool:
-    """Check segment-boundary prefix membership for bounded evergreen crawls."""
+    """Check segment-boundary prefix membership for bounded evergreen crawls.
+
+    Args:
+        normalized_path: Normalized POSIX URL path.
+        allowed_prefixes: Source-specific allowed path prefix tuple.
+
+    Returns:
+        True if `normalized_path` equals or sits strictly under an allowed prefix.
+    """
     for raw_prefix in allowed_prefixes:
         clean = posixpath.normpath(raw_prefix).rstrip("/")
         if not clean:
             return True
+        # Require exact segment boundary so `/ai-in-android-evil` never matches.
         if normalized_path == clean or normalized_path.startswith(f"{clean}/"):
             return True
     return False
@@ -112,11 +139,13 @@ def canonicalize_url(raw_url: str) -> str:
             userinfo, non-HTTPS scheme, invalid port, or missing host.
     """
     cleaned = raw_url.strip()
+    # Reject control characters and backslashes that confuse URL/HTTP parsers.
     if not cleaned or _CONTROL_OR_SPACE_RE.search(cleaned):
         raise UrlPolicyError(f"URL contains forbidden whitespace or control chars: {raw_url!r}")
     parsed = urlsplit(cleaned)
     if parsed.scheme.lower() != "https":
         raise UrlPolicyError(f"Only https:// URLs are permitted, got {parsed.scheme!r}")
+    # Block credentialed URLs (`user:pass@host`) used in SSRF authority confusion.
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise UrlPolicyError("URL userinfo credentials are forbidden.")
     try:
@@ -126,10 +155,12 @@ def canonicalize_url(raw_url: str) -> str:
     if port not in (None, 443):
         raise UrlPolicyError(f"Non-standard HTTPS port {port} is forbidden.")
     host = (parsed.hostname or "").lower()
+    # Disallow trailing-dot FQDNs and non-ASCII IDNs to keep allowlist matching exact.
     if not host or host.endswith(".") or not host.isascii():
         raise UrlPolicyError(f"Invalid or non-ASCII hostname in {raw_url!r}")
 
     norm_path = _normalize_path(parsed.path)
+    # Strip marketing tracking parameters so identical articles share one canonical URL.
     kept_query = sorted(
         (key, val)
         for key, val in parse_qsl(parsed.query, keep_blank_values=False)
@@ -181,6 +212,7 @@ def validate_url(
     if allowed_prefixes and not _matches_prefix(parsed.path, allowed_prefixes):
         raise UrlPolicyError(f"Path {parsed.path!r} escapes allowed prefixes {allowed_prefixes!r}.")
 
+    # Fail closed on missing DNS answers when invoked from outbound HTTP adapters.
     if require_resolved_ips and not resolved_ips:
         raise UrlPolicyError(f"Missing DNS resolved IPs for fail-closed check on {host!r}.")
     for ip_str in resolved_ips:

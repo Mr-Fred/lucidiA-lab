@@ -97,14 +97,23 @@ class TriageEvaluation:
 
 
 def _count_prose_words(markdown_body: str) -> tuple[int, float]:
-    """Count prose words excluding Markdown syntax/URLs and compute table-line ratio."""
+    """Count prose words excluding Markdown syntax/URLs and compute table-line ratio.
+
+    Args:
+        markdown_body: Normalized Markdown content body.
+
+    Returns:
+        Tuple of `(prose_word_count, table_or_bullet_line_ratio)`.
+    """
     non_empty_lines = [line.strip() for line in markdown_body.splitlines() if line.strip()]
     if not non_empty_lines:
         return 0, 0.0
+    # Measure dense tabular/list ratio to distinguish raw changelogs from narratives.
     table_or_bullet = sum(
         1 for line in non_empty_lines if line.startswith(("|", "- ", "* ")) or "---" in line
     )
     table_ratio = table_or_bullet / len(non_empty_lines)
+    # Exclude Markdown table rows and URLs so syntax noise cannot inflate word count.
     prose_lines = [line for line in non_empty_lines if not line.startswith("|")]
     stripped = _MD_SYNTAX_RE.sub(" ", _URL_RE.sub(" ", "\n".join(prose_lines)))
     return len(_WORD_RE.findall(stripped)), table_ratio
@@ -122,6 +131,7 @@ def run_stage0_prefilter(title: str, markdown_body: str) -> Stage0Decision:
         `PREFILTERED_OUT` with an auditable reason.
     """
     word_count, table_ratio = _count_prose_words(markdown_body)
+    # Drop short blurbs early so zero LLM tokens are wasted on thin announcements.
     if word_count < _MIN_PROSE_WORDS:
         return Stage0Decision(
             passed=False,
@@ -162,6 +172,7 @@ def compute_weighted_score(scores: TriageScores, profile: AudienceProfile) -> fl
     Returns:
         Weighted score rounded to 2 decimal places.
     """
+    # Compute weighted average deterministically in Python rather than trusting LLM math.
     total = (
         scores.conceptual_depth * profile.weight_depth
         + scores.visual_explainability * profile.weight_visual
@@ -186,12 +197,14 @@ def map_recommended_format(
         Tuple of `(recommended_format, next_state)` where `>= 65` non-matching
         long-form candidates return `(None, TRIAGED_CANDIDATE)` for Gate 1 choice.
     """
+    # Dual-funnel deep dives require strong depth AND Manim visual explainability.
     if (
         weighted_score >= 78.0
         and scores.conceptual_depth >= 75
         and scores.visual_explainability >= 70
     ):
         return VideoFormat.DUAL_FUNNEL, ContentState.TRIAGED_CANDIDATE
+    # Concise or high-hook posts map directly to 60-90s vertical Shorts.
     if weighted_score >= 65.0 and (scores.hook_strength >= 75 or word_count < 900):
         return VideoFormat.SHORT_ONLY, ContentState.TRIAGED_CANDIDATE
     if weighted_score >= 65.0:
@@ -201,7 +214,14 @@ def map_recommended_format(
 
 
 def _reject_non_finite_json(token: str) -> Any:
-    """Fail closed when JSON contains non-standard NaN or Infinity literals."""
+    """Fail closed when JSON contains non-standard NaN or Infinity literals.
+
+    Args:
+        token: Non-finite JSON token string encountered by `json.loads`.
+
+    Raises:
+        ValueError: Always raised to reject non-standard JSON constants.
+    """
     raise ValueError(f"Non-finite JSON constant {token!r} is forbidden.")
 
 
@@ -218,6 +238,7 @@ def parse_llm_triage_batch(raw_json: str) -> LlmTriageBatchPayload:
         SchemaValidationError: If JSON decoding fails, non-finite floats appear,
             or any field violates `ConfigDict(extra="forbid")` schema rules.
     """
+    # Parse with parse_constant hook so NaN/Infinity fail before Pydantic validation.
     try:
         decoded = json.loads(raw_json, parse_constant=_reject_non_finite_json)
     except (json.JSONDecodeError, ValueError) as err:
@@ -225,6 +246,7 @@ def parse_llm_triage_batch(raw_json: str) -> LlmTriageBatchPayload:
         raise SchemaValidationError(f"Invalid LLM triage JSON: {err}") from err
     if not isinstance(decoded, dict):
         raise SchemaValidationError("LLM triage JSON root must be an object.")
+    # Validate untrusted keys under extra="forbid" to block prompt-injected fields.
     try:
         return LlmTriageBatchPayload.model_validate(decoded)
     except ValidationError as err:

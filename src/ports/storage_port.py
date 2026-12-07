@@ -20,10 +20,12 @@ from src.curation.synthesis_brief import SynthesisBrief
 from src.curation.triage_scoring import TriageEvaluation
 
 
+# Runtime-checkable protocols allow structural verification in hermetic tests.
 @runtime_checkable
 class StoragePort(Protocol):
     """Structural protocol for repository persistence and monthly budget ledger."""
 
+    # Implementations must commit batch writes in a single SQLite WAL transaction.
     def upsert_sources(self, sources: Sequence[SourceSpec]) -> int:
         """Upsert seed source configurations in a single transaction.
 

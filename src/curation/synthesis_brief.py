@@ -52,9 +52,17 @@ class SynthesisBrief(BaseModel):
 
 
 def _dedupe_preserving_order(items: Sequence[str]) -> tuple[str, ...]:
-    """Return unique stripped non-empty strings in first-seen order."""
+    """Return unique stripped non-empty strings in first-seen order.
+
+    Args:
+        items: Sequence of raw strings to normalize and deduplicate.
+
+    Returns:
+        Ordered tuple of unique NFC-normalized strings.
+    """
     seen: set[str] = set()
     ordered: list[str] = []
+    # Preserve deterministic insertion order so canonical SHA-256 stays stable.
     for raw in items:
         cleaned = normalize_unicode_nfc(raw).strip()
         if cleaned and cleaned not in seen:
@@ -94,15 +102,18 @@ def build_synthesis_brief(
         LocaleError: If `source_locale` or any `target_locales` tag is invalid.
         SchemaValidationError: If any brief field fails strict Pydantic validation.
     """
+    # Validate and canonicalize source + fan-out BCP-47 locales before hashing.
     source_locale = validate_bcp47_locale(primary_item.source_locale)
     resolved_profiles = resolve_target_locales(target_locales)
     canonical_targets = tuple(profile.locale for profile in resolved_profiles)
 
+    # Merge primary + clustered attributions to preserve CC-BY-4.0 provenance.
     all_items = (primary_item, *clustered_items)
     clustered_urls = _dedupe_preserving_order([item.canonical_url for item in clustered_items])
     attributions = _dedupe_preserving_order([item.attribution_text for item in all_items])
     clean_markdown = normalize_unicode_nfc(merged_source_markdown).strip()
     clean_terms = _dedupe_preserving_order(list(preserved_tech_terms))
+    # Sort locale angle keys so dictionary insertion order cannot perturb SHA-256.
     clean_angles = {
         validate_bcp47_locale(loc): normalize_unicode_nfc(angle).strip()
         for loc, angle in sorted(evaluation.learner_angles_by_locale.items())
@@ -128,6 +139,7 @@ def build_synthesis_brief(
     )
     digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
+    # Validate final handoff contract under strict extra="forbid" Pydantic rules.
     try:
         return SynthesisBrief(
             brief_id=brief_id.strip(),
@@ -162,6 +174,7 @@ def render_gate1_digest_markdown(
     Returns:
         Formatted Markdown digest ranked by `weighted_score` descending.
     """
+    # Tie-break equal scores by item_id to keep digest snapshots deterministic.
     ranked = sorted(evaluations, key=lambda ev: (-ev.weighted_score, ev.item_id))
     lines = [
         "# HITL Gate 1 — Triage Digest",

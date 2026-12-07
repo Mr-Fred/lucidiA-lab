@@ -8,10 +8,12 @@ bare `except:` or silent fallback catches.
 from __future__ import annotations
 
 
+# Base domain exception caught at CLI and pipeline boundaries.
 class LucidiaError(Exception):
     """Base exception for all Lucidia Lab curation and port failures."""
 
 
+# Pure policy, validation, and guard failures raised inside `src.curation`.
 class UrlPolicyError(LucidiaError):
     """Raised when a URL fails HTTPS, host allowlist, prefix, hop, or IP checks."""
 
@@ -36,6 +38,7 @@ class SchemaValidationError(LucidiaError):
     """Raised when untrusted JSON or structured payloads fail strict validation."""
 
 
+# Port-level I/O failures raised by concrete adapters behind `src.ports`.
 class StorageError(LucidiaError):
     """Raised when persistence operations behind `StoragePort` fail."""
 

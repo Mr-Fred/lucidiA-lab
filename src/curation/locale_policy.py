@@ -117,6 +117,7 @@ def validate_bcp47_locale(locale: str) -> str:
     if match is None:
         raise LocaleError(f"Malformed BCP-47 locale tag: {locale!r}")
 
+    # Canonicalize BCP-47 subtag casing: lang lower, Script title, REGION upper.
     parts = [match.group("lang").lower()]
     if script := match.group("script"):
         parts.append(script.title())
@@ -140,6 +141,7 @@ def resolve_locale_font_profile(locale: str) -> LocaleFontProfile:
     """
     canonical = validate_bcp47_locale(locale)
     lang = canonical.split("-", 1)[0]
+    # Select RTL bidi direction and script-specific Noto font for native Manim renders.
     direction: Literal["LTR", "RTL"] = "RTL" if lang in _RTL_LANGS else "LTR"
     if lang == "ar":
         font_family = "Noto Sans Arabic"
@@ -147,6 +149,7 @@ def resolve_locale_font_profile(locale: str) -> LocaleFontProfile:
         font_family = "Noto Sans Ethiopic"
     else:
         font_family = "Noto Sans"
+    # Low-resource locales default to draft/unlisted until manually spot-checked.
     qa_supported = lang in _HIGH_RESOURCE_QA_LANGS
     return LocaleFontProfile(
         locale=canonical,
@@ -173,6 +176,7 @@ def resolve_target_locales(locales: Sequence[str]) -> tuple[LocaleFontProfile, .
         raise LocaleError("target_locales must contain at least one BCP-47 locale.")
     seen: set[str] = set()
     resolved: list[LocaleFontProfile] = []
+    # Deduplicate after canonicalization so `fr-fr` and `FR-FR` collapse cleanly.
     for raw in locales:
         profile = resolve_locale_font_profile(raw)
         if profile.locale not in seen:

@@ -14,6 +14,7 @@ from src.curation.locale_policy import AudienceProfile
 from src.curation.triage_scoring import LlmTriageItem
 
 
+# Adapters receive pre-fenced prompts and return raw DTOs for deterministic scoring.
 @runtime_checkable
 class BatchTriageLlmPort(Protocol):
     """Structural protocol for batched Stage-1 LLM triage (`5-10` items/RPC)."""
