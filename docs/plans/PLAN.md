@@ -12,7 +12,7 @@
 | --- | --- | --- | --- | --- | --- |
 | S1 | Slice 1a: Dependencies, Packages & Registry | Infra & Adapters | `pyproject.toml`, `src/adapters/__init__.py`, `src/adapters/fakes/__init__.py`, `src/adapters/source_registry.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "registry"` | 220 |
 | S2 | Slice 1b: Stateful In-Memory Fakes | Fakes | `src/adapters/fakes/fake_ports.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "fake"` | 300 |
-| S3 | Slice 2: SQLite WAL & MonthlyBudgetGuard | Storage | `src/adapters/sqlite_repository.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "sqlite or budget or ec09"` | 340 |
+| S3 | Slice 2: SQLite WAL & MonthlyBudgetGuard | Storage | `src/adapters/sqlite_repository.py`, `src/adapters/budget_guard.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "sqlite or budget or ec09"` | 340 |
 | S4 | Slice 3: Pooled HTTP Batch Client & Robots Guard | Network | `src/adapters/robots_adapter.py`, `src/adapters/http_batch_client.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "ec02 or ec04 or ec09"` | 330 |
 | S5 | Slice 4a: Tier 1 Feed & Sitemap Adapter | Scrapers | `src/adapters/tier1_feed_adapter.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "tier1 or feed"` | 250 |
 | S6 | Slice 4b: Tier 2 Semantic HTML & Bounded BFS | Scrapers | `src/adapters/tier2_doc_adapter.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "tier2 or bfs"` | 290 |
@@ -32,7 +32,7 @@
 - [x] Verify command passes: `pytest -q src/adapters/test_adapters.py -k "fake"`
 
 ### S3: Slice 2: SQLite WAL & MonthlyBudgetGuard (Storage, ~340 LOC)
-- [x] Implement scoped files: `src/adapters/sqlite_repository.py`, `src/adapters/test_adapters.py`
+- [x] Implement scoped files: `src/adapters/sqlite_repository.py`, `src/adapters/budget_guard.py`, `src/adapters/test_adapters.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
 - [x] Verify command passes: `pytest -q src/adapters/test_adapters.py -k "sqlite or budget or ec09"`
 
