@@ -18,7 +18,7 @@
       "verification_command": "pytest -q src/curation/test_curation.py -k \"purity\"",
       "est_loc": 160,
       "status": "passed",
-      "evidence": "3 passed (AST deps=[] purity, <=350 logical LOC, >=5% inline comments); commits 5f2b610 & 84006ac & f187ea8; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb CLI unavailable in this environment so drift verified by manual design-doc sync; commits 2e60f18 & 5d63b31"
+      "evidence": "3 passed (AST deps=[] purity, <=350 logical LOC, >=5% inline comments); commits 5f2b610 & 84006ac & f187ea8; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
     },
     {
       "id": "S2",
@@ -58,7 +58,7 @@
       "verification_command": "pytest -q src/curation/test_curation.py -k \"ec03 or ec16\"",
       "est_loc": 330,
       "status": "passed",
-      "evidence": "EC-03 & EC-16 passed incl. void-tag & stray-closing-tag IPI hardening, Arabic ZWNJ/ZWJ/LRM/RLM preservation, NFC subheading diff; commits 299d5e0 & 63fe57f; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb CLI unavailable in this environment so drift verified by manual design-doc sync; commits 2e60f18 & 5d63b31"
+      "evidence": "EC-03 & EC-16 passed incl. void-tag & stray-closing-tag IPI hardening, Arabic ZWNJ/ZWJ/LRM/RLM preservation, NFC subheading diff; commits 299d5e0 & 63fe57f; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
     },
     {
       "id": "S6",
@@ -78,7 +78,7 @@
       "verification_command": "pytest -q src/curation/test_curation.py -k \"brief\"",
       "est_loc": 220,
       "status": "passed",
-      "evidence": "SynthesisBrief v1 deterministic SHA-256, attribution merge, immutability, and Gate 1 Markdown digest passed; commit 5f45c95; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb CLI unavailable in this environment so drift verified by manual design-doc sync; commits 2e60f18 & 5d63b31"
+      "evidence": "SynthesisBrief v1 deterministic SHA-256, attribution merge, immutability, and Gate 1 Markdown digest passed; commit 5f45c95; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
     },
     {
       "id": "S8",
@@ -88,7 +88,7 @@
       "verification_command": "pytest -q && ruff check . && ruff format --check . && mypy src",
       "est_loc": 210,
       "status": "passed",
-      "evidence": "13 passed in 0.47s (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files), hb drift blocking PASS (65/65 designed symbols, 0 errors); commit d187026; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb CLI unavailable in this environment so drift verified by manual design-doc sync; commits 2e60f18 & 5d63b31"
+      "evidence": "13 passed in 0.47s (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files), hb drift blocking PASS (65/65 designed symbols, 0 errors); commit d187026; PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
     }
   ],
   "rubric": [
@@ -120,7 +120,7 @@
       "id": "R5",
       "criterion": "AC-5 (Slice 5): Full hermetic suite passes <2s with sockets blocked; ruff check/format, mypy --strict, and hb drift blocking pass with 0 errors — verify via `pytest -q && ruff check . && ruff format --check . && mypy src && hb drift --mode blocking docs/designs/0001-phase1-domain-ports.md src`",
       "status": "passed",
-      "evidence": "13 passed in 0.47s; ruff check/format 0 errors; mypy --strict 0 errors (15 files); hb drift blocking PASS (65 designed symbols, 0 errors); PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb CLI unavailable in this environment so drift verified by manual design-doc sync; commits 2e60f18 & 5d63b31"
+      "evidence": "13 passed in 0.47s; ruff check/format 0 errors; mypy --strict 0 errors (15 files); hb drift blocking PASS (65 designed symbols, 0 errors); PR#1 review: Principal-review fixes verified locally: 16 passed (zero sockets), ruff check/format PASS, mypy --strict PASS (15 files); hb drift blocking PASS (74 designed symbols, 0 errors); commits 2e60f18 & 5d63b31"
     }
   ]
 }
