@@ -1034,3 +1034,59 @@ def test_s5a_tier1_poll_feed_304_robots_skip_and_rejects_dtd_xxe() -> None:
             await adapter.poll_feed(chrome, "https://developer.chrome.com/blog/err.xml")
 
     asyncio.run(_run())
+
+
+# --- SLICE S5b ---
+
+
+def test_s5b_tier2_extracts_jsonld_next_data_and_semantic_landmarks() -> None:
+    """S5b: Extract JSON-LD, `__NEXT_DATA__`, and `<article>`/`<main>` without CSS selectors."""
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier2_doc_adapter import extract_semantic_document
+
+    android = SourceRegistry().get_source("android_ai")
+    base = "https://developer.android.com/ai-in-android"
+
+    # Priority 1a: JSON-LD structured article metadata takes precedence over DOM text.
+    jsonld_html = (
+        '<html lang="fr-fr"><head>'
+        '<script type="application/ld+json">'
+        '{"headline":"Gemini Nano","articleBody":"Inférence locale rapide.","inLanguage":"fr-FR"}'
+        "</script></head><body><main><p>Fallback</p></main></body></html>"
+    )
+    doc_ld = extract_semantic_document(jsonld_html, base, android)
+    assert doc_ld.title == "Gemini Nano"
+    assert doc_ld.markdown_body == "Inférence locale rapide."
+    assert doc_ld.source_locale == "fr-FR"
+
+    # Priority 1b: Next.js hydration JSON unwraps props.pageProps cleanly.
+    next_html = (
+        "<html><head>"
+        '<script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"pageProps":{"title":"Next Hydration","body":"<p>SSR rendered guide.</p>"}}}'
+        "</script></head><body></body></html>"
+    )
+    doc_nx = extract_semantic_document(next_html, base, android)
+    assert doc_nx.title == "Next Hydration" and doc_nx.markdown_body == "SSR rendered guide."
+
+    # Priority 2: Semantic HTML5 `<article>`/`<main>` keeps prose, drops `<nav>`/`<footer>`.
+    article_html = (
+        "<html><body><nav>Nav</nav><article><h1>On-Device ML</h1>"
+        "<p>Quantized models run locally.</p></article><footer>Foot</footer></body></html>"
+    )
+    doc_art = extract_semantic_document(article_html, base, android)
+    assert "Quantized models run locally." in doc_art.markdown_body
+    assert "Nav" not in doc_art.markdown_body and "Foot" not in doc_art.markdown_body
+
+    landmark_html = (
+        "<html><body><nav>Nav Noise</nav>"
+        "<main><h1>Android AI</h1><p>On-device inference guide.</p>"
+        '<a href="/ai-in-android/sub">Valid</a>'
+        '<a href="/studio/ignored">Off-prefix</a>'
+        '<a href="https://evil.example.com/phish">Off-host</a></main>'
+        "<footer>Footer Noise</footer></body></html>"
+    )
+    doc_lm = extract_semantic_document(landmark_html, base, android)
+    assert "On-device inference guide." in doc_lm.markdown_body
+    assert "Nav Noise" not in doc_lm.markdown_body and "Footer Noise" not in doc_lm.markdown_body
+    assert doc_lm.discovered_links == ("https://developer.android.com/ai-in-android/sub",)
