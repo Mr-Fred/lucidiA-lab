@@ -1,0 +1,228 @@
+---
+tier: full
+title: "Phase 1 PR #1 — Repo Scaffold, CI & Pure Hexagonal Domain"
+---
+# Phase 1 PR #1 — Repo Scaffold, CI & Pure Hexagonal Domain
+
+## Context & Goals
+
+Lucidia Lab transforms dense English-first CS, AI, and STEM developer documentation into clear, rigorous, multi-lingual visual explainer videos starting Francophone-First (`fr-FR`) with single-source multi-locale fan-out.
+This Tier 3 design defines **Phase 1 — PR #1** from `docs/ARCHITECTURE.md`: bootstrapping the Python 3.12 repository scaffold, CI gates, the 100% pure functional core (`src/domain/`), and the Hexagonal Port contracts (`src/ports/`).
+Scoping `0001-phase1-domain-ports.md` strictly to PR #1 keeps AST contract drift checks (`hb drift`) deterministic before adapters (PR #2) and application pipelines (PR #3) land.
+
+- **Goals:**
+  - Establish `pyproject.toml`, `.gitignore`, and `.github/workflows/ci.yml` enforcing `pytest`, `ruff check`, `ruff format --check`, `mypy --strict`, and AST domain-purity + `<= 350` logical-LOC checks.
+  - Implement all 8 pure `src/domain/` modules (`exceptions`, `types`, `state_machine`, `url_policy`, `locale_policy`, `content_normalizer`, `triage_scoring`, `brief_renderer`) using literal `src/domain/` and `src/ports/` imports.
+  - Define pure `typing.Protocol` boundaries (`StoragePort`, `FetcherPort`, `BrowserFetcherPort`, `BatchTriageLlmPort`) in `src/ports/` aligned with SQLite WAL tables and conditional HTTP headers.
+  - Pass hermetic unit tests with a socket-blocking autouse fixture covering `EC-01`, `EC-03`, `EC-11`, `EC-12`, `EC-15`, `EC-16`, and domain purity in `< 2s`.
+- **Non-Goals:**
+  - No HTTP, SQLite, Playwright, or Gemini API adapters (PR #2 `0002-phase1-adapters.md`).
+  - No discovery/curation orchestrators or `lucidia_tool.py` CLI (PR #3 `0003-phase1-pipelines-cli.md`).
+  - No Context B Manim rendering or TTS modules (Phase 2).
+
+## Architecture & Interfaces
+
+All domain modules live under `src/domain/` with `deps = []` (Python 3.12 stdlib plus `pydantic>=2` with `ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)`).
+External I/O is inverted behind `typing.Protocol` interfaces in `src/ports/`, depending only on `src/domain/` value objects.
+Raw LLM triage outputs (`LlmTriageItem` / `LlmTriageBatchPayload`) are strictly separated from deterministically scored domain `TriageEvaluation` records so untrusted LLMs cannot spoof weighted scores or format recommendations.
+
+```mermaid
+flowchart LR
+  URL[url_policy] --> Norm[content_normalizer]
+  Locale[locale_policy] --> Score[triage_scoring]
+  Norm --> Score
+  Score --> FSM[state_machine]
+  FSM --> Brief[brief_renderer]
+  Types[types & exceptions] --> Ports[src/ports Protocols]
+```
+
+### Core Exceptions & Types (`src/domain/exceptions.py`, `src/domain/types.py`)
+
+```python
+class LucidiaError(Exception): ...
+class UrlPolicyError(LucidiaError): ...
+class PayloadTooLargeError(LucidiaError): ...
+class ContentStateError(LucidiaError): ...
+class LocaleError(LucidiaError): ...
+class BudgetExceededError(LucidiaError): ...
+class SchemaValidationError(LucidiaError): ...
+class StorageError(LucidiaError): ...
+class FetchError(LucidiaError): ...
+class LlmError(LucidiaError): ...
+```
+
+```python
+class ContentState(StrEnum): ...
+class VideoFormat(StrEnum): ...
+class SourceTier(StrEnum): ...
+class SourceSpec: ...
+class ContentItem: ...
+class ContentRevision: ...
+class BudgetUsageEntry: ...
+class AudienceProfile: ...
+class LocaleFontProfile: ...
+class NormalizedDocument: ...
+class Stage0Decision: ...
+class TriageScores(BaseModel): ...
+class LlmTriageItem(BaseModel): ...
+class LlmTriageBatchPayload(BaseModel): ...
+class TriageEvaluation: ...
+class SynthesisBrief(BaseModel): ...
+```
+
+### FSM, URL & Locale Policies (`state_machine.py`, `url_policy.py`, `locale_policy.py`)
+
+```python
+def can_transition(current: ContentState, target: ContentState) -> bool: ...
+def validate_transition(current: ContentState, target: ContentState) -> ContentState: ...
+def canonicalize_url(raw_url: str) -> str: ...
+def validate_url(
+    raw_url: str,
+    allowed_hosts: AbstractSet[str],
+    *,
+    allowed_prefixes: tuple[str, ...] = (),
+    resolved_ips: tuple[str, ...] = (),
+    redirect_hop: int = 0,
+    require_resolved_ips: bool = False,
+) -> str: ...
+def validate_bcp47_locale(locale: str) -> str: ...
+def resolve_locale_font_profile(locale: str) -> LocaleFontProfile: ...
+def resolve_target_locales(locales: Sequence[str]) -> tuple[LocaleFontProfile, ...]: ...
+def get_audience_profile(profile_id: str) -> AudienceProfile: ...
+```
+
+### Normalizer, Triage & Brief Renderer (`content_normalizer.py`, `triage_scoring.py`, `brief_renderer.py`)
+
+```python
+def normalize_unicode_nfc(text: str) -> str: ...
+def html_to_clean_markdown(raw_html: str) -> str: ...
+def compute_content_sha256(text: str) -> str: ...
+def compute_delta_ratio(previous_text: str, current_text: str) -> float: ...
+def compute_simhash64(text: str) -> str: ...
+def simhash_similarity(hash_a: str, hash_b: str) -> float: ...
+def is_near_duplicate(text_a: str, text_b: str, *, threshold: float = 0.75) -> bool: ...
+def fence_untrusted_content(item_id: str, url: str, body: str) -> str: ...
+def normalize_document(
+    raw_html: str, *, previous_markdown: str | None = None
+) -> NormalizedDocument: ...
+```
+
+```python
+def run_stage0_prefilter(title: str, markdown_body: str) -> Stage0Decision: ...
+def compute_weighted_score(scores: TriageScores, profile: AudienceProfile) -> float: ...
+def map_recommended_format(
+    weighted_score: float, scores: TriageScores, word_count: int
+) -> tuple[VideoFormat | None, ContentState]: ...
+def parse_llm_triage_batch(raw_json: str) -> LlmTriageBatchPayload: ...
+def evaluate_triage_item(
+    llm_item: LlmTriageItem,
+    *,
+    eval_id: str,
+    revision_id: str,
+    word_count: int,
+    profile: AudienceProfile,
+    model_name: str,
+    evaluated_at: str,
+) -> TriageEvaluation: ...
+```
+
+```python
+def build_synthesis_brief(
+    *,
+    brief_id: str,
+    primary_item: ContentItem,
+    evaluation: TriageEvaluation,
+    clustered_items: Sequence[ContentItem],
+    target_locales: Sequence[str],
+    target_format: VideoFormat,
+    merged_source_markdown: str,
+    preserved_tech_terms: Sequence[str],
+) -> SynthesisBrief: ...
+def render_gate1_digest_markdown(
+    evaluations: Sequence[TriageEvaluation],
+    items_by_id: Mapping[str, ContentItem],
+    generated_at: str,
+) -> str: ...
+```
+
+### Hexagonal Ports (`src/ports/storage_port.py`, `fetcher_port.py`, `llm_port.py`)
+
+```python
+class StoragePort(Protocol):
+    def upsert_sources(self, sources: Sequence[SourceSpec]) -> int: ...
+    def save_discovery_batch(
+        self, items: Sequence[ContentItem], revisions: Sequence[ContentRevision]
+    ) -> int: ...
+    def save_triage_evaluations(self, evaluations: Sequence[TriageEvaluation]) -> int: ...
+    def get_monthly_spend_usd(self, billing_month: str) -> float: ...
+    def record_budget_usage(self, entry: BudgetUsageEntry) -> None: ...
+    def save_synthesis_brief(
+        self, item_id: str, brief: SynthesisBrief, json_path: str
+    ) -> None: ...
+```
+
+```python
+class FetchRequest: ...
+class FetchResponse: ...
+class FetcherPort(Protocol):
+    async def fetch_batch(
+        self, requests: Sequence[FetchRequest], *, max_bytes: int = 5_242_880
+    ) -> list[FetchResponse]: ...
+class BrowserFetcherPort(Protocol):
+    async def fetch_rendered(
+        self, url: str, *, timeout_seconds: float = 15.0
+    ) -> FetchResponse: ...
+class BatchTriageLlmPort(Protocol):
+    async def evaluate_batch(
+        self, fenced_items: Sequence[str], profile: AudienceProfile
+    ) -> list[LlmTriageItem]: ...
+```
+
+### Key Behavioral Contracts
+
+- **16-State Lifecycle FSM (`state_machine.py`):** Includes all 12 Context A + 4 Context B states from `ARCHITECTURE.md` §4, plus `UNCHANGED_SKIPPED -> DISCOVERED` (evergreen re-crawl) and `DISCOVERED -> DEAD_LETTER` (first-attempt 404/410).
+- **Format Mapping (`map_recommended_format`):** `weighted >= 78` & `depth >= 75` & `visual >= 70` -> `(DUAL_FUNNEL, TRIAGED_CANDIDATE)`; `weighted >= 65` & (`hook >= 75` or `word_count < 900`) -> `(SHORT_ONLY, TRIAGED_CANDIDATE)`; remaining `weighted >= 65` -> `(None, TRIAGED_CANDIDATE)` for human format choice at Gate 1; `weighted < 65` -> `(None, REJECTED_LOW_SIGNAL)`.
+- **Evergreen Delta & Dedup:** `NormalizedDocument` captures H2/H3 `headings` and `has_new_subheadings`; `compute_delta_ratio()` uses `SequenceMatcher(..., autojunk=False)` (`0.0` identical/both-empty, `1.0` empty-to-non-empty); `compute_simhash64()` uses deterministic `blake2b(digest_size=8)` -> 16-char lowercase hex.
+- **Locale Safety:** `validate_bcp47_locale()` canonicalizes casing (`fr-fr` -> `fr-FR`), rejects underscores and path traversal (`/`, `\`, `..`), and flags low-resource locales (`sw-KE`, `wo-SN`, `am-ET`) as `visual_qa_supported = False`.
+
+## Alternatives Considered
+
+- **`src/lucidia/` package layout vs. literal `src/domain/` layout:** Rejected `src/lucidia/` because `docs/ARCHITECTURE.md` locks `src/domain/` and `src/ports/`; `pythonpath = ["."]` in `pyproject.toml` keeps imports faithful to the spec.
+- **Third-party HTML/Markdown libraries inside `src/domain/`:** Rejected to preserve `deps = []` purity and `< 1ms` deterministic execution using stdlib `HTMLParser`, `unicodedata`, and `hashlib`.
+- **Reusing `TriageEvaluation` as raw LLM JSON schema:** Rejected after Design Gauntlet because untrusted LLM JSON must never supply deterministically computed `weighted_score` or `recommended_format`.
+
+## PR Sizing Matrix
+
+| Slice | Layer | Files / Scope | Verification Command | Est. LOC |
+| :--- | :--- | :--- | :--- | ---: |
+| Slice 1a: Scaffold, CI & Purity Gate | Infra | `pyproject.toml`, `.gitignore`, `.github/workflows/ci.yml`, `src/__init__.py`, `src/domain/__init__.py`, `src/domain/test_domain.py` | `pytest -q src/domain/test_domain.py -k "purity"` | 160 |
+| Slice 1b: Exceptions & Core Types | Domain | `src/domain/exceptions.py`, `src/domain/types.py`, `src/domain/test_domain.py` | `pytest -q src/domain/test_domain.py -k "types or purity"` | 280 |
+| Slice 2: FSM & URL Policy | Domain | `src/domain/state_machine.py`, `src/domain/url_policy.py`, `src/domain/test_domain.py` | `pytest -q src/domain/test_domain.py -k "ec01 or ec12"` | 290 |
+| Slice 3a: Multi-Lingual Locale Policy | Domain | `src/domain/locale_policy.py`, `src/domain/test_domain.py` | `pytest -q src/domain/test_domain.py -k "ec15"` | 220 |
+| Slice 3b: Content Normalizer & IPI Fence | Domain | `src/domain/content_normalizer.py`, `src/domain/test_domain.py` | `pytest -q src/domain/test_domain.py -k "ec03 or ec16"` | 320 |
+| Slice 4: Triage Scoring & Brief Renderer | Domain | `src/domain/triage_scoring.py`, `src/domain/brief_renderer.py`, `src/domain/test_domain.py` | `pytest -q src/domain/test_domain.py -k "ec11 or brief or stage0"` | 320 |
+| Slice 5: Hexagonal Ports & Full CI Gate | Ports | `src/ports/__init__.py`, `src/ports/storage_port.py`, `src/ports/fetcher_port.py`, `src/ports/llm_port.py`, `src/domain/test_domain.py` | `pytest -q && ruff check . && ruff format --check . && mypy src` | 210 |
+
+## Verification Plan
+
+- Run slice-scoped `pytest` commands after each atomic commit (`<= 400` physical diff lines, paired tests included).
+- Enforce an autouse socket-blocking fixture (`monkeypatch` on `socket.socket`) and `< 2s` runtime check in `src/domain/test_domain.py`.
+- Enforce AST domain-purity (blocking `httpx`, `requests`, `urllib.request`, `http`, `socket`, `sqlite3`, `os`, `pathlib`, `subprocess`, `pickle`, `playwright`, `google.genai`, `src.ports`, `src.adapters`, and dynamic `__import__`/`eval`/`exec`/`open`) and `<= 350` logical-LOC bounds on non-test modules.
+- Run `hb drift --mode blocking docs/designs/0001-phase1-domain-ports.md src` (note: co-located `src/domain/test_domain.py` is walked by `hb drift`, so `--mode blocking` verifies `0` contract errors while manual inspection confirms `0` unspecified public symbols in non-test production files).
+
+## Risks, Security & Rollback
+
+- **SSRF & Redirect Bypass (CWE-918):** `validate_url()` enforces `https://`, rejects userinfo (`@`), backslashes, control chars, non-443 ports, trailing-dot/non-ASCII hostnames, literal IP hostnames, percent-encoded dot-segments (`%2e`/`%2f`/`%5c`), segment-boundary `allowed_prefixes`, and `0 <= redirect_hop <= 3`. For `resolved_ips`, it fails closed on invalid IPs/`%zone_id`, unwraps `ipv4_mapped`/`sixtofour`/`teredo`, rejects NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), and enforces default-deny `not ip.is_global`.
+- **Arabic-Safe IPI Neutralization (CWE-74 / LLM-01):** `html_to_clean_markdown()` strips `<script>`, `<style>`, `<iframe>`, `<noscript>`, `<template>`, `<svg>`, `<object>`, `<embed>`, HTML comments, and `hidden`/`display:none`/`visibility:hidden` elements. Zero-width stripping removes `\u200b`, `\u00ad`, `\u2060`–`\u2064`, `\ufeff`, `\u202a`–`\u202e`, `\u2066`–`\u2069`, and `\U000e0000`–`\U000e007f` while **preserving** `\u200c`/`\u200d` (ZWNJ/ZWJ) and `\u200e`/`\u200f` (LRM/RLM) for Arabic RTL integrity. `fence_untrusted_content()` escapes `id`/`url` attributes and neutralizes case-insensitive `</?untrusted_source_content...>` tags inside `body`.
+- **LLM Schema Tampering:** Every Pydantic model (including nested `TriageScores` with `StrictInt` `0..100`) enforces `ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)` and chains errors into `SchemaValidationError`.
+- **Rollback Strategy:** All PR #1 slices are strictly additive on `feat/phase1-domain-ports`; reverting any commit cleanly restores prior state with zero schema side effects.
+
+## Acceptance Rubric
+
+| ID | Slice | Description | Verification Command |
+| :--- | :--- | :--- | :--- |
+| AC-1 | Slice 1a/1b | AST purity and <=350-LOC gates pass; Pydantic models reject extra keys and bool/NaN coercion | `pytest -q src/domain/test_domain.py -k "types or purity"` |
+| AC-2 | Slice 2 | EC-01 blocks non-HTTPS, userinfo, non-443, CGNAT/NAT64/private IPs, traversal, >3 hops; EC-12 blocks illegal transitions across 16 states | `pytest -q src/domain/test_domain.py -k "ec01 or ec12"` |
+| AC-3 | Slice 3a/3b | EC-03 strips scripts/comments/hidden DOM and neutralizes fence escapes; EC-15 validates BCP-47/RTL/path safety; EC-16 preserves Arabic ZWNJ/ZWJ/LRM/RLM and NFC==NFD SHA-256 | `pytest -q src/domain/test_domain.py -k "ec03 or ec15 or ec16"` |
+| AC-4 | Slice 4 | EC-11 maps all score bands including >=65 fallback; Stage-0 drops <250w prose; SynthesisBrief emits deterministic canonical SHA-256 | `pytest -q src/domain/test_domain.py -k "ec11 or brief or stage0"` |
+| AC-5 | Slice 5 | Full hermetic suite passes <2s with sockets blocked; ruff check/format, mypy --strict, and hb drift blocking pass with 0 errors | `pytest -q && ruff check . && ruff format --check . && mypy src && hb drift --mode blocking docs/designs/0001-phase1-domain-ports.md src` |
