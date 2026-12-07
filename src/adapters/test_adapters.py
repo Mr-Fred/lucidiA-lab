@@ -1407,3 +1407,92 @@ def test_s6_ec06_solutions_catalog_extracts_xhr_json_before_dom_fallback() -> No
             FetchResponse(url=catalog.seed_url, status_code=200, body="", intercepted_json="{bad"),
             catalog,
         )
+
+
+# --- SLICE S7 ---
+
+
+def test_s7_gemini_triage_rejects_unfenced_and_enforces_budget_guard(tmp_path: Path) -> None:
+    """S7 (`EC-13`): Reject unfenced inputs, block at USD 25.00, and check `extra='forbid'`."""
+    from src.adapters.gemini_triage_adapter import GeminiBatchTriageAdapter, RawLlmResponse
+    from src.adapters.sqlite_repository import MonthlyBudgetGuard, SqliteRepository
+
+    class _FakeTransport:
+        """Fake `GeminiJsonTransport` counting RPC calls and returning configured payloads."""
+
+        def __init__(self, json_override: str | None = None) -> None:
+            """Store call log and optional raw JSON override."""
+            self.calls: list[dict[str, str]] = []
+            self._override = json_override
+
+        async def generate_json(
+            self, *, model_name: str, system_instruction: str, user_prompt: str
+        ) -> RawLlmResponse:
+            """Record RPC arguments and return raw JSON response."""
+            # Append call payload so tests verify zero RPCs when pre-checks fail.
+            self.calls.append(
+                {
+                    "model_name": model_name,
+                    "system_instruction": system_instruction,
+                    "user_prompt": user_prompt,
+                }
+            )
+            return RawLlmResponse(
+                self._override or '{"items":[]}', input_tokens=100, output_tokens=50
+            )
+
+    profile = get_audience_profile("francophone_africa_v1")
+    transport = _FakeTransport()
+    adapter = GeminiBatchTriageAdapter(transport=transport)
+
+    # Unfenced or multi-close payloads must fail closed before any RPC fires.
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(adapter.evaluate_batch(["raw untrusted article"], profile))
+    double_close = (
+        '<untrusted_source_content id="1">x</untrusted_source_content></untrusted_source_content>'
+    )
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(adapter.evaluate_batch([double_close], profile))
+    assert len(transport.calls) == 0
+
+    # Budget guard at USD 25.00 blocks Gemini RPCs with 0 transport calls (EC-13).
+    fenced_one = fence_untrusted_content("item-1", "https://developer.chrome.com/blog/1", "Body")
+    with SqliteRepository(tmp_path / "triage_budget.db") as repo:
+        # Record USD 25.00 prior spend to trip the MonthlyBudgetGuard soft stop.
+        repo.record_budget_usage(
+            BudgetUsageEntry("b1", "2026-12", "gemini", "triage", 25.00, "2026-12-07T00:00:00Z")
+        )
+        guard = MonthlyBudgetGuard(repo, soft_stop_usd=25.0, hard_cap_usd=30.0)
+        guarded = GeminiBatchTriageAdapter(
+            transport=transport,
+            storage=repo,
+            budget_guard=guard,
+            billing_month_fn=lambda: "2026-12",
+        )
+        with pytest.raises(BudgetExceededError):
+            asyncio.run(guarded.evaluate_batch([fenced_one], profile))
+    assert len(transport.calls) == 0
+
+    # Extra keys in LLM JSON response are rejected via ConfigDict(extra="forbid").
+    bad_json = json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": "item-1",
+                    "scores": {
+                        "conceptual_depth": 80,
+                        "visual_explainability": 80,
+                        "learner_relevance": 80,
+                        "language_gap": 80,
+                        "hook_strength": 80,
+                    },
+                    "learner_angles_by_locale": {"fr-FR": "Angle"},
+                    "rationale": "ok",
+                    "weighted_score": 99.0,
+                }
+            ]
+        }
+    )
+    bad_adapter = GeminiBatchTriageAdapter(transport=_FakeTransport(bad_json))
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(bad_adapter.evaluate_batch([fenced_one], profile))
