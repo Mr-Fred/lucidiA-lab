@@ -27,7 +27,7 @@ _UA = "LucidiaLabBot/0.1 (+https://github.com/Mr-Fred/lucidiA-lab)"
 # Strip XML namespace prefixes when serializing Atom `type="xhtml"` summary elements.
 _NS_TAG_RE = re.compile(r"<(/?)[\w-]+:")
 _NS_ATTR_RE = re.compile(r'\s+xmlns(?::[\w-]+)?="[^"]*"')
-_ROOT_KINDS = {"urlset": ("url",), "sitemapindex": ("url",), "feed": ("entry",)}
+_ROOT_KINDS = {"urlset": ("url",), "sitemapindex": ("sitemap",), "feed": ("entry",)}
 
 
 @dataclass(frozen=True)
@@ -110,16 +110,16 @@ def _child_text(parent: ET.Element, names: tuple[str, ...], *, html_mode: bool =
 
 
 def _entry_link(node: ET.Element, kind: str) -> str:
-    """Extract candidate URL from an RSS `<item>`, Atom `<entry>`, or Sitemap `<url>`.
+    """Extract candidate URL from an RSS `<item>`, Atom `<entry>`, or Sitemap `<url>`/`<sitemap>`.
 
     Args:
         node: Feed or sitemap entry element.
-        kind: Element tag kind (`"item"`, `"entry"`, or `"url"`).
+        kind: Element tag kind (`"item"`, `"entry"`, `"url"`, or `"sitemap"`).
 
     Returns:
         Candidate URL string or empty string if absent.
     """
-    if kind == "url":
+    if kind in ("url", "sitemap"):
         return _child_text(node, ("loc",))
     # Prefer Atom `rel="alternate"` (or default omitted `rel`) over `self`/enclosures.
     fallback = ""
@@ -164,7 +164,7 @@ def parse_feed_or_sitemap_xml(xml_text: str, source: SourceSpec) -> tuple[Discov
     feed_loc = _resolve_locale(raw_fl, base_loc)
     # Dispatch entry tags by root document kind so RSS `<image><url>` is ignored.
     rtag = _tag_name(root.tag)
-    fb = ("item",) if rtag in ("rss", "rdf", "channel") else ("item", "entry", "url")
+    fb = ("item",) if rtag in ("rss", "rdf", "channel") else ("item", "entry", "url", "sitemap")
     kinds = _ROOT_KINDS.get(rtag, fb)
 
     entries: list[DiscoveredEntry] = []
@@ -175,7 +175,9 @@ def parse_feed_or_sitemap_xml(xml_text: str, source: SourceSpec) -> tuple[Discov
             continue
         raw_link = _entry_link(node, kind)
         try:
-            url = validate_url(raw_link, hosts, allowed_prefixes=pfx)
+            # Sub-sitemap XML URLs may sit outside article prefixes while sharing allowed_hosts.
+            eff_pfx = () if kind == "sitemap" else pfx
+            url = validate_url(raw_link, hosts, allowed_prefixes=eff_pfx)
         except UrlPolicyError as err:
             # Skip invalid or off-host/off-prefix links without failing valid entries.
             logger.debug("Skipped feed link %r for %s: %s", raw_link, source.source_id, err)

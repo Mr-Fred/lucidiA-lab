@@ -2031,3 +2031,193 @@ def test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity(tmp_pat
             "SELECT created_at FROM SYNTHESIS_BRIEFS WHERE brief_id = ?", ("brief-atom-1",)
         ).fetchone()
         assert row is not None and str(row["created_at"]).endswith("Z")
+
+
+def test_pr2_review_sitemapindex_and_robots_redirects() -> None:
+    """Verify `<sitemapindex>` parsing and `CachedRobotsGuard` SSRF-safe redirect handling."""
+    from src.adapters.robots_adapter import CachedRobotsGuard
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier1_feed_adapter import parse_feed_or_sitemap_xml
+
+    chrome = SourceRegistry().get_source("chrome_blog")
+    # Sub-sitemap sits outside /blog prefix on allowed host; off-host sitemap must drop.
+    sitemap_index_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap>
+        <loc>https://developer.chrome.com/sitemap-blog.xml</loc>
+        <lastmod>2026-05-01T00:00:00Z</lastmod>
+      </sitemap>
+      <sitemap>
+        <loc>https://evil.example.com/sitemap.xml</loc>
+        <lastmod>2026-05-02T00:00:00Z</lastmod>
+      </sitemap>
+    </sitemapindex>"""
+    parsed = parse_feed_or_sitemap_xml(sitemap_index_xml, chrome)
+    assert len(parsed) == 1
+    assert parsed[0].url == "https://developer.chrome.com/sitemap-blog.xml"
+    assert parsed[0].published_at == "2026-05-01T00:00:00Z"
+
+    # Regular urlset entries still enforce chrome_blog path_prefixes (/blog).
+    urlset_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://developer.chrome.com/outside-prefix</loc></url>
+      <url><loc>https://developer.chrome.com/blog/inside-prefix</loc></url>
+    </urlset>"""
+    url_entries = parse_feed_or_sitemap_xml(urlset_xml, chrome)
+    assert [e.url for e in url_entries] == ["https://developer.chrome.com/blog/inside-prefix"]
+
+    # Track stream closures across a 2-hop allowlisted redirect chain.
+    closed_streams = 0
+
+    class _TrackedStream(httpx.AsyncByteStream):
+        """Async byte stream counting `aclose()` invocations per hop."""
+
+        def __init__(self, payload: bytes) -> None:
+            """Initialize stream with fixed response bytes.
+
+            Args:
+                payload: Encoded HTTP body bytes to yield.
+            """
+            self._payload = payload
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            """Yield encoded response payload bytes once.
+
+            Yields:
+                Non-empty response byte chunk when payload is non-empty.
+            """
+            if self._payload:
+                yield self._payload
+
+        async def aclose(self) -> None:
+            """Record stream close before client exit."""
+            nonlocal closed_streams
+            closed_streams += 1
+
+    async def _public_dns(_host: str) -> tuple[str, ...]:
+        """Resolve allowlisted robots hosts to a public documentation IP.
+
+        Args:
+            _host: Requested hostname.
+
+        Returns:
+            Public IPv4 tuple.
+        """
+        return ("93.184.216.34",)
+
+    def _redirect_handler(req: httpx.Request) -> httpx.Response:
+        """Serve 301 -> 302 -> 200 redirect chain for allowlisted robots fetches.
+
+        Args:
+            req: Outgoing `httpx.Request` for `/robots.txt` or redirect target.
+
+        Returns:
+            Redirect or final `robots.txt` `httpx.Response`.
+        """
+        if req.url.path == "/robots.txt":
+            return httpx.Response(
+                301, headers={"Location": "/robots-v2.txt"}, stream=_TrackedStream(b"")
+            )
+        if req.url.path == "/robots-v2.txt":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://developer.chrome.com/robots-final.txt"},
+                stream=_TrackedStream(b""),
+            )
+        return httpx.Response(
+            200,
+            stream=_TrackedStream(b"User-agent: *\nDisallow: /blog/secret/\n"),
+        )
+
+    guard = CachedRobotsGuard(
+        allowed_hosts={"developer.chrome.com"},
+        transport=httpx.MockTransport(_redirect_handler),
+        dns_resolver=_public_dns,
+    )
+    assert asyncio.run(guard.is_allowed("https://developer.chrome.com/blog/ok")) is True
+    assert asyncio.run(guard.is_allowed("https://developer.chrome.com/blog/secret/post")) is False
+    assert closed_streams == 3
+
+    # Reject off-allowlist, private-IP DNS, and >3 hop redirects before issuing blocked hops.
+    sent_urls: list[str] = []
+
+    def _off_host_handler(req: httpx.Request) -> httpx.Response:
+        """Redirect `/robots.txt` to an off-allowlist host.
+
+        Args:
+            req: Outgoing `httpx.Request`.
+
+        Returns:
+            Redirect response targeting `evil.example.com`.
+        """
+        sent_urls.append(str(req.url))
+        return httpx.Response(302, headers={"Location": "https://evil.example.com/robots.txt"})
+
+    off_guard = CachedRobotsGuard(
+        allowed_hosts={"developer.chrome.com"},
+        transport=httpx.MockTransport(_off_host_handler),
+        dns_resolver=_public_dns,
+    )
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(off_guard.is_allowed("https://developer.chrome.com/blog/post"))
+    assert len(sent_urls) == 1
+
+    # Private DNS IP on redirect target is blocked before contacting second host.
+    sent_priv: list[str] = []
+
+    async def _split_dns(host: str) -> tuple[str, ...]:
+        """Return public IP for primary host and metadata IP for redirect host.
+
+        Args:
+            host: Lowercased hostname being validated.
+
+        Returns:
+            Resolved IP tuple.
+        """
+        return ("169.254.169.254",) if host == "rebound.chrome.dev" else ("93.184.216.34",)
+
+    def _priv_handler(req: httpx.Request) -> httpx.Response:
+        """Redirect from public host to second allowlisted host resolving to metadata IP.
+
+        Args:
+            req: Outgoing `httpx.Request`.
+
+        Returns:
+            Redirect response targeting `rebound.chrome.dev`.
+        """
+        sent_priv.append(str(req.url))
+        return httpx.Response(307, headers={"Location": "https://rebound.chrome.dev/robots.txt"})
+
+    priv_guard = CachedRobotsGuard(
+        allowed_hosts={"developer.chrome.com", "rebound.chrome.dev"},
+        transport=httpx.MockTransport(_priv_handler),
+        dns_resolver=_split_dns,
+    )
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(priv_guard.is_allowed("https://developer.chrome.com/blog/post"))
+    assert len(sent_priv) == 1
+
+    # Exceeding 3 redirects fails closed on hop 4 with UrlPolicyError.
+    loop_hops = 0
+
+    def _loop_handler(req: httpx.Request) -> httpx.Response:
+        """Emit continuous relative redirects to test the 3-hop bound.
+
+        Args:
+            req: Outgoing `httpx.Request`.
+
+        Returns:
+            308 redirect response advancing hop path.
+        """
+        nonlocal loop_hops
+        loop_hops += 1
+        return httpx.Response(308, headers={"Location": f"/robots-hop-{loop_hops}.txt"})
+
+    loop_guard = CachedRobotsGuard(
+        allowed_hosts={"developer.chrome.com"},
+        transport=httpx.MockTransport(_loop_handler),
+        dns_resolver=_public_dns,
+    )
+    with pytest.raises(UrlPolicyError, match="Redirect hop 4"):
+        asyncio.run(loop_guard.is_allowed("https://developer.chrome.com/blog/post"))
+    assert loop_hops == 4

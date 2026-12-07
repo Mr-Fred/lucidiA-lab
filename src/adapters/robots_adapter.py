@@ -12,7 +12,7 @@ import logging
 import socket
 from collections.abc import Awaitable, Callable, Sequence
 from collections.abc import Set as AbstractSet
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -25,6 +25,7 @@ from src.ports.fetcher_port import FetchRequest, RobotsPolicyPort
 DEFAULT_USER_AGENT = "LucidiaLabBot/0.1 (+https://github.com/Mr-Fred/lucidiA-lab)"
 DnsResolver = Callable[[str], Awaitable[tuple[str, ...]]]
 _DEFAULT_MAX_ROBOTS_BYTES = 524_288
+_REDIRECT_STATUSES = frozenset({301, 302, 307, 308})
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -156,43 +157,85 @@ class CachedRobotsGuard:
         self._cache: dict[str, RobotFileParser] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
-    async def _stream_robots(self, robots_url: str) -> tuple[int, str]:
-        """Stream `/robots.txt` without redirects while enforcing `max_robots_bytes`.
+    async def _fetch_robots_hop(
+        self,
+        client: httpx.AsyncClient,
+        candidate_url: str,
+        allowed: AbstractSet[str],
+        hop: int,
+    ) -> tuple[int, str]:
+        """Validate one `/robots.txt` hop via DNS and stream its response safely.
 
         Args:
-            robots_url: DNS- and allowlist-validated `https://{host}/robots.txt` URL.
+            client: Open non-redirecting `httpx.AsyncClient` session.
+            candidate_url: Candidate initial or redirected `robots.txt` URL.
+            allowed: Exact allowlisted hostnames for this policy lookup.
+            hop: Zero-based redirect hop index (`0..3`).
 
         Returns:
             Tuple of `(status_code, decoded_body)`.
 
         Raises:
-            PayloadTooLargeError: If the streamed body exceeds `max_robots_bytes`.
-            FetchError: If the underlying `httpx` request fails.
+            UrlPolicyError: If hop bounds, allowlists, scheme, or DNS IP checks fail.
+            PayloadTooLargeError: If streamed body exceeds `max_robots_bytes`.
+            FetchError: If redirect `Location` is missing or transport fails.
         """
+        validated_url, _ = await _validate_with_dns(
+            candidate_url, allowed, resolver=self._dns_resolver, hop=hop
+        )
+        http_req = client.build_request(
+            "GET", validated_url, headers={"User-Agent": self._user_agent}
+        )
         resp: httpx.Response | None = None
+        redirect_target: str | None = None
+        # Close each streamed response inside the open client pool before recursing or exiting.
         try:
-            # Never auto-follow redirects or buffer unbounded robots.txt payloads.
+            resp = await client.send(http_req, stream=True)
+            if resp.status_code in _REDIRECT_STATUSES:
+                loc = resp.headers.get("location")
+                if not loc:
+                    raise FetchError(
+                        f"Redirect {resp.status_code} missing Location for {validated_url}."
+                    )
+                redirect_target = urljoin(validated_url, loc)
+            else:
+                body = await _read_bounded_body(
+                    resp, url=validated_url, max_bytes=self._max_robots_bytes
+                )
+                return resp.status_code, body
+        except httpx.HTTPError as err:
+            _LOGGER.warning("Failed to fetch robots.txt at %s: %s", validated_url, err)
+            raise FetchError(f"Failed to fetch {validated_url}: {err}") from err
+        finally:
+            if resp is not None:
+                await resp.aclose()
+        assert redirect_target is not None
+        return await self._fetch_robots_hop(client, redirect_target, allowed, hop + 1)
+
+    async def _stream_robots(self, initial_url: str, allowed: AbstractSet[str]) -> tuple[int, str]:
+        """Open a non-redirecting client and stream `/robots.txt` with validated redirects.
+
+        Args:
+            initial_url: Initial HTTPS `https://{host}/robots.txt` URL.
+            allowed: Exact allowlisted hostnames for redirect validation.
+
+        Returns:
+            Tuple of `(status_code, decoded_body)`.
+
+        Raises:
+            UrlPolicyError: If initial URL, redirects, or resolved DNS IPs fail policy.
+            PayloadTooLargeError: If streamed body exceeds `max_robots_bytes`.
+            FetchError: If redirect headers are invalid or HTTP transport fails.
+        """
+        # Open client outside _fetch_robots_hop so streamed responses close before pool exit.
+        try:
             async with httpx.AsyncClient(
                 follow_redirects=False, timeout=15.0, transport=self._transport
             ) as client:
-                http_req = client.build_request(
-                    "GET", robots_url, headers={"User-Agent": self._user_agent}
-                )
-                resp = await client.send(http_req, stream=True)
-                status = resp.status_code
-                body = await _read_bounded_body(
-                    resp, url=robots_url, max_bytes=self._max_robots_bytes
-                )
-                return status, body
-        except PayloadTooLargeError:
-            raise
+                return await self._fetch_robots_hop(client, initial_url, allowed, 0)
         except httpx.HTTPError as err:
-            _LOGGER.warning("Failed to fetch robots.txt at %s: %s", robots_url, err)
-            raise FetchError(f"Failed to fetch {robots_url}: {err}") from err
-        finally:
-            # Close streamed HTTP response unconditionally to release pool connections.
-            if resp is not None:
-                await resp.aclose()
+            _LOGGER.warning("Failed to fetch robots.txt at %s: %s", initial_url, err)
+            raise FetchError(f"Failed to fetch {initial_url}: {err}") from err
 
     async def _get_parser(self, host: str) -> RobotFileParser:
         """Return cached `RobotFileParser` for `host` under double-checked locking.
@@ -224,11 +267,7 @@ class CachedRobotsGuard:
                 except Exception as err:
                     raise FetchError(f"Robots fetcher failed for {host!r}: {err}") from err
             else:
-                # Validate resolved DNS IPs before opening an outbound connection.
-                robots_url, _ = await _validate_with_dns(
-                    robots_url, allowed, resolver=self._dns_resolver
-                )
-                status, body = await self._stream_robots(robots_url)
+                status, body = await self._stream_robots(robots_url, allowed)
 
             parser = RobotFileParser()
             # Map 2xx -> parse rules, 404/410 -> allow all, 401/403 -> disallow all.
