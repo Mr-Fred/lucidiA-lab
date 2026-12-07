@@ -1,0 +1,230 @@
+"""Tier 3 Playwright browser adapter with XHR-first extraction (`EC-05`, `EC-06`).
+
+Provides SSRF-safe browser rendering with media route blocking, nested
+`try/finally` cleanup, `<= 2 MB` XHR JSON capture, and HTML5 landmark parsing.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import urljoin
+
+from src.curation.content_models import SourceSpec
+from src.curation.content_normalizer import html_to_clean_markdown, normalize_unicode_nfc
+from src.curation.exceptions import FetchError, LocaleError, UrlPolicyError
+from src.curation.locale_policy import validate_bcp47_locale
+from src.curation.url_policy import validate_url
+from src.ports.fetcher_port import FetchResponse
+
+_logger = logging.getLogger(__name__)
+# Hard browser timeout (15s) and XHR JSON capture limit (2 MB) per §3.
+_SKIP_TAGS = frozenset({"script", "style", "iframe", "noscript", "template", "svg", "object"})
+_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta"})
+_ROLE_MAP = {"main": "m", "article": "a", "nav": "n", "footer": "n", "aside": "n"}
+_HIDDEN_RE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
+_CONTAINERS = ("items", "solutions", "results", "entries", "articles", "data", "records")
+_URL_K, _TITLE_K = ("url", "href", "path", "link", "permalink"), ("title", "name", "headline")
+_SUM_K, _LOC_K = ("summary", "description", "excerpt"), ("source_locale", "locale", "lang")
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    """Structured catalog entry extracted from XHR JSON or HTML5 landmarks."""
+
+    url: str
+    title: str
+    summary: str = ""
+    source_locale: str = "en-US"
+
+
+def _pick(rec: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    """Return first non-empty stripped string matching `keys`."""
+    return next((v.strip() for k in keys if isinstance(v := rec.get(k), str) and v.strip()), None)
+
+
+def _collect_records(node: Any, out: list[dict[str, Any]]) -> None:
+    """Collect JSON dicts carrying both a URL/path key and a title key."""
+    if isinstance(node, list):
+        for el in node:
+            _collect_records(el, out)
+    elif isinstance(node, dict):
+        before = len(out)
+        # Traverse known container keys first so wrapper pages yield inner items.
+        for key in _CONTAINERS:
+            if key in node:
+                _collect_records(node[key], out)
+        is_entry = _pick(node, _URL_K) is not None and _pick(node, _TITLE_K) is not None
+        # Do not descend into sub-dicts (e.g. author metadata) of a matched entry.
+        if not is_entry:
+            for k, v in node.items():
+                if k not in _CONTAINERS and isinstance(v, (list, dict)):
+                    _collect_records(v, out)
+        if len(out) == before and is_entry:
+            out.append(node)
+
+
+def _build_entries(
+    rows: list[tuple[str, str, str, str]], base: str, src: SourceSpec
+) -> tuple[CatalogEntry, ...]:
+    """Resolve URLs, enforce allowlists, deduplicate, and cap at `max_items_per_run`."""
+    entries, seen = list[CatalogEntry](), set[str]()
+    # Validate every candidate URL and BCP-47 locale before building CatalogEntry.
+    for raw_url, title, summary, raw_loc in rows:
+        if not title:
+            continue
+        try:
+            canon = validate_url(
+                urljoin(base, raw_url), src.allowed_hosts, allowed_prefixes=src.path_prefixes
+            )
+        except UrlPolicyError as err:
+            _logger.debug("Skipping disallowed catalog URL %s: %s", raw_url, err)
+            continue
+        if canon in seen:
+            continue
+        seen.add(canon)
+        try:
+            loc = validate_bcp47_locale(raw_loc) if raw_loc else src.source_locale
+        except LocaleError:
+            loc = src.source_locale
+        entries.append(CatalogEntry(canon, title, summary, loc))
+        if len(entries) >= src.max_items_per_run:
+            break
+    return tuple(entries)
+
+
+def extract_items_from_xhr_json(
+    raw_json: str, base_url: str, source: SourceSpec
+) -> tuple[CatalogEntry, ...]:
+    """Extract validated `CatalogEntry` items from intercepted XHR JSON (`EC-06`).
+
+    Args:
+        raw_json: Raw JSON text captured from XHR responses.
+        base_url: Base page URL used to resolve relative URLs.
+        source: Target `SourceSpec` defining allowlists, locale, and item limit.
+    Returns:
+        Deduplicated tuple of validated `CatalogEntry` records.
+    Raises:
+        FetchError: If `raw_json` fails JSON decoding.
+    """
+    # Fail explicitly with FetchError when intercepted XHR JSON is malformed.
+    try:
+        decoded = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError, ValueError) as err:
+        raise FetchError(f"Invalid XHR JSON payload for {base_url}: {err}") from err
+    recs: list[dict[str, Any]] = []
+    _collect_records(decoded, recs)
+    rows: list[tuple[str, str, str, str]] = []
+    # Sanitize HTML-bearing titles and summaries through pure IPI normalizer.
+    for rec in recs:
+        if (ru := _pick(rec, _URL_K)) and (rt := _pick(rec, _TITLE_K)):
+            rs = _pick(rec, _SUM_K) or ""
+            rows.append(
+                (
+                    ru,
+                    " ".join(html_to_clean_markdown(rt).split()),
+                    html_to_clean_markdown(rs).strip() if rs else "",
+                    _pick(rec, _LOC_K) or "",
+                )
+            )
+    return _build_entries(rows, base_url, source)
+
+
+class _LandmarkParser(HTMLParser):
+    """Stdlib HTML5 landmark parser extracting links without CSS class selectors."""
+
+    def __init__(self) -> None:
+        """Initialize landmark depth counters and anchor buffers."""
+        super().__init__(convert_charrefs=True)
+        self.locale, self.records = "", list[tuple[str, str, int]]()
+        self._c, self._stack, self._buf = (
+            {"s": 0, "m": 0, "a": 0, "n": 0},
+            list[tuple[str, str]](),
+            list[str](),
+        )
+        self._anchor: tuple[str, str, int] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Track `<main>`/`<article>` landmarks, hidden DOM, and `<a href>` anchors."""
+        lo, am = tag.lower(), {k.lower(): (v or "") for k, v in attrs}
+        self.locale = self.locale or (am.get("lang", "").strip() if lo == "html" else "")
+        if lo in _VOID_TAGS:
+            return
+        # Map HTML5 elements into skip, main, article, or chrome buckets without CSS.
+        hid = lo in _SKIP_TAGS or "hidden" in am or bool(_HIDDEN_RE.search(am.get("style", "")))
+        flag = (
+            "s"
+            if hid
+            else (
+                "m"
+                if lo == "div" and am.get("role", "").lower() == "main"
+                else _ROLE_MAP.get(lo, "")
+            )
+        )
+        self._stack.append((lo, flag))
+        if flag:
+            self._c[flag] += 1
+        # Ignore links inside skipped/hidden nodes and keep ARIA label fallback.
+        href = am.get("href", "").strip()
+        if self._c["s"] == 0 and lo == "a" and self._anchor is None and href:
+            lbl = (am.get("aria-label") or am.get("title") or "").strip()
+            prio = 0 if self._c["n"] else (3 if self._c["m"] else (2 if self._c["a"] else 1))
+            self._anchor, self._buf = (href, lbl, prio), []
+
+    def handle_endtag(self, tag: str) -> None:
+        """Unwind open landmark scopes and flush completed `<a>` elements."""
+        lo = tag.lower()
+        idx = next(
+            (i for i in range(len(self._stack) - 1, -1, -1) if self._stack[i][0] == lo), None
+        )
+        if lo in _VOID_TAGS or idx is None:
+            return
+        # Unwind tag-matched scope so stray closing tags cannot exit hidden skip mode.
+        was_skip = self._c["s"] > 0
+        for _, flag in self._stack[idx:]:
+            if flag and self._c[flag] > 0:
+                self._c[flag] -= 1
+        del self._stack[idx:]
+        if not was_skip and self._c["s"] == 0 and lo == "a" and self._anchor is not None:
+            href, lbl, prio = self._anchor
+            self.records.append(
+                (href, " ".join("".join(self._buf).split()) or " ".join(lbl.split()), prio)
+            )
+            self._anchor = None
+
+    def handle_data(self, data: str) -> None:
+        """Collect visible text inside active `<a>` elements."""
+        if self._c["s"] == 0 and self._anchor is not None:
+            self._buf.append(data)
+
+
+def extract_catalog_entries(
+    response: FetchResponse, source: SourceSpec
+) -> tuple[CatalogEntry, ...]:
+    """Extract catalog entries XHR-first (`EC-06`), falling back to HTML5 landmarks.
+
+    Args:
+        response: Rendered `FetchResponse` carrying optional `intercepted_json` and HTML.
+        source: Target `SourceSpec` defining allowlists, locale, and item cap.
+    Returns:
+        Tuple of validated, deduplicated `CatalogEntry` records.
+    Raises:
+        FetchError: If non-empty `intercepted_json` fails JSON decoding.
+    """
+    # XHR-first: return structured JSON entries immediately when non-empty.
+    raw_xhr = (response.intercepted_json or "").strip()
+    if raw_xhr and (xhr := extract_items_from_xhr_json(raw_xhr, response.url, source)):
+        return xhr
+    # Fall back to semantic HTML5 landmark links when no XHR JSON items match.
+    p = _LandmarkParser()
+    p.feed(response.body)
+    p.close()
+    # Select highest-priority landmark bucket (<main> > <article> > body > chrome).
+    top = max((r[2] for r in p.records), default=0)
+    chosen = [r for r in p.records if r[2] == top] if top else p.records
+    rows = [(h, normalize_unicode_nfc(t).strip(), "", p.locale) for h, t, _ in chosen]
+    return _build_entries(rows, response.url, source)

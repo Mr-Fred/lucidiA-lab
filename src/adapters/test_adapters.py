@@ -8,6 +8,7 @@ all 6 seed sources and stateful fakes, and tests `EC-02`, `EC-04`, `EC-05`,
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import sqlite3
 from collections.abc import AsyncIterator
@@ -1136,3 +1137,65 @@ def test_s5b_tier2_bounded_bfs_enforces_max_depth_2_and_prefix_allowlist() -> No
     before_calls = fetcher.fetch_calls
     assert asyncio.run(blocked_adapter.fetch_documents(android, [FetchRequest(d0)])) == []
     assert fetcher.fetch_calls == before_calls
+
+
+# --- SLICE S6 ---
+
+
+def test_s6_ec06_solutions_catalog_extracts_xhr_json_before_dom_fallback() -> None:
+    """S6 (`EC-06`): Extract `CatalogEntry` items from XHR JSON before HTML5 landmark fallback."""
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier3_browser_adapter import CatalogEntry, extract_catalog_entries
+
+    catalog = SourceRegistry().get_source("google_solutions_catalog")
+    # Include both an allowlisted relative solution path and an off-host escape entry.
+    xhr_payload = json.dumps(
+        {
+            "solutions": [
+                {
+                    "title": "On-Device RAG",
+                    "path": "/solutions/on-device-rag",
+                    "summary": "<p>Fast local RAG</p>",
+                },
+                {
+                    "title": "Off-host Escape",
+                    "url": "https://evil.example.com/solutions/pwn",
+                },
+            ]
+        }
+    )
+    # DOM carries a decoy fallback link to prove XHR JSON takes strict precedence.
+    resp_xhr = FetchResponse(
+        url=catalog.seed_url,
+        status_code=200,
+        body='<main><a href="/solutions/dom-only">DOM Only</a></main>',
+        intercepted_json=xhr_payload,
+    )
+    entries = extract_catalog_entries(resp_xhr, catalog)
+    assert entries == (
+        CatalogEntry(
+            url="https://developers.google.com/solutions/on-device-rag",
+            title="On-Device RAG",
+            summary="Fast local RAG",
+            source_locale="en-US",
+        ),
+    )
+
+    # Without XHR JSON, semantic <main> landmark extraction runs without CSS selectors.
+    resp_dom = FetchResponse(
+        url=catalog.seed_url,
+        status_code=200,
+        body=(
+            '<nav><a href="/solutions/nav-ignored">Nav</a></nav>'
+            '<main><a href="/solutions/edge-ai">Edge AI</a></main>'
+        ),
+    )
+    dom_entries = extract_catalog_entries(resp_dom, catalog)
+    assert [e.url for e in dom_entries] == ["https://developers.google.com/solutions/edge-ai"]
+
+    # Invalid XHR JSON raises FetchError fail-closed.
+    with pytest.raises(FetchError, match="Invalid XHR JSON"):
+        extract_catalog_entries(
+            FetchResponse(url=catalog.seed_url, status_code=200, body="", intercepted_json="{bad"),
+            catalog,
+        )
