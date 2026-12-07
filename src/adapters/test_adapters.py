@@ -691,3 +691,112 @@ def test_s4_host_rate_limiter_and_cached_robots_guard() -> None:
         assert [r.url for r in kept] == ["https://developer.chrome.com/blog/ok"]
 
     asyncio.run(_run())
+
+
+def test_s4_ec02_ssrf_redirect_guards_on_http_client_and_fake_fetcher() -> None:
+    """S4 (`EC-02`): Block off-allowlist, downgrade, metadata IP, and >3 redirect hops."""
+    from src.adapters.fakes.fake_ports import FakeFetcher
+    from src.adapters.http_batch_client import HostRateLimiter, HttpBatchClient
+
+    allowed = frozenset({"developer.chrome.com", "rebound.chrome.com"})
+    seen_urls: list[str] = []
+
+    async def _dns(host: str) -> tuple[str, ...]:
+        """Return metadata IP for `rebound.chrome.com` to verify redirect DNS rebinding guard."""
+        # Simulate DNS resolution pointing an allowlisted host to cloud metadata IP.
+        if host == "rebound.chrome.com":
+            return ("169.254.169.254",)
+        return ("142.250.190.78",)
+
+    def _redirect_handler(req: httpx.Request) -> httpx.Response:
+        """Serve SSRF redirect edge cases and a valid 2-hop allowlisted redirect."""
+        url = str(req.url)
+        seen_urls.append(url)
+        routes: dict[str, tuple[int, dict[str, str], str]] = {
+            "https://developer.chrome.com/offhost": (
+                302,
+                {"Location": "https://evil.example.com/pwn"},
+                "",
+            ),
+            "https://developer.chrome.com/downgrade": (
+                302,
+                {"Location": "http://developer.chrome.com/blog/insecure"},
+                "",
+            ),
+            "https://developer.chrome.com/metadata": (
+                302,
+                {"Location": "https://rebound.chrome.com/latest/meta-data/"},
+                "",
+            ),
+            "https://developer.chrome.com/h0": (302, {"Location": "/h1"}, ""),
+            "https://developer.chrome.com/h1": (302, {"Location": "/h2"}, ""),
+            "https://developer.chrome.com/h2": (302, {"Location": "/h3"}, ""),
+            "https://developer.chrome.com/h3": (302, {"Location": "/h4"}, ""),
+            "https://developer.chrome.com/ok0": (302, {"Location": "/ok1"}, ""),
+            "https://developer.chrome.com/ok1": (302, {"Location": "/ok2"}, ""),
+            "https://developer.chrome.com/ok2": (200, {}, "final ok"),
+        }
+        status, headers, body = routes.get(url, (404, {}, ""))
+        return httpx.Response(status, headers=headers, text=body)
+
+    limiter = HostRateLimiter(min_interval_seconds=0.0)
+
+    async def _run() -> None:
+        """Assert every malicious redirect aborts BEFORE fetching the redirect target."""
+        async with HttpBatchClient(
+            allowed_hosts=allowed,
+            rate_limiter=limiter,
+            dns_resolver=_dns,
+            transport=httpx.MockTransport(_redirect_handler),
+        ) as client:
+            # Verify off-allowlist, http downgrade, metadata IP, and >3 hops all fail pre-fetch.
+            for path in ("/offhost", "/downgrade", "/metadata"):
+                with pytest.raises(UrlPolicyError):
+                    await client.fetch_batch([FetchRequest(f"https://developer.chrome.com{path}")])
+            with pytest.raises(UrlPolicyError):
+                await client.fetch_batch([FetchRequest("https://developer.chrome.com/h0")])
+
+            # Blocked targets must never enter seen_urls.
+            assert "https://evil.example.com/pwn" not in seen_urls
+            assert "http://developer.chrome.com/blog/insecure" not in seen_urls
+            assert "https://rebound.chrome.com/latest/meta-data/" not in seen_urls
+            assert "https://developer.chrome.com/h4" not in seen_urls
+
+            # Valid 2-hop allowlisted redirect resolves cleanly to HTTP 200.
+            ok = await client.fetch_batch([FetchRequest("https://developer.chrome.com/ok0")])
+            assert len(ok) == 1 and ok[0].status_code == 200 and ok[0].body == "final ok"
+            assert ok[0].url == "https://developer.chrome.com/ok2"
+
+        # Verify equivalent EC-02 hop validation behavior on FakeFetcher.
+        fake = FakeFetcher(
+            routes={
+                "https://developer.chrome.com/ok2": FetchResponse(
+                    "https://developer.chrome.com/ok2", 200, "fake ok"
+                )
+            },
+            redirect_chains={
+                "https://developer.chrome.com/offhost": ("https://evil.example.com/pwn",),
+                "https://developer.chrome.com/ok0": (
+                    "https://developer.chrome.com/ok1",
+                    "https://developer.chrome.com/ok2",
+                ),
+                "https://developer.chrome.com/too-many": (
+                    "https://developer.chrome.com/1",
+                    "https://developer.chrome.com/2",
+                    "https://developer.chrome.com/3",
+                    "https://developer.chrome.com/4",
+                ),
+            },
+            allowed_hosts=allowed,
+            resolved_ips_by_host={"developer.chrome.com": ("142.250.190.78",)},
+        )
+        # FakeFetcher rejects bad chains before incrementing fetch_calls.
+        with pytest.raises(UrlPolicyError):
+            await fake.fetch_batch([FetchRequest("https://developer.chrome.com/offhost")])
+        with pytest.raises(UrlPolicyError):
+            await fake.fetch_batch([FetchRequest("https://developer.chrome.com/too-many")])
+        assert fake.fetch_calls == 0
+        res = await fake.fetch_batch([FetchRequest("https://developer.chrome.com/ok0")])
+        assert res[0].body == "fake ok" and fake.fetch_calls == 1
+
+    asyncio.run(_run())

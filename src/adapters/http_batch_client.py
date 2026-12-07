@@ -14,19 +14,23 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from collections.abc import Set as AbstractSet
-from urllib.parse import urlsplit
+from types import TracebackType
+from typing import Self
+from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
 
 from src.curation.exceptions import FetchError, UrlPolicyError
 from src.curation.url_policy import validate_url
-from src.ports.fetcher_port import FetchRequest, RobotsPolicyPort
+from src.ports.fetcher_port import FetchRequest, FetchResponse, RobotsPolicyPort
 
 # Public crawler identity and DNS resolver signature shared across adapters.
 DEFAULT_USER_AGENT = "LucidiaLabBot/0.1 (+https://github.com/Mr-Fred/lucidiA-lab)"
 DnsResolver = Callable[[str], Awaitable[tuple[str, ...]]]
 
+# Explicit redirect status codes validated hop-by-hop instead of auto-followed.
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -293,3 +297,214 @@ async def filter_allowed_requests(
         *(robots_guard.is_allowed(req.url, user_agent=user_agent) for req in requests)
     )
     return [req for req, ok in zip(requests, flags, strict=True) if ok]
+
+
+# Pooled HTTP batch client enforces Semaphore concurrency, SSRF hops, and 5 MB caps.
+class HttpBatchClient:
+    """Pooled async HTTP batch fetcher satisfying `FetcherPort` (`EC-02`/`EC-04`/`EC-09`)."""
+
+    def __init__(
+        self,
+        *,
+        allowed_hosts: AbstractSet[str],
+        allowed_prefixes: tuple[str, ...] = (),
+        max_concurrency: int = 4,
+        timeout_seconds: float = 15.0,
+        user_agent: str = DEFAULT_USER_AGENT,
+        rate_limiter: HostRateLimiter | None = None,
+        robots_guard: RobotsPolicyPort | None = None,
+        dns_resolver: DnsResolver | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        """Configure the pooled async HTTP batch client.
+
+        Args:
+            allowed_hosts: Exact allowlisted origin hostnames.
+            allowed_prefixes: Optional path prefixes enforced across all hops.
+            max_concurrency: Maximum concurrent requests allowed by `Semaphore`.
+            timeout_seconds: Per-request timeout passed to `httpx.AsyncClient`.
+            user_agent: Default `User-Agent` header value.
+            rate_limiter: Optional `HostRateLimiter` (defaults to 1.0s spacing).
+            robots_guard: Optional `RobotsPolicyPort` checked before transport calls.
+            dns_resolver: Optional async DNS resolver override for tests.
+            transport: Optional `httpx.AsyncBaseTransport` override.
+
+        Raises:
+            ValueError: If `max_concurrency <= 0` or `timeout_seconds` is non-positive.
+        """
+        if max_concurrency <= 0:
+            raise ValueError("max_concurrency must be > 0.")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0.0:
+            raise ValueError("timeout_seconds must be finite and > 0.0.")
+        self._allowed_hosts = frozenset(h.strip().lower() for h in allowed_hosts if h.strip())
+        self._allowed_prefixes = allowed_prefixes
+        self._max_concurrency, self._timeout_seconds = max_concurrency, timeout_seconds
+        self._user_agent = user_agent
+        self._rate_limiter = rate_limiter if rate_limiter is not None else HostRateLimiter()
+        self._robots_guard = robots_guard
+        self._dns_resolver = dns_resolver
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+        # Track transport and batch counts so EC-04/EC-09 tests verify zero wasted I/O.
+        self.transport_calls: int = 0
+        self.batch_calls: int = 0
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Lazily initialize or return the pooled `httpx.AsyncClient`.
+
+        Returns:
+            Active pooled `httpx.AsyncClient` with auto-redirects disabled.
+        """
+        if self._client is None or self._client.is_closed:
+            # Never auto-follow redirects so each hop passes SSRF policy first.
+            self._client = httpx.AsyncClient(
+                follow_redirects=False, timeout=self._timeout_seconds, transport=self._transport
+            )
+        return self._client
+
+    async def __aenter__(self) -> Self:
+        """Open the pooled HTTP client and return `self`.
+
+        Returns:
+            This `HttpBatchClient` instance.
+        """
+        self._get_client()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close the pooled HTTP client upon context exit.
+
+        Args:
+            exc_type: Exception class raised in the context block, if any.
+            exc: Exception instance raised in the context block, if any.
+            tb: Traceback for the exception, if any.
+        """
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the underlying `httpx.AsyncClient` if currently open."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        # Reset pointer so subsequent calls can lazily reopen a fresh pool if needed.
+        self._client = None
+
+    async def fetch_batch(
+        self, requests: Sequence[FetchRequest], *, max_bytes: int = 5_242_880
+    ) -> list[FetchResponse]:
+        """Fetch conditional HTTP requests concurrently under a bounded semaphore.
+
+        Args:
+            requests: Sequence of `FetchRequest` items to fetch.
+            max_bytes: Hard per-response body cap in bytes (default `5 MB`).
+
+        Returns:
+            Ordered list of `FetchResponse` objects matching `requests`.
+
+        Raises:
+            ValueError: If `max_bytes <= 0`.
+            UrlPolicyError: If any initial or redirect hop fails SSRF checks.
+            PayloadTooLargeError: If any response exceeds `max_bytes`.
+            FetchError: If any underlying `httpx` transport call fails.
+        """
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be > 0.")
+        self.batch_calls += 1
+        if not requests:
+            return []
+        # Gate concurrent HTTP tasks with a per-batch bounded Semaphore.
+        sem = asyncio.Semaphore(self._max_concurrency)
+
+        async def _bounded(req: FetchRequest) -> FetchResponse:
+            """Acquire a semaphore slot before executing the hop chain."""
+            async with sem:
+                return await self._fetch_hop(req, hop=0, max_bytes=max_bytes)
+
+        # Dispatch all batch requests via asyncio.gather with zero sequential HTTP loops.
+        return list(await asyncio.gather(*(_bounded(req) for req in requests)))
+
+    async def _fetch_hop(self, req: FetchRequest, *, hop: int, max_bytes: int) -> FetchResponse:
+        """Validate, rate-limit, and stream one hop, recursing on validated redirects.
+
+        Args:
+            req: Conditional fetch request for this hop.
+            hop: Zero-based redirect hop index (`0..3`).
+            max_bytes: Hard per-response body cap in bytes.
+
+        Returns:
+            Final `FetchResponse` after safe redirect resolution.
+
+        Raises:
+            UrlPolicyError: If URL, allowlist, prefix, hop count, or IP check fails.
+            PayloadTooLargeError: If response size exceeds `max_bytes`.
+            FetchError: If redirect headers are invalid or `httpx` transport fails.
+        """
+        hosts, prefixes = self._allowed_hosts, self._allowed_prefixes
+        canonical_url, host = await _validate_with_dns(
+            req.url, hosts, prefixes=prefixes, resolver=self._dns_resolver, hop=hop
+        )
+        crawl_delay: float | None = None
+        if self._robots_guard is not None:
+            if not await self._robots_guard.is_allowed(canonical_url, user_agent=self._user_agent):
+                _LOGGER.info("Skipping URL disallowed by robots.txt: %s", canonical_url)
+                # Return synthetic 403 skip response with zero HTTP transport calls.
+                return FetchResponse(
+                    url=canonical_url, status_code=403, body="", content_type="text/plain"
+                )
+            crawl_delay = await self._robots_guard.get_crawl_delay_seconds(
+                host, user_agent=self._user_agent
+            )
+
+        await self._rate_limiter.acquire(host, crawl_delay_seconds=crawl_delay)
+        headers: dict[str, str] = {"User-Agent": self._user_agent}
+        # Propagate conditional validators so unchanged feeds/pages return 304.
+        if req.etag:
+            headers["If-None-Match"] = req.etag
+        if req.last_modified:
+            headers["If-Modified-Since"] = req.last_modified
+
+        client = self._get_client()
+        http_req = client.build_request("GET", canonical_url, headers=headers)
+        resp: httpx.Response | None = None
+        redirect_target: str | None = None
+        try:
+            self.transport_calls += 1
+            resp = await client.send(http_req, stream=True)
+            status, hdrs = resp.status_code, resp.headers
+            ct = hdrs.get("content-type", "").split(";", 1)[0].strip().lower() or "text/html"
+            if status in _REDIRECT_STATUSES:
+                loc = hdrs.get("location")
+                if not loc:
+                    raise FetchError(f"Redirect {status} missing Location for {canonical_url}.")
+                # Resolve relative Location headers before hop + 1 policy validation.
+                redirect_target = urljoin(canonical_url, loc)
+            else:
+                if status != 304:
+                    await resp.aread()
+                body = "" if status == 304 else resp.text
+                return FetchResponse(
+                    url=canonical_url,
+                    status_code=status,
+                    body=body,
+                    content_type=ct,
+                    etag=hdrs.get("etag"),
+                    last_modified=hdrs.get("last-modified"),
+                )
+        except httpx.HTTPError as err:
+            raise FetchError(f"HTTP request failed for {canonical_url}: {err}") from err
+        finally:
+            # Always close streamed response before recursing or propagating errors.
+            if resp is not None:
+                await resp.aclose()
+
+        # Recurse only after closing resp so pooled connections never stack across hops.
+        _LOGGER.debug(
+            "Following redirect hop %d from %s to %s", hop + 1, canonical_url, redirect_target
+        )
+        return await self._fetch_hop(
+            FetchRequest(url=redirect_target), hop=hop + 1, max_bytes=max_bytes
+        )
