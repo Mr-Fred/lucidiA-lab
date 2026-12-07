@@ -1890,3 +1890,15 @@ def test_s7_gemini_triage_chunks_15_items_into_10_plus_5_and_logs_usage(tmp_path
         assert len(sql_out) == 15 and sql_transport.chunk_sizes == [10, 5]
         # Confirm recorded spend persisted cleanly to API_BUDGET_LEDGER.
         assert repo.get_monthly_spend_usd("2026-12") > 0.0
+
+
+def test_pr2_review_budget_guard_split_reexport() -> None:
+    """Verify `MonthlyBudgetGuard` moves to `budget_guard.py` with compatible re-export."""
+    from src.adapters.budget_guard import MonthlyBudgetGuard as DirectBudgetGuard
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.sqlite_repository import MonthlyBudgetGuard as ReexportedBudgetGuard
+
+    assert DirectBudgetGuard is ReexportedBudgetGuard
+    assert (
+        DirectBudgetGuard(FakeStorage()).check_can_spend("2026-12", estimated_next_usd=1.0) == 24.0
+    )
