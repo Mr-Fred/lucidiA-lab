@@ -13,6 +13,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from src.curation.content_models import (
@@ -27,6 +28,7 @@ from src.curation.content_normalizer import fence_untrusted_content
 from src.curation.exceptions import (
     BudgetExceededError,
     ContentStateError,
+    FetchError,
     PayloadTooLargeError,
     SchemaValidationError,
     StorageError,
@@ -609,3 +611,83 @@ def test_s3_monthly_budget_guard_soft_stop_override_and_hard_cap(tmp_path: Path)
             guard.check_can_spend("2026-13")
         with pytest.raises(ValueError, match="soft_stop_usd"):
             MonthlyBudgetGuard(repo, soft_stop_usd=31.0, hard_cap_usd=30.0)
+
+
+# --- SLICE S4 ---
+
+
+def test_s4_host_rate_limiter_and_cached_robots_guard() -> None:
+    """S4: Verify `HostRateLimiter` clock pacing and `CachedRobotsGuard` caching/statuses."""
+    from src.adapters.http_batch_client import (
+        CachedRobotsGuard,
+        HostRateLimiter,
+        filter_allowed_requests,
+    )
+
+    now = [10.0]
+    sleeps: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        """Advance fake clock instead of sleeping in real time."""
+        sleeps.append(secs)
+        now[0] += secs
+
+    limiter = HostRateLimiter(min_interval_seconds=1.0, clock=lambda: now[0], sleep_fn=_fake_sleep)
+    robots_calls: list[str] = []
+
+    def _robots_handler(req: httpx.Request) -> httpx.Response:
+        """Serve cached robots.txt directives for multiple host test cases."""
+        robots_calls.append(str(req.url))
+        # Return custom robots directives, 404 allow-all, 403 deny-all, and 500 failure.
+        if req.url.host == "developer.chrome.com":
+            return httpx.Response(
+                200, text="User-agent: *\nDisallow: /blog/private/\nCrawl-delay: 2\n"
+            )
+        if req.url.host == "notfound.example":
+            return httpx.Response(404, text="not found")
+        if req.url.host == "forbidden.example":
+            return httpx.Response(403, text="forbidden")
+        return httpx.Response(500, text="server error")
+
+    async def _fake_dns(host: str) -> tuple[str, ...]:
+        """Resolve all test hosts to a globally routable public IP."""
+        return ("142.250.190.78",)
+
+    guard = CachedRobotsGuard(
+        transport=httpx.MockTransport(_robots_handler), dns_resolver=_fake_dns
+    )
+
+    async def _run() -> None:
+        """Exercise rate limiter intervals and cached robots lookups."""
+        # Rate limiter waits remaining interval or larger Crawl-delay without real sleeping.
+        assert await limiter.acquire("developer.chrome.com") == 0.0
+        now[0] += 0.3
+        assert await limiter.acquire("developer.chrome.com") == pytest.approx(0.7)
+        now[0] += 0.5
+        assert await limiter.acquire(
+            "developer.chrome.com", crawl_delay_seconds=2.5
+        ) == pytest.approx(2.0)
+        assert sleeps == pytest.approx([0.7, 2.0])
+
+        # Repeated checks hit cache so `/robots.txt` is fetched only once per host.
+        assert await guard.is_allowed("https://developer.chrome.com/blog/public") is True
+        assert await guard.is_allowed("https://developer.chrome.com/blog/private/x") is False
+        assert await guard.get_crawl_delay_seconds("developer.chrome.com") == 2.0
+        assert robots_calls == ["https://developer.chrome.com/robots.txt"]
+
+        # Verify 404 allows all, 403 disallows all, and 5xx raises FetchError.
+        assert await guard.is_allowed("https://notfound.example/docs") is True
+        assert await guard.is_allowed("https://forbidden.example/docs") is False
+        with pytest.raises(FetchError):
+            await guard.is_allowed("https://error.example/docs")
+
+        kept = await filter_allowed_requests(
+            [
+                FetchRequest("https://developer.chrome.com/blog/ok"),
+                FetchRequest("https://developer.chrome.com/blog/private/secret"),
+            ],
+            guard,
+        )
+        assert [r.url for r in kept] == ["https://developer.chrome.com/blog/ok"]
+
+    asyncio.run(_run())
