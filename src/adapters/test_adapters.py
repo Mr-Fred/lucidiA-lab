@@ -457,12 +457,14 @@ def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
 
 def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path: Path) -> None:
     """S3 (`EC-09`): Verify WAL mode, 7 tables, `commit_count == 1` for 12 items, and CRUD."""
+    from src.adapters.source_registry import DEFAULT_SEED_SOURCES
     from src.adapters.sqlite_repository import SqliteRepository
 
     db_path = tmp_path / "lucidia.db"
-    # Open SqliteRepository to initialize WAL journal mode and all 7 schema tables.
-    with SqliteRepository(db_path):
-        pass
+    # Seed source row first so foreign keys on CONTENT_ITEMS pass cleanly.
+    with SqliteRepository(db_path) as seed_repo:
+        assert seed_repo.upsert_sources(DEFAULT_SEED_SOURCES[:1]) == 1
+        assert seed_repo.commit_count == 1
 
     # Verify WAL journal mode and all 7 schema tables on disk.
     with sqlite3.connect(db_path) as conn:
@@ -482,6 +484,21 @@ def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path:
         "SYNTHESIS_BRIEFS",
         "API_BUDGET_LEDGER",
     }.issubset(tables)
+
+    # Open fresh connection to isolate EC-09 `repo.commit_count == 1` across 12 items+revs.
+    items = [
+        _make_item(f"item-{i:02d}", updated_at=f"2026-12-07T00:{i:02d}:00Z") for i in range(12)
+    ]
+    revs = [_make_revision(f"item-{i:02d}") for i in range(12)]
+    with SqliteRepository(db_path) as repo:
+        # Single discovery batch must execute inside one O(1) WAL transaction.
+        written = repo.save_discovery_batch(items, revs)
+        assert written == 24
+        assert repo.commit_count == 1
+
+        # Save triage evaluation in one O(1) executemany commit.
+        ev = _make_eval("item-00", eval_id="ev-00", rev_id="item-00-r1")
+        assert repo.save_triage_evaluations([ev]) == 1
 
 
 def test_s3_monthly_budget_guard_soft_stop_override_and_hard_cap(tmp_path: Path) -> None:

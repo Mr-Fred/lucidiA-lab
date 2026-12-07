@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Self
 
-from src.curation.content_models import BudgetUsageEntry
+from src.curation.content_models import (
+    BudgetUsageEntry,
+    ContentItem,
+    ContentRevision,
+    SourceSpec,
+)
 from src.curation.exceptions import BudgetExceededError, StorageError
+from src.curation.triage_scoring import TriageEvaluation
 from src.ports.storage_port import StoragePort
 
 logger = logging.getLogger(__name__)
@@ -20,6 +28,11 @@ _BILLING_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 # Chunk canonical URL lookups safely beneath SQLite's bind-parameter ceiling.
 _URL_CHUNK_SIZE = 500
 _SqlRow = tuple[str | int | float | None, ...]
+_ITEM_COLS = (
+    "item_id,source_id,canonical_url,source_locale,title,lifecycle_state,"
+    "latest_content_sha256,simhash_64,cluster_parent_id,retry_count,"
+    "attribution_text,discovered_at,updated_at"
+)
 # All 7 tables and 2 query indexes required by docs/ARCHITECTURE.md §6.
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS SOURCES (source_id TEXT PRIMARY KEY,seed_url TEXT NOT NULL,
@@ -59,6 +72,59 @@ CREATE TABLE IF NOT EXISTS API_BUDGET_LEDGER (entry_id TEXT PRIMARY KEY,
  tts_chars INTEGER NOT NULL DEFAULT 0,estimated_usd REAL NOT NULL,recorded_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_budget_ledger_month ON API_BUDGET_LEDGER(billing_month);
 """
+
+
+def _upsert_sql(table: str, pk: str, cols_csv: str, *, preserve: tuple[str, ...] = ()) -> str:
+    """Build parameterized `ON CONFLICT DO UPDATE` SQL (preserves FKs and ETags).
+
+    Args:
+        table: SQLite table name.
+        pk: Conflict primary key column.
+        cols_csv: Ordered CSV column names.
+        preserve: Non-PK columns preserved on conflict.
+    Returns:
+        Parameterized upsert SQL statement.
+    """
+    cols = cols_csv.split(",")
+    marks = ",".join("?" for _ in cols)
+    # Never use INSERT OR REPLACE: deleting parent rows triggers FK violations and drops ETags.
+    sets = ",".join(f"{c}=excluded.{c}" for c in cols if c != pk and c not in preserve)
+    return (
+        f"INSERT INTO {table} ({cols_csv}) VALUES ({marks}) ON CONFLICT({pk}) DO UPDATE SET {sets}"
+    )
+
+
+def _jdump(value: object) -> str:
+    """Serialize JSON preserving non-ASCII Unicode characters.
+
+    Args:
+        value: JSON-serializable object.
+    Returns:
+        UTF-8-safe JSON string.
+    """
+    # ensure_ascii=False preserves French/Arabic scripts verbatim in SQLite JSON columns.
+    return json.dumps(value, ensure_ascii=False)
+
+
+# Derive upserts from canonical column lists so insert and conflict columns never drift.
+_UPSERT_SOURCE_SQL = _upsert_sql(
+    "SOURCES",
+    "source_id",
+    "source_id,seed_url,source_locale,primary_tier,allowed_hosts_json,path_prefixes_json,license_type",
+)
+_UPSERT_ITEM_SQL = _upsert_sql("CONTENT_ITEMS", "item_id", _ITEM_COLS, preserve=("discovered_at",))
+_UPSERT_REV_SQL = _upsert_sql(
+    "CONTENT_REVISIONS",
+    "revision_id",
+    "revision_id,item_id,revision_number,content_sha256,delta_ratio,word_count,markdown_body,retrieved_at",
+)
+_UPSERT_EVAL_SQL = _upsert_sql(
+    "TRIAGE_EVALUATIONS",
+    "eval_id",
+    "eval_id,revision_id,audience_profile_id,weighted_score,depth_score,visual_score,"
+    "learner_relevance_score,language_gap_score,hook_score,recommended_format,"
+    "learner_angles_json,rationale_json,model_name,evaluated_at",
+)
 
 _INSERT_BUDGET_SQL = (
     "INSERT INTO API_BUDGET_LEDGER (entry_id,billing_month,provider,operation,"
@@ -255,6 +321,107 @@ class SqliteRepository:
             return self._conn.execute(sql, params).fetchall()
         except sqlite3.Error as err:
             raise StorageError(f"Failed to {label}: {err}") from err
+
+    def upsert_sources(self, sources: Sequence[SourceSpec]) -> int:
+        """Upsert seed source configs in one `executemany` commit.
+
+        Args:
+            sources: Immutable `SourceSpec` definitions.
+        Returns:
+            Number of rows upserted (`0` commits when empty).
+        Raises:
+            StorageError: If the batch upsert fails.
+        """
+        # Skip empty source sequences so zero redundant commits occur.
+        if not sources:
+            return 0
+        # Sort allowed_hosts JSON so persisted source rows stay deterministic.
+        rows: list[_SqlRow] = []
+        for s in sources:
+            h = (s.source_id, s.seed_url, s.source_locale, s.primary_tier.value)
+            rows.append(
+                (*h, _jdump(sorted(s.allowed_hosts)), _jdump(list(s.path_prefixes)), s.license_type)
+            )
+        try:
+            # Execute entire source batch inside one WAL transaction (O(1) commit).
+            with self._conn:
+                self._conn.executemany(_UPSERT_SOURCE_SQL, rows)
+        except sqlite3.Error as err:
+            raise StorageError(f"Failed to upsert sources: {err}") from err
+        self.commit_count += 1
+        return len(sources)
+
+    def save_discovery_batch(
+        self, items: Sequence[ContentItem], revisions: Sequence[ContentRevision]
+    ) -> int:
+        """Persist items and revisions atomically inside a single WAL commit (`EC-09`).
+
+        Args:
+            items: Canonical `ContentItem` records to upsert first (FK parent).
+            revisions: `ContentRevision` snapshots to upsert second (FK child).
+        Returns:
+            Total rows persisted (`0` commits if both sequences are empty).
+        Raises:
+            StorageError: If either `executemany` fails (rolls back atomically).
+        """
+        # Avoid empty WAL transactions when neither items nor revisions arrived.
+        if not items and not revisions:
+            return 0
+        # Pack item and revision tuples before opening the WAL transaction lock.
+        item_rows: list[_SqlRow] = []
+        for it in items:
+            a = (it.item_id, it.source_id, it.canonical_url, it.source_locale, it.title)
+            b = (it.lifecycle_state.value, it.latest_content_sha256, it.simhash_64)
+            c = (it.cluster_parent_id, it.retry_count, it.attribution_text)
+            item_rows.append((*a, *b, *c, it.discovered_at, it.updated_at))
+        rev_rows: list[_SqlRow] = []
+        for rv in revisions:
+            h = (rv.revision_id, rv.item_id, rv.revision_number, rv.content_sha256)
+            rev_rows.append((*h, rv.delta_ratio, rv.word_count, rv.markdown_body, rv.retrieved_at))
+        try:
+            # Items commit before revisions inside one WAL transaction for O(1) fsync.
+            with self._conn:
+                if item_rows:
+                    self._conn.executemany(_UPSERT_ITEM_SQL, item_rows)
+                if rev_rows:
+                    self._conn.executemany(_UPSERT_REV_SQL, rev_rows)
+        except sqlite3.Error as err:
+            raise StorageError(f"Failed to save discovery batch: {err}") from err
+        self.commit_count += 1
+        return len(item_rows) + len(rev_rows)
+
+    def save_triage_evaluations(self, evaluations: Sequence[TriageEvaluation]) -> int:
+        """Persist Stage-1 `TriageEvaluation` records in one `executemany` commit.
+
+        Args:
+            evaluations: Deterministically scored triage records.
+        Returns:
+            Number of rows persisted (`0` commits when empty).
+        Raises:
+            StorageError: If batch persistence fails.
+        """
+        # Skip empty evaluation batches with zero database writes.
+        if not evaluations:
+            return 0
+        # Persist deterministic scores alongside sorted locale angles JSON.
+        rows: list[_SqlRow] = []
+        for ev in evaluations:
+            sc = ev.scores
+            fmt = ev.recommended_format.value if ev.recommended_format is not None else None
+            ang = _jdump(dict(sorted(ev.learner_angles_by_locale.items())))
+            rat = _jdump(ev.rationale)
+            h = (ev.eval_id, ev.revision_id, ev.audience_profile_id, ev.weighted_score)
+            m = (sc.conceptual_depth, sc.visual_explainability, sc.learner_relevance)
+            t = (sc.language_gap, sc.hook_strength, fmt, ang, rat, ev.model_name, ev.evaluated_at)
+            rows.append((*h, *m, *t))
+        try:
+            # Single executemany transaction commits the whole evaluation batch atomically.
+            with self._conn:
+                self._conn.executemany(_UPSERT_EVAL_SQL, rows)
+        except sqlite3.Error as err:
+            raise StorageError(f"Failed to save triage evaluations: {err}") from err
+        self.commit_count += 1
+        return len(evaluations)
 
     def get_monthly_spend_usd(self, billing_month: str) -> float:
         """Return cumulative recorded API spend (USD) for `YYYY-MM`.
