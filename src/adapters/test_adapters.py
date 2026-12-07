@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sqlite3
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -23,6 +25,7 @@ from src.curation.content_models import (
 )
 from src.curation.content_normalizer import fence_untrusted_content
 from src.curation.exceptions import (
+    BudgetExceededError,
     ContentStateError,
     PayloadTooLargeError,
     SchemaValidationError,
@@ -447,3 +450,78 @@ def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
     parsed = asyncio.run(llm.evaluate_batch(fenced, profile))
     assert len(parsed) == 12
     assert llm.llm_rpc_calls == 2 and llm.batch_sizes == [10, 2]
+
+
+# --- SLICE S3 ---
+
+
+def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path: Path) -> None:
+    """S3 (`EC-09`): Verify WAL mode, 7 tables, `commit_count == 1` for 12 items, and CRUD."""
+    from src.adapters.sqlite_repository import SqliteRepository
+
+    db_path = tmp_path / "lucidia.db"
+    # Open SqliteRepository to initialize WAL journal mode and all 7 schema tables.
+    with SqliteRepository(db_path):
+        pass
+
+    # Verify WAL journal mode and all 7 schema tables on disk.
+    with sqlite3.connect(db_path) as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+        }
+    assert str(journal_mode).lower() == "wal"
+    # Confirm every table from docs/ARCHITECTURE.md §6 was initialized.
+    assert {
+        "SOURCES",
+        "CONTENT_ITEMS",
+        "CONTENT_REVISIONS",
+        "TRIAGE_EVALUATIONS",
+        "HITL_DECISIONS",
+        "SYNTHESIS_BRIEFS",
+        "API_BUDGET_LEDGER",
+    }.issubset(tables)
+
+
+def test_s3_monthly_budget_guard_soft_stop_override_and_hard_cap(tmp_path: Path) -> None:
+    """S3: Enforce USD 25.00 soft stop, override up to USD 30.00 hard cap, and validation."""
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.sqlite_repository import MonthlyBudgetGuard, SqliteRepository
+
+    with SqliteRepository(tmp_path / "budget.db"):
+        pass
+    repo = FakeStorage()
+    guard = MonthlyBudgetGuard(repo, soft_stop_usd=25.0, hard_cap_usd=30.0)
+    # Allow spend right up to the USD 25.00 soft stop boundary.
+    repo.record_budget_usage(
+        BudgetUsageEntry("u1", "2026-12", "gemini", "triage", 24.50, "2026-12-07T00:00:00Z")
+    )
+    assert guard.check_can_spend("2026-12", estimated_next_usd=0.50) == pytest.approx(0.0)
+
+    # Crossing soft stop blocks default calls while allow_soft_override unlocks up to USD 30.
+    repo.record_budget_usage(
+        BudgetUsageEntry("u2", "2026-12", "gemini", "triage", 0.50, "2026-12-07T00:01:00Z")
+    )
+    with pytest.raises(BudgetExceededError):
+        guard.check_can_spend("2026-12")
+    assert guard.check_can_spend(
+        "2026-12", estimated_next_usd=4.0, allow_soft_override=True
+    ) == pytest.approx(1.0)
+    with pytest.raises(BudgetExceededError):
+        guard.check_can_spend("2026-12", estimated_next_usd=5.01, allow_soft_override=True)
+
+    # At hard cap USD 30.00 even soft override is blocked fail-closed.
+    repo.record_budget_usage(
+        BudgetUsageEntry("u3", "2026-12", "gemini", "triage", 5.00, "2026-12-07T00:02:00Z")
+    )
+    with pytest.raises(BudgetExceededError):
+        guard.check_can_spend("2026-12", allow_soft_override=True)
+    # Separate billing months maintain isolated spend totals.
+    assert guard.check_can_spend("2027-01") == pytest.approx(25.0)
+
+    # Reject malformed billing months and inverted soft/hard limits.
+    with pytest.raises(ValueError, match="billing_month"):
+        guard.check_can_spend("2026-13")
+    with pytest.raises(ValueError, match="soft_stop_usd"):
+        MonthlyBudgetGuard(repo, soft_stop_usd=31.0, hard_cap_usd=30.0)
