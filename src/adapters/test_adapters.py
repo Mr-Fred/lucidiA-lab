@@ -1293,7 +1293,12 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
         """Fake Playwright route recording `abort()` vs `continue_()` decisions."""
 
         def __init__(self, rtype: str, rurl: str) -> None:
-            """Create a fake route with request metadata."""
+            """Create a fake route with request metadata.
+
+            Args:
+                rtype: Playwright request resource type (`image`, `xhr`, `document`, etc.).
+                rurl: Target request URL string.
+            """
             self.request = type("_Req", (), {"resource_type": rtype, "url": rurl})()
             self.aborted = False
             self.continued = False
@@ -1310,21 +1315,35 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
         """Fake Playwright response representing an intercepted XHR JSON payload."""
 
         def __init__(self, rurl: str, body: str) -> None:
-            """Configure status, JSON headers, URL, and text payload."""
+            """Configure status, JSON headers, URL, and text payload.
+
+            Args:
+                rurl: Intercepted XHR response URL.
+                body: Raw JSON response body text.
+            """
             self.status = 200
             self.headers = {"content-type": "application/json"}
             self.url = rurl
             self._body = body
 
         async def text(self) -> str:
-            """Return raw XHR response body."""
+            """Return raw XHR response body.
+
+            Returns:
+                Raw XHR response string.
+            """
             return self._body
 
     class _FakePage:
         """Fake Playwright page firing route checks, XHR events, or failures on `goto`."""
 
         def __init__(self, target_url: str, *, fail: bool) -> None:
-            """Initialize page state and optional failure mode."""
+            """Initialize page state and optional failure mode.
+
+            Args:
+                target_url: Page URL reported after navigation.
+                fail: When True, `goto()` raises a simulated timeout error.
+            """
             self.url = target_url
             self._fail = fail
             self.closed = False
@@ -1333,16 +1352,34 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
             self.routes_seen: list[tuple[str, _FakeRoute]] = []
 
         async def route(self, _pat: str, cb: Any) -> None:
-            """Store route handler registered by `PlaywrightBrowserAdapter`."""
+            """Store route handler registered by `PlaywrightBrowserAdapter`.
+
+            Args:
+                _pat: Route URL pattern (ignored).
+                cb: Async route interceptor callback.
+            """
             self._route_cb = cb
 
         def on(self, event: str, cb: Any) -> None:
-            """Store response listener registered by `PlaywrightBrowserAdapter`."""
+            """Store response listener registered by `PlaywrightBrowserAdapter`.
+
+            Args:
+                event: Event name registered on the Playwright page.
+                cb: Async event callback.
+            """
             if event == "response":
                 self._resp_cb = cb
 
         async def goto(self, target: str, **_kw: Any) -> Any:
-            """Simulate media route blocking, XHR JSON interception, or navigation error."""
+            """Simulate media route blocking, XHR JSON interception, or navigation error.
+
+            Args:
+                target: Target page URL passed to Playwright `goto()`.
+                **_kw: Keyword navigation options (`wait_until`, `timeout`).
+
+            Returns:
+                Minimal response metadata object with `status` and `headers`.
+            """
             # Fire image, media, font, off-host XHR, allowlisted XHR, and document routes.
             for rtype, rurl in (
                 ("image", "https://antigravity.google/img.png"),
@@ -1364,7 +1401,11 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
             return type("_Nav", (), {"status": 200, "headers": {"content-type": "text/html"}})()
 
         async def content(self) -> str:
-            """Return rendered HTML markup."""
+            """Return rendered HTML markup.
+
+            Returns:
+                Rendered semantic HTML string.
+            """
             return "<main><p>Rendered</p></main>"
 
         async def close(self) -> None:
@@ -1375,12 +1416,20 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
         """Fake Playwright context tracking `closed` state."""
 
         def __init__(self, page: _FakePage) -> None:
-            """Store single page instance."""
+            """Store single page instance.
+
+            Args:
+                page: Preconfigured `_FakePage` instance.
+            """
             self._page = page
             self.closed = False
 
         async def new_page(self) -> _FakePage:
-            """Return preconfigured fake page."""
+            """Return preconfigured fake page.
+
+            Returns:
+                Configured `_FakePage` instance.
+            """
             return self._page
 
         async def close(self) -> None:
@@ -1391,12 +1440,20 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
         """Fake Playwright browser tracking `closed` state."""
 
         def __init__(self, ctx: _FakeContext) -> None:
-            """Store single context instance."""
+            """Store single context instance.
+
+            Args:
+                ctx: Preconfigured `_FakeContext` instance.
+            """
             self._ctx = ctx
             self.closed = False
 
         async def new_context(self) -> _FakeContext:
-            """Return preconfigured fake context."""
+            """Return preconfigured fake context.
+
+            Returns:
+                Configured `_FakeContext` instance.
+            """
             return self._ctx
 
         async def close(self) -> None:
@@ -1407,17 +1464,32 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
         """Fake Playwright runtime with `start()`/`stop()` lifecycle tracking."""
 
         def __init__(self, browser: _FakeBrowser) -> None:
-            """Attach chromium launcher and closed/stopped flags."""
+            """Attach chromium launcher and closed/stopped flags.
+
+            Args:
+                browser: Preconfigured `_FakeBrowser` instance.
+            """
             self.stopped = False
             self.chromium = type("_Chr", (), {"launch": self._launch})()
             self._browser = browser
 
         async def _launch(self, **_kw: Any) -> _FakeBrowser:
-            """Return preconfigured fake browser."""
+            """Return preconfigured fake browser.
+
+            Args:
+                **_kw: Keyword launch flags (ignored).
+
+            Returns:
+                Configured `_FakeBrowser` instance.
+            """
             return self._browser
 
         async def start(self) -> _FakePw:
-            """Start fake Playwright runtime."""
+            """Start fake Playwright runtime.
+
+            Returns:
+                This `_FakePw` instance.
+            """
             return self
 
         async def stop(self) -> None:
@@ -1432,6 +1504,7 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
     pw_ok = PlaywrightBrowserAdapter(
         antigravity.allowed_hosts, antigravity.path_prefixes, playwright_factory=lambda: ok_pw
     )
+    assert isinstance(pw_ok, BrowserFetcherPort)
     rendered = asyncio.run(pw_ok.fetch_rendered(post_url, timeout_seconds=10.0))
     assert rendered.intercepted_json == '{"items":[{"ok":1}]}'
     # First 4 routes (image, media, font, off-host XHR) are aborted; last 2 continue.
