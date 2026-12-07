@@ -56,7 +56,11 @@ _ORIG_SOCKETPAIR = socket.socketpair
 
 @pytest.fixture(autouse=True)
 def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block real network sockets while allowing `asyncio` AF_UNIX self-pipes."""
+    """Block real network sockets while allowing `asyncio` AF_UNIX self-pipes.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture used to patch `socket` helpers.
+    """
     in_self_pipe = False
 
     def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
@@ -114,6 +118,9 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
         Args:
             *args: Positional arguments (ignored).
             **kwargs: Keyword arguments (ignored).
+
+        Returns:
+            Never returns; always raises `AssertionError`.
 
         Raises:
             AssertionError: Always, because real network I/O is forbidden.
@@ -229,7 +236,12 @@ def _make_eval(item_id: str, *, eval_id: str = "eval-1", rev_id: str = "item-1-r
 
 def test_s1_source_registry_seed_sources_allowlists_and_feeds() -> None:
     """S1: Verify 6 seed sources, host allowlists, read-only feed URLs, and bounds."""
-    from src.adapters.source_registry import SOURCE_FEED_URLS, SourceRegistry
+    from src.adapters.source_registry import (
+        SOURCE_ATTRIBUTION_TEXT,
+        SOURCE_FEED_URLS,
+        SOURCE_MAX_PAGES_PER_RUN,
+        SourceRegistry,
+    )
 
     # Verify the autouse socket guard raises immediately on direct network calls.
     with pytest.raises(AssertionError, match="hermetic"):
@@ -264,6 +276,11 @@ def test_s1_source_registry_seed_sources_allowlists_and_feeds() -> None:
     catalog = registry.get_source("google_solutions_catalog")
     assert catalog.primary_tier is SourceTier.TIER3_BROWSER
     assert catalog.max_items_per_run == 20
+    # Confirm all 6 seeds carry attribution text, max_depth <= 2, and page caps <= 40.
+    for spec in sources:
+        assert spec.source_id in SOURCE_ATTRIBUTION_TEXT
+        assert SOURCE_MAX_PAGES_PER_RUN[spec.source_id] == spec.max_items_per_run
+        assert spec.max_depth <= 2 and spec.max_items_per_run <= 40
 
     # Tier 1 sources expose HTTPS feed/sitemap endpoints; Tier 2/3 return empty tuples.
     assert registry.get_feed_urls("chrome_blog") == ("https://developer.chrome.com/blog/feed.xml",)
@@ -277,6 +294,8 @@ def test_s1_source_registry_seed_sources_allowlists_and_feeds() -> None:
 
 def test_s1_source_registry_unknown_source_and_attribution_formatting() -> None:
     """S1: Reject unknown sources/escaping URLs with `UrlPolicyError`; format attribution."""
+    from dataclasses import replace
+
     from src.adapters.source_registry import SourceRegistry
 
     registry = SourceRegistry()
@@ -297,10 +316,12 @@ def test_s1_source_registry_unknown_source_and_attribution_formatting() -> None:
     with pytest.raises(UrlPolicyError):
         registry.format_attribution("chrome_blog", "https://developer.chrome.com/docs/other")
 
-    # Registry rejects duplicate source IDs fail-closed at startup.
+    # Registry rejects duplicate source IDs and oversized page bounds fail-closed at startup.
     dup = registry.get_source("chrome_blog")
     with pytest.raises(UrlPolicyError):
         SourceRegistry([dup, dup])
+    with pytest.raises(UrlPolicyError, match="exceeds bounds"):
+        SourceRegistry([replace(dup, max_items_per_run=41)])
 
 
 # --- SLICE S2 ---
@@ -423,7 +444,7 @@ def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
         )
         # Disallowed URL yields synthetic 403 without incrementing fetch_calls.
         assert [r.status_code for r in res] == [403, 200]
-        assert robots.check_calls == 2
+        assert robots.check_calls == 2 and robots.robots_check_calls == 2
         assert fetcher.batch_fetch_calls == 1 and fetcher.fetch_calls == 1
         assert fetcher.max_observed_concurrency == 1
         # Enforce byte ceiling on oversized responses.
@@ -434,12 +455,13 @@ def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
 
     asyncio.run(_run_fake_fetches())
 
-    # Verify browser `closed` resets to True in `try/finally` and LLM tracks RPC batches.
+    # Verify browser open/close counters balance and closed resets to True in `try/finally`.
     browser = FakeBrowserFetcher({"https://developer.chrome.com/blog/fail": RuntimeError("boom")})
     assert browser.closed is True
     with pytest.raises(RuntimeError, match="boom"):
         asyncio.run(browser.fetch_rendered("https://developer.chrome.com/blog/fail"))
     assert browser.closed is True and browser.render_calls == 1
+    assert browser.browser_open_calls == 1 and browser.browser_closed_calls == 1
 
     # Unfenced prompts must fail closed with 0 RPC calls; 12 fenced items chunk 10 + 2.
     llm = FakeBatchTriageLlm(max_batch_size=10)
@@ -460,7 +482,11 @@ def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
 
 
 def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path: Path) -> None:
-    """S3 (`EC-09`): Verify WAL mode, 7 tables, `commit_count == 1` for 12 items, and CRUD."""
+    """S3 (`EC-09`): Verify WAL mode, 7 tables, `commit_count == 1` for 12 items, and CRUD.
+
+    Args:
+        tmp_path: Pytest temporary directory for the isolated SQLite WAL database.
+    """
     from src.adapters.source_registry import DEFAULT_SEED_SOURCES
     from src.adapters.sqlite_repository import SqliteRepository
 
@@ -469,7 +495,7 @@ def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path:
     with SqliteRepository(db_path) as seed_repo:
         assert isinstance(seed_repo, StoragePort)
         assert seed_repo.upsert_sources(DEFAULT_SEED_SOURCES[:1]) == 1
-        assert seed_repo.commit_count == 1
+        assert seed_repo.commit_count == 1 and seed_repo.db_commit_calls == 1
 
     # Verify WAL journal mode and all 7 schema tables on disk.
     with sqlite3.connect(db_path) as conn:
@@ -499,7 +525,7 @@ def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path:
         # Single discovery batch must execute inside one O(1) WAL transaction.
         written = repo.save_discovery_batch(items, revs)
         assert written == 24
-        assert repo.commit_count == 1
+        assert repo.commit_count == 1 and repo.db_commit_calls == 1
 
         # Batched canonical URL lookup omits absent URLs cleanly.
         urls = [items[0].canonical_url, items[11].canonical_url, "https://missing.example/x"]
@@ -576,11 +602,17 @@ def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path:
 
 
 def test_s3_monthly_budget_guard_soft_stop_override_and_hard_cap(tmp_path: Path) -> None:
-    """S3: Enforce USD 25.00 soft stop, override up to USD 30.00 hard cap, and validation."""
+    """S3: Enforce USD 25.00 soft stop, override up to USD 30.00 hard cap, and validation.
+
+    Args:
+        tmp_path: Pytest temporary directory for the budget ledger database.
+    """
+    from src.adapters.gemini_triage_adapter import BudgetGuardProtocol
     from src.adapters.sqlite_repository import MonthlyBudgetGuard, SqliteRepository
 
     with SqliteRepository(tmp_path / "budget.db") as repo:
         guard = MonthlyBudgetGuard(repo, soft_stop_usd=25.0, hard_cap_usd=30.0)
+        assert isinstance(guard, BudgetGuardProtocol)
         # Allow spend right up to the USD 25.00 soft stop boundary.
         repo.record_budget_usage(
             BudgetUsageEntry("u1", "2026-12", "gemini", "triage", 24.50, "2026-12-07T00:00:00Z")

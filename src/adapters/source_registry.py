@@ -59,27 +59,41 @@ SOURCE_FEED_URLS: Mapping[str, tuple[str, ...]] = MappingProxyType(
         ),
     }
 )
+# Read-only per-source attribution labels and crawl page caps from docs/ARCHITECTURE.md §3.
+SOURCE_ATTRIBUTION_TEXT: Mapping[str, str] = MappingProxyType(
+    {spec.source_id: f"{spec.source_id} ({spec.license_type})" for spec in DEFAULT_SEED_SOURCES}
+)
+SOURCE_MAX_PAGES_PER_RUN: Mapping[str, int] = MappingProxyType(
+    {spec.source_id: spec.max_items_per_run for spec in DEFAULT_SEED_SOURCES}
+)
 
 
 class SourceRegistry:
     """Validated registry of allowlisted content sources and attribution rules."""
 
     def __init__(self, sources: Sequence[SourceSpec] = DEFAULT_SEED_SOURCES) -> None:
-        """Validate source uniqueness, seed URLs, and configured Tier 1 feed URLs.
+        """Validate source uniqueness, bounds, seed URLs, and configured Tier 1 feed URLs.
 
         Args:
             sources: Sequence of `SourceSpec` records to register.
+
         Raises:
-            UrlPolicyError: If any `source_id` is empty/duplicated or URL checks fail.
+            UrlPolicyError: If any `source_id` is empty/duplicated, crawl limits exceed
+                safety bounds (`max_depth > 2` or `max_items_per_run > 40`), or URL checks fail.
         """
         by_id: dict[str, SourceSpec] = {}
         ordered: list[SourceSpec] = []
-        # Fail closed at startup if any configured seed or feed URL escapes policy.
+        # Fail closed at startup if any configured seed, bound, or feed URL escapes policy.
         for spec in sources:
             if not spec.source_id.strip():
                 raise UrlPolicyError("SourceSpec.source_id must be non-empty.")
             if spec.source_id in by_id:
                 raise UrlPolicyError(f"Duplicate source_id in registry: {spec.source_id!r}")
+            if spec.max_depth > 2 or spec.max_items_per_run > 40:
+                raise UrlPolicyError(
+                    f"Source {spec.source_id!r} exceeds bounds "
+                    f"(max_depth={spec.max_depth}, max_items_per_run={spec.max_items_per_run})."
+                )
             validate_url(spec.seed_url, spec.allowed_hosts, allowed_prefixes=spec.path_prefixes)
             for feed_url in SOURCE_FEED_URLS.get(spec.source_id, ()):
                 validate_url(feed_url, spec.allowed_hosts)
@@ -103,8 +117,10 @@ class SourceRegistry:
 
         Args:
             source_id: Unique source identifier (e.g., `"chrome_blog"`).
+
         Returns:
             Matching immutable `SourceSpec`.
+
         Raises:
             UrlPolicyError: If `source_id` is not registered.
         """
@@ -120,8 +136,10 @@ class SourceRegistry:
 
         Args:
             source_id: Registered source identifier.
+
         Returns:
             Tuple of validated HTTPS feed/sitemap URLs (empty for Tier 2/3 sources).
+
         Raises:
             UrlPolicyError: If `source_id` is unknown.
         """
@@ -146,8 +164,10 @@ class SourceRegistry:
         Args:
             source_id: Registered source identifier owning the content.
             canonical_url: Candidate article URL to canonicalize and attribute.
+
         Returns:
-            Formatted attribution string `"{source_id} ({license_type}) — {canonical}"`.
+            Formatted attribution string `"{attribution_prefix} — {canonical}"`.
+
         Raises:
             UrlPolicyError: If `source_id` is unknown or URL validation fails.
         """
@@ -156,4 +176,7 @@ class SourceRegistry:
         canonical = validate_url(
             canonical_url, spec.allowed_hosts, allowed_prefixes=spec.path_prefixes
         )
-        return f"{spec.source_id} ({spec.license_type}) \u2014 {canonical}"
+        prefix = SOURCE_ATTRIBUTION_TEXT.get(
+            spec.source_id, f"{spec.source_id} ({spec.license_type})"
+        )
+        return f"{prefix} \u2014 {canonical}"

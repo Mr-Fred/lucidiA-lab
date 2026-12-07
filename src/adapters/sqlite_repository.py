@@ -32,11 +32,6 @@ _BILLING_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 # Chunk canonical URL lookups safely beneath SQLite's bind-parameter ceiling.
 _URL_CHUNK_SIZE = 500
 _SqlRow = tuple[str | int | float | None, ...]
-_ITEM_COLS = (
-    "item_id,source_id,canonical_url,source_locale,title,lifecycle_state,"
-    "latest_content_sha256,simhash_64,cluster_parent_id,retry_count,"
-    "attribution_text,discovered_at,updated_at"
-)
 # All 7 tables and 2 query indexes required by docs/ARCHITECTURE.md §6.
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS SOURCES (source_id TEXT PRIMARY KEY,seed_url TEXT NOT NULL,
@@ -78,31 +73,12 @@ CREATE INDEX IF NOT EXISTS idx_budget_ledger_month ON API_BUDGET_LEDGER(billing_
 """
 
 
-def _upsert_sql(table: str, pk: str, cols_csv: str, *, preserve: tuple[str, ...] = ()) -> str:
-    """Build parameterized `ON CONFLICT DO UPDATE` SQL (preserves FKs and ETags).
-
-    Args:
-        table: SQLite table name.
-        pk: Conflict primary key column.
-        cols_csv: Ordered CSV column names.
-        preserve: Non-PK columns preserved on conflict.
-    Returns:
-        Parameterized upsert SQL statement.
-    """
-    cols = cols_csv.split(",")
-    marks = ",".join("?" for _ in cols)
-    # Never use INSERT OR REPLACE: deleting parent rows triggers FK violations and drops ETags.
-    sets = ",".join(f"{c}=excluded.{c}" for c in cols if c != pk and c not in preserve)
-    return (
-        f"INSERT INTO {table} ({cols_csv}) VALUES ({marks}) ON CONFLICT({pk}) DO UPDATE SET {sets}"
-    )
-
-
 def _jdump(value: object) -> str:
     """Serialize JSON preserving non-ASCII Unicode characters.
 
     Args:
         value: JSON-serializable object.
+
     Returns:
         UTF-8-safe JSON string.
     """
@@ -110,41 +86,66 @@ def _jdump(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-# Derive upserts from canonical column lists so insert and conflict columns never drift.
-_UPSERT_SOURCE_SQL = _upsert_sql(
-    "SOURCES",
-    "source_id",
-    "source_id,seed_url,source_locale,primary_tier,allowed_hosts_json,path_prefixes_json,license_type",
-)
-_UPSERT_ITEM_SQL = _upsert_sql("CONTENT_ITEMS", "item_id", _ITEM_COLS, preserve=("discovered_at",))
-_UPSERT_REV_SQL = _upsert_sql(
-    "CONTENT_REVISIONS",
-    "revision_id",
-    "revision_id,item_id,revision_number,content_sha256,delta_ratio,word_count,markdown_body,retrieved_at",
-)
-_UPSERT_EVAL_SQL = _upsert_sql(
-    "TRIAGE_EVALUATIONS",
-    "eval_id",
-    "eval_id,revision_id,audience_profile_id,weighted_score,depth_score,visual_score,"
-    "learner_relevance_score,language_gap_score,hook_score,recommended_format,"
-    "learner_angles_json,rationale_json,model_name,evaluated_at",
-)
-_UPSERT_BRIEF_SQL = _upsert_sql(
-    "SYNTHESIS_BRIEFS",
-    "brief_id",
-    "brief_id,item_id,schema_version,target_locales_json,brief_json_path,brief_sha256,created_at",
-)
-_INSERT_BUDGET_SQL = (
-    "INSERT INTO API_BUDGET_LEDGER (entry_id,billing_month,provider,operation,"
-    "input_tokens,output_tokens,tts_chars,estimated_usd,recorded_at) VALUES (?,?,?,?,?,?,?,?,?)"
-)
+# Static parameterized SQL literals (zero f-string SQL interpolation anywhere).
+_UPSERT_SOURCE_SQL = """INSERT INTO SOURCES (source_id,seed_url,source_locale,primary_tier,
+allowed_hosts_json,path_prefixes_json,license_type) VALUES (?,?,?,?,?,?,?)
+ON CONFLICT(source_id) DO UPDATE SET seed_url=excluded.seed_url,
+source_locale=excluded.source_locale,primary_tier=excluded.primary_tier,
+allowed_hosts_json=excluded.allowed_hosts_json,path_prefixes_json=excluded.path_prefixes_json,
+license_type=excluded.license_type"""
+# Preserve discovered_at on upsert so original discovery timestamps stay immutable.
+_UPSERT_ITEM_SQL = """INSERT INTO CONTENT_ITEMS (item_id,source_id,canonical_url,source_locale,
+title,lifecycle_state,latest_content_sha256,simhash_64,cluster_parent_id,retry_count,
+attribution_text,discovered_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(item_id) DO UPDATE SET source_id=excluded.source_id,
+canonical_url=excluded.canonical_url,source_locale=excluded.source_locale,
+title=excluded.title,lifecycle_state=excluded.lifecycle_state,
+latest_content_sha256=excluded.latest_content_sha256,simhash_64=excluded.simhash_64,
+cluster_parent_id=excluded.cluster_parent_id,retry_count=excluded.retry_count,
+attribution_text=excluded.attribution_text,updated_at=excluded.updated_at"""
+_UPSERT_REV_SQL = """INSERT INTO CONTENT_REVISIONS (revision_id,item_id,revision_number,
+content_sha256,delta_ratio,word_count,markdown_body,retrieved_at) VALUES (?,?,?,?,?,?,?,?)
+ON CONFLICT(revision_id) DO UPDATE SET item_id=excluded.item_id,
+revision_number=excluded.revision_number,content_sha256=excluded.content_sha256,
+delta_ratio=excluded.delta_ratio,word_count=excluded.word_count,
+markdown_body=excluded.markdown_body,retrieved_at=excluded.retrieved_at"""
+_UPSERT_EVAL_SQL = """INSERT INTO TRIAGE_EVALUATIONS (eval_id,revision_id,audience_profile_id,
+weighted_score,depth_score,visual_score,learner_relevance_score,language_gap_score,hook_score,
+recommended_format,learner_angles_json,rationale_json,model_name,evaluated_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(eval_id) DO UPDATE SET
+revision_id=excluded.revision_id,audience_profile_id=excluded.audience_profile_id,
+weighted_score=excluded.weighted_score,depth_score=excluded.depth_score,
+visual_score=excluded.visual_score,learner_relevance_score=excluded.learner_relevance_score,
+language_gap_score=excluded.language_gap_score,hook_score=excluded.hook_score,
+recommended_format=excluded.recommended_format,learner_angles_json=excluded.learner_angles_json,
+rationale_json=excluded.rationale_json,model_name=excluded.model_name,
+evaluated_at=excluded.evaluated_at"""
+_UPSERT_BRIEF_SQL = """INSERT INTO SYNTHESIS_BRIEFS (brief_id,item_id,schema_version,
+target_locales_json,brief_json_path,brief_sha256,created_at) VALUES (?,?,?,?,?,?,?)
+ON CONFLICT(brief_id) DO UPDATE SET item_id=excluded.item_id,
+schema_version=excluded.schema_version,target_locales_json=excluded.target_locales_json,
+brief_json_path=excluded.brief_json_path,brief_sha256=excluded.brief_sha256,
+created_at=excluded.created_at"""
+_INSERT_BUDGET_SQL = """INSERT INTO API_BUDGET_LEDGER (entry_id,billing_month,provider,
+operation,input_tokens,output_tokens,tts_chars,estimated_usd,recorded_at)
+VALUES (?,?,?,?,?,?,?,?,?)"""
+# Parameterized JSON1 IN query avoids dynamic `?` placeholder string interpolation.
+_SELECT_ITEMS_BY_URLS_SQL = """SELECT item_id,source_id,canonical_url,source_locale,title,
+lifecycle_state,latest_content_sha256,simhash_64,cluster_parent_id,retry_count,
+attribution_text,discovered_at,updated_at
+FROM CONTENT_ITEMS WHERE canonical_url IN (SELECT value FROM json_each(?))"""
+_SELECT_ITEMS_BY_STATE_SQL = """SELECT item_id,source_id,canonical_url,source_locale,title,
+lifecycle_state,latest_content_sha256,simhash_64,cluster_parent_id,retry_count,
+attribution_text,discovered_at,updated_at
+FROM CONTENT_ITEMS WHERE lifecycle_state=? ORDER BY updated_at ASC, rowid ASC LIMIT ?"""
 
 
 def _row_to_item(r: sqlite3.Row) -> ContentItem:
     """Convert a `CONTENT_ITEMS` row into an immutable `ContentItem`.
 
     Args:
-        r: SQLite row matching `_ITEM_COLS`.
+        r: SQLite row returned by `CONTENT_ITEMS` queries.
+
     Returns:
         Frozen `ContentItem` instance.
     """
@@ -179,6 +180,7 @@ class MonthlyBudgetGuard:
             storage: Persistence port queried for cumulative `YYYY-MM` spend.
             soft_stop_usd: Default circuit-breaker stop (USD).
             hard_cap_usd: Absolute spend ceiling (USD) even with soft override.
+
         Raises:
             ValueError: If limits are non-finite, `<= 0`, or `soft_stop_usd > hard_cap_usd`.
         """
@@ -206,8 +208,10 @@ class MonthlyBudgetGuard:
             billing_month: Billing period (`YYYY-MM`).
             estimated_next_usd: Non-negative finite USD estimate for the next RPC.
             allow_soft_override: Permit spend up to `hard_cap_usd`.
+
         Returns:
             Remaining USD budget under the active cap.
+
         Raises:
             ValueError: If arguments are invalid.
             BudgetExceededError: If current or projected spend breaches the active cap.
@@ -248,6 +252,7 @@ class SqliteRepository:
 
         Args:
             db_path: Filesystem path, `:memory:`, or SQLite URI string.
+
         Raises:
             StorageError: If opening the database or initializing the schema fails.
         """
@@ -261,13 +266,10 @@ class SqliteRepository:
             # Row factory enables named column access independent of SELECT order.
             conn.row_factory = sqlite3.Row
             # Enable WAL concurrency, FK checks, busy timeout, and normal sync.
-            for pragma in (
-                "journal_mode=WAL",
-                "foreign_keys=ON",
-                "busy_timeout=5000",
-                "synchronous=NORMAL",
-            ):
-                conn.execute(f"PRAGMA {pragma};")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             # Initialize all 7 tables and indexes idempotently on connection startup.
             conn.executescript(_SCHEMA_SQL)
         except (sqlite3.Error, OSError) as err:
@@ -278,6 +280,7 @@ class SqliteRepository:
         self._conn, self._closed = conn, False
         # Initialized after DDL so EC-09 checks measure only pipeline write commits.
         self.commit_count: int = 0
+        self.db_commit_calls: int = 0
 
     def __enter__(self) -> Self:
         """Enter context manager returning this repository.
@@ -337,6 +340,7 @@ class SqliteRepository:
             raise StorageError(f"Failed to {label}: {err}") from err
         # Increment only after successful context commit (never on rollback).
         self.commit_count += 1
+        self.db_commit_calls += 1
         return cur.rowcount
 
     def _query_all(self, sql: str, params: _SqlRow, label: str) -> list[sqlite3.Row]:
@@ -346,8 +350,10 @@ class SqliteRepository:
             sql: Parameterized SELECT statement.
             params: Bind parameters.
             label: Action label for error context.
+
         Returns:
             List of matching `sqlite3.Row` rows.
+
         Raises:
             StorageError: On any `sqlite3.Error`.
         """
@@ -362,8 +368,10 @@ class SqliteRepository:
 
         Args:
             sources: Immutable `SourceSpec` definitions.
+
         Returns:
             Number of rows upserted (`0` commits when empty).
+
         Raises:
             StorageError: If the batch upsert fails.
         """
@@ -384,6 +392,7 @@ class SqliteRepository:
         except sqlite3.Error as err:
             raise StorageError(f"Failed to upsert sources: {err}") from err
         self.commit_count += 1
+        self.db_commit_calls += 1
         return len(sources)
 
     def save_discovery_batch(
@@ -394,8 +403,10 @@ class SqliteRepository:
         Args:
             items: Canonical `ContentItem` records to upsert first (FK parent).
             revisions: `ContentRevision` snapshots to upsert second (FK child).
+
         Returns:
             Total rows persisted (`0` commits if both sequences are empty).
+
         Raises:
             StorageError: If either `executemany` fails (rolls back atomically).
         """
@@ -423,6 +434,7 @@ class SqliteRepository:
         except sqlite3.Error as err:
             raise StorageError(f"Failed to save discovery batch: {err}") from err
         self.commit_count += 1
+        self.db_commit_calls += 1
         return len(item_rows) + len(rev_rows)
 
     def save_triage_evaluations(self, evaluations: Sequence[TriageEvaluation]) -> int:
@@ -430,8 +442,10 @@ class SqliteRepository:
 
         Args:
             evaluations: Deterministically scored triage records.
+
         Returns:
             Number of rows persisted (`0` commits when empty).
+
         Raises:
             StorageError: If batch persistence fails.
         """
@@ -456,6 +470,7 @@ class SqliteRepository:
         except sqlite3.Error as err:
             raise StorageError(f"Failed to save triage evaluations: {err}") from err
         self.commit_count += 1
+        self.db_commit_calls += 1
         return len(evaluations)
 
     def get_monthly_spend_usd(self, billing_month: str) -> float:
@@ -463,8 +478,10 @@ class SqliteRepository:
 
         Args:
             billing_month: Billing period formatted as `YYYY-MM`.
+
         Returns:
             Sum of `estimated_usd` recorded in `API_BUDGET_LEDGER`.
+
         Raises:
             StorageError: If querying `API_BUDGET_LEDGER` fails.
         """
@@ -481,6 +498,7 @@ class SqliteRepository:
 
         Args:
             entry: Immutable `BudgetUsageEntry` record to insert.
+
         Raises:
             StorageError: If inserting the ledger entry fails.
         """
@@ -500,6 +518,7 @@ class SqliteRepository:
             item_id: Foreign key to the approved `ContentItem`.
             brief: Immutable `SynthesisBrief` v1 payload.
             json_path: Path where the JSON artifact was written.
+
         Raises:
             StorageError: If persisting brief metadata fails.
         """
@@ -515,23 +534,25 @@ class SqliteRepository:
 
         Args:
             canonical_urls: Canonical HTTPS URLs to query.
+
         Returns:
             Mapping of canonical URL to stored `ContentItem`.
+
         Raises:
             StorageError: If the batch query fails.
         """
         # Empty URL sequences skip SQLite entirely and return an empty lookup map.
         if not canonical_urls:
             return {}
-        # Preserve caller order while collapsing duplicate URLs before chunking.
+        # Preserve caller order while collapsing duplicate URLs before JSON1 chunking.
         unique_urls = list(dict.fromkeys(canonical_urls))
         found: dict[str, ContentItem] = {}
-        # Chunk IN (...) clauses to stay safely below SQLite's bind-variable limit.
+        # Chunk JSON array binds to bound per-query json_each work cleanly.
         for start in range(0, len(unique_urls), _URL_CHUNK_SIZE):
             chunk = unique_urls[start : start + _URL_CHUNK_SIZE]
-            marks = ",".join("?" for _ in chunk)
-            sql = f"SELECT {_ITEM_COLS} FROM CONTENT_ITEMS WHERE canonical_url IN ({marks})"
-            for row in self._query_all(sql, tuple(chunk), "load items by canonical URLs"):
+            for row in self._query_all(
+                _SELECT_ITEMS_BY_URLS_SQL, (_jdump(chunk),), "load items by canonical URLs"
+            ):
                 item = _row_to_item(row)
                 found[item.canonical_url] = item
         return found
@@ -541,8 +562,10 @@ class SqliteRepository:
 
         Args:
             limit: Maximum number of recently updated rows to return.
+
         Returns:
             Pairs of `(item_id, simhash_64)` ordered newest update first.
+
         Raises:
             StorageError: If querying `CONTENT_ITEMS` fails.
         """
@@ -565,8 +588,10 @@ class SqliteRepository:
         Args:
             state: Lifecycle state filter.
             limit: Maximum number of rows to return.
+
         Returns:
             Matching `ContentItem` records ordered oldest update first.
+
         Raises:
             StorageError: If querying `CONTENT_ITEMS` fails.
         """
@@ -574,13 +599,11 @@ class SqliteRepository:
         if limit <= 0:
             return []
         # Gate 1 queues prioritize oldest pending items first per StoragePort contract.
-        sql = (
-            f"SELECT {_ITEM_COLS} FROM CONTENT_ITEMS "
-            "WHERE lifecycle_state=? ORDER BY updated_at ASC, rowid ASC LIMIT ?"
-        )
         return [
             _row_to_item(r)
-            for r in self._query_all(sql, (state.value, limit), "list items by state")
+            for r in self._query_all(
+                _SELECT_ITEMS_BY_STATE_SQL, (state.value, limit), "list items by state"
+            )
         ]
 
     def update_item_state(self, item_id: str, new_state: ContentState, *, updated_at: str) -> None:

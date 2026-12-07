@@ -56,7 +56,14 @@ _DEFAULT_SCORES = TriageScores(
 
 
 def _lower_host_map[V](mapping: Mapping[str, V] | None) -> dict[str, V]:
-    """Copy a host-keyed mapping with stripped lowercase keys."""
+    """Copy a host-keyed mapping with stripped lowercase keys.
+
+    Args:
+        mapping: Optional hostname-keyed mapping.
+
+    Returns:
+        New dictionary keyed by stripped lowercase hostnames.
+    """
     return {k.strip().lower(): v for k, v in mapping.items()} if mapping is not None else {}
 
 
@@ -253,6 +260,7 @@ class FakeRobotsPolicy:
         self.disallowed_prefixes_by_host = _lower_host_map(disallowed_prefixes_by_host)
         self.crawl_delays_by_host = _lower_host_map(crawl_delays_by_host)
         self.check_calls: int = 0
+        self.robots_check_calls: int = 0
 
     async def is_allowed(self, url: str, *, user_agent: str = _DEFAULT_UA) -> bool:
         """Check whether `url` avoids configured host disallow prefixes.
@@ -265,6 +273,7 @@ class FakeRobotsPolicy:
         """
         # Increment check telemetry on every robots evaluation.
         self.check_calls += 1
+        self.robots_check_calls += 1
         parsed = urlsplit(url)
         host = (parsed.hostname or "").lower()
         # Collapse repeated slashes and preserve trailing slash so `/private/` matches.
@@ -332,7 +341,18 @@ class FakeFetcher:
         self.requested_urls: list[str] = []
 
     def _validate_hop(self, url: str, hop: int) -> str:
-        """Validate one initial or redirect hop via `validate_url`."""
+        """Validate one initial or redirect hop via `validate_url`.
+
+        Args:
+            url: Candidate URL for the current hop.
+            hop: Zero-based redirect hop index (`0..3`).
+
+        Returns:
+            Canonical validated HTTPS URL.
+
+        Raises:
+            UrlPolicyError: If the URL or resolved IP fails SSRF policy.
+        """
         ips = self.resolved_ips_by_host.get((urlsplit(url).hostname or "").lower(), ())
         return validate_url(
             url,
@@ -345,7 +365,20 @@ class FakeFetcher:
     async def _fetch_one(
         self, req: FetchRequest, semaphore: asyncio.Semaphore, max_bytes: int
     ) -> FetchResponse:
-        """Validate initial/redirect hops, check robots, and serve one route."""
+        """Validate initial/redirect hops, check robots, and serve one route.
+
+        Args:
+            req: Conditional HTTP request descriptor.
+            semaphore: Shared concurrency limiter for the batch.
+            max_bytes: Maximum permitted response body size in bytes.
+
+        Returns:
+            Resolved `FetchResponse` from configured routes or synthetic 403/404.
+
+        Raises:
+            UrlPolicyError: If initial or redirect hops violate SSRF policy.
+            PayloadTooLargeError: If the configured body exceeds `max_bytes`.
+        """
         current_url = self._validate_hop(req.url, 0)
         chain = self.redirect_chains.get(current_url) or self.redirect_chains.get(req.url, ())
         # Validate every hop and robots rule before incrementing fetch_calls (EC-02/EC-04).
@@ -413,6 +446,8 @@ class FakeBrowserFetcher:
         """
         self.routes: dict[str, FetchResponse | Exception] = dict(routes) if routes else {}
         self.render_calls: int = 0
+        self.browser_open_calls: int = 0
+        self.browser_closed_calls: int = 0
         self.rendered_urls: list[str] = []
         # Start closed so tests observe True -> False -> True lifecycle transitions.
         self.closed: bool = True
@@ -434,8 +469,9 @@ class FakeBrowserFetcher:
         if timeout_seconds <= 0.0 or timeout_seconds > 15.0:
             raise _exc.FetchError(f"timeout_seconds must be in (0, 15.0], got {timeout_seconds}.")
         canonical = canonicalize_url(url)
-        # Toggle closed flag so EC-05 tests verify try/finally cleanup on exceptions.
+        # Toggle closed flag and increment lifecycle counters around try/finally (EC-05).
         self.closed = False
+        self.browser_open_calls += 1
         try:
             self.render_calls += 1
             self.rendered_urls.append(canonical)
@@ -447,6 +483,7 @@ class FakeBrowserFetcher:
             return outcome
         finally:
             self.closed = True
+            self.browser_closed_calls += 1
 
 
 class FakeBatchTriageLlm:
