@@ -8,6 +8,7 @@ import math
 import re
 import sqlite3
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -16,9 +17,12 @@ from src.curation.content_models import (
     BudgetUsageEntry,
     ContentItem,
     ContentRevision,
+    ContentState,
     SourceSpec,
 )
 from src.curation.exceptions import BudgetExceededError, StorageError
+from src.curation.lifecycle_fsm import validate_transition
+from src.curation.synthesis_brief import SynthesisBrief
 from src.curation.triage_scoring import TriageEvaluation
 from src.ports.storage_port import StoragePort
 
@@ -125,11 +129,42 @@ _UPSERT_EVAL_SQL = _upsert_sql(
     "learner_relevance_score,language_gap_score,hook_score,recommended_format,"
     "learner_angles_json,rationale_json,model_name,evaluated_at",
 )
-
+_UPSERT_BRIEF_SQL = _upsert_sql(
+    "SYNTHESIS_BRIEFS",
+    "brief_id",
+    "brief_id,item_id,schema_version,target_locales_json,brief_json_path,brief_sha256,created_at",
+)
 _INSERT_BUDGET_SQL = (
     "INSERT INTO API_BUDGET_LEDGER (entry_id,billing_month,provider,operation,"
     "input_tokens,output_tokens,tts_chars,estimated_usd,recorded_at) VALUES (?,?,?,?,?,?,?,?,?)"
 )
+
+
+def _row_to_item(r: sqlite3.Row) -> ContentItem:
+    """Convert a `CONTENT_ITEMS` row into an immutable `ContentItem`.
+
+    Args:
+        r: SQLite row matching `_ITEM_COLS`.
+    Returns:
+        Frozen `ContentItem` instance.
+    """
+    # Explicit scalar casts prevent `sqlite3.Row` Any leaks under mypy --strict.
+    parent = r["cluster_parent_id"]
+    return ContentItem(
+        item_id=str(r["item_id"]),
+        source_id=str(r["source_id"]),
+        canonical_url=str(r["canonical_url"]),
+        source_locale=str(r["source_locale"]),
+        title=str(r["title"]),
+        lifecycle_state=ContentState(str(r["lifecycle_state"])),
+        latest_content_sha256=str(r["latest_content_sha256"]),
+        simhash_64=str(r["simhash_64"]),
+        attribution_text=str(r["attribution_text"]),
+        discovered_at=str(r["discovered_at"]),
+        updated_at=str(r["updated_at"]),
+        cluster_parent_id=str(parent) if parent is not None else None,
+        retry_count=int(r["retry_count"]),
+    )
 
 
 class MonthlyBudgetGuard:
@@ -457,3 +492,171 @@ class SqliteRepository:
             (*h, *c, entry.estimated_usd, entry.recorded_at),
             "record budget usage",
         )
+
+    def save_synthesis_brief(self, item_id: str, brief: SynthesisBrief, json_path: str) -> None:
+        """Persist metadata for an approved `SynthesisBrief` v1 handoff artifact.
+
+        Args:
+            item_id: Foreign key to the approved `ContentItem`.
+            brief: Immutable `SynthesisBrief` v1 payload.
+            json_path: Path where the JSON artifact was written.
+        Raises:
+            StorageError: If persisting brief metadata fails.
+        """
+        # Record UTC timestamp alongside SHA-256 for Context B provenance checks.
+        locs, ts = _jdump(list(brief.target_locales)), datetime.now(UTC).isoformat()
+        h = (brief.brief_id, item_id, brief.schema_version, locs)
+        self._tx_one(
+            _UPSERT_BRIEF_SQL, (*h, json_path, brief.brief_sha256, ts), "save synthesis brief"
+        )
+
+    def get_items_by_canonical_urls(self, canonical_urls: Sequence[str]) -> dict[str, ContentItem]:
+        """Batch-load existing items keyed by canonical URL in chunks of 500.
+
+        Args:
+            canonical_urls: Canonical HTTPS URLs to query.
+        Returns:
+            Mapping of canonical URL to stored `ContentItem`.
+        Raises:
+            StorageError: If the batch query fails.
+        """
+        # Empty URL sequences skip SQLite entirely and return an empty lookup map.
+        if not canonical_urls:
+            return {}
+        # Preserve caller order while collapsing duplicate URLs before chunking.
+        unique_urls = list(dict.fromkeys(canonical_urls))
+        found: dict[str, ContentItem] = {}
+        # Chunk IN (...) clauses to stay safely below SQLite's bind-variable limit.
+        for start in range(0, len(unique_urls), _URL_CHUNK_SIZE):
+            chunk = unique_urls[start : start + _URL_CHUNK_SIZE]
+            marks = ",".join("?" for _ in chunk)
+            sql = f"SELECT {_ITEM_COLS} FROM CONTENT_ITEMS WHERE canonical_url IN ({marks})"
+            for row in self._query_all(sql, tuple(chunk), "load items by canonical URLs"):
+                item = _row_to_item(row)
+                found[item.canonical_url] = item
+        return found
+
+    def list_recent_simhashes(self, *, limit: int = 500) -> list[tuple[str, str]]:
+        """List recent `(item_id, simhash_64)` pairs for near-duplicate clustering.
+
+        Args:
+            limit: Maximum number of recently updated rows to return.
+        Returns:
+            Pairs of `(item_id, simhash_64)` ordered newest update first.
+        Raises:
+            StorageError: If querying `CONTENT_ITEMS` fails.
+        """
+        # Non-positive limits short-circuit without touching SQLite.
+        if limit <= 0:
+            return []
+        # Tie-break equal timestamps by rowid DESC for deterministic ordering.
+        sql = (
+            "SELECT item_id, simhash_64 FROM CONTENT_ITEMS "
+            "ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        )
+        return [
+            (str(r["item_id"]), str(r["simhash_64"]))
+            for r in self._query_all(sql, (limit,), "list simhashes")
+        ]
+
+    def list_items_by_state(self, state: ContentState, *, limit: int = 100) -> list[ContentItem]:
+        """List items currently in lifecycle `state`, oldest update first.
+
+        Args:
+            state: Lifecycle state filter.
+            limit: Maximum number of rows to return.
+        Returns:
+            Matching `ContentItem` records ordered oldest update first.
+        Raises:
+            StorageError: If querying `CONTENT_ITEMS` fails.
+        """
+        # Non-positive limits short-circuit without touching SQLite.
+        if limit <= 0:
+            return []
+        # Gate 1 queues prioritize oldest pending items first per StoragePort contract.
+        sql = (
+            f"SELECT {_ITEM_COLS} FROM CONTENT_ITEMS "
+            "WHERE lifecycle_state=? ORDER BY updated_at ASC, rowid ASC LIMIT ?"
+        )
+        return [
+            _row_to_item(r)
+            for r in self._query_all(sql, (state.value, limit), "list items by state")
+        ]
+
+    def update_item_state(self, item_id: str, new_state: ContentState, *, updated_at: str) -> None:
+        """Validate via lifecycle FSM and persist an item state transition.
+
+        Args:
+            item_id: Target item identifier.
+            new_state: Desired lifecycle state.
+            updated_at: ISO-8601 UTC timestamp recorded on update.
+        Raises:
+            StorageError: If `item_id` is missing or SQLite fails.
+            ContentStateError: If the transition violates the lifecycle FSM.
+        """
+        # Fetch current lifecycle state first so illegal edges fail before writing.
+        rows = self._query_all(
+            "SELECT lifecycle_state FROM CONTENT_ITEMS WHERE item_id = ?",
+            (item_id,),
+            f"read item state for {item_id!r}",
+        )
+        # Missing item IDs fail loudly instead of updating zero rows silently.
+        if not rows:
+            raise StorageError(f"ContentItem not found: {item_id!r}")
+        try:
+            current = ContentState(str(rows[0]["lifecycle_state"]))
+        except ValueError as err:
+            raise StorageError(f"Corrupt lifecycle state for {item_id!r}: {err}") from err
+        # Let ContentStateError propagate directly on illegal FSM transitions.
+        validate_transition(current, new_state)
+        sql = "UPDATE CONTENT_ITEMS SET lifecycle_state = ?, updated_at = ? WHERE item_id = ?"
+        self._tx_one(
+            sql, (new_state.value, updated_at, item_id), f"update item state for {item_id!r}"
+        )
+
+    def update_source_poll_metadata(
+        self, source_id: str, *, etag: str | None, last_modified: str | None, last_polled_at: str
+    ) -> None:
+        """Persist conditional HTTP polling headers and timestamp for a seed source.
+
+        Args:
+            source_id: Identifier of an existing `SOURCES` row.
+            etag: Optional HTTP `ETag` validator.
+            last_modified: Optional HTTP `Last-Modified` header value.
+            last_polled_at: ISO-8601 UTC timestamp of the poll attempt.
+        Raises:
+            StorageError: If `source_id` is missing or the update fails.
+        """
+        sql = "UPDATE SOURCES SET etag=?, last_modified=?, last_polled_at=? WHERE source_id=?"
+        # Reject unknown source_id explicitly instead of silently updating zero rows.
+        updated = self._tx_one(
+            sql,
+            (etag, last_modified, last_polled_at, source_id),
+            f"update poll metadata for {source_id!r}",
+        )
+        if updated == 0:
+            raise StorageError(f"Source not found: {source_id!r}")
+
+    def get_source_poll_metadata(self, source_id: str) -> tuple[str | None, str | None]:
+        """Return cached `(etag, last_modified)` headers for a seed source.
+
+        Args:
+            source_id: Seed source identifier.
+        Returns:
+            Tuple of `(etag, last_modified)`, or `(None, None)` if unset/absent.
+        Raises:
+            StorageError: If querying `SOURCES` fails.
+        """
+        # Missing source row yields (None, None) for first-time unconditional polling.
+        rows = self._query_all(
+            "SELECT etag, last_modified FROM SOURCES WHERE source_id = ?",
+            (source_id,),
+            f"read poll metadata for {source_id!r}",
+        )
+        if not rows:
+            return None, None
+        # Normalize SQL NULLs to Python None while keeping string typing strict.
+        row = rows[0]
+        etag = str(row["etag"]) if row["etag"] is not None else None
+        last_mod = str(row["last_modified"]) if row["last_modified"] is not None else None
+        return etag, last_mod

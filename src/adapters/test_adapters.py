@@ -463,6 +463,7 @@ def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path:
     db_path = tmp_path / "lucidia.db"
     # Seed source row first so foreign keys on CONTENT_ITEMS pass cleanly.
     with SqliteRepository(db_path) as seed_repo:
+        assert isinstance(seed_repo, StoragePort)
         assert seed_repo.upsert_sources(DEFAULT_SEED_SOURCES[:1]) == 1
         assert seed_repo.commit_count == 1
 
@@ -496,49 +497,115 @@ def test_s3_sqlite_repository_wal_schema_ec09_batch_commit_and_queries(tmp_path:
         assert written == 24
         assert repo.commit_count == 1
 
-        # Save triage evaluation in one O(1) executemany commit.
+        # Batched canonical URL lookup omits absent URLs cleanly.
+        urls = [items[0].canonical_url, items[11].canonical_url, "https://missing.example/x"]
+        found = repo.get_items_by_canonical_urls(urls)
+        assert set(found) == {items[0].canonical_url, items[11].canonical_url}
+        # Newest updates come first in list_recent_simhashes; oldest first in list_items_by_state.
+        assert [row[0] for row in repo.list_recent_simhashes(limit=2)] == ["item-11", "item-10"]
+        assert [
+            it.item_id for it in repo.list_items_by_state(ContentState.DISCOVERED, limit=2)
+        ] == [
+            "item-00",
+            "item-01",
+        ]
+
+        # Illegal FSM jump raises ContentStateError; missing ID raises StorageError.
+        with pytest.raises(ContentStateError):
+            repo.update_item_state(
+                "item-00", ContentState.APPROVED_FOR_SYNTHESIS, updated_at="2026-12-07T01:00:00Z"
+            )
+        with pytest.raises(StorageError):
+            repo.update_item_state(
+                "does-not-exist", ContentState.FETCHED, updated_at="2026-12-07T01:00:00Z"
+            )
+        # Transition item-00 sequentially to APPROVED_FOR_SYNTHESIS for brief export.
+        for next_state in (
+            ContentState.FETCHED,
+            ContentState.TRIAGE_PENDING,
+            ContentState.TRIAGED_CANDIDATE,
+            ContentState.APPROVED_FOR_SYNTHESIS,
+        ):
+            repo.update_item_state("item-00", next_state, updated_at="2026-12-07T02:00:00Z")
+
+        # Save triage evaluation and immutable SynthesisBrief metadata.
         ev = _make_eval("item-00", eval_id="ev-00", rev_id="item-00-r1")
         assert repo.save_triage_evaluations([ev]) == 1
+
+        approved = repo.get_items_by_canonical_urls([items[0].canonical_url])[
+            items[0].canonical_url
+        ]
+        brief = build_synthesis_brief(
+            brief_id="brief-01",
+            primary_item=approved,
+            evaluation=ev,
+            clustered_items=[],
+            target_locales=["fr-FR", "en-US"],
+            target_format=VideoFormat.DUAL_FUNNEL,
+            merged_source_markdown="# Body\n\nTechnical breakdown.",
+            preserved_tech_terms=["WebGPU"],
+        )
+        repo.save_synthesis_brief("item-00", brief, "data/briefs/brief-01.json")
+
+        # Conditional HTTP ETag/Last-Modified metadata round-trips per source.
+        repo.update_source_poll_metadata(
+            "chrome_blog",
+            etag='"etag-1"',
+            last_modified="Mon, 07 Dec 2026 00:00:00 GMT",
+            last_polled_at="2026-12-07T02:00:00Z",
+        )
+        assert repo.get_source_poll_metadata("chrome_blog") == (
+            '"etag-1"',
+            "Mon, 07 Dec 2026 00:00:00 GMT",
+        )
+        with pytest.raises(StorageError):
+            repo.update_source_poll_metadata(
+                "unknown_src", etag=None, last_modified=None, last_polled_at="2026-12-07T02:00:00Z"
+            )
+
+    # Confirm persisted SynthesisBrief SHA-256 directly from disk database.
+    with sqlite3.connect(db_path) as conn:
+        brief_row = conn.execute(
+            "SELECT brief_sha256, brief_json_path FROM SYNTHESIS_BRIEFS WHERE brief_id='brief-01'"
+        ).fetchone()
+        assert brief_row == (brief.brief_sha256, "data/briefs/brief-01.json")
 
 
 def test_s3_monthly_budget_guard_soft_stop_override_and_hard_cap(tmp_path: Path) -> None:
     """S3: Enforce USD 25.00 soft stop, override up to USD 30.00 hard cap, and validation."""
-    from src.adapters.fakes.fake_ports import FakeStorage
     from src.adapters.sqlite_repository import MonthlyBudgetGuard, SqliteRepository
 
-    with SqliteRepository(tmp_path / "budget.db"):
-        pass
-    repo = FakeStorage()
-    guard = MonthlyBudgetGuard(repo, soft_stop_usd=25.0, hard_cap_usd=30.0)
-    # Allow spend right up to the USD 25.00 soft stop boundary.
-    repo.record_budget_usage(
-        BudgetUsageEntry("u1", "2026-12", "gemini", "triage", 24.50, "2026-12-07T00:00:00Z")
-    )
-    assert guard.check_can_spend("2026-12", estimated_next_usd=0.50) == pytest.approx(0.0)
+    with SqliteRepository(tmp_path / "budget.db") as repo:
+        guard = MonthlyBudgetGuard(repo, soft_stop_usd=25.0, hard_cap_usd=30.0)
+        # Allow spend right up to the USD 25.00 soft stop boundary.
+        repo.record_budget_usage(
+            BudgetUsageEntry("u1", "2026-12", "gemini", "triage", 24.50, "2026-12-07T00:00:00Z")
+        )
+        assert guard.check_can_spend("2026-12", estimated_next_usd=0.50) == pytest.approx(0.0)
 
-    # Crossing soft stop blocks default calls while allow_soft_override unlocks up to USD 30.
-    repo.record_budget_usage(
-        BudgetUsageEntry("u2", "2026-12", "gemini", "triage", 0.50, "2026-12-07T00:01:00Z")
-    )
-    with pytest.raises(BudgetExceededError):
-        guard.check_can_spend("2026-12")
-    assert guard.check_can_spend(
-        "2026-12", estimated_next_usd=4.0, allow_soft_override=True
-    ) == pytest.approx(1.0)
-    with pytest.raises(BudgetExceededError):
-        guard.check_can_spend("2026-12", estimated_next_usd=5.01, allow_soft_override=True)
+        # Crossing soft stop blocks default calls while allow_soft_override unlocks up to USD 30.
+        repo.record_budget_usage(
+            BudgetUsageEntry("u2", "2026-12", "gemini", "triage", 0.50, "2026-12-07T00:01:00Z")
+        )
+        with pytest.raises(BudgetExceededError):
+            guard.check_can_spend("2026-12")
+        assert guard.check_can_spend(
+            "2026-12", estimated_next_usd=4.0, allow_soft_override=True
+        ) == pytest.approx(1.0)
+        with pytest.raises(BudgetExceededError):
+            guard.check_can_spend("2026-12", estimated_next_usd=5.01, allow_soft_override=True)
 
-    # At hard cap USD 30.00 even soft override is blocked fail-closed.
-    repo.record_budget_usage(
-        BudgetUsageEntry("u3", "2026-12", "gemini", "triage", 5.00, "2026-12-07T00:02:00Z")
-    )
-    with pytest.raises(BudgetExceededError):
-        guard.check_can_spend("2026-12", allow_soft_override=True)
-    # Separate billing months maintain isolated spend totals.
-    assert guard.check_can_spend("2027-01") == pytest.approx(25.0)
+        # At hard cap USD 30.00 even soft override is blocked fail-closed.
+        repo.record_budget_usage(
+            BudgetUsageEntry("u3", "2026-12", "gemini", "triage", 5.00, "2026-12-07T00:02:00Z")
+        )
+        with pytest.raises(BudgetExceededError):
+            guard.check_can_spend("2026-12", allow_soft_override=True)
+        # Separate billing months maintain isolated spend totals.
+        assert guard.check_can_spend("2027-01") == pytest.approx(25.0)
 
-    # Reject malformed billing months and inverted soft/hard limits.
-    with pytest.raises(ValueError, match="billing_month"):
-        guard.check_can_spend("2026-13")
-    with pytest.raises(ValueError, match="soft_stop_usd"):
-        MonthlyBudgetGuard(repo, soft_stop_usd=31.0, hard_cap_usd=30.0)
+        # Reject malformed billing months and inverted soft/hard limits.
+        with pytest.raises(ValueError, match="billing_month"):
+            guard.check_can_spend("2026-13")
+        with pytest.raises(ValueError, match="soft_stop_usd"):
+            MonthlyBudgetGuard(repo, soft_stop_usd=31.0, hard_cap_usd=30.0)
