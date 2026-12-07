@@ -2279,3 +2279,168 @@ def test_pr2_review_hidden_css_styles_and_jsonld_generics() -> None:
     )
     assert sanitized_doc.markdown_body == "Safe"
     assert "evil" not in sanitized_doc.markdown_body
+
+
+def test_pr2_review_browser_concurrency_redirect_url_dns_and_xhr_cap() -> None:
+    """Verify bounded browser concurrency, post-redirect URLs, DNS pre-check, and XHR cap."""
+    from collections.abc import Sequence
+
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier2_doc_adapter import Tier2DocAdapter
+    from src.adapters.tier3_browser_adapter import PlaywrightBrowserAdapter, _buffer_xhr
+    from src.ports.fetcher_port import FetchRequest, FetchResponse
+
+    gdb = SourceRegistry().get_source("google_developers_blog")
+
+    class _StaticFetcher:
+        """Fetcher stub serving predefined responses in order."""
+
+        def __init__(self, responses: list[FetchResponse]) -> None:
+            """Store canned responses to return from `fetch_batch`.
+
+            Args:
+                responses: Ordered `FetchResponse` objects matching allowed requests.
+            """
+            self._responses = responses
+
+        async def fetch_batch(
+            self, requests: Sequence[FetchRequest], *, max_bytes: int = 1
+        ) -> list[FetchResponse]:
+            """Return configured canned responses regardless of `requests`/`max_bytes`.
+
+            Args:
+                requests: Batch requests (ignored count used for sanity only).
+                max_bytes: Byte limit parameter from `FetcherPort`.
+
+            Returns:
+                Configured `FetchResponse` list.
+            """
+            _ = (requests, max_bytes)
+            return list(self._responses)
+
+    class _ConcurrencyBrowser:
+        """`BrowserFetcherPort` double measuring peak active concurrent renders."""
+
+        def __init__(self) -> None:
+            """Initialize concurrency counters."""
+            self.active = 0
+            self.peak = 0
+
+        async def fetch_rendered(self, url: str, *, timeout_seconds: float = 15.0) -> FetchResponse:
+            """Simulate async Playwright navigation and record peak concurrency.
+
+            Args:
+                url: Target URL rendered after Tier 2 escalation.
+                timeout_seconds: Render timeout parameter.
+
+            Returns:
+                Rendered HTML `FetchResponse` exceeding the JS-shell threshold.
+            """
+            _ = timeout_seconds
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            await asyncio.sleep(0.01)
+            self.active -= 1
+            return FetchResponse(url, 200, "<article><p>" + "Word " * 80 + "</p></article>")
+
+    # Invalid max_browser_concurrency fails fast on construction.
+    with pytest.raises(ValueError, match="max_browser_concurrency"):
+        Tier2DocAdapter(_StaticFetcher([]), max_browser_concurrency=0)
+
+    # 6 JS-shell pages run concurrently capped at peak <= 2.
+    shell_resps = [
+        FetchResponse(f"https://developers.googleblog.com/en/p{i}", 200, "<div id='app'></div>")
+        for i in range(6)
+    ]
+    reqs = [FetchRequest(r.url) for r in shell_resps]
+    browser = _ConcurrencyBrowser()
+    t2_bounded = Tier2DocAdapter(
+        _StaticFetcher(shell_resps), browser_fetcher=browser, max_browser_concurrency=2
+    )
+    out_docs = asyncio.run(t2_bounded.fetch_documents(gdb, reqs))
+    assert len(out_docs) == 6
+    assert 1 <= browser.peak <= 2
+
+    # Post-redirect resp.url drives canonical_url and relative link resolution.
+    redir_html = (
+        "<article><p>Moved article " + ("details " * 50) + '</p><a href="s.html">S</a></article>'
+    )
+    redir_resp = FetchResponse(
+        "https://developers.googleblog.com/en/2026/05/new-dir/post.html", 200, redir_html
+    )
+    t2_redir = Tier2DocAdapter(_StaticFetcher([redir_resp]))
+    redir_docs = asyncio.run(
+        t2_redir.fetch_documents(gdb, [FetchRequest("https://developers.googleblog.com/en/old")])
+    )
+    assert redir_docs[0].canonical_url == (
+        "https://developers.googleblog.com/en/2026/05/new-dir/post.html"
+    )
+    assert redir_docs[0].discovered_links == (
+        "https://developers.googleblog.com/en/2026/05/new-dir/s.html",
+    )
+
+    # Pre-launch DNS check blocks metadata IPs before calling playwright_factory.
+    pw_calls = 0
+
+    def _never_factory() -> Any:
+        """Fail if Playwright launches after a blocked DNS lookup.
+
+        Returns:
+            Dummy object (unreachable when DNS guard passes).
+        """
+        nonlocal pw_calls
+        pw_calls += 1
+        return None
+
+    async def _meta_dns(_host: str) -> tuple[str, ...]:
+        """Resolve allowlisted host to link-local cloud metadata IP.
+
+        Args:
+            _host: Requested hostname.
+
+        Returns:
+            Single-element metadata IP tuple.
+        """
+        return ("169.254.169.254",)
+
+    pw_adapter = PlaywrightBrowserAdapter(
+        {"developers.googleblog.com"},
+        playwright_factory=_never_factory,
+        dns_resolver=_meta_dns,
+    )
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(pw_adapter.fetch_rendered("https://developers.googleblog.com/en/post"))
+    assert pw_calls == 0
+
+    # _buffer_xhr skips awaiting resp.text() when Content-Length exceeds 2 MB cap.
+    text_called = False
+
+    class _HugeXhrResponse:
+        """Fake Playwright XHR response declaring an oversized Content-Length."""
+
+        url = "https://developers.google.com/solutions/api/catalog.json"
+        status = 200
+
+        def __init__(self) -> None:
+            """Initialize response headers declaring an oversized 2 MB + 1 payload."""
+            self.headers = {
+                "content-type": "application/json",
+                "content-length": str(2 * 1024 * 1024 + 1),
+            }
+
+        async def text(self) -> str:
+            """Record unexpected body buffering if invoked.
+
+            Returns:
+                Empty string.
+            """
+            nonlocal text_called
+            text_called = True
+            return "{}"
+
+    out: list[str] = []
+    cap = [0]
+    asyncio.run(_buffer_xhr(_HugeXhrResponse(), frozenset({"developers.google.com"}), out, cap))
+    assert text_called is False
+    assert out == []
+    assert cap == [0]

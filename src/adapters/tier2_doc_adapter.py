@@ -404,6 +404,7 @@ class Tier2DocAdapter:
         browser_fetcher: BrowserFetcherPort | None = None,
         robots_guard: RobotsPolicyPort | None = None,
         js_shell_min_chars: int = 200,
+        max_browser_concurrency: int = 2,
         user_agent: str = _DEFAULT_UA,
     ) -> None:
         """Initialize Tier 2 document adapter.
@@ -413,14 +414,18 @@ class Tier2DocAdapter:
             browser_fetcher: Optional Tier 3 Playwright port for JS-shell escalation.
             robots_guard: Optional `RobotsPolicyPort` checked before fetching.
             js_shell_min_chars: Minimum Markdown chars before browser escalation.
+            max_browser_concurrency: Concurrent `browser_fetcher` escalation cap (`>= 1`).
             user_agent: Crawler User-Agent token supplied to `robots_guard`.
         Raises:
-            ValueError: If `js_shell_min_chars < 0`.
+            ValueError: If `js_shell_min_chars < 0` or `max_browser_concurrency < 1`.
         """
         if js_shell_min_chars < 0:
             raise ValueError("js_shell_min_chars must be >= 0.")
+        if max_browser_concurrency < 1:
+            raise ValueError("max_browser_concurrency must be >= 1.")
         self._fetcher, self._browser, self._robots = fetcher, browser_fetcher, robots_guard
         self._min_chars, self._user_agent = js_shell_min_chars, user_agent
+        self._max_browser_concurrency = max_browser_concurrency
 
     async def fetch_documents(
         self, source: SourceSpec, requests: Sequence[FetchRequest]
@@ -464,13 +469,16 @@ class Tier2DocAdapter:
         for idx, resp in enumerate(responses):
             req = allowed[idx] if matched else FetchRequest(url=resp.url)
             if resp.status_code == 304:
+                eff_url = validate_url(resp.url or req.url, hosts, allowed_prefixes=pfx)
                 # Preserve cache validators on 304 without body extraction.
                 et = resp.etag if resp.etag is not None else req.etag
                 lm = resp.last_modified if resp.last_modified is not None else req.last_modified
-                results.append(ExtractedDocument(req.url, "", "", loc, (), False, True, et, lm))
+                results.append(ExtractedDocument(eff_url, "", "", loc, (), False, True, et, lm))
             elif 200 <= resp.status_code < 300:
+                # Re-validate post-redirect response URL so relative links resolve accurately.
+                eff_url = validate_url(resp.url or req.url, hosts, allowed_prefixes=pfx)
                 doc = replace(
-                    extract_semantic_document(resp.body, req.url, source),
+                    extract_semantic_document(resp.body, eff_url, source),
                     etag=resp.etag,
                     last_modified=resp.last_modified,
                 )
@@ -481,9 +489,23 @@ class Tier2DocAdapter:
             else:
                 logger.warning("Skipping HTTP %d doc response for %s", resp.status_code, req.url)
 
-        # Escalate JS shells concurrently via asyncio.gather instead of sequential await loops.
+        # Escalate JS shells via bounded Semaphore so SPAs cannot flood Chromium.
         if esc and (bf := self._browser) is not None:
-            rendered = await asyncio.gather(*(bf.fetch_rendered(d.canonical_url) for _, d in esc))
+            sem = asyncio.Semaphore(self._max_browser_concurrency)
+
+            async def _render_bounded(target_url: str) -> FetchResponse:
+                """Acquire browser concurrency slot before invoking `BrowserFetcherPort`.
+
+                Args:
+                    target_url: Validated canonical HTTPS URL requiring Tier 3 render.
+
+                Returns:
+                    Rendered `FetchResponse` from `browser_fetcher`.
+                """
+                async with sem:
+                    return await bf.fetch_rendered(target_url)
+
+            rendered = await asyncio.gather(*(_render_bounded(d.canonical_url) for _, d in esc))
             for (pos, orig), r_resp in zip(esc, rendered, strict=True):
                 results[pos] = _extract_escalated(r_resp, orig, source)
         return results

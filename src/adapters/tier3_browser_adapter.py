@@ -19,6 +19,7 @@ from urllib.parse import urljoin
 
 from playwright.async_api import async_playwright
 
+from src.adapters.robots_adapter import DnsResolver, _validate_with_dns
 from src.curation.content_models import SourceSpec
 from src.curation.content_normalizer import (
     html_to_clean_markdown,
@@ -291,13 +292,15 @@ class PlaywrightBrowserAdapter:
         allowed_hosts: AbstractSet[str],
         allowed_prefixes: tuple[str, ...] = (),
         playwright_factory: Callable[[], Any] | None = None,
+        dns_resolver: DnsResolver | None = None,
     ) -> None:
-        """Configure SSRF allowlists and optional injectable Playwright factory.
+        """Configure SSRF allowlists and optional injectable Playwright/DNS hooks.
 
         Args:
             allowed_hosts: Non-empty set of permitted hostnames.
             allowed_prefixes: Optional path prefix restrictions for rendered pages.
             playwright_factory: Injectable factory defaulting to `async_playwright`.
+            dns_resolver: Optional async DNS resolver override for pre-launch SSRF checks.
 
         Raises:
             ValueError: If `allowed_hosts` is empty.
@@ -306,6 +309,7 @@ class PlaywrightBrowserAdapter:
         if not hosts:
             raise ValueError("allowed_hosts must contain at least one hostname.")
         self._hosts, self._prefixes, self._pw_factory = hosts, allowed_prefixes, playwright_factory
+        self._dns_resolver = dns_resolver
 
     async def fetch_rendered(self, url: str, *, timeout_seconds: float = 15.0) -> FetchResponse:
         """Render `url` in headless Chromium with media blocking and `try/finally` cleanup.
@@ -327,8 +331,13 @@ class PlaywrightBrowserAdapter:
             raise ValueError(
                 f"timeout_seconds must be in (0, {_MAX_TIMEOUT_S}], got {timeout_seconds}"
             )
-        # Validate target URL before spawning any headless browser process.
-        canon = validate_url(url, self._hosts, allowed_prefixes=self._prefixes)
+        # Validate target URL and resolved DNS IPs before spawning any headless browser.
+        if self._dns_resolver is not None or self._pw_factory is None:
+            canon, _ = await _validate_with_dns(
+                url, self._hosts, prefixes=self._prefixes, resolver=self._dns_resolver
+            )
+        else:
+            canon = validate_url(url, self._hosts, allowed_prefixes=self._prefixes)
         factory = self._pw_factory if self._pw_factory is not None else async_playwright
         try:
             return await self._run_browser(factory, canon, timeout_seconds)
@@ -491,6 +500,14 @@ async def _buffer_xhr(resp: Any, hosts: frozenset[str], out: list[str], cap: lis
         return
     try:
         validate_url(str(getattr(resp, "url", "") or ""), hosts)
+        raw_cl = hdrs.get("content-length", "").strip()
+        if raw_cl:
+            # Skip reading oversized or malformed Content-Length payloads into memory.
+            if not raw_cl.isdigit():
+                return
+            cl = int(raw_cl)
+            if cl > _MAX_XHR_BYTES or cap[0] + cl > _MAX_XHR_BYTES:
+                return
         raw = await resp.text()
         sz = len(raw.encode("utf-8")) if isinstance(raw, str) else 0
         if isinstance(raw, str) and raw.strip() and cap[0] + sz <= _MAX_XHR_BYTES:
