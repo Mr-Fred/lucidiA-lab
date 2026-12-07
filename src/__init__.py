@@ -1,6 +1,6 @@
 """Lucidia Lab top-level source package.
 
-Separates pure domain logic (`src.domain`), hexagonal port protocols
+Separates pure curation logic (`src.curation`), hexagonal port protocols
 (`src.ports`), imperative shell adapters (`src.adapters`), and use-case
 application pipelines (`src.application`).
 """

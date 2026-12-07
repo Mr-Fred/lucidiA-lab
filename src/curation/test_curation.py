@@ -1,9 +1,9 @@
-"""Co-located hermetic unit tests for `src.domain` and `src.ports`.
+"""Co-located hermetic unit tests for `src.curation` and `src.ports`.
 
 Enforces zero real sockets via an autouse `socket.socket` guard, verifies AST
-hexagonal domain purity (`deps = []`), checks the `<= 350` logical-LOC module
-cap, and validates edge cases `EC-01`, `EC-03`, `EC-11`, `EC-12`, `EC-15`,
-and `EC-16`.
+hexagonal purity (`deps = []`) across `src/curation/`, checks the `<= 350`
+logical-LOC module cap, and validates edge cases `EC-01`, `EC-03`, `EC-11`,
+`EC-12`, `EC-15`, and `EC-16`.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-# Forbidden top-level or dotted import prefixes inside `src/domain/`.
+# Forbidden top-level or dotted import prefixes inside `src/curation/`.
 _FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
     {
         "httpx",
@@ -38,8 +38,8 @@ _FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
     }
 )
 _FORBIDDEN_CALLS: frozenset[str] = frozenset({"__import__", "eval", "exec", "open"})
-_DOMAIN_DIR = Path(__file__).resolve().parent
-_SRC_DIR = _DOMAIN_DIR.parent
+_CURATION_DIR = Path(__file__).resolve().parent
+_SRC_DIR = _CURATION_DIR.parent
 
 
 @pytest.fixture(autouse=True)
@@ -94,10 +94,17 @@ def _count_logical_executable_lines(source_text: str) -> int:
     return len(exec_lines)
 
 
-def test_purity_domain_has_zero_forbidden_imports_or_calls() -> None:
-    """Verify every non-test module in `src/domain/` satisfies `deps = []` purity."""
+def _is_forbidden_module(module_name: str) -> bool:
+    """Return True if `module_name` matches or nests beneath a forbidden prefix."""
+    return any(
+        module_name == bad or module_name.startswith(f"{bad}.") for bad in _FORBIDDEN_IMPORTS
+    )
+
+
+def test_purity_curation_has_zero_forbidden_imports_or_calls() -> None:
+    """Verify every non-test module in `src/curation/` satisfies `deps = []` purity."""
     violations: list[str] = []
-    for py_file in _iter_non_test_python_files(_DOMAIN_DIR):
+    for py_file in _iter_non_test_python_files(_CURATION_DIR):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -105,7 +112,7 @@ def test_purity_domain_has_zero_forbidden_imports_or_calls() -> None:
                     if _is_forbidden_module(alias.name):
                         violations.append(f"{py_file.name}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom):
-                # Relative imports climbing out of `src.domain` violate isolation.
+                # Relative imports climbing out of `src.curation` violate isolation.
                 if node.level > 1:
                     violations.append(f"{py_file.name}: relative import level {node.level}")
                 mod = node.module or ""
@@ -122,13 +129,6 @@ def test_purity_domain_has_zero_forbidden_imports_or_calls() -> None:
             ):
                 violations.append(f"{py_file.name}: forbidden call {node.func.id}()")
     assert violations == []
-
-
-def _is_forbidden_module(module_name: str) -> bool:
-    """Return True if `module_name` matches or nests beneath a forbidden prefix."""
-    return any(
-        module_name == bad or module_name.startswith(f"{bad}.") for bad in _FORBIDDEN_IMPORTS
-    )
 
 
 def test_purity_non_test_modules_respect_350_logical_loc_cap() -> None:

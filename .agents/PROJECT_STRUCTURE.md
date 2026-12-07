@@ -36,16 +36,16 @@ lucidiA-lab/
 ├── lucidia_tool.py                        # [PR #3] Thin CLI (discover, triage, digest, approve, export-brief, budget)
 ├── data/                                  # Git-ignored runtime artifacts (lucidia.db, digests/, briefs/, reviews/, locales/)
 └── src/
-    ├── domain/                            # [PR #1] 100% pure functional core (deps = []; ZERO I/O)
-    │   ├── types.py                       # Frozen dataclasses & Pydantic v2 BaseModel(extra="forbid")
+    ├── curation/                          # [PR #1] 100% pure functional core (deps = []; ZERO I/O)
     │   ├── exceptions.py                  # LucidiaError hierarchy
-    │   ├── state_machine.py               # Lifecycle FSM validator (12 states)
-    │   ├── url_policy.py                  # HTTPS allowlist, canonical URL normalizer, private-IP & prefix guards
-    │   ├── locale_policy.py               # BCP-47 validator, AudienceProfile registry, LTR/RTL & font profile resolver
-    │   ├── content_normalizer.py          # HTML->MD (NFC), IPI fence, SHA-256, delta_ratio, SimHash dedup
-    │   ├── triage_scoring.py              # Stage-0 pre-filter, 5-axis rubric, deterministic format mapper
-    │   ├── brief_renderer.py              # SynthesisBrief v1 JSON & HITL Gate 1 Markdown digest renderer
-    │   └── test_domain.py                 # Co-located hermetic domain unit tests
+    │   ├── content_models.py              # ContentState, VideoFormat, SourceTier, SourceSpec, ContentItem, ContentRevision, BudgetUsageEntry
+    │   ├── lifecycle_fsm.py               # 16-state lifecycle FSM validator
+    │   ├── url_policy.py                  # HTTPS allowlist, canonical URL normalizer, SSRF & prefix guards
+    │   ├── locale_policy.py               # AudienceProfile, LocaleFontProfile, BCP-47 & LTR/RTL resolver
+    │   ├── content_normalizer.py          # NormalizedDocument, HTML->MD (NFC), IPI fence, SHA-256, delta_ratio, SimHash
+    │   ├── triage_scoring.py              # Stage0Decision, TriageScores, LlmTriageItem, TriageEvaluation, 5-axis rubric
+    │   ├── synthesis_brief.py             # SynthesisBrief v1 JSON contract & HITL Gate 1 Markdown digest
+    │   └── test_curation.py               # Co-located hermetic unit tests + AST purity gate
     ├── ports/                             # [PR #1] Pure typing.Protocol Hexagonal boundaries
     │   ├── storage_port.py
     │   ├── fetcher_port.py
@@ -72,6 +72,6 @@ lucidiA-lab/
 
 ## Phase 1 Atomic PR Roadmap (`<= 400` Logical Lines Diff / PR)
 
-- **PR #1 — Scaffold, CI & Pure Hexagonal Domain (`src/domain/`, `src/ports/`):** Covers `EC-01`, `EC-03`, `EC-11`, `EC-12`, `EC-15`, `EC-16`.
+- **PR #1 — Scaffold, CI & Pure Hexagonal Curation Core (`src/curation/`, `src/ports/`):** Covers `EC-01`, `EC-03`, `EC-11`, `EC-12`, `EC-15`, `EC-16`.
 - **PR #2 — Imperative Shell Adapters & Stateful Fakes (`src/adapters/`):** Covers `EC-02`, `EC-04`, `EC-05`, `EC-06`, `EC-09`.
 - **PR #3 — Application Pipelines, CLI & Live 6-Source Dry-Run (`src/application/`, `lucidia_tool.py`):** Covers `EC-07`, `EC-08`, `EC-10`, `EC-13`, `EC-14`.

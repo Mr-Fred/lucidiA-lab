@@ -38,7 +38,7 @@ On-demand dependency reference derived from [`docs/ARCHITECTURE.md`](../docs/ARC
 ## Banned
 
 - **Unsafe execution / deserialization:** `pickle.load()`, `eval()`, `exec()`, `subprocess(..., shell=True)`.
-- **I/O imports inside `src/domain/`:** Zero `httpx`, `requests`, `urllib.request`, `sqlite3`, `playwright`, `subprocess`, `google.genai`, `adapters`, or `ports`.
+- **I/O imports inside `src/curation/`:** Zero `httpx`, `requests`, `urllib.request`, `sqlite3`, `playwright`, `subprocess`, `google.genai`, `adapters`, or `ports`.
 - **Unlicensed copied code:** Zero snippets or modules copied from external reference repositories (100% clean-room provenance).
 - **Brittle CSS-selector scraping & AST/regex localization rewriting:** Forbidden by Sections 1, 3, and 5 of `docs/ARCHITECTURE.md`.
 - **Hardcoded secrets / API keys:** Never commit credentials or tokens into source or config files.
