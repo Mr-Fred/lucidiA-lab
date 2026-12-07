@@ -8,22 +8,31 @@ and `__NEXT_DATA__` hydration JSON, (2) semantic HTML5 landmarks (`<article>`,
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 from src.curation.content_models import SourceSpec
 from src.curation.content_normalizer import html_to_clean_markdown, normalize_unicode_nfc
-from src.curation.exceptions import LocaleError, UrlPolicyError
+from src.curation.exceptions import FetchError, LocaleError, UrlPolicyError
 from src.curation.locale_policy import validate_bcp47_locale
 from src.curation.url_policy import validate_url
+from src.ports.fetcher_port import (
+    BrowserFetcherPort,
+    FetcherPort,
+    FetchRequest,
+    FetchResponse,
+    RobotsPolicyPort,
+)
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_UA = "LucidiaLabBot/0.1 (+https://github.com/Mr-Fred/lucidiA-lab)"
 # HTML5 void elements never receive closing tags and must never enter `_stack`.
 _VOID = frozenset(("area", "base", "br", "col", "embed", "hr", "img")) | frozenset(
     ("input", "link", "meta", "param", "source", "track", "wbr")
@@ -268,3 +277,160 @@ def extract_semantic_document(
     return ExtractedDocument(
         canonical_url, title, md_body, loc, _filter_links(p.links, base_url, source)
     )
+
+
+def _extract_escalated(
+    resp: FetchResponse, orig: ExtractedDocument, source: SourceSpec
+) -> ExtractedDocument:
+    """Build an escalated `ExtractedDocument` from XHR JSON or rendered Tier 3 HTML."""
+    base_url = orig.canonical_url
+    hdoc = extract_semantic_document(resp.body, base_url, source)
+    if resp.intercepted_json and resp.intercepted_json.strip():
+        # Prefer structured XHR JSON payload when intercepted alongside rendered DOM.
+        try:
+            json.loads(resp.intercepted_json)
+        except json.JSONDecodeError as err:
+            raise FetchError(f"Invalid intercepted XHR JSON for {base_url}: {err}") from err
+        jt, j_pri, j_fb, j_loc, j_links = _extract_json([resp.intercepted_json], base_url, False)
+        j_md = j_pri or j_fb
+        merged = tuple(
+            dict.fromkeys((*_filter_links(j_links, base_url, source), *hdoc.discovered_links))
+        )
+        if j_md or jt:
+            loc = _resolve_locale(j_loc, hdoc.source_locale)
+            t, md = jt or hdoc.title, j_md or hdoc.markdown_body
+            et, lm = orig.etag, orig.last_modified
+            return ExtractedDocument(hdoc.canonical_url, t, md, loc, merged, True, False, et, lm)
+    return replace(
+        hdoc, escalated_to_browser=True, etag=orig.etag, last_modified=orig.last_modified
+    )
+
+
+class Tier2DocAdapter:
+    """Pooled static HTML extractor with concurrent Tier 3 escalation and bounded BFS."""
+
+    def __init__(
+        self,
+        fetcher: FetcherPort,
+        *,
+        browser_fetcher: BrowserFetcherPort | None = None,
+        robots_guard: RobotsPolicyPort | None = None,
+        js_shell_min_chars: int = 200,
+        user_agent: str = _DEFAULT_UA,
+    ) -> None:
+        """Initialize Tier 2 document adapter.
+
+        Args:
+            fetcher: Pooled async HTTP fetcher implementing `FetcherPort`.
+            browser_fetcher: Optional Tier 3 Playwright port for JS-shell escalation.
+            robots_guard: Optional `RobotsPolicyPort` checked before fetching.
+            js_shell_min_chars: Minimum Markdown chars before browser escalation.
+            user_agent: Crawler User-Agent token supplied to `robots_guard`.
+        Raises:
+            ValueError: If `js_shell_min_chars < 0`.
+        """
+        if js_shell_min_chars < 0:
+            raise ValueError("js_shell_min_chars must be >= 0.")
+        self._fetcher, self._browser, self._robots = fetcher, browser_fetcher, robots_guard
+        self._min_chars, self._user_agent = js_shell_min_chars, user_agent
+
+    async def fetch_documents(
+        self, source: SourceSpec, requests: Sequence[FetchRequest]
+    ) -> list[ExtractedDocument]:
+        """Fetch, sanitize, and concurrently Tier-3-escalate a batch of document requests.
+
+        Args:
+            source: Source spec defining host/prefix allowlists.
+            requests: Sequence of conditional `FetchRequest` items.
+        Returns:
+            List of `ExtractedDocument` instances in request order.
+        Raises:
+            UrlPolicyError: If any request URL fails host or prefix allowlists.
+        """
+        if not requests:
+            return []
+        hosts, pfx = source.allowed_hosts, source.path_prefixes
+        # Validate every target URL against host and path-prefix rules before network I/O.
+        urls = [validate_url(r.url, hosts, allowed_prefixes=pfx) for r in requests]
+        reqs = [
+            FetchRequest(u, r.etag, r.last_modified) for u, r in zip(urls, requests, strict=True)
+        ]
+        if (rg := self._robots) is not None:
+            # Evaluate robots.txt concurrently across all validated candidate URLs.
+            flags = await asyncio.gather(
+                *(rg.is_allowed(r.url, user_agent=self._user_agent) for r in reqs)
+            )
+            allowed = [r for r, ok in zip(reqs, flags, strict=True) if ok]
+        else:
+            allowed = reqs
+        # Enforce EC-04: zero fetcher calls when all candidate URLs are robots-disallowed.
+        if not allowed:
+            return []
+
+        # Fetch all allowed URLs in a single pooled batch call (EC-09).
+        responses = await self._fetcher.fetch_batch(allowed)
+        results: list[ExtractedDocument] = []
+        esc: list[tuple[int, ExtractedDocument]] = []
+        matched = len(responses) == len(allowed)
+        loc = _resolve_locale(source.source_locale, "en-US")
+        for idx, resp in enumerate(responses):
+            req = allowed[idx] if matched else FetchRequest(url=resp.url)
+            if resp.status_code == 304:
+                # Preserve cache validators on 304 without body extraction.
+                et = resp.etag if resp.etag is not None else req.etag
+                lm = resp.last_modified if resp.last_modified is not None else req.last_modified
+                results.append(ExtractedDocument(req.url, "", "", loc, (), False, True, et, lm))
+            elif 200 <= resp.status_code < 300:
+                doc = replace(
+                    extract_semantic_document(resp.body, req.url, source),
+                    etag=resp.etag,
+                    last_modified=resp.last_modified,
+                )
+                # Queue JS-shell pages (< min_chars) for concurrent Tier 3 render.
+                if self._browser is not None and len(doc.markdown_body.strip()) < self._min_chars:
+                    esc.append((len(results), doc))
+                results.append(doc)
+            else:
+                logger.warning("Skipping HTTP %d doc response for %s", resp.status_code, req.url)
+
+        # Escalate JS shells concurrently via asyncio.gather instead of sequential await loops.
+        if esc and (bf := self._browser) is not None:
+            rendered = await asyncio.gather(*(bf.fetch_rendered(d.canonical_url) for _, d in esc))
+            for (pos, orig), r_resp in zip(esc, rendered, strict=True):
+                results[pos] = _extract_escalated(r_resp, orig, source)
+        return results
+
+    async def crawl_bounded_bfs(self, source: SourceSpec) -> list[ExtractedDocument]:
+        """Run level-by-level batched BFS from `source.seed_url` within depth/page bounds.
+
+        Args:
+            source: Evergreen source spec enforcing `max_depth <= 2` and `max_items_per_run`.
+        Returns:
+            Collected `ExtractedDocument` instances across visited BFS depth levels.
+        Raises:
+            UrlPolicyError: If `source.seed_url` fails host or prefix allowlists.
+        """
+        seed = validate_url(
+            source.seed_url, source.allowed_hosts, allowed_prefixes=source.path_prefixes
+        )
+        visited: set[str] = {seed}
+        frontier: list[str] = [seed]
+        collected: list[ExtractedDocument] = []
+        # Run 1 batched `fetch_documents` call per BFS depth up to `max_depth`.
+        for depth in range(source.max_depth + 1):
+            rem = source.max_items_per_run - len(collected)
+            if rem <= 0 or not frontier:
+                break
+            # Enforce max_items_per_run by slicing frontier prior to batch dispatch.
+            docs = await self.fetch_documents(source, [FetchRequest(url=u) for u in frontier[:rem]])
+            collected.extend(docs)
+            if depth >= source.max_depth or len(collected) >= source.max_items_per_run:
+                break
+            frontier = []
+            # Deduplicate allowlisted links before advancing to the next BFS depth level.
+            for doc in docs:
+                for link in doc.discovered_links:
+                    if link not in visited:
+                        visited.add(link)
+                        frontier.append(link)
+        return collected

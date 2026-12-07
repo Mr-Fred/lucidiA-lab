@@ -1090,3 +1090,49 @@ def test_s5b_tier2_extracts_jsonld_next_data_and_semantic_landmarks() -> None:
     assert "On-device inference guide." in doc_lm.markdown_body
     assert "Nav Noise" not in doc_lm.markdown_body and "Footer Noise" not in doc_lm.markdown_body
     assert doc_lm.discovered_links == ("https://developer.android.com/ai-in-android/sub",)
+
+
+def test_s5b_tier2_bounded_bfs_enforces_max_depth_2_and_prefix_allowlist() -> None:
+    """S5b (`EC-07`): Enforce `max_depth == 2`, block off-prefix links, and batch per depth."""
+    from src.adapters.fakes.fake_ports import FakeFetcher, FakeRobotsPolicy
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier2_doc_adapter import Tier2DocAdapter
+
+    android = SourceRegistry().get_source("android_ai")
+    filler = " ".join(f"word{i}" for i in range(60))
+    d0 = "https://developer.android.com/ai-in-android"
+    d1 = "https://developer.android.com/ai-in-android/d1"
+    d2 = "https://developer.android.com/ai/d2"
+    d3 = "https://developer.android.com/ml/d3"
+    # Build a 4-level link graph where depth 0 includes off-prefix and off-host decoys.
+    routes = {
+        d0: FetchResponse(
+            d0,
+            200,
+            f"<main><h1>D0</h1><p>{filler}</p>"
+            f'<a href="{d1}">D1</a>'
+            '<a href="https://developer.android.com/studio/bad">BadPrefix</a>'
+            '<a href="https://developer.android.com/ai-in-android-evil">BoundaryEvil</a>'
+            '<a href="https://evil.example.com/x">BadHost</a></main>',
+        ),
+        d1: FetchResponse(d1, 200, f'<main><h1>D1</h1><p>{filler}</p><a href="{d2}">D2</a></main>'),
+        d2: FetchResponse(d2, 200, f'<main><h1>D2</h1><p>{filler}</p><a href="{d3}">D3</a></main>'),
+        d3: FetchResponse(d3, 200, f"<main><h1>D3</h1><p>{filler}</p></main>"),
+    }
+    fetcher = FakeFetcher(routes=routes, allowed_hosts=android.allowed_hosts)
+    adapter = Tier2DocAdapter(fetcher)
+
+    docs = asyncio.run(adapter.crawl_bounded_bfs(android))
+    # Depth 0, 1, and 2 are fetched in 3 depth batches; depth 3 is never fetched.
+    assert [d.canonical_url for d in docs] == [d0, d1, d2]
+    assert fetcher.batch_fetch_calls == 3
+    assert d3 not in fetcher.requested_urls
+    assert "https://developer.android.com/studio/bad" not in fetcher.requested_urls
+    assert "https://developer.android.com/ai-in-android-evil" not in fetcher.requested_urls
+
+    # Robots disallow prevents any fetcher calls in Tier2DocAdapter.fetch_documents.
+    robots = FakeRobotsPolicy({"developer.android.com": ("/ai-in-android",)})
+    blocked_adapter = Tier2DocAdapter(fetcher, robots_guard=robots)
+    before_calls = fetcher.fetch_calls
+    assert asyncio.run(blocked_adapter.fetch_documents(android, [FetchRequest(d0)])) == []
+    assert fetcher.fetch_calls == before_calls
