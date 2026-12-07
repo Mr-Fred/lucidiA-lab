@@ -729,14 +729,28 @@ def test_s4_ec02_ssrf_redirect_guards_on_http_client_and_fake_fetcher() -> None:
     seen_urls: list[str] = []
 
     async def _dns(host: str) -> tuple[str, ...]:
-        """Return metadata IP for `rebound.chrome.com` to verify redirect DNS rebinding guard."""
+        """Return metadata IP for `rebound.chrome.com` to verify redirect DNS rebinding guard.
+
+        Args:
+            host: Lowercased hostname extracted from hop URL.
+
+        Returns:
+            Tuple of resolved IP literals.
+        """
         # Simulate DNS resolution pointing an allowlisted host to cloud metadata IP.
         if host == "rebound.chrome.com":
             return ("169.254.169.254",)
         return ("142.250.190.78",)
 
     def _redirect_handler(req: httpx.Request) -> httpx.Response:
-        """Serve SSRF redirect edge cases and a valid 2-hop allowlisted redirect."""
+        """Serve SSRF redirect edge cases and a valid 2-hop allowlisted redirect.
+
+        Args:
+            req: Outbound HTTP request sent by `HttpBatchClient`.
+
+        Returns:
+            Mocked redirect or terminal `httpx.Response`.
+        """
         url = str(req.url)
         seen_urls.append(url)
         routes: dict[str, tuple[int, dict[str, str], str]] = {
@@ -776,6 +790,7 @@ def test_s4_ec02_ssrf_redirect_guards_on_http_client_and_fake_fetcher() -> None:
             dns_resolver=_dns,
             transport=httpx.MockTransport(_redirect_handler),
         ) as client:
+            assert isinstance(client, FetcherPort)
             # Verify off-allowlist, http downgrade, metadata IP, and >3 hops all fail pre-fetch.
             for path in ("/offhost", "/downgrade", "/metadata"):
                 with pytest.raises(UrlPolicyError):
@@ -831,22 +846,30 @@ def test_s4_ec02_ssrf_redirect_guards_on_http_client_and_fake_fetcher() -> None:
 
 def test_s4_ec04_robots_disallow_and_5mb_body_cap() -> None:
     """S4 (`EC-04`): Skip disallowed URLs with 0 transport calls; abort `> 5 MB` bodies."""
-    from src.adapters.http_batch_client import (
-        CachedRobotsGuard,
-        HostRateLimiter,
-        HttpBatchClient,
-    )
+    from src.adapters.http_batch_client import HostRateLimiter, HttpBatchClient
+    from src.adapters.robots_adapter import CachedRobotsGuard
 
     class _ChunkedTooBigStream(httpx.AsyncByteStream):
         """Async byte stream yielding > 5 MB without a Content-Length header."""
 
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            """Yield two 3 MB chunks totaling 6 MB to trigger mid-stream abort."""
+            """Yield two 3 MB chunks totaling 6 MB to trigger mid-stream abort.
+
+            Returns:
+                Async iterator yielding 3 MB byte chunks.
+            """
             yield b"a" * (3 * 1024 * 1024)
             yield b"b" * (3 * 1024 * 1024)
 
     def _body_handler(req: httpx.Request) -> httpx.Response:
-        """Serve Content-Length overflow, streamed chunk overflow, and valid responses."""
+        """Serve Content-Length overflow, streamed chunk overflow, and valid responses.
+
+        Args:
+            req: Outbound HTTP request sent by `HttpBatchClient`.
+
+        Returns:
+            Mocked `httpx.Response` exercising size caps or returning `ok`.
+        """
         # Exercise both Content-Length upfront check and streaming chunk accumulator.
         if req.url.path == "/header-too-big":
             return httpx.Response(200, headers={"Content-Length": "5242881"}, content=b"tiny")
@@ -855,11 +878,25 @@ def test_s4_ec04_robots_disallow_and_5mb_body_cap() -> None:
         return httpx.Response(200, text="ok")
 
     async def _robots_fetch(_url: str) -> tuple[int, str]:
-        """Disallow `/private/` in cached robots rules."""
+        """Disallow `/private/` in cached robots rules.
+
+        Args:
+            _url: Validated `robots.txt` URL (unused).
+
+        Returns:
+            Tuple of `(200, robots_txt_body)`.
+        """
         return 200, "User-agent: *\nDisallow: /private/\n"
 
     async def _dns(_host: str) -> tuple[str, ...]:
-        """Return a public IP for test requests."""
+        """Return a public IP for test requests.
+
+        Args:
+            _host: Target hostname (unused).
+
+        Returns:
+            Single public IPv4 address tuple.
+        """
         return ("142.250.190.78",)
 
     robots = CachedRobotsGuard(robots_fetcher=_robots_fetch)
@@ -907,7 +944,14 @@ def test_s4_ec09_batch_concurrency_semaphore4_and_single_commit() -> None:
             self.max_seen = 0
 
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            """Overlap tasks briefly to observe `Semaphore(4)` concurrency cap."""
+            """Overlap tasks briefly to observe `Semaphore(4)` concurrency cap.
+
+            Args:
+                request: Outbound HTTP request dispatched by `HttpBatchClient`.
+
+            Returns:
+                HTTP 200 response echoing the requested path.
+            """
             # Measure peak concurrent requests running inside Semaphore(4).
             self.active += 1
             self.max_seen = max(self.max_seen, self.active)
@@ -918,7 +962,14 @@ def test_s4_ec09_batch_concurrency_semaphore4_and_single_commit() -> None:
                 self.active -= 1
 
     async def _dns(_host: str) -> tuple[str, ...]:
-        """Return a public IP without real DNS lookups."""
+        """Return a public IP without real DNS lookups.
+
+        Args:
+            _host: Target hostname (unused).
+
+        Returns:
+            Single public IPv4 address tuple.
+        """
         return ("142.250.190.78",)
 
     transport = _ConcurrencyTransport()
@@ -926,7 +977,11 @@ def test_s4_ec09_batch_concurrency_semaphore4_and_single_commit() -> None:
     limiter = HostRateLimiter(min_interval_seconds=0.0)
 
     async def _run() -> list[FetchResponse]:
-        """Fetch 12 URLs in a single `fetch_batch` call."""
+        """Fetch 12 URLs in a single `fetch_batch` call.
+
+        Returns:
+            Ordered list of 12 `FetchResponse` objects.
+        """
         async with HttpBatchClient(
             allowed_hosts=frozenset({"developer.chrome.com"}),
             max_concurrency=4,
