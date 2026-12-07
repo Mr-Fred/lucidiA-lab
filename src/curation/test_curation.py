@@ -605,3 +605,67 @@ def test_brief_synthesis_contract_determinism_and_gate1_digest() -> None:
     assert "Gemini Nano On-Device" in digest
     assert "DUAL_FUNNEL" in digest
     assert primary.canonical_url in digest
+
+
+def test_ports_protocols_are_runtime_checkable_and_structurally_typed() -> None:
+    """Verify Hexagonal Port protocols support structural typing and transport DTOs."""
+    from collections.abc import Sequence
+
+    from src.curation.content_models import (
+        BudgetUsageEntry,
+        ContentItem,
+        ContentRevision,
+        SourceSpec,
+    )
+    from src.curation.locale_policy import AudienceProfile
+    from src.curation.synthesis_brief import SynthesisBrief
+    from src.curation.triage_scoring import LlmTriageItem, TriageEvaluation
+    from src.ports.fetcher_port import (
+        BrowserFetcherPort,
+        FetcherPort,
+        FetchRequest,
+        FetchResponse,
+    )
+    from src.ports.llm_port import BatchTriageLlmPort
+    from src.ports.storage_port import StoragePort
+
+    class _StubStorage:
+        def upsert_sources(self, sources: Sequence[SourceSpec]) -> int:
+            return len(sources)
+
+        def save_discovery_batch(
+            self, items: Sequence[ContentItem], revisions: Sequence[ContentRevision]
+        ) -> int:
+            return len(items) + len(revisions)
+
+        def save_triage_evaluations(self, evaluations: Sequence[TriageEvaluation]) -> int:
+            return len(evaluations)
+
+        def get_monthly_spend_usd(self, billing_month: str) -> float:
+            return 0.0
+
+        def record_budget_usage(self, entry: BudgetUsageEntry) -> None:
+            return None
+
+        def save_synthesis_brief(self, item_id: str, brief: SynthesisBrief, json_path: str) -> None:
+            return None
+
+    class _StubFetcher:
+        async def fetch_batch(
+            self, requests: Sequence[FetchRequest], *, max_bytes: int = 5_242_880
+        ) -> list[FetchResponse]:
+            return [FetchResponse(url=r.url, status_code=200, body="") for r in requests]
+
+        async def fetch_rendered(self, url: str, *, timeout_seconds: float = 15.0) -> FetchResponse:
+            return FetchResponse(url=url, status_code=200, body="")
+
+    class _StubLlm:
+        async def evaluate_batch(
+            self, fenced_items: Sequence[str], profile: AudienceProfile
+        ) -> list[LlmTriageItem]:
+            return []
+
+    assert isinstance(_StubStorage(), StoragePort)
+    assert isinstance(_StubFetcher(), FetcherPort)
+    assert isinstance(_StubFetcher(), BrowserFetcherPort)
+    assert isinstance(_StubLlm(), BatchTriageLlmPort)
