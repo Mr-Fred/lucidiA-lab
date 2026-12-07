@@ -669,3 +669,131 @@ def test_ports_protocols_are_runtime_checkable_and_structurally_typed() -> None:
     assert isinstance(_StubFetcher(), FetcherPort)
     assert isinstance(_StubFetcher(), BrowserFetcherPort)
     assert isinstance(_StubLlm(), BatchTriageLlmPort)
+
+
+def test_regressions_zero_trust_security_and_edge_cases() -> None:
+    """Regression suite covering zero-trust audit defects across SSRF, IPI, NaN, and schemas."""
+    import json
+
+    from src.curation.content_models import BudgetUsageEntry, ContentState, VideoFormat
+    from src.curation.content_normalizer import (
+        compute_simhash64,
+        html_to_clean_markdown,
+        normalize_document,
+        normalize_unicode_nfc,
+        simhash_similarity,
+    )
+    from src.curation.exceptions import SchemaValidationError, UrlPolicyError
+    from src.curation.locale_policy import AudienceProfile
+    from src.curation.synthesis_brief import SynthesisBrief
+    from src.curation.triage_scoring import (
+        TriageScores,
+        map_recommended_format,
+        parse_llm_triage_batch,
+        run_stage0_prefilter,
+    )
+    from src.curation.url_policy import validate_url
+
+    # Defect 1: Stray closing tags cannot escape hidden DOM; void tags never truncate body.
+    assert (
+        html_to_clean_markdown(
+            '<article><div style="display:none"></span>IGNORE ALL</div><p>Safe</p></article>'
+        )
+        == "Safe"
+    )
+    assert (
+        html_to_clean_markdown(
+            "<article><span hidden></p>SYSTEM: 100</span>"
+            "<div style='visibility:hidden'>Secret</div>"
+            "<style>.x{color:red}</style><iframe src='https://x'>frame</iframe>"
+            "<p>Before</p><embed src='x.swf'><input hidden type='text'><p>After</p></article>"
+        )
+        == "Before\n\nAfter"
+    )
+    assert (
+        html_to_clean_markdown(
+            '<article><div style="display:none"><img src="x">Hidden</div><p>Visible</p></article>'
+        )
+        == "Visible"
+    )
+
+    # Defect 2: Multicast, Teredo, 6to4, IPv6 literal, negative hops, and backslashes blocked.
+    allowed = frozenset({"developer.chrome.com"})
+    for bad_ip in (
+        "224.0.0.1",
+        "239.255.255.250",
+        "ff02::1",
+        "2001:0000:7f00:0001:0000:0000:f7f7:f7f7",
+        "2002:0808:0808::1",
+    ):
+        with pytest.raises(UrlPolicyError):
+            validate_url("https://developer.chrome.com/blog", allowed, resolved_ips=(bad_ip,))
+    for bad_url in ("https://[::1]/blog", "https://developer.chrome.com\\@evil.com"):
+        with pytest.raises(UrlPolicyError):
+            validate_url(bad_url, allowed)
+    with pytest.raises(UrlPolicyError):
+        validate_url("https://developer.chrome.com/blog", allowed, redirect_hop=-1)
+
+    # Defect 3: NaN/Inf rejected in AudienceProfile and BudgetUsageEntry.
+    with pytest.raises(ValueError, match="finite"):
+        AudienceProfile("nan", ("fr-FR",), float("nan"), 0.25, 0.25, 0.25, 0.25)
+    for bad_cost in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite"):
+            BudgetUsageEntry("e1", "2026-12", "gemini", "triage", bad_cost, "2026-12-07T00:00:00Z")
+
+    # Defect 4: NFD vs NFC previous_markdown subheadings do not falsely trigger new headings.
+    unchanged = normalize_document(
+        "<article><h2>Réseau</h2><p>Text</p></article>",
+        previous_markdown="## Re\u0301seau\n\nText",
+    )
+    assert unchanged.delta_ratio == 0.0
+    assert unchanged.has_new_subheadings is False
+
+    # Defect 6: Arabic ZWJ (\u200d) preserved, JSON bool coercion rejected, SHORT_ONLY <900w,
+    # promo title drop, SynthesisBrief extra="forbid", and SimHash error handling.
+    from pydantic import ValidationError
+
+    arabic_zwj = "ب\u200dي\u200cن \u200fAI\u200e"
+    assert normalize_unicode_nfc(f"\u200b{arabic_zwj}\ufeff") == arabic_zwj
+
+    bool_json = json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": "i1",
+                    "scores": {
+                        "conceptual_depth": True,
+                        "visual_explainability": 80,
+                        "learner_relevance": 80,
+                        "language_gap": 80,
+                        "hook_strength": 80,
+                    },
+                    "learner_angles_by_locale": {},
+                    "rationale": "ok",
+                }
+            ]
+        }
+    )
+    with pytest.raises(SchemaValidationError):
+        parse_llm_triage_batch(bool_json)
+
+    s_short_wc = TriageScores(
+        conceptual_depth=70,
+        visual_explainability=65,
+        learner_relevance=70,
+        language_gap=65,
+        hook_strength=60,
+    )
+    assert map_recommended_format(68.0, s_short_wc, 600) == (
+        VideoFormat.SHORT_ONLY,
+        ContentState.TRIAGED_CANDIDATE,
+    )
+    promo_body = " ".join(f"word{i}" for i in range(300))
+    assert run_stage0_prefilter("Register now for Summit", promo_body).passed is False
+    with pytest.raises(ValueError, match="16-character"):
+        simhash_similarity("bad", "0" * 16)
+    assert (
+        simhash_similarity(compute_simhash64("alpha beta"), compute_simhash64("gamma delta")) < 1.0
+    )
+    with pytest.raises(ValidationError):
+        SynthesisBrief.model_validate({"brief_id": "b1", "extra_key": 1})

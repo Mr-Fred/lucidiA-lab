@@ -30,6 +30,25 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{16}$")
 _DROP_TAGS: frozenset[str] = frozenset(
     {"script", "style", "iframe", "noscript", "template", "svg", "object", "embed"}
 )
+# HTML5 void elements never have closing tags and must never enter the open stack.
+_VOID_TAGS: frozenset[str] = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 _HEADING_PREFIX: dict[str, str] = {"h1": "# ", "h2": "## ", "h3": "### "}
 _BLOCK_TAGS: frozenset[str] = frozenset({"p", "div", "section", "article", "li", "pre", "br"})
 
@@ -51,21 +70,34 @@ class _MarkdownHtmlParser(HTMLParser):
     """Minimal clean-room HTML5 parser stripping executable and hidden DOM nodes."""
 
     def __init__(self) -> None:
+        """Initialize parser output buffer and tag-matched skip tracking stack."""
         super().__init__(convert_charrefs=True)
         self._chunks: list[str] = []
         self._skip_depth: int = 0
-        self._skip_stack: list[bool] = []
+        # Track (tag_name, is_hidden) pairs so stray closing tags cannot escape skip mode.
+        self._open_stack: list[tuple[str, bool]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Track skipped executable/hidden subtrees and emit semantic Markdown markers."""
+        """Track skipped executable/hidden subtrees and emit semantic Markdown markers.
+
+        Args:
+            tag: HTML start tag name.
+            attrs: Parsed attribute `(name, value)` pairs.
+        """
         lower = tag.lower()
+        # Handle HTML5 void elements without pushing onto `_open_stack`.
+        if lower in _VOID_TAGS:
+            if self._skip_depth == 0 and lower == "br":
+                self._chunks.append("\n\n")
+            return
+
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         is_hidden = (
             lower in _DROP_TAGS
             or "hidden" in attr_map
             or bool(_HIDDEN_STYLE_RE.search(attr_map.get("style", "")))
         )
-        self._skip_stack.append(is_hidden)
+        self._open_stack.append((lower, is_hidden))
         if is_hidden:
             self._skip_depth += 1
             return
@@ -79,15 +111,35 @@ class _MarkdownHtmlParser(HTMLParser):
             self._chunks.append("\n\n")
 
     def handle_endtag(self, tag: str) -> None:
-        """Pop skip-depth tracking and close semantic block spacing."""
-        if self._skip_stack:
-            was_hidden = self._skip_stack.pop()
+        """Unwind open elements only when `tag` matches an active start tag.
+
+        Args:
+            tag: HTML end tag name.
+        """
+        lower = tag.lower()
+        if lower in _VOID_TAGS:
+            return
+        # Locate innermost matching open tag; ignore unmatched stray closing tags.
+        match_idx = next(
+            (
+                i
+                for i in range(len(self._open_stack) - 1, -1, -1)
+                if self._open_stack[i][0] == lower
+            ),
+            None,
+        )
+        if match_idx is None:
+            return
+        unwound = self._open_stack[match_idx:]
+        del self._open_stack[match_idx:]
+        had_hidden = False
+        for _, was_hidden in unwound:
             if was_hidden and self._skip_depth > 0:
                 self._skip_depth -= 1
-                return
-        if self._skip_depth > 0:
+                had_hidden = True
+        if had_hidden or self._skip_depth > 0:
             return
-        if tag.lower() in _HEADING_PREFIX or tag.lower() in _BLOCK_TAGS:
+        if lower in _HEADING_PREFIX or lower in _BLOCK_TAGS:
             self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -303,7 +355,9 @@ def normalize_document(
     word_count = len(_tokenize_words(markdown))
     delta = 1.0 if previous_markdown is None else compute_delta_ratio(previous_markdown, markdown)
     curr_headings = _extract_subheadings(markdown)
-    prev_headings = set(_extract_subheadings(previous_markdown or ""))
+    # Normalize previous revision to NFC so NFD/NFC heading forms compare identically.
+    prev_nfc = normalize_unicode_nfc(previous_markdown) if previous_markdown else ""
+    prev_headings = set(_extract_subheadings(prev_nfc))
     has_new_subheadings = bool(set(curr_headings) - prev_headings)
     return NormalizedDocument(
         markdown_body=markdown,

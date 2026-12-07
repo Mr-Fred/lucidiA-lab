@@ -7,6 +7,7 @@ contracts without a catch-all `types.py` god module.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -118,9 +119,13 @@ class BudgetUsageEntry:
     tts_chars: int = 0
 
     def __post_init__(self) -> None:
-        """Reject negative spend or token counters before ledger persistence."""
-        # Enforce non-negative accounting invariants across LLM and TTS records.
-        if self.estimated_usd < 0.0:
-            raise ValueError("BudgetUsageEntry.estimated_usd must be >= 0.0.")
+        """Reject non-finite or negative spend and token counters before persistence.
+
+        Raises:
+            ValueError: If `estimated_usd` is NaN/Inf/negative or counters are negative.
+        """
+        # Enforce finite non-negative accounting so NaN cannot poison MonthlyBudgetGuard.
+        if not math.isfinite(self.estimated_usd) or self.estimated_usd < 0.0:
+            raise ValueError("BudgetUsageEntry.estimated_usd must be finite and >= 0.0.")
         if self.input_tokens < 0 or self.output_tokens < 0 or self.tts_chars < 0:
             raise ValueError("BudgetUsageEntry usage counters must be >= 0.")

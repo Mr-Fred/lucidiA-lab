@@ -44,23 +44,27 @@ def _check_single_ip(raw_ip: str) -> None:
     except ValueError as err:
         raise UrlPolicyError(f"Unparseable IP address {raw_ip!r}: {err}") from err
 
-    # Unwrap IPv6 transition encodings that embed private IPv4 destinations.
+    # Unwrap IPv4-mapped IPv6 addresses and block deprecated/transition schemes outright.
     if isinstance(addr, ipaddress.IPv6Address):
         if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
             raise UrlPolicyError(f"Blocked NAT64 IPv6 address: {raw_ip!r}")
         if addr.ipv4_mapped is not None:
             _check_single_ip(str(addr.ipv4_mapped))
             return
-        if addr.sixtofour is not None:
-            _check_single_ip(str(addr.sixtofour))
-            return
-        if addr.teredo is not None:
-            _check_single_ip(str(addr.teredo[1]))
-            return
+        if addr.sixtofour is not None or addr.teredo is not None:
+            raise UrlPolicyError(f"Blocked IPv6 transition address: {raw_ip!r}")
 
-    # Default-deny catches loopback, RFC1918, link-local, metadata, and CGNAT.
-    if not addr.is_global:
-        raise UrlPolicyError(f"Blocked non-global IP address: {raw_ip!r}")
+    # Default-deny: block multicast (is_global=True in Py3.12) and all non-global ranges.
+    if (
+        addr.is_multicast
+        or not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        raise UrlPolicyError(f"Blocked non-global or multicast IP address: {raw_ip!r}")
 
 
 def _is_ip_literal(hostname: str) -> bool:

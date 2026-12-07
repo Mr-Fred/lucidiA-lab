@@ -9,6 +9,7 @@ serves configured `AudienceProfile` rubrics.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -41,7 +42,11 @@ class AudienceProfile:
     weight_hook: float
 
     def __post_init__(self) -> None:
-        """Validate non-negative rubric weights summing to 1.0 within tolerance."""
+        """Validate finite, non-negative rubric weights summing to 1.0 within tolerance.
+
+        Raises:
+            ValueError: If any weight is NaN/Inf/negative or weights do not sum to 1.0.
+        """
         weights = (
             self.weight_depth,
             self.weight_visual,
@@ -49,9 +54,9 @@ class AudienceProfile:
             self.weight_language_gap,
             self.weight_hook,
         )
-        # Prevent silent rubric distortion when defining new audience profiles.
-        if any(weight < 0.0 for weight in weights):
-            raise ValueError("AudienceProfile weights must be non-negative.")
+        # Reject NaN/Inf and negative weights before weighted scoring runs.
+        if any(not math.isfinite(weight) or weight < 0.0 for weight in weights):
+            raise ValueError("AudienceProfile weights must be finite and non-negative.")
         if abs(sum(weights) - 1.0) > 1e-6:
             raise ValueError("AudienceProfile weights must sum to 1.0.")
 
