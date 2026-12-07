@@ -6,6 +6,7 @@ Provides SSRF-safe browser rendering with media route blocking, nested
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -28,7 +29,7 @@ from src.ports.fetcher_port import FetchResponse
 
 _logger = logging.getLogger(__name__)
 # Hard browser timeout (15s) and XHR JSON capture limit (2 MB) per §3.
-_MAX_TIMEOUT_S = 15.0
+_MAX_TIMEOUT_S, _MAX_XHR_BYTES = 15.0, 2 * 1024 * 1024
 _BLOCKED_TYPES = frozenset({"image", "media", "font"})
 _SKIP_TAGS = frozenset({"script", "style", "iframe", "noscript", "template", "svg", "object"})
 _VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta"})
@@ -320,6 +321,7 @@ class PlaywrightBrowserAdapter:
     async def _drive_page(self, page: Any, url: str, timeout_s: float) -> FetchResponse:
         """Attach route blocking + XHR capture hooks, navigate `page`, and build `FetchResponse`."""
         policy_err: list[UrlPolicyError | None] = [None]
+        payloads, cap, tasks = list[str](), [0], set[asyncio.Task[Any]]()
 
         async def _route(route: Any, _req: Any = None) -> None:
             # Drop media/image/font assets and block off-allowlist HTTP/XHR targets.
@@ -345,9 +347,24 @@ class PlaywrightBrowserAdapter:
                 policy_err[0] = err if rt == "document" and policy_err[0] is None else policy_err[0]
                 await route.abort()
 
-        # Register Playwright hooks before navigation so initial redirects are checked.
+        async def _on_resp(resp: Any) -> None:
+            # Buffer allowlisted 2xx application/json payloads up to 2 MB.
+            t = asyncio.current_task()
+            if t is not None:
+                tasks.add(t)
+            try:
+                await _buffer_xhr(resp, self._hosts, payloads, cap)
+            finally:
+                if t is not None:
+                    tasks.discard(t)
+
+        # Register Playwright hooks before navigation so initial redirects and XHRs are captured.
         await page.route("**/*", _route)
+        page.on("response", _on_resp)
         nav = await page.goto(url, wait_until="networkidle", timeout=int(timeout_s * 1000))
+        # Drain in-flight response callbacks before inspecting captured payloads.
+        if pending := [t for t in tasks if t is not asyncio.current_task()]:
+            await asyncio.gather(*pending, return_exceptions=True)
         if policy_err[0] is not None:
             raise policy_err[0]
         # Re-validate final URL even if a minimal fake bypassed page.route callbacks.
@@ -356,7 +373,11 @@ class PlaywrightBrowserAdapter:
         )
         hdrs, body = _hdrs(nav), str(await page.content())
         # Keep single XHR payload unwrapped and wrap multi-XHR captures in a JSON array.
-        xhr_json: str | None = None
+        xhr_json = (
+            payloads[0]
+            if len(payloads) == 1
+            else ("[" + ",".join(payloads) + "]" if payloads else None)
+        )
         ct = hdrs.get("content-type", "text/html").split(";", 1)[0].strip() or "text/html"
         st_code = int(getattr(nav, "status", 200) or 200) if nav is not None else 200
         return FetchResponse(
@@ -367,3 +388,21 @@ class PlaywrightBrowserAdapter:
 def _hdrs(obj: Any) -> dict[str, str]:
     """Return lowercased HTTP header mapping from a Playwright response."""
     return {str(k).lower(): str(v) for k, v in (getattr(obj, "headers", None) or {}).items()}
+
+
+async def _buffer_xhr(resp: Any, hosts: frozenset[str], out: list[str], cap: list[int]) -> None:
+    """Validate XHR status/content-type/URL/JSON and buffer up to 2 MB."""
+    hdrs, st = _hdrs(resp), int(getattr(resp, "status", 0) or 0)
+    # Ignore non-2xx, non-JSON, off-allowlist, malformed, or >2 MB XHR payloads.
+    if not (200 <= st < 300 and "application/json" in hdrs.get("content-type", "").lower()):
+        return
+    try:
+        validate_url(str(getattr(resp, "url", "") or ""), hosts)
+        raw = await resp.text()
+        sz = len(raw.encode("utf-8")) if isinstance(raw, str) else 0
+        if isinstance(raw, str) and raw.strip() and cap[0] + sz <= _MAX_XHR_BYTES:
+            json.loads(raw)
+            out.append(raw.strip())
+            cap[0] += sz
+    except (UrlPolicyError, json.JSONDecodeError, ValueError):
+        return

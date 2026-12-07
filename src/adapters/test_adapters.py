@@ -1147,6 +1147,7 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
     from src.adapters.fakes.fake_ports import FakeBrowserFetcher, FakeFetcher
     from src.adapters.source_registry import SourceRegistry
     from src.adapters.tier2_doc_adapter import Tier2DocAdapter
+    from src.adapters.tier3_browser_adapter import PlaywrightBrowserAdapter
 
     antigravity = SourceRegistry().get_source("antigravity_blog")
     post_url = "https://antigravity.google/blog/shaders"
@@ -1174,6 +1175,179 @@ def test_s6_ec05_tier2_js_shell_escalates_and_guarantees_browser_cleanup() -> No
             )
         )
     assert failing_browser.closed is True
+
+    # Exercise PlaywrightBrowserAdapter with fake Playwright handles for media blocking + cleanup.
+    class _FakeRoute:
+        """Fake Playwright route recording `abort()` vs `continue_()` decisions."""
+
+        def __init__(self, rtype: str, rurl: str) -> None:
+            """Create a fake route with request metadata."""
+            self.request = type("_Req", (), {"resource_type": rtype, "url": rurl})()
+            self.aborted = False
+            self.continued = False
+
+        async def abort(self) -> None:
+            """Record route abortion."""
+            self.aborted = True
+
+        async def continue_(self) -> None:
+            """Record route continuation."""
+            self.continued = True
+
+    class _FakeXhrResp:
+        """Fake Playwright response representing an intercepted XHR JSON payload."""
+
+        def __init__(self, rurl: str, body: str) -> None:
+            """Configure status, JSON headers, URL, and text payload."""
+            self.status = 200
+            self.headers = {"content-type": "application/json"}
+            self.url = rurl
+            self._body = body
+
+        async def text(self) -> str:
+            """Return raw XHR response body."""
+            return self._body
+
+    class _FakePage:
+        """Fake Playwright page firing route checks, XHR events, or failures on `goto`."""
+
+        def __init__(self, target_url: str, *, fail: bool) -> None:
+            """Initialize page state and optional failure mode."""
+            self.url = target_url
+            self._fail = fail
+            self.closed = False
+            self._route_cb: Any = None
+            self._resp_cb: Any = None
+            self.routes_seen: list[tuple[str, _FakeRoute]] = []
+
+        async def route(self, _pat: str, cb: Any) -> None:
+            """Store route handler registered by `PlaywrightBrowserAdapter`."""
+            self._route_cb = cb
+
+        def on(self, event: str, cb: Any) -> None:
+            """Store response listener registered by `PlaywrightBrowserAdapter`."""
+            if event == "response":
+                self._resp_cb = cb
+
+        async def goto(self, target: str, **_kw: Any) -> Any:
+            """Simulate media route blocking, XHR JSON interception, or navigation error."""
+            # Fire image, media, font, off-host XHR, allowlisted XHR, and document routes.
+            for rtype, rurl in (
+                ("image", "https://antigravity.google/img.png"),
+                ("media", "https://antigravity.google/video.mp4"),
+                ("font", "https://antigravity.google/font.woff2"),
+                ("xhr", "https://tracker.evil.com/collect"),
+                ("xhr", "https://antigravity.google/api/posts.json"),
+                ("document", target),
+            ):
+                route = _FakeRoute(rtype, rurl)
+                self.routes_seen.append((rtype, route))
+                await self._route_cb(route)
+            if self._fail:
+                raise RuntimeError("navigation timed out")
+            # Emit allowlisted XHR JSON response before returning rendered status.
+            await self._resp_cb(
+                _FakeXhrResp("https://antigravity.google/api/posts.json", '{"items":[{"ok":1}]}')
+            )
+            return type("_Nav", (), {"status": 200, "headers": {"content-type": "text/html"}})()
+
+        async def content(self) -> str:
+            """Return rendered HTML markup."""
+            return "<main><p>Rendered</p></main>"
+
+        async def close(self) -> None:
+            """Mark fake page closed."""
+            self.closed = True
+
+    class _FakeContext:
+        """Fake Playwright context tracking `closed` state."""
+
+        def __init__(self, page: _FakePage) -> None:
+            """Store single page instance."""
+            self._page = page
+            self.closed = False
+
+        async def new_page(self) -> _FakePage:
+            """Return preconfigured fake page."""
+            return self._page
+
+        async def close(self) -> None:
+            """Mark fake context closed."""
+            self.closed = True
+
+    class _FakeBrowser:
+        """Fake Playwright browser tracking `closed` state."""
+
+        def __init__(self, ctx: _FakeContext) -> None:
+            """Store single context instance."""
+            self._ctx = ctx
+            self.closed = False
+
+        async def new_context(self) -> _FakeContext:
+            """Return preconfigured fake context."""
+            return self._ctx
+
+        async def close(self) -> None:
+            """Mark fake browser closed."""
+            self.closed = True
+
+    class _FakePw:
+        """Fake Playwright runtime with `start()`/`stop()` lifecycle tracking."""
+
+        def __init__(self, browser: _FakeBrowser) -> None:
+            """Attach chromium launcher and closed/stopped flags."""
+            self.stopped = False
+            self.chromium = type("_Chr", (), {"launch": self._launch})()
+            self._browser = browser
+
+        async def _launch(self, **_kw: Any) -> _FakeBrowser:
+            """Return preconfigured fake browser."""
+            return self._browser
+
+        async def start(self) -> _FakePw:
+            """Start fake Playwright runtime."""
+            return self
+
+        async def stop(self) -> None:
+            """Stop fake Playwright runtime."""
+            self.stopped = True
+
+    # Case 1: valid render blocks media/fonts + off-allowlist, keeps XHR, closes handles.
+    ok_page = _FakePage(post_url, fail=False)
+    ok_ctx = _FakeContext(ok_page)
+    ok_browser = _FakeBrowser(ok_ctx)
+    ok_pw = _FakePw(ok_browser)
+    pw_ok = PlaywrightBrowserAdapter(
+        antigravity.allowed_hosts, antigravity.path_prefixes, playwright_factory=lambda: ok_pw
+    )
+    rendered = asyncio.run(pw_ok.fetch_rendered(post_url, timeout_seconds=10.0))
+    assert rendered.intercepted_json == '{"items":[{"ok":1}]}'
+    # First 4 routes (image, media, font, off-host XHR) are aborted; last 2 continue.
+    assert ok_page.routes_seen[0][1].aborted is True
+    assert ok_page.routes_seen[1][1].aborted is True
+    assert ok_page.routes_seen[2][1].aborted is True
+    assert ok_page.routes_seen[3][1].aborted is True
+    assert ok_page.routes_seen[4][1].continued is True
+    assert ok_page.routes_seen[5][1].continued is True
+    assert ok_page.closed and ok_ctx.closed and ok_browser.closed and ok_pw.stopped
+
+    # Case 2: goto exception still closes page, context, browser, and playwright via try/finally.
+    bad_page = _FakePage(post_url, fail=True)
+    bad_ctx = _FakeContext(bad_page)
+    bad_browser = _FakeBrowser(bad_ctx)
+    bad_pw = _FakePw(bad_browser)
+    pw_fail = PlaywrightBrowserAdapter(
+        antigravity.allowed_hosts, antigravity.path_prefixes, playwright_factory=lambda: bad_pw
+    )
+    with pytest.raises(FetchError, match="navigation timed out"):
+        asyncio.run(pw_fail.fetch_rendered(post_url))
+    assert bad_page.closed and bad_ctx.closed and bad_browser.closed and bad_pw.stopped
+
+    # Reject invalid timeout and off-allowlist URL before launching Playwright.
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        asyncio.run(pw_ok.fetch_rendered(post_url, timeout_seconds=15.1))
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(pw_ok.fetch_rendered("https://evil.example.com/blog/x"))
 
 
 def test_s6_ec06_solutions_catalog_extracts_xhr_json_before_dom_fallback() -> None:
