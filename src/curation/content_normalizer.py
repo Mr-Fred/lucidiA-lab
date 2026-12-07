@@ -75,7 +75,7 @@ class NormalizedDocument:
     has_new_subheadings: bool
 
 
-def _is_hidden_style(style: str) -> bool:
+def is_hidden_style(style: str) -> bool:
     """Return True when an inline `style` attribute visually hides its element.
 
     Args:
@@ -142,7 +142,7 @@ class _MarkdownHtmlParser(HTMLParser):
         is_hidden = (
             lower in _DROP_TAGS
             or "hidden" in attr_map
-            or _is_hidden_style(attr_map.get("style", ""))
+            or is_hidden_style(attr_map.get("style", ""))
         )
         opened_pre = lower == "pre" and not is_hidden and self._skip_depth == 0
         self._open_stack.append((lower, is_hidden, opened_pre))

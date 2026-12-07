@@ -12,13 +12,18 @@ import asyncio
 import html
 import json
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 from src.curation.content_models import SourceSpec
-from src.curation.content_normalizer import html_to_clean_markdown, normalize_unicode_nfc
+from src.curation.content_normalizer import (
+    html_to_clean_markdown,
+    is_hidden_style,
+    normalize_unicode_nfc,
+)
 from src.curation.exceptions import FetchError, LocaleError, UrlPolicyError
 from src.curation.locale_policy import validate_bcp47_locale
 from src.curation.url_policy import validate_url
@@ -33,6 +38,13 @@ from src.ports.fetcher_port import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_UA = "LucidiaLabBot/0.1 (+https://github.com/Mr-Fred/lucidiA-lab)"
+# Match real HTML element tags/comments so plain-text generics like List<Tensor> stay intact.
+_HTML_MARKUP_RE = re.compile(
+    r"</?(?:p|div|br|h[1-6]|a|ul|ol|li|pre|code|span|strong|em|b|i"
+    r"|article|section|main|header|footer|nav|aside|blockquote"
+    r"|table|thead|tbody|tr|th|td|script|style|iframe|noscript|template|svg|object|embed)\b|<!--",
+    re.IGNORECASE,
+)
 # HTML5 void elements never receive closing tags and must never enter `_stack`.
 _VOID = frozenset(("area", "base", "br", "col", "embed", "hr", "img")) | frozenset(
     ("input", "link", "meta", "param", "source", "track", "wbr")
@@ -119,8 +131,7 @@ class _SemanticHtmlCollector(HTMLParser):
             # Only collect structured JSON-LD and `__NEXT_DATA__`; drop executable JS.
             self._script = "ld" if st == "application/ld+json" else ("nx" if nx else "skip")
             self._sbuf = []
-        css = am.get("style", "").replace(" ", "").lower()
-        hid = low in _DROP or "hidden" in am or "display:none" in css or "visibility:hidden" in css
+        hid = low in _DROP or "hidden" in am or is_hidden_style(am.get("style", ""))
         # Rank open-tag marker: hidden > boilerplate > semantic landmark.
         mark: str | None = "hid" if hid else ("boil" if low in _BOILER else None)
         if mark is None and low in ("article", "main", "body"):
@@ -201,6 +212,24 @@ def _resolve_locale(raw: str | None, fallback: str) -> str:
         return fallback
 
 
+def _normalize_json_body(chunks: Sequence[str]) -> str:
+    """Sanitize HTML-bearing JSON text while keeping plain-text CS generics verbatim.
+
+    Args:
+        chunks: Ordered text/HTML strings collected from structured JSON nodes.
+
+    Returns:
+        Normalized Markdown or plain NFC-normalized text.
+    """
+    if not chunks:
+        return ""
+    joined = "\n\n".join(chunks)
+    # Only run HTML parsing when real tags/comments exist so `List<Tensor>` stays intact.
+    if _HTML_MARKUP_RE.search(joined):
+        return html_to_clean_markdown(joined)
+    return normalize_unicode_nfc(joined).strip()
+
+
 def _extract_json(
     blobs: Sequence[str], url: str, unwrap_next: bool
 ) -> tuple[str, str, str, str | None, tuple[str, ...]]:
@@ -250,8 +279,7 @@ def _extract_json(
         _walk(dec["props"].get("pageProps", dec) if is_nx else dec, 0)  # type: ignore[index]
 
     title = normalize_unicode_nfc(" ".join(b["title"][0].split())) if b["title"] else ""
-    pri_md = html_to_clean_markdown("\n\n".join(b["pri"])) if b["pri"] else ""
-    fb_md = html_to_clean_markdown("\n\n".join(b["fb"])) if b["fb"] else ""
+    pri_md, fb_md = _normalize_json_body(b["pri"]), _normalize_json_body(b["fb"])
     return title, pri_md, fb_md, b["loc"][0] if b["loc"] else None, tuple(b["link"])
 
 

@@ -2221,3 +2221,61 @@ def test_pr2_review_sitemapindex_and_robots_redirects() -> None:
     with pytest.raises(UrlPolicyError, match="Redirect hop 4"):
         asyncio.run(loop_guard.is_allowed("https://developer.chrome.com/blog/post"))
     assert loop_hops == 4
+
+
+def test_pr2_review_hidden_css_styles_and_jsonld_generics() -> None:
+    """Verify Tier 2/3 share `is_hidden_style()` and JSON-LD preserves CS generics."""
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.tier2_doc_adapter import extract_semantic_document
+    from src.adapters.tier3_browser_adapter import extract_catalog_entries
+    from src.ports.fetcher_port import FetchResponse
+
+    chrome = SourceRegistry().get_source("chrome_blog")
+    hidden_html = """<!doctype html><html><body>
+      <h1 style="display:/*x*/none">HIDDEN HIJACK</h1>
+      <h1>Real Heading</h1>
+      <article>
+        <p>Visible documentation paragraph explaining generics cleanly.</p>
+        <a href="/blog/vis-1">Visible Link</a>
+        <a href="/blog/hid-comment" style="display:/*x*/none">Hidden Comment</a>
+        <a href="/blog/hid-newline" style="display:\nnone">Hidden Newline</a>
+        <a href="/blog/hid-opacity" style="opacity:0">Hidden Opacity</a>
+        <a href="/blog/hid-font" style="font-size:0">Hidden FontSize</a>
+      </article>
+    </body></html>"""
+    t2_doc = extract_semantic_document(hidden_html, "https://developer.chrome.com/blog/p", chrome)
+    assert t2_doc.title == "Real Heading"
+    assert t2_doc.discovered_links == ("https://developer.chrome.com/blog/vis-1",)
+
+    catalog_src = SourceRegistry().get_source("google_solutions_catalog")
+    cat_html = """<!doctype html><html><body><main>
+      <a href="/solutions/visible">Visible Solution</a>
+      <a href="/solutions/hid-c" style="display:/*x*/none">Hidden C</a>
+      <a href="/solutions/hid-n" style="display:\nnone">Hidden N</a>
+      <a href="/solutions/hid-o" style="opacity:0">Hidden O</a>
+      <a href="/solutions/hid-f" style="font-size:0">Hidden F</a>
+    </main></body></html>"""
+    t3_entries = extract_catalog_entries(
+        FetchResponse("https://developers.google.com/solutions/catalog", 200, cat_html),
+        catalog_src,
+    )
+    assert [e.url for e in t3_entries] == ["https://developers.google.com/solutions/visible"]
+
+    # Plain-text JSON-LD preserves CS generics, whereas HTML-bearing JSON-LD strips scripts.
+    plain_jsonld = """<html><body><script type="application/ld+json">
+      {"headline": "Generics", "articleBody": "Use List<Tensor> and Map<String, Int> safely."}
+    </script></body></html>"""
+    plain_doc = extract_semantic_document(
+        plain_jsonld, "https://developer.chrome.com/blog/generics", chrome
+    )
+    assert plain_doc.markdown_body == "Use List<Tensor> and Map<String, Int> safely."
+
+    payload = json.dumps(
+        {"headline": "Mixed", "articleBody": "<p>Safe</p><script>evil()</script>"}
+    ).replace("<", r"\u003c")
+    html_jsonld = f'<html><body><script type="application/ld+json">{payload}</script></body></html>'
+    sanitized_doc = extract_semantic_document(
+        html_jsonld, "https://developer.chrome.com/blog/mixed", chrome
+    )
+    assert sanitized_doc.markdown_body == "Safe"
+    assert "evil" not in sanitized_doc.markdown_body

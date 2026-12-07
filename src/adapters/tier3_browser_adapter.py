@@ -10,7 +10,6 @@ import asyncio
 import json
 import logging
 import math
-import re
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -21,7 +20,11 @@ from urllib.parse import urljoin
 from playwright.async_api import async_playwright
 
 from src.curation.content_models import SourceSpec
-from src.curation.content_normalizer import html_to_clean_markdown, normalize_unicode_nfc
+from src.curation.content_normalizer import (
+    html_to_clean_markdown,
+    is_hidden_style,
+    normalize_unicode_nfc,
+)
 from src.curation.exceptions import FetchError, LocaleError, UrlPolicyError
 from src.curation.locale_policy import validate_bcp47_locale
 from src.curation.url_policy import validate_url
@@ -34,7 +37,6 @@ _BLOCKED_TYPES = frozenset({"image", "media", "font"})
 _SKIP_TAGS = frozenset({"script", "style", "iframe", "noscript", "template", "svg", "object"})
 _VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta"})
 _ROLE_MAP = {"main": "m", "article": "a", "nav": "n", "footer": "n", "aside": "n"}
-_HIDDEN_RE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
 _CONTAINERS = ("items", "solutions", "results", "entries", "articles", "data", "records")
 _URL_K, _TITLE_K = ("url", "href", "path", "link", "permalink"), ("title", "name", "headline")
 _SUM_K, _LOC_K = ("summary", "description", "excerpt"), ("source_locale", "locale", "lang")
@@ -196,7 +198,7 @@ class _LandmarkParser(HTMLParser):
         if lo in _VOID_TAGS:
             return
         # Map HTML5 elements into skip, main, article, or chrome buckets without CSS.
-        hid = lo in _SKIP_TAGS or "hidden" in am or bool(_HIDDEN_RE.search(am.get("style", "")))
+        hid = lo in _SKIP_TAGS or "hidden" in am or is_hidden_style(am.get("style", ""))
         flag = (
             "s"
             if hid
