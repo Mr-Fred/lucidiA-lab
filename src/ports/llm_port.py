@@ -19,6 +19,7 @@ from src.curation.triage_scoring import LlmTriageItem
 class BatchTriageLlmPort(Protocol):
     """Structural protocol for batched Stage-1 LLM triage (`5-10` items/RPC)."""
 
+    # Adapters must budget-check (MonthlyBudgetGuard) before any paid model call.
     async def evaluate_batch(
         self, fenced_items: Sequence[str], profile: AudienceProfile
     ) -> list[LlmTriageItem]:
@@ -31,4 +32,5 @@ class BatchTriageLlmPort(Protocol):
         Returns:
             List of strictly schema-validated `LlmTriageItem` DTOs.
         """
+        # Adapters must validate raw model JSON with parse_llm_triage_batch().
         ...

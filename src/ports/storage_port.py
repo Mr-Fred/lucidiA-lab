@@ -14,6 +14,7 @@ from src.curation.content_models import (
     BudgetUsageEntry,
     ContentItem,
     ContentRevision,
+    ContentState,
     SourceSpec,
 )
 from src.curation.synthesis_brief import SynthesisBrief
@@ -62,6 +63,7 @@ class StoragePort(Protocol):
         """
         ...
 
+    # Spend is read before each paid call so soft/hard budget caps are enforced.
     def get_monthly_spend_usd(self, billing_month: str) -> float:
         """Return cumulative recorded API spend (USD) for `YYYY-MM`.
 
@@ -81,6 +83,7 @@ class StoragePort(Protocol):
         """
         ...
 
+    # Brief metadata links the approved item to its immutable JSON artifact.
     def save_synthesis_brief(self, item_id: str, brief: SynthesisBrief, json_path: str) -> None:
         """Persist metadata for an approved `SynthesisBrief` v1 artifact.
 
@@ -88,5 +91,53 @@ class StoragePort(Protocol):
             item_id: Foreign key to the primary approved `ContentItem`.
             brief: Immutable `SynthesisBrief` v1 payload.
             json_path: Relative path where the JSON artifact was written.
+        """
+        ...
+
+    # Read/query methods below are batched so pipelines avoid per-row SQL round trips.
+    def get_items_by_canonical_urls(self, canonical_urls: Sequence[str]) -> dict[str, ContentItem]:
+        """Batch-load existing items keyed by canonical URL (single query).
+
+        Args:
+            canonical_urls: Canonical URLs to look up.
+
+        Returns:
+            Mapping of canonical URL to stored `ContentItem`; unknown URLs are omitted.
+        """
+        ...
+
+    # SimHash pairs feed near-duplicate clustering without loading full bodies.
+    def list_recent_simhashes(self, *, limit: int = 500) -> list[tuple[str, str]]:
+        """List recent `(item_id, simhash_64)` pairs for near-duplicate clustering.
+
+        Args:
+            limit: Maximum number of most-recently-updated rows to return.
+
+        Returns:
+            Pairs of item identifier and 16-char hex SimHash.
+        """
+        ...
+
+    # State queries drive the HITL Gate 1 and Gate 2 review queues.
+    def list_items_by_state(self, state: ContentState, *, limit: int = 100) -> list[ContentItem]:
+        """List items currently in lifecycle `state` (e.g., Gate 1 queue).
+
+        Args:
+            state: Lifecycle state to filter on.
+            limit: Maximum number of items to return.
+
+        Returns:
+            Matching `ContentItem` records, oldest update first.
+        """
+        ...
+
+    # Callers validate the edge with the lifecycle FSM before calling this.
+    def update_item_state(self, item_id: str, new_state: ContentState, *, updated_at: str) -> None:
+        """Persist a lifecycle transition (e.g., HITL approval or rejection).
+
+        Args:
+            item_id: Identifier of the item to update.
+            new_state: Target lifecycle state, pre-validated by the FSM.
+            updated_at: ISO-8601 UTC timestamp recorded on the row.
         """
         ...

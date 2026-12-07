@@ -109,7 +109,8 @@ class Stage0Decision: ...
 class TriageScores(BaseModel): ...
 class LlmTriageItem(BaseModel): ...
 class LlmTriageBatchPayload(BaseModel): ...
-class TriageEvaluation: ...
+class TriageEvaluation: ...  # learner_angles_by_locale is a read-only Mapping
+def freeze_locale_map(angles: Mapping[str, str]) -> Mapping[str, str]: ...
 def run_stage0_prefilter(title: str, markdown_body: str) -> Stage0Decision: ...
 def compute_weighted_score(scores: TriageScores, profile: AudienceProfile) -> float: ...
 def map_recommended_format(
@@ -129,7 +130,8 @@ def evaluate_triage_item(
 ```
 
 ```python
-class SynthesisBrief(BaseModel): ...
+class SynthesisBrief(BaseModel): ...  # learner_angles_by_locale is a read-only Mapping
+def verify_brief_integrity(brief: SynthesisBrief) -> bool: ...
 def build_synthesis_brief(
     *,
     brief_id: str,
@@ -162,6 +164,16 @@ class StoragePort(Protocol):
     def save_synthesis_brief(
         self, item_id: str, brief: SynthesisBrief, json_path: str
     ) -> None: ...
+    def get_items_by_canonical_urls(
+        self, canonical_urls: Sequence[str]
+    ) -> dict[str, ContentItem]: ...
+    def list_recent_simhashes(self, *, limit: int = 500) -> list[tuple[str, str]]: ...
+    def list_items_by_state(
+        self, state: ContentState, *, limit: int = 100
+    ) -> list[ContentItem]: ...
+    def update_item_state(
+        self, item_id: str, new_state: ContentState, *, updated_at: str
+    ) -> None: ...
 ```
 
 ```python
@@ -175,6 +187,11 @@ class BrowserFetcherPort(Protocol):
     async def fetch_rendered(
         self, url: str, *, timeout_seconds: float = 15.0
     ) -> FetchResponse: ...
+class RobotsPolicyPort(Protocol):
+    async def is_allowed(self, url: str, *, user_agent: str) -> bool: ...
+    async def get_crawl_delay_seconds(
+        self, host: str, *, user_agent: str
+    ) -> float | None: ...
 class BatchTriageLlmPort(Protocol):
     async def evaluate_batch(
         self, fenced_items: Sequence[str], profile: AudienceProfile
@@ -186,7 +203,8 @@ class BatchTriageLlmPort(Protocol):
 - **16-State Lifecycle FSM (`lifecycle_fsm.py`):** Includes all 12 Context A + 4 Context B states from `ARCHITECTURE.md` §4, plus `UNCHANGED_SKIPPED -> DISCOVERED` (evergreen re-crawl) and `DISCOVERED -> DEAD_LETTER` (first-attempt 404/410).
 - **Format Mapping (`map_recommended_format`):** `weighted >= 78` & `depth >= 75` & `visual >= 70` -> `(DUAL_FUNNEL, TRIAGED_CANDIDATE)`; `weighted >= 65` & (`hook >= 75` or `word_count < 900`) -> `(SHORT_ONLY, TRIAGED_CANDIDATE)`; remaining `weighted >= 65` -> `(None, TRIAGED_CANDIDATE)` for human format choice at Gate 1; `weighted < 65` -> `(None, REJECTED_LOW_SIGNAL)`.
 - **Evergreen Delta & Dedup:** `NormalizedDocument` captures H2/H3 `headings` and `has_new_subheadings`; `compute_delta_ratio()` uses `SequenceMatcher(..., autojunk=False)` (`0.0` identical/both-empty, `1.0` empty-to-non-empty); `compute_simhash64()` uses deterministic `blake2b(digest_size=8)` -> 16-char lowercase hex.
-- **Locale Safety:** `validate_bcp47_locale()` canonicalizes casing (`fr-fr` -> `fr-FR`), rejects underscores and path traversal (`/`, `\`, `..`), and flags low-resource locales (`sw-KE`, `wo-SN`, `am-ET`) as `visual_qa_supported = False`.
+- **Locale Safety:** `validate_bcp47_locale()` canonicalizes casing (`fr-fr` -> `fr-FR`), rejects underscores and path traversal (`/`, `\`, `..`), and flags low-resource locales (`sw-KE`, `wo-SN`, `am-ET`) and Arabic (`ar-*`, until a native visual reviewer exists) as `visual_qa_supported = False`; `ar`/`fa`/`ur` use `Noto Sans Arabic` and `he` uses `Noto Sans Hebrew`.
+- **Brief Integrity:** `SynthesisBrief` and `TriageEvaluation` hold angle maps as read-only mappings; `build_synthesis_brief()` requires `APPROVED_FOR_SYNTHESIS` and a matching `evaluation.item_id`, and `verify_brief_integrity()` recomputes `brief_sha256`. Gate 1 digest text is flattened and Markdown-escaped.
 
 ## Alternatives Considered
 
@@ -217,7 +235,7 @@ class BatchTriageLlmPort(Protocol):
 ## Risks, Security & Rollback
 
 - **SSRF & Redirect Bypass (CWE-918):** `validate_url()` enforces `https://`, rejects userinfo (`@`), backslashes, control chars, non-443 ports, trailing-dot/non-ASCII hostnames, literal IP hostnames, percent-encoded dot-segments (`%2e`/`%2f`/`%5c`), segment-boundary `allowed_prefixes`, and `0 <= redirect_hop <= 3`. For `resolved_ips`, it fails closed on invalid IPs/`%zone_id`, unwraps `ipv4_mapped`/`sixtofour`/`teredo`, rejects NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), and enforces default-deny `not ip.is_global`.
-- **Arabic-Safe IPI Neutralization (CWE-74 / LLM-01):** `html_to_clean_markdown()` strips `<script>`, `<style>`, `<iframe>`, `<noscript>`, `<template>`, `<svg>`, `<object>`, `<embed>`, HTML comments, and `hidden`/`display:none`/`visibility:hidden` elements. Zero-width stripping removes `\u200b`, `\u00ad`, `\u2060`–`\u2064`, `\ufeff`, `\u202a`–`\u202e`, `\u2066`–`\u2069`, and `\U000e0000`–`\U000e007f` while **preserving** `\u200c`/`\u200d` (ZWNJ/ZWJ) and `\u200e`/`\u200f` (LRM/RLM) for Arabic RTL integrity. `fence_untrusted_content()` escapes `id`/`url` attributes and neutralizes case-insensitive `</?untrusted_source_content...>` tags inside `body`.
+- **Arabic-Safe IPI Neutralization (CWE-74 / LLM-01):** `html_to_clean_markdown()` strips `<script>`, `<style>`, `<iframe>`, `<noscript>`, `<template>`, `<svg>`, `<object>`, `<embed>`, HTML comments, and `hidden`, `display:none`, `visibility:hidden`, `opacity:0`, and `font-size:0` elements (CSS comments are stripped before matching). `<pre>` content is emitted as fenced code blocks with exact indentation preserved. Zero-width stripping removes `\u200b`, `\u00ad`, `\u2060`–`\u2064`, `\ufeff`, `\u202a`–`\u202e`, `\u2066`–`\u2069`, and `\U000e0000`–`\U000e007f` while **preserving** `\u200c`/`\u200d` (ZWNJ/ZWJ) and `\u200e`/`\u200f` (LRM/RLM) for Arabic RTL integrity. `fence_untrusted_content()` escapes `id`/`url` attributes and neutralizes case-insensitive `</?untrusted_source_content...>` tags inside `body`.
 - **LLM Schema Tampering:** Every Pydantic model (including nested `TriageScores` with `StrictInt` `0..100`) enforces `ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)` and chains errors into `SchemaValidationError`.
 - **Rollback Strategy:** All PR #1 slices are strictly additive on `feat/phase1-domain-ports`; reverting any commit cleanly restores prior state with zero schema side effects.
 

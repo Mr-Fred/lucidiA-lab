@@ -9,18 +9,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import unicodedata
 from collections.abc import Mapping, Sequence
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_serializer,
+    field_validator,
+)
 
-from src.curation.content_models import ContentItem, VideoFormat
+from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.content_normalizer import normalize_unicode_nfc
-from src.curation.exceptions import SchemaValidationError
+from src.curation.exceptions import ContentStateError, SchemaValidationError
 from src.curation.locale_policy import resolve_target_locales, validate_bcp47_locale
-from src.curation.triage_scoring import TriageEvaluation
+from src.curation.triage_scoring import TriageEvaluation, freeze_locale_map
 
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+# Markdown-active characters escaped when untrusted text is embedded in the digest.
+_MD_ACTIVE_RE = re.compile(r"([\\`\[\]<>])")
 
 
 class SynthesisBrief(BaseModel):
@@ -38,9 +49,20 @@ class SynthesisBrief(BaseModel):
     cc_by_attribution_lines: tuple[str, ...] = Field(min_length=1)
     merged_source_markdown: str = Field(min_length=1)
     target_format: VideoFormat
-    learner_angles_by_locale: dict[str, str]
+    learner_angles_by_locale: Mapping[str, str]
     preserved_tech_terms: tuple[str, ...]
     brief_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("learner_angles_by_locale")
+    @classmethod
+    def _freeze_angles(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+        """Wrap the angle map in a read-only proxy so tampering cannot desync the hash."""
+        return freeze_locale_map(value)
+
+    @field_serializer("learner_angles_by_locale")
+    def _serialize_angles(self, value: Mapping[str, str]) -> dict[str, str]:
+        """Serialize the read-only map as a key-sorted plain dict for JSON output."""
+        return dict(sorted(value.items()))
 
     @field_validator("cc_by_attribution_lines")
     @classmethod
@@ -49,6 +71,34 @@ class SynthesisBrief(BaseModel):
         if any(not line.strip() for line in value):
             raise ValueError("Attribution lines must be non-blank.")
         return value
+
+
+def _digest_fields(fields: Mapping[str, Any]) -> str:
+    """Hash canonical UTF-8 JSON of all contract fields except `brief_sha256`.
+
+    Args:
+        fields: JSON-compatible unsigned brief payload.
+
+    Returns:
+        64-character lowercase SHA-256 hex digest.
+    """
+    # sort_keys + compact separators make the byte stream independent of dict order.
+    canonical_json = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def verify_brief_integrity(brief: SynthesisBrief) -> bool:
+    """Recompute the canonical SHA-256 of `brief` and compare to `brief.brief_sha256`.
+
+    Args:
+        brief: Brief to verify (e.g., after loading from disk).
+
+    Returns:
+        True when the stored digest matches the recomputed digest.
+    """
+    # Rebuild the unsigned payload exactly as the builder hashed it.
+    unsigned = brief.model_dump(mode="json", exclude={"brief_sha256"})
+    return _digest_fields(unsigned) == brief.brief_sha256
 
 
 def _dedupe_preserving_order(items: Sequence[str]) -> tuple[str, ...]:
@@ -60,6 +110,7 @@ def _dedupe_preserving_order(items: Sequence[str]) -> tuple[str, ...]:
     Returns:
         Ordered tuple of unique NFC-normalized strings.
     """
+    # `seen` gives O(1) membership checks while `ordered` keeps first-seen order.
     seen: set[str] = set()
     ordered: list[str] = []
     # Preserve deterministic insertion order so canonical SHA-256 stays stable.
@@ -99,9 +150,21 @@ def build_synthesis_brief(
         Frozen, schema-valid `SynthesisBrief` v1 with computed `brief_sha256`.
 
     Raises:
+        ContentStateError: If `primary_item` is not `APPROVED_FOR_SYNTHESIS`.
         LocaleError: If `source_locale` or any `target_locales` tag is invalid.
-        SchemaValidationError: If any brief field fails strict Pydantic validation.
+        SchemaValidationError: If `evaluation` belongs to another item, or any brief
+            field fails strict Pydantic validation.
     """
+    # Only Gate-1-approved items may cross into Context B; evaluation must match the item.
+    if primary_item.lifecycle_state is not ContentState.APPROVED_FOR_SYNTHESIS:
+        raise ContentStateError(
+            f"Item {primary_item.item_id!r} is {primary_item.lifecycle_state.value}, "
+            "not APPROVED_FOR_SYNTHESIS."
+        )
+    if evaluation.item_id != primary_item.item_id:
+        raise SchemaValidationError(
+            f"Evaluation item_id {evaluation.item_id!r} != primary item {primary_item.item_id!r}."
+        )
     # Validate and canonicalize source + fan-out BCP-47 locales before hashing.
     source_locale = validate_bcp47_locale(primary_item.source_locale)
     resolved_profiles = resolve_target_locales(target_locales)
@@ -119,8 +182,8 @@ def build_synthesis_brief(
         for loc, angle in sorted(evaluation.learner_angles_by_locale.items())
     }
 
-    # Hash canonical UTF-8 JSON across all contract fields except brief_sha256.
-    unsigned_payload = {
+    # Hash every contract field except brief_sha256 itself.
+    fields: dict[str, Any] = {
         "audience_profile_id": evaluation.audience_profile_id,
         "brief_id": brief_id.strip(),
         "cc_by_attribution_lines": list(attributions),
@@ -134,10 +197,7 @@ def build_synthesis_brief(
         "target_format": target_format.value,
         "target_locales": list(canonical_targets),
     }
-    canonical_json = json.dumps(
-        unsigned_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-    )
-    digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    digest = _digest_fields(fields)
 
     # Validate final handoff contract under strict extra="forbid" Pydantic rules.
     try:
@@ -159,6 +219,24 @@ def build_synthesis_brief(
         raise SchemaValidationError(f"SynthesisBrief validation failed: {err}") from err
 
 
+def _sanitize_inline(text: str) -> str:
+    """Neutralize untrusted text for single-line Markdown embedding.
+
+    Args:
+        text: Untrusted scraped or LLM-authored string.
+
+    Returns:
+        One-line string with control/line-separator characters replaced by spaces,
+        whitespace collapsed, and Markdown-active characters backslash-escaped.
+    """
+    # Cc covers CR/LF/TAB/NUL; Zl/Zp are Unicode line/paragraph separators.
+    flattened = "".join(
+        " " if unicodedata.category(ch) in {"Cc", "Zl", "Zp"} else ch for ch in text
+    )
+    # Escape link/heading/HTML-significant characters so scraped text stays literal.
+    return _MD_ACTIVE_RE.sub(r"\\\1", " ".join(flattened.split()))
+
+
 def render_gate1_digest_markdown(
     evaluations: Sequence[TriageEvaluation],
     items_by_id: Mapping[str, ContentItem],
@@ -175,6 +253,7 @@ def render_gate1_digest_markdown(
         Formatted Markdown digest ranked by `weighted_score` descending.
     """
     # Tie-break equal scores by item_id to keep digest snapshots deterministic.
+    # Sanitized fields below prevent scraped titles from forging headings or links.
     ranked = sorted(evaluations, key=lambda ev: (-ev.weighted_score, ev.item_id))
     lines = [
         "# HITL Gate 1 — Triage Digest",
@@ -185,7 +264,7 @@ def render_gate1_digest_markdown(
     ]
     for rank, ev in enumerate(ranked, start=1):
         item = items_by_id.get(ev.item_id)
-        title = item.title if item is not None else ev.item_id
+        title = _sanitize_inline(item.title if item is not None else ev.item_id)
         url = item.canonical_url if item is not None else "unknown"
         fmt_label = ev.recommended_format.value if ev.recommended_format else "HUMAN_CHOICE"
         # Present score breakdown and locale angles for rapid human sign-off.
@@ -198,10 +277,10 @@ def render_gate1_digest_markdown(
                 f"visual={ev.scores.visual_explainability}, "
                 f"relevance={ev.scores.learner_relevance}, "
                 f"gap={ev.scores.language_gap}, hook={ev.scores.hook_strength}",
-                f"- **Rationale:** {ev.rationale}",
+                f"- **Rationale:** {_sanitize_inline(ev.rationale)}",
             ]
         )
         for loc, angle in sorted(ev.learner_angles_by_locale.items()):
-            lines.append(f"- **Angle (`{loc}`):** {angle}")
+            lines.append(f"- **Angle (`{loc}`):** {_sanitize_inline(angle)}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

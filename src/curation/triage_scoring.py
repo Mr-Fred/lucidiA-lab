@@ -10,14 +10,16 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
 from src.curation.content_models import ContentState, VideoFormat
-from src.curation.exceptions import SchemaValidationError
-from src.curation.locale_policy import AudienceProfile
+from src.curation.exceptions import LocaleError, SchemaValidationError
+from src.curation.locale_policy import AudienceProfile, validate_bcp47_locale
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,19 @@ class TriageScores(BaseModel):
     hook_strength: StrictInt = Field(ge=0, le=100)
 
 
+def freeze_locale_map(angles: Mapping[str, str]) -> Mapping[str, str]:
+    """Return a deeply immutable, key-sorted read-only copy of a locale->text map.
+
+    Args:
+        angles: Mapping of BCP-47 locale keys to localized learner angles.
+
+    Returns:
+        `MappingProxyType` over a sorted private copy; item assignment raises `TypeError`.
+    """
+    # Sorting here keeps iteration order (and downstream hashes) input-order independent.
+    return MappingProxyType(dict(sorted(angles.items())))
+
+
 class LlmTriageItem(BaseModel):
     """Untrusted per-item JSON payload returned by `BatchTriageLlmPort`."""
 
@@ -68,6 +83,32 @@ class LlmTriageItem(BaseModel):
     scores: TriageScores
     learner_angles_by_locale: dict[str, str]
     rationale: str = Field(min_length=1)
+
+    @field_validator("learner_angles_by_locale")
+    @classmethod
+    def _canonicalize_locale_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        """Validate and canonicalize every BCP-47 locale key at parse time.
+
+        Args:
+            value: Untrusted locale->angle mapping emitted by the LLM.
+
+        Returns:
+            Mapping keyed by canonical BCP-47 tags.
+
+        Raises:
+            ValueError: If any key is malformed/unsafe or two keys collide once canonical.
+        """
+        # Collisions are rejected so `fr-fr` and `fr-FR` cannot silently overwrite each other.
+        canonical: dict[str, str] = {}
+        for raw_key, angle in value.items():
+            try:
+                key = validate_bcp47_locale(raw_key)
+            except LocaleError as err:
+                raise ValueError(str(err)) from err
+            if key in canonical:
+                raise ValueError(f"Duplicate locale after canonicalization: {key!r}")
+            canonical[key] = angle
+        return canonical
 
 
 class LlmTriageBatchPayload(BaseModel):
@@ -90,10 +131,16 @@ class TriageEvaluation:
     weighted_score: float
     recommended_format: VideoFormat | None
     next_state: ContentState
-    learner_angles_by_locale: dict[str, str]
+    learner_angles_by_locale: Mapping[str, str]
     rationale: str
     model_name: str
     evaluated_at: str
+
+    def __post_init__(self) -> None:
+        """Replace the angle map with a read-only copy so the record is deeply frozen."""
+        object.__setattr__(
+            self, "learner_angles_by_locale", freeze_locale_map(self.learner_angles_by_locale)
+        )
 
 
 def _count_prose_words(markdown_body: str) -> tuple[int, float]:
@@ -105,6 +152,7 @@ def _count_prose_words(markdown_body: str) -> tuple[int, float]:
     Returns:
         Tuple of `(prose_word_count, table_or_bullet_line_ratio)`.
     """
+    # Blank lines are ignored so spacing cannot skew the table ratio.
     non_empty_lines = [line.strip() for line in markdown_body.splitlines() if line.strip()]
     if not non_empty_lines:
         return 0, 0.0
@@ -116,6 +164,7 @@ def _count_prose_words(markdown_body: str) -> tuple[int, float]:
     # Exclude Markdown table rows and URLs so syntax noise cannot inflate word count.
     prose_lines = [line for line in non_empty_lines if not line.startswith("|")]
     stripped = _MD_SYNTAX_RE.sub(" ", _URL_RE.sub(" ", "\n".join(prose_lines)))
+    # Word count is taken after stripping syntax so only real prose counts.
     return len(_WORD_RE.findall(stripped)), table_ratio
 
 
@@ -140,6 +189,7 @@ def run_stage0_prefilter(title: str, markdown_body: str) -> Stage0Decision:
             next_state=ContentState.PREFILTERED_OUT,
         )
     # High-precision noise rejection: require explicit promo title or dense bugfix table.
+    # Event pages with short prose are marketing, not evergreen technical content.
     if _PROMO_TITLE_RE.search(title) and word_count < 500:
         return Stage0Decision(
             passed=False,
@@ -154,6 +204,7 @@ def run_stage0_prefilter(title: str, markdown_body: str) -> Stage0Decision:
             word_count=word_count,
             next_state=ContentState.PREFILTERED_OUT,
         )
+    # Everything else proceeds to batched LLM triage.
     return Stage0Decision(
         passed=True,
         reason="Passed Stage-0 deterministic quality checks.",
@@ -278,6 +329,7 @@ def evaluate_triage_item(
     Returns:
         Frozen `TriageEvaluation` ready for persistence and Gate 1 rendering.
     """
+    # Score and format come from Python, never from LLM-supplied numbers.
     weighted = compute_weighted_score(llm_item.scores, profile)
     rec_format, next_state = map_recommended_format(weighted, llm_item.scores, word_count)
     return TriageEvaluation(
@@ -289,7 +341,7 @@ def evaluate_triage_item(
         weighted_score=weighted,
         recommended_format=rec_format,
         next_state=next_state,
-        learner_angles_by_locale=dict(llm_item.learner_angles_by_locale),
+        learner_angles_by_locale=llm_item.learner_angles_by_locale,
         rationale=llm_item.rationale,
         model_name=model_name,
         evaluated_at=evaluated_at,

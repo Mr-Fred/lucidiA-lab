@@ -25,7 +25,9 @@ _BCP47_RE = re.compile(
 )
 _RTL_LANGS: frozenset[str] = frozenset({"ar", "he", "fa", "ur"})
 _ETHIOPIC_LANGS: frozenset[str] = frozenset({"am", "ti"})
-_HIGH_RESOURCE_QA_LANGS: frozenset[str] = frozenset({"fr", "en", "es", "pt", "de", "ar"})
+# Arabic is excluded until a native Arabic visual reviewer is configured.
+_ARABIC_SCRIPT_LANGS: frozenset[str] = frozenset({"ar", "fa", "ur"})
+_HIGH_RESOURCE_QA_LANGS: frozenset[str] = frozenset({"fr", "en", "es", "pt", "de"})
 _DEFAULT_CODE_FONT = "DejaVu Sans Mono"
 
 
@@ -143,8 +145,10 @@ def resolve_locale_font_profile(locale: str) -> LocaleFontProfile:
     lang = canonical.split("-", 1)[0]
     # Select RTL bidi direction and script-specific Noto font for native Manim renders.
     direction: Literal["LTR", "RTL"] = "RTL" if lang in _RTL_LANGS else "LTR"
-    if lang == "ar":
+    if lang in _ARABIC_SCRIPT_LANGS:
         font_family = "Noto Sans Arabic"
+    elif lang == "he":
+        font_family = "Noto Sans Hebrew"
     elif lang in _ETHIOPIC_LANGS:
         font_family = "Noto Sans Ethiopic"
     else:

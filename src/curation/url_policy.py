@@ -100,8 +100,10 @@ def _normalize_path(raw_path: str) -> str:
     if not raw_path:
         return "/"
     # Collapse `..` segments before prefix matching so `/a/../b` cannot escape.
-    norm = posixpath.normpath(raw_path)
-    return norm if norm.startswith("/") else f"/{norm}"
+    # Repeated slashes are collapsed first because normpath keeps a POSIX leading `//`.
+    collapsed = re.sub(r"/+", "/", raw_path)
+    norm = posixpath.normpath(collapsed)
+    return "/" + norm.lstrip("/")
 
 
 def _matches_prefix(normalized_path: str, allowed_prefixes: tuple[str, ...]) -> bool:

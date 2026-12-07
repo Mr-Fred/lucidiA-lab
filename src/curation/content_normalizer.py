@@ -20,7 +20,15 @@ from html.parser import HTMLParser
 _INVISIBLE_IPI_RE = re.compile(
     r"[\u00ad\u200b\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
 )
-_HIDDEN_STYLE_RE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE)
+# Inline styles that visually hide text from humans but not from LLM scrapers.
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden"
+    r"|opacity\s*:\s*0(?:\.0+)?(?:\s|;|!|$)"
+    r"|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s|;|!|$))",
+    re.IGNORECASE,
+)
+# CSS comments are removed first so `display:/*x*/none` cannot dodge detection.
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_source_content\b[^>]*>", re.IGNORECASE)
 _ATTR_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
@@ -50,7 +58,8 @@ _VOID_TAGS: frozenset[str] = frozenset(
     }
 )
 _HEADING_PREFIX: dict[str, str] = {"h1": "# ", "h2": "## ", "h3": "### "}
-_BLOCK_TAGS: frozenset[str] = frozenset({"p", "div", "section", "article", "li", "pre", "br"})
+_BLOCK_TAGS: frozenset[str] = frozenset({"p", "div", "section", "article", "li", "br"})
+_MAX_FENCE_SEARCH = re.compile(r"`+")
 
 
 @dataclass(frozen=True)
@@ -66,16 +75,54 @@ class NormalizedDocument:
     has_new_subheadings: bool
 
 
+def _is_hidden_style(style: str) -> bool:
+    """Return True when an inline `style` attribute visually hides its element.
+
+    Args:
+        style: Raw inline CSS declaration text.
+
+    Returns:
+        True for `display:none`, `visibility:hidden`, `opacity:0`, or `font-size:0`
+        after CSS comments are stripped.
+    """
+    # Strip comments first: browsers ignore them, so `display:/*x*/none` still hides.
+    return bool(_HIDDEN_STYLE_RE.search(_CSS_COMMENT_RE.sub("", style)))
+
+
+def _fence_code(text: str) -> str:
+    """Wrap preformatted text in a Markdown fence that cannot be closed from inside.
+
+    Args:
+        text: Exact preformatted body (indentation preserved).
+
+    Returns:
+        Fenced Markdown block using a backtick run longer than any inside `text`.
+    """
+    longest = max((len(m.group(0)) for m in _MAX_FENCE_SEARCH.finditer(text)), default=0)
+    # A longer fence than any inner backtick run prevents fence-escape injection.
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
 class _MarkdownHtmlParser(HTMLParser):
     """Minimal clean-room HTML5 parser stripping executable and hidden DOM nodes."""
 
     def __init__(self) -> None:
         """Initialize parser output buffer and tag-matched skip tracking stack."""
         super().__init__(convert_charrefs=True)
+        # Completed (is_preformatted, text) segments; `_chunks` is the open segment.
+        self._blocks: list[tuple[bool, str]] = []
         self._chunks: list[str] = []
         self._skip_depth: int = 0
-        # Track (tag_name, is_hidden) pairs so stray closing tags cannot escape skip mode.
-        self._open_stack: list[tuple[str, bool]] = []
+        self._pre_depth: int = 0
+        # Track (tag, is_hidden, opened_pre) so stray closing tags cannot escape skip mode.
+        self._open_stack: list[tuple[str, bool, bool]] = []
+
+    def _flush(self, preformatted: bool) -> None:
+        """Move the open chunk buffer into `_blocks` as one segment."""
+        if self._chunks:
+            self._blocks.append((preformatted, "".join(self._chunks)))
+            self._chunks = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         """Track skipped executable/hidden subtrees and emit semantic Markdown markers.
@@ -88,20 +135,29 @@ class _MarkdownHtmlParser(HTMLParser):
         # Handle HTML5 void elements without pushing onto `_open_stack`.
         if lower in _VOID_TAGS:
             if self._skip_depth == 0 and lower == "br":
-                self._chunks.append("\n\n")
+                self._chunks.append("\n" if self._pre_depth else "\n\n")
             return
 
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         is_hidden = (
             lower in _DROP_TAGS
             or "hidden" in attr_map
-            or bool(_HIDDEN_STYLE_RE.search(attr_map.get("style", "")))
+            or _is_hidden_style(attr_map.get("style", ""))
         )
-        self._open_stack.append((lower, is_hidden))
+        opened_pre = lower == "pre" and not is_hidden and self._skip_depth == 0
+        self._open_stack.append((lower, is_hidden, opened_pre))
         if is_hidden:
             self._skip_depth += 1
             return
         if self._skip_depth > 0:
+            return
+        if opened_pre:
+            # Only the outermost visible <pre> opens a new preformatted segment.
+            if self._pre_depth == 0:
+                self._flush(False)
+            self._pre_depth += 1
+            return
+        if self._pre_depth > 0:
             return
         if lower in _HEADING_PREFIX:
             self._chunks.append(f"\n\n{_HEADING_PREFIX[lower]}")
@@ -133,29 +189,59 @@ class _MarkdownHtmlParser(HTMLParser):
         unwound = self._open_stack[match_idx:]
         del self._open_stack[match_idx:]
         had_hidden = False
-        for _, was_hidden in unwound:
+        for _, was_hidden, _ in unwound:
             if was_hidden and self._skip_depth > 0:
                 self._skip_depth -= 1
                 had_hidden = True
-        if had_hidden or self._skip_depth > 0:
+        # Close preformatted segments for every visible <pre> unwound by this end tag.
+        for _, _, was_pre in unwound:
+            if was_pre:
+                self._pre_depth -= 1
+                if self._pre_depth == 0:
+                    self._flush(True)
+        if had_hidden or self._skip_depth > 0 or self._pre_depth > 0:
             return
         if lower in _HEADING_PREFIX or lower in _BLOCK_TAGS:
             self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
-        """Append visible text content outside skipped subtrees."""
+        """Append visible text content outside skipped subtrees.
+
+        Args:
+            data: Decoded character data between tags.
+        """
         if self._skip_depth == 0:
             self._chunks.append(data)
 
     def handle_comment(self, data: str) -> None:
-        """Drop all HTML comments unconditionally to neutralize hidden IPI text."""
+        """Drop all HTML comments unconditionally to neutralize hidden IPI text.
+
+        Args:
+            data: Comment body, intentionally ignored.
+        """
 
     def get_markdown(self) -> str:
-        """Collapse excessive blank lines and trim leading/trailing whitespace."""
-        raw = "".join(self._chunks)
-        lines = [" ".join(line.split()) for line in raw.splitlines()]
-        collapsed = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
-        return collapsed.strip()
+        """Collapse prose whitespace, fence `<pre>` blocks verbatim, and trim the result.
+
+        Returns:
+            Markdown with collapsed prose lines and exact-indentation fenced code.
+        """
+        # Close any unterminated <pre> so truncated HTML still fences its code.
+        self._flush(self._pre_depth > 0)
+        # Segments are joined by blank lines so fences never merge with prose.
+        parts: list[str] = []
+        for preformatted, raw in self._blocks:
+            if preformatted:
+                code = raw.replace("\r\n", "\n").strip("\n")
+                if code.strip():
+                    parts.append(_fence_code(code))
+                continue
+            # Prose: collapse intra-line whitespace, then squash runs of blank lines.
+            lines = [" ".join(line.split()) for line in raw.splitlines()]
+            prose = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+            if prose:
+                parts.append(prose)
+        return "\n\n".join(parts).strip()
 
 
 def normalize_unicode_nfc(text: str) -> str:

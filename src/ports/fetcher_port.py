@@ -55,10 +55,12 @@ class FetcherPort(Protocol):
         ...
 
 
+# Tier 3 is a last resort: XHR JSON is preferred over scraping rendered DOM.
 @runtime_checkable
 class BrowserFetcherPort(Protocol):
     """Structural protocol for Tier 3 Playwright XHR interception & DOM fallback."""
 
+    # Implementations must close the browser in try/finally on every exit path.
     async def fetch_rendered(self, url: str, *, timeout_seconds: float = 15.0) -> FetchResponse:
         """Render a JS-gated URL with media route blocking and guaranteed cleanup.
 
@@ -68,5 +70,35 @@ class BrowserFetcherPort(Protocol):
 
         Returns:
             `FetchResponse` containing intercepted XHR JSON and/or rendered DOM.
+        """
+        ...
+
+
+# Adapters cache robots.txt per host and honor the larger of Crawl-delay and 1.0s.
+@runtime_checkable
+class RobotsPolicyPort(Protocol):
+    """Structural protocol for cached `robots.txt` evaluation (`EC-04`)."""
+
+    async def is_allowed(self, url: str, *, user_agent: str) -> bool:
+        """Report whether `user_agent` may fetch `url` under the host's robots rules.
+
+        Args:
+            url: Validated HTTPS target URL.
+            user_agent: Crawler user-agent token matched against robots groups.
+
+        Returns:
+            True when crawling is permitted, False when disallowed.
+        """
+        ...
+
+    async def get_crawl_delay_seconds(self, host: str, *, user_agent: str) -> float | None:
+        """Return the host's declared `Crawl-delay`, if any.
+
+        Args:
+            host: Lowercased hostname whose cached robots file is consulted.
+            user_agent: Crawler user-agent token matched against robots groups.
+
+        Returns:
+            Crawl delay in seconds, or None when the host declares none.
         """
         ...

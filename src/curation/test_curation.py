@@ -47,17 +47,28 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     """Guarantee zero real network sockets are opened during hermetic tests."""
 
     def _forbid_socket(*args: object, **kwargs: object) -> None:
+        """Fail the test immediately if code attempts to construct a socket.
+
+        Args:
+            *args: Positional arguments passed to `socket.socket` (ignored).
+            **kwargs: Keyword arguments passed to `socket.socket` (ignored).
+
+        Raises:
+            AssertionError: Always, because hermetic tests must not open sockets.
+        """
         raise AssertionError("Real network sockets are forbidden in hermetic tests.")
 
     # Patch socket constructor across the entire test session per test case.
     monkeypatch.setattr(socket, "socket", _forbid_socket)
 
 
+# Test modules are skipped because purity rules target production code.
 def _iter_non_test_python_files(directory: Path) -> list[Path]:
     """Return sorted non-test `.py` files recursively under `directory`."""
     return sorted(path for path in directory.rglob("*.py") if not path.name.startswith("test_"))
 
 
+# Docstrings are excluded so LOC reflects executable statements only.
 def _count_logical_executable_lines(source_text: str) -> int:
     """Count executable Python lines excluding blank lines, comments, and docstrings."""
     tree = ast.parse(source_text)
@@ -94,6 +105,7 @@ def _count_logical_executable_lines(source_text: str) -> int:
     return len(exec_lines)
 
 
+# Prefix match covers submodules such as `urllib.request.urlopen`.
 def _is_forbidden_module(module_name: str) -> bool:
     """Return True if `module_name` matches or nests beneath a forbidden prefix."""
     return any(
@@ -131,6 +143,7 @@ def test_purity_curation_has_zero_forbidden_imports_or_calls() -> None:
     assert violations == []
 
 
+# Module-size cap keeps every file reviewable and single-purpose.
 def test_purity_non_test_modules_respect_350_logical_loc_cap() -> None:
     """Verify every non-test `.py` file under `src/` stays at or under 350 logical LOC."""
     for py_file in _iter_non_test_python_files(_SRC_DIR):
@@ -138,6 +151,7 @@ def test_purity_non_test_modules_respect_350_logical_loc_cap() -> None:
         assert count <= 350, f"{py_file.name} has {count} logical LOC (max 350)"
 
 
+# Domain models must reject malformed values at construction time.
 def test_models_exception_hierarchy_and_content_invariants() -> None:
     """Verify exception inheritance, 16 FSM states, and dataclass bounds."""
     from src.curation import exceptions as exc
@@ -186,6 +200,7 @@ def test_models_exception_hierarchy_and_content_invariants() -> None:
         )
 
 
+# EC-01: SSRF defenses must hold for initial URLs, redirects, and resolved IPs.
 def test_ec01_url_policy_blocks_ssrf_protocols_ips_ports_and_traversal() -> None:
     """EC-01: Reject non-HTTPS, userinfo, non-443, private/CGNAT/NAT64 IPs, traversal, >3 hops."""
     from src.curation.exceptions import UrlPolicyError
@@ -251,6 +266,7 @@ def test_ec01_url_policy_blocks_ssrf_protocols_ips_ports_and_traversal() -> None
         validate_url("https://developer.chrome.com/blog/post", allowed, require_resolved_ips=True)
 
 
+# EC-12: only edges in the FSM graph are legal; terminal states stay terminal.
 def test_ec12_lifecycle_fsm_blocks_illegal_transitions_and_allows_evergreen() -> None:
     """EC-12: Block illegal jumps while permitting valid 16-state and evergreen edges."""
     from src.curation.content_models import ContentState
@@ -274,6 +290,7 @@ def test_ec12_lifecycle_fsm_blocks_illegal_transitions_and_allows_evergreen() ->
         validate_transition(ContentState.PUBLISHED, ContentState.DISCOVERED)
 
 
+# EC-15: locale tags become file names, so validation doubles as path-safety.
 def test_ec15_locale_policy_validates_bcp47_rtl_qa_flags_and_fanout() -> None:
     """EC-15: Validate BCP-47 casing, RTL fonts, low-resource QA flags, and path safety."""
     from src.curation.exceptions import LocaleError
@@ -291,7 +308,16 @@ def test_ec15_locale_policy_validates_bcp47_rtl_qa_flags_and_fanout() -> None:
     ar_profile = resolve_locale_font_profile("ar-MA")
     assert ar_profile.direction == "RTL"
     assert ar_profile.font_family == "Noto Sans Arabic"
-    assert ar_profile.visual_qa_supported is True
+    # Arabic has no native visual reviewer configured, so QA support defaults to False.
+    assert ar_profile.visual_qa_supported is False
+    for rtl_lang, expected_font in (
+        ("fa-IR", "Noto Sans Arabic"),
+        ("ur-PK", "Noto Sans Arabic"),
+        ("he-IL", "Noto Sans Hebrew"),
+    ):
+        rtl_profile = resolve_locale_font_profile(rtl_lang)
+        assert (rtl_profile.direction, rtl_profile.font_family) == ("RTL", expected_font)
+    assert resolve_locale_font_profile("fr-FR").visual_qa_supported is True
 
     sw_profile = resolve_locale_font_profile("sw-KE")
     assert sw_profile.direction == "LTR"
@@ -320,6 +346,7 @@ def test_ec15_locale_policy_validates_bcp47_rtl_qa_flags_and_fanout() -> None:
         AudienceProfile("bad", ("fr-FR",), 0.5, 0.5, 0.2, 0.0, 0.0)
 
 
+# EC-03: everything an LLM would read must first pass the IPI sanitizer.
 def test_ec03_normalizer_strips_ipi_and_hardens_fencing() -> None:
     """EC-03: Strip scripts, comments, and hidden DOM; neutralize fence escapes."""
     from src.curation.content_normalizer import (
@@ -363,6 +390,7 @@ def test_ec03_normalizer_strips_ipi_and_hardens_fencing() -> None:
     assert len(doc.simhash_64) == 16
 
 
+# EC-16: NFC normalization must not corrupt French accents or Arabic joiners.
 def test_ec16_unicode_nfc_preserves_french_and_arabic_rtl_and_dedup() -> None:
     """EC-16: Strip zero-width IPI chars without breaking French or Arabic RTL; NFC==NFD."""
     import unicodedata
@@ -396,6 +424,7 @@ def test_ec16_unicode_nfc_preserves_french_and_arabic_rtl_and_dedup() -> None:
     assert simhash_similarity(compute_simhash64(text_a), compute_simhash64(text_a)) == 1.0
 
 
+# EC-11: scores are recomputed in Python, so LLM JSON can never set the total.
 def test_ec11_and_stage0_triage_scoring_rubric_and_strict_parsing() -> None:
     """EC-11 & Stage-0: Verify format mapping bands, pre-filter, and strict JSON rejection."""
     import json
@@ -507,6 +536,7 @@ def test_ec11_and_stage0_triage_scoring_rubric_and_strict_parsing() -> None:
         parse_llm_triage_batch('{"items": [{"item_id": "x", "scores": NaN}]}')
 
 
+# The brief is the Context A -> B contract; identical inputs must hash identically.
 def test_brief_synthesis_contract_determinism_and_gate1_digest() -> None:
     """Verify SynthesisBrief v1 canonical SHA-256, attribution merge, and Gate 1 digest."""
     from pydantic import ValidationError
@@ -607,6 +637,7 @@ def test_brief_synthesis_contract_determinism_and_gate1_digest() -> None:
     assert primary.canonical_url in digest
 
 
+# Port contracts are verified structurally, with no adapter code needed.
 def test_ports_protocols_are_runtime_checkable_and_structurally_typed() -> None:
     """Verify Hexagonal Port protocols support structural typing and transport DTOs."""
     from collections.abc import Sequence
@@ -615,6 +646,7 @@ def test_ports_protocols_are_runtime_checkable_and_structurally_typed() -> None:
         BudgetUsageEntry,
         ContentItem,
         ContentRevision,
+        ContentState,
         SourceSpec,
     )
     from src.curation.locale_policy import AudienceProfile
@@ -625,52 +657,212 @@ def test_ports_protocols_are_runtime_checkable_and_structurally_typed() -> None:
         FetcherPort,
         FetchRequest,
         FetchResponse,
+        RobotsPolicyPort,
     )
     from src.ports.llm_port import BatchTriageLlmPort
     from src.ports.storage_port import StoragePort
 
     class _StubStorage:
+        """Minimal structural `StoragePort` double returning inert values."""
+
         def upsert_sources(self, sources: Sequence[SourceSpec]) -> int:
+            """Count sources without persisting.
+
+            Args:
+                sources: Source specs offered for upsert.
+
+            Returns:
+                Number of sources received.
+            """
             return len(sources)
 
         def save_discovery_batch(
             self, items: Sequence[ContentItem], revisions: Sequence[ContentRevision]
         ) -> int:
+            """Count discovery rows without persisting.
+
+            Args:
+                items: Discovered content items.
+                revisions: Discovered content revisions.
+
+            Returns:
+                Total rows received.
+            """
             return len(items) + len(revisions)
 
         def save_triage_evaluations(self, evaluations: Sequence[TriageEvaluation]) -> int:
+            """Count evaluations without persisting.
+
+            Args:
+                evaluations: Triage evaluations offered for storage.
+
+            Returns:
+                Number of evaluations received.
+            """
             return len(evaluations)
 
         def get_monthly_spend_usd(self, billing_month: str) -> float:
+            """Report zero spend for any month.
+
+            Args:
+                billing_month: Billing period formatted as `YYYY-MM`.
+
+            Returns:
+                Always `0.0`.
+            """
             return 0.0
 
         def record_budget_usage(self, entry: BudgetUsageEntry) -> None:
+            """Discard a budget ledger entry.
+
+            Args:
+                entry: Spend entry to ignore.
+            """
             return None
 
         def save_synthesis_brief(self, item_id: str, brief: SynthesisBrief, json_path: str) -> None:
+            """Discard brief metadata.
+
+            Args:
+                item_id: Approved item identifier.
+                brief: Brief payload to ignore.
+                json_path: Artifact path to ignore.
+            """
+            return None
+
+        def get_items_by_canonical_urls(
+            self, canonical_urls: Sequence[str]
+        ) -> dict[str, ContentItem]:
+            """Return no stored items.
+
+            Args:
+                canonical_urls: URLs to look up.
+
+            Returns:
+                Always an empty mapping.
+            """
+            return {}
+
+        def list_recent_simhashes(self, *, limit: int = 500) -> list[tuple[str, str]]:
+            """Return no stored fingerprints.
+
+            Args:
+                limit: Maximum rows requested.
+
+            Returns:
+                Always an empty list.
+            """
+            return []
+
+        def list_items_by_state(
+            self, state: ContentState, *, limit: int = 100
+        ) -> list[ContentItem]:
+            """Return no items for any state.
+
+            Args:
+                state: Lifecycle state filter.
+                limit: Maximum rows requested.
+
+            Returns:
+                Always an empty list.
+            """
+            return []
+
+        def update_item_state(
+            self, item_id: str, new_state: ContentState, *, updated_at: str
+        ) -> None:
+            """Discard a state transition.
+
+            Args:
+                item_id: Item identifier.
+                new_state: Target lifecycle state.
+                updated_at: ISO-8601 UTC timestamp.
+            """
             return None
 
     class _StubFetcher:
+        """Structural double for both `FetcherPort` and `BrowserFetcherPort`."""
+
         async def fetch_batch(
             self, requests: Sequence[FetchRequest], *, max_bytes: int = 5_242_880
         ) -> list[FetchResponse]:
+            """Return an empty HTTP 200 response per request.
+
+            Args:
+                requests: Requests to answer.
+                max_bytes: Body cap (ignored).
+
+            Returns:
+                One empty `FetchResponse` per request, in order.
+            """
             return [FetchResponse(url=r.url, status_code=200, body="") for r in requests]
 
         async def fetch_rendered(self, url: str, *, timeout_seconds: float = 15.0) -> FetchResponse:
+            """Return an empty rendered response.
+
+            Args:
+                url: Target URL.
+                timeout_seconds: Navigation timeout (ignored).
+
+            Returns:
+                Empty HTTP 200 `FetchResponse`.
+            """
             return FetchResponse(url=url, status_code=200, body="")
 
+    class _StubRobots:
+        """Structural `RobotsPolicyPort` double that allows everything."""
+
+        async def is_allowed(self, url: str, *, user_agent: str) -> bool:
+            """Allow every URL.
+
+            Args:
+                url: Target URL.
+                user_agent: Crawler token (ignored).
+
+            Returns:
+                Always True.
+            """
+            return True
+
+        async def get_crawl_delay_seconds(self, host: str, *, user_agent: str) -> float | None:
+            """Declare no crawl delay.
+
+            Args:
+                host: Hostname (ignored).
+                user_agent: Crawler token (ignored).
+
+            Returns:
+                Always None.
+            """
+            return None
+
     class _StubLlm:
+        """Structural `BatchTriageLlmPort` double returning no evaluations."""
+
         async def evaluate_batch(
             self, fenced_items: Sequence[str], profile: AudienceProfile
         ) -> list[LlmTriageItem]:
+            """Return no triage items.
+
+            Args:
+                fenced_items: Fenced untrusted documents (ignored).
+                profile: Audience profile (ignored).
+
+            Returns:
+                Always an empty list.
+            """
             return []
 
     assert isinstance(_StubStorage(), StoragePort)
     assert isinstance(_StubFetcher(), FetcherPort)
     assert isinstance(_StubFetcher(), BrowserFetcherPort)
+    assert isinstance(_StubRobots(), RobotsPolicyPort)
     assert isinstance(_StubLlm(), BatchTriageLlmPort)
+    # Incomplete structural doubles must not satisfy the widened contracts.
+    assert not isinstance(object(), RobotsPolicyPort)
 
 
+# Each numbered defect below maps to a past audit finding.
 def test_regressions_zero_trust_security_and_edge_cases() -> None:
     """Regression suite covering zero-trust audit defects across SSRF, IPI, NaN, and schemas."""
     import json
@@ -799,13 +991,220 @@ def test_regressions_zero_trust_security_and_edge_cases() -> None:
         SynthesisBrief.model_validate({"brief_id": "b1", "extra_key": 1})
 
 
-def test_purity_non_test_modules_meet_5_percent_comment_density() -> None:
-    """Verify every non-test `.py` file under `src/` has >= 5% explanatory `#` comments."""
-    for py_file in _iter_non_test_python_files(_SRC_DIR):
-        text = py_file.read_text(encoding="utf-8")
-        logical = _count_logical_executable_lines(text)
-        comments = sum(1 for ln in text.splitlines() if ln.strip().startswith("#"))
-        if logical == 0:
+# Counts every non-blank line (docstrings included) as the density denominator.
+def test_purity_all_src_modules_meet_5_percent_comment_density() -> None:
+    """Verify every `.py` file under `src/` (tests included) has >= 5% `#` comment lines."""
+    for py_file in sorted(_SRC_DIR.rglob("*.py")):
+        lines = [ln.strip() for ln in py_file.read_text(encoding="utf-8").splitlines()]
+        non_empty = [ln for ln in lines if ln]
+        if not non_empty:
             continue
-        ratio = comments / logical
-        assert ratio >= 0.05, f"{py_file.name}: {comments}/{logical} ({ratio:.1%}) < 5%"
+        comments = sum(1 for ln in non_empty if ln.startswith("#"))
+        ratio = comments / len(non_empty)
+        assert ratio >= 0.05, f"{py_file.name}: {comments}/{len(non_empty)} ({ratio:.1%}) < 5%"
+
+
+# Principal-review regressions for PR #1 start here.
+def test_pr1_review_normalizer_preserves_pre_indentation_and_blocks_css_hiding() -> None:
+    """Regression: `<pre>` keeps exact indentation in fences; CSS tricks cannot hide IPI text."""
+    from src.curation.content_normalizer import html_to_clean_markdown
+
+    code = "def f(x):\n    if x:\n        return {'a': 1}\n    return None"
+    md = html_to_clean_markdown(f"<p>Intro   text</p><pre><code>{code}</code></pre><p>After</p>")
+    # Prose whitespace still collapses while the fenced code is byte-exact.
+    assert md == f"Intro text\n\n```\n{code}\n```\n\nAfter"
+    # Backticks inside code must not be able to terminate the surrounding fence.
+    tricky = html_to_clean_markdown("<pre>a\n```\nb</pre>")
+    assert tricky.startswith("````\n") and tricky.endswith("\n````")
+    # Hidden nodes inside <pre> are still dropped.
+    assert "SECRET" not in html_to_clean_markdown("<pre>ok<span hidden>SECRET</span></pre>")
+
+    for style in (
+        "display:/*x*/none",
+        "opacity:0",
+        "opacity: 0.0;",
+        "font-size:0",
+        "font-size: 0px",
+        "visibility/**/:hidden",
+    ):
+        out = html_to_clean_markdown(f'<p>Safe</p><div style="{style}">LEAK</div>')
+        assert out == "Safe", style
+    # Visible styles must not be over-stripped.
+    assert "Shown" in html_to_clean_markdown('<p style="opacity:0.5;font-size:0.9em">Shown</p>')
+
+
+def test_pr1_review_brief_deep_immutability_integrity_and_preconditions() -> None:
+    """Regression: frozen angle maps, digest verification, builder preconditions, digest safety."""
+    import dataclasses
+
+    from src.curation.content_models import ContentItem, ContentState, VideoFormat
+    from src.curation.exceptions import ContentStateError, SchemaValidationError
+    from src.curation.locale_policy import get_audience_profile
+    from src.curation.synthesis_brief import (
+        build_synthesis_brief,
+        render_gate1_digest_markdown,
+        verify_brief_integrity,
+    )
+    from src.curation.triage_scoring import LlmTriageItem, TriageScores, evaluate_triage_item
+
+    # Helper factories keep each scenario focused on one behavior.
+    def _item(item_id: str, state: ContentState, title: str = "Title") -> ContentItem:
+        """Build a minimal valid `ContentItem` in `state`."""
+        return ContentItem(
+            item_id=item_id,
+            source_id="android",
+            canonical_url=f"https://developer.android.com/ai-in-android/{item_id}",
+            source_locale="en-US",
+            title=title,
+            lifecycle_state=state,
+            latest_content_sha256="1" * 64,
+            simhash_64="a" * 16,
+            attribution_text="Android Developers — CC-BY-4.0",
+            discovered_at="2026-12-07T00:00:00Z",
+            updated_at="2026-12-07T00:00:00Z",
+        )
+
+    def _eval(item_id: str, rationale: str = "ok", angle: str = "angle") -> object:
+        """Score a fixed LLM item for `item_id` with the given free text."""
+        scores = TriageScores(
+            conceptual_depth=80,
+            visual_explainability=80,
+            learner_relevance=80,
+            language_gap=80,
+            hook_strength=80,
+        )
+        return evaluate_triage_item(
+            LlmTriageItem(
+                item_id=item_id,
+                scores=scores,
+                learner_angles_by_locale={"fr-FR": angle},
+                rationale=rationale,
+            ),
+            eval_id="e1",
+            revision_id="r1",
+            word_count=1000,
+            profile=get_audience_profile("francophone_africa_v1"),
+            model_name="m",
+            evaluated_at="2026-12-07T00:00:00Z",
+        )
+
+    primary = _item("item-1", ContentState.APPROVED_FOR_SYNTHESIS)
+    ev = _eval("item-1")
+    kwargs = {
+        "brief_id": "b1",
+        "clustered_items": [],
+        "target_locales": ["fr-FR"],
+        "target_format": VideoFormat.SHORT_ONLY,
+        "merged_source_markdown": "# Body",
+        "preserved_tech_terms": ["KV-Cache"],
+    }
+    brief = build_synthesis_brief(primary_item=primary, evaluation=ev, **kwargs)  # type: ignore[arg-type]
+
+    # In-place mutation of the angle maps is rejected on both models.
+    with pytest.raises(TypeError):
+        brief.learner_angles_by_locale["fr-FR"] = "tampered"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        ev.learner_angles_by_locale["fr-FR"] = "tampered"  # type: ignore[attr-defined]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ev.rationale = "x"  # type: ignore[attr-defined]
+
+    # JSON round-trip works, is key-sorted, and the digest still verifies.
+    import json
+
+    dumped = json.loads(brief.model_dump_json())
+    assert dumped["learner_angles_by_locale"] == {"fr-FR": "angle"}
+    assert verify_brief_integrity(brief) is True
+    forged = brief.model_copy(update={"merged_source_markdown": "tampered"})
+    assert verify_brief_integrity(forged) is False
+
+    # Builder preconditions: wrong lifecycle state and mismatched evaluation id.
+    with pytest.raises(ContentStateError):
+        build_synthesis_brief(
+            primary_item=_item("item-1", ContentState.TRIAGED_CANDIDATE),
+            evaluation=ev,  # type: ignore[arg-type]
+            **kwargs,  # type: ignore[arg-type]
+        )
+    with pytest.raises(SchemaValidationError):
+        build_synthesis_brief(
+            primary_item=primary,
+            evaluation=_eval("other-item"),  # type: ignore[arg-type]
+            **kwargs,  # type: ignore[arg-type]
+        )
+
+    # Gate 1 digest: CR/LF/control chars cannot forge headings or links.
+    hostile = _item(
+        "item-2", ContentState.TRIAGED_CANDIDATE, "Real\r\n## FAKE\x00 [x](http://evil)"
+    )
+    digest = render_gate1_digest_markdown(
+        [_eval("item-2", rationale="why\n# SPOOF", angle="a\r\n- **Item ID:** forged")],  # type: ignore[list-item]
+        {"item-2": hostile},
+        "2026-12-07T00:00:00Z",
+    )
+    assert "\r" not in digest and "\x00" not in digest
+    assert not any(
+        ln.startswith(("## FAKE", "# SPOOF", "- **Item ID:** forged")) for ln in digest.splitlines()
+    )
+    assert "[x](http" not in digest
+
+
+def test_pr1_review_ports_url_and_locale_hardening() -> None:
+    """Regression: robots port, widened storage port, `//` paths, and locale key validation."""
+    import json
+
+    from src.curation.exceptions import SchemaValidationError
+    from src.curation.triage_scoring import parse_llm_triage_batch
+    from src.curation.url_policy import canonicalize_url, validate_url
+    from src.ports.fetcher_port import RobotsPolicyPort
+    from src.ports.storage_port import StoragePort
+
+    # Both widened ports expose the methods PR #2 adapters will implement.
+    for name in ("is_allowed", "get_crawl_delay_seconds"):
+        assert hasattr(RobotsPolicyPort, name)
+    for name in (
+        "get_items_by_canonical_urls",
+        "list_recent_simhashes",
+        "list_items_by_state",
+        "update_item_state",
+    ):
+        assert hasattr(StoragePort, name)
+
+    # Repeated slashes collapse so prefix allowlists cannot be bypassed or tripped up.
+    assert (
+        canonicalize_url("https://developer.android.com//ai-in-android")
+        == "https://developer.android.com/ai-in-android"
+    )
+    assert canonicalize_url("https://developer.android.com/a///b//c") == (
+        "https://developer.android.com/a/b/c"
+    )
+    validate_url(
+        "https://developer.android.com//ai-in-android",
+        frozenset({"developer.android.com"}),
+        allowed_prefixes=("/ai-in-android",),
+    )
+
+    # Invalid locale keys fail at parse time; valid ones are canonicalized.
+    def _payload(key: str) -> str:
+        """Build a triage batch JSON string using `key` as the locale key."""
+        scores = dict.fromkeys(
+            (
+                "conceptual_depth",
+                "visual_explainability",
+                "learner_relevance",
+                "language_gap",
+                "hook_strength",
+            ),
+            80,
+        )
+        item = {
+            "item_id": "i1",
+            "scores": scores,
+            "learner_angles_by_locale": {key: "angle"},
+            "rationale": "ok",
+        }
+        return json.dumps({"items": [item]})
+
+    for bad_key in ("../etc/passwd", "french!!"):
+        with pytest.raises(SchemaValidationError):
+            parse_llm_triage_batch(_payload(bad_key))
+    parsed = parse_llm_triage_batch(_payload("fr-fr"))
+    assert dict(parsed.items[0].learner_angles_by_locale) == {"fr-FR": "angle"}

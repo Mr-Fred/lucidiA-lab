@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 # Complete directed transition graph aligned with docs/ARCHITECTURE.md §4.
 _ALLOWED_TRANSITIONS: dict[ContentState, frozenset[ContentState]] = {
+    # Entry state: a fetch outcome decides skip, retry, dead-letter, or progress.
     ContentState.DISCOVERED: frozenset(
         {
             ContentState.UNCHANGED_SKIPPED,
@@ -33,6 +34,7 @@ _ALLOWED_TRANSITIONS: dict[ContentState, frozenset[ContentState]] = {
             ContentState.DEAD_LETTER,
         }
     ),
+    # Terminal states below have no outgoing edges, so they can never be revived.
     ContentState.DEAD_LETTER: frozenset(),
     ContentState.FETCHED: frozenset(
         {
@@ -57,6 +59,7 @@ _ALLOWED_TRANSITIONS: dict[ContentState, frozenset[ContentState]] = {
         }
     ),
     ContentState.ARCHIVED_BY_HUMAN: frozenset(),
+    # Context B begins here: only Gate-1-approved items may be storyboarded.
     ContentState.APPROVED_FOR_SYNTHESIS: frozenset({ContentState.STORYBOARD_DRAFTED}),
     ContentState.STORYBOARD_DRAFTED: frozenset({ContentState.STORYBOARD_APPROVED}),
     ContentState.STORYBOARD_APPROVED: frozenset({ContentState.RENDERED_PREVIEW}),
@@ -75,6 +78,7 @@ def can_transition(current: ContentState, target: ContentState) -> bool:
     Returns:
         True if the transition edge exists in the FSM graph, False otherwise.
     """
+    # Unknown states fall back to an empty edge set, so lookups fail closed.
     return target in _ALLOWED_TRANSITIONS.get(current, frozenset())
 
 
