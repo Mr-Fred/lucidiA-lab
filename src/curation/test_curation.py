@@ -272,3 +272,49 @@ def test_ec12_lifecycle_fsm_blocks_illegal_transitions_and_allows_evergreen() ->
         validate_transition(ContentState.REJECTED_LOW_SIGNAL, ContentState.STORYBOARD_DRAFTED)
     with pytest.raises(ContentStateError):
         validate_transition(ContentState.PUBLISHED, ContentState.DISCOVERED)
+
+
+def test_ec15_locale_policy_validates_bcp47_rtl_qa_flags_and_fanout() -> None:
+    """EC-15: Validate BCP-47 casing, RTL fonts, low-resource QA flags, and path safety."""
+    from src.curation.exceptions import LocaleError
+    from src.curation.locale_policy import (
+        AudienceProfile,
+        get_audience_profile,
+        resolve_locale_font_profile,
+        resolve_target_locales,
+        validate_bcp47_locale,
+    )
+
+    assert validate_bcp47_locale("fr-fr") == "fr-FR"
+    assert validate_bcp47_locale("sr-latn-rs") == "sr-Latn-RS"
+
+    ar_profile = resolve_locale_font_profile("ar-MA")
+    assert ar_profile.direction == "RTL"
+    assert ar_profile.font_family == "Noto Sans Arabic"
+    assert ar_profile.visual_qa_supported is True
+
+    sw_profile = resolve_locale_font_profile("sw-KE")
+    assert sw_profile.direction == "LTR"
+    assert sw_profile.visual_qa_supported is False
+
+    am_profile = resolve_locale_font_profile("am-ET")
+    assert am_profile.font_family == "Noto Sans Ethiopic"
+    assert am_profile.visual_qa_supported is False
+
+    # Fan-out deduplicates preserving order across canonicalized inputs.
+    fanout = resolve_target_locales(["fr-fr", "en-US", "FR-FR", "pt-BR", "sw-KE", "ar-MA"])
+    assert [p.locale for p in fanout] == ["fr-FR", "en-US", "pt-BR", "sw-KE", "ar-MA"]
+
+    for bad_locale in ("", "fr_FR", "../etc/passwd", "en/US", "1234", "invalid-locale-tag"):
+        with pytest.raises(LocaleError):
+            validate_bcp47_locale(bad_locale)
+    with pytest.raises(LocaleError):
+        resolve_target_locales([])
+
+    # AudienceProfile registry & weight sum invariants.
+    default_audience = get_audience_profile("francophone_africa_v1")
+    assert default_audience.default_target_locales == ("fr-FR", "en-US")
+    with pytest.raises(LocaleError):
+        get_audience_profile("unknown_cohort")
+    with pytest.raises(ValueError, match=r"sum to 1\.0"):
+        AudienceProfile("bad", ("fr-FR",), 0.5, 0.5, 0.2, 0.0, 0.0)
