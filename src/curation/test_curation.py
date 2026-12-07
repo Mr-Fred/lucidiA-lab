@@ -184,3 +184,91 @@ def test_models_exception_hierarchy_and_content_invariants() -> None:
             estimated_usd=-0.01,
             recorded_at="2026-12-07T00:00:00Z",
         )
+
+
+def test_ec01_url_policy_blocks_ssrf_protocols_ips_ports_and_traversal() -> None:
+    """EC-01: Reject non-HTTPS, userinfo, non-443, private/CGNAT/NAT64 IPs, traversal, >3 hops."""
+    from src.curation.exceptions import UrlPolicyError
+    from src.curation.url_policy import canonicalize_url, validate_url
+
+    allowed = frozenset({"developer.chrome.com", "developer.android.com"})
+    # Canonicalization strips utm_*, hl, and fragments while preserving valid params.
+    clean = canonicalize_url(
+        "https://Developer.Chrome.com:443/blog/ai?utm_source=x&hl=fr&page=2#intro"
+    )
+    assert clean == "https://developer.chrome.com/blog/ai?page=2"
+
+    # Valid allowlisted URL with global IP passes cleanly.
+    validated = validate_url(
+        "https://developer.android.com/ai-in-android/guide",
+        allowed,
+        allowed_prefixes=("/ai-in-android",),
+        resolved_ips=("142.250.190.78",),
+        redirect_hop=3,
+        require_resolved_ips=True,
+    )
+    assert validated == "https://developer.android.com/ai-in-android/guide"
+
+    bad_urls = (
+        "http://developer.chrome.com/blog",
+        "file:///etc/passwd",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/admin",
+        "https://10.0.0.1/internal",
+        "https://evil.example.com/blog",
+        "https://user:pass@developer.chrome.com/blog",
+        "https://developer.chrome.com:8443/blog",
+        "https://developer.chrome.com./blog",
+        "https://developer.android.com/ai-in-android/%2e%2e/admin",
+        "https://developer.android.com/ai-in-android/../admin",
+        "https://developer.android.com/ai-in-android-evil",
+    )
+    for bad in bad_urls:
+        with pytest.raises(UrlPolicyError):
+            validate_url(bad, allowed, allowed_prefixes=("/blog", "/ai-in-android"))
+
+    # Reject private, loopback, metadata, CGNAT, IPv4-mapped IPv6, and NAT64 resolved IPs.
+    bad_ips = (
+        "127.0.0.1",
+        "10.1.2.3",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::ffff:169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "fe80::1%eth0",
+    )
+    for bad_ip in bad_ips:
+        with pytest.raises(UrlPolicyError):
+            validate_url(
+                "https://developer.chrome.com/blog/post",
+                allowed,
+                resolved_ips=(bad_ip,),
+            )
+
+    with pytest.raises(UrlPolicyError):
+        validate_url("https://developer.chrome.com/blog/post", allowed, redirect_hop=4)
+    with pytest.raises(UrlPolicyError):
+        validate_url("https://developer.chrome.com/blog/post", allowed, require_resolved_ips=True)
+
+
+def test_ec12_lifecycle_fsm_blocks_illegal_transitions_and_allows_evergreen() -> None:
+    """EC-12: Block illegal jumps while permitting valid 16-state and evergreen edges."""
+    from src.curation.content_models import ContentState
+    from src.curation.exceptions import ContentStateError
+    from src.curation.lifecycle_fsm import can_transition, validate_transition
+
+    assert validate_transition(ContentState.DISCOVERED, ContentState.FETCHED) is (
+        ContentState.FETCHED
+    )
+    # Evergreen re-crawl and first-attempt 404/410 edges are permitted.
+    assert can_transition(ContentState.UNCHANGED_SKIPPED, ContentState.DISCOVERED)
+    assert can_transition(ContentState.DISCOVERED, ContentState.DEAD_LETTER)
+    assert can_transition(ContentState.APPROVED_FOR_SYNTHESIS, ContentState.STORYBOARD_DRAFTED)
+
+    # Mandatory EC-12 forbidden jumps raise ContentStateError.
+    with pytest.raises(ContentStateError):
+        validate_transition(ContentState.DISCOVERED, ContentState.APPROVED_FOR_SYNTHESIS)
+    with pytest.raises(ContentStateError):
+        validate_transition(ContentState.REJECTED_LOW_SIGNAL, ContentState.STORYBOARD_DRAFTED)
+    with pytest.raises(ContentStateError):
+        validate_transition(ContentState.PUBLISHED, ContentState.DISCOVERED)
