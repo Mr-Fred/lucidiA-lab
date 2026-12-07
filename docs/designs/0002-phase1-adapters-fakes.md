@@ -94,7 +94,7 @@ class SqliteRepository:
     def close(self) -> None: ...
 ```
 
-### Pooled HTTP Batch Client, Rate Limiter & Robots Guard (`http_batch_client.py`)
+### Pooled HTTP Batch Client, Rate Limiter & Robots Guard (`http_batch_client.py`, `robots_adapter.py`)
 
 ```python
 class HostRateLimiter:
@@ -166,6 +166,7 @@ class PlaywrightBrowserAdapter:
 
 ```python
 class RawLlmResponse: ...
+def fence_triage_inputs(items: Sequence[tuple[str, str, str]]) -> tuple[str, ...]: ...
 class BudgetGuardProtocol(Protocol):
     def check_can_spend(
         self, billing_month: str, *, estimated_next_usd: float = 0.0, allow_soft_override: bool = False
@@ -186,10 +187,10 @@ class GeminiBatchTriageAdapter:
 
 ### Key Behavioral Contracts
 
-- **SSRF & Redirect Defense (`http_batch_client.py`):** `HttpBatchClient` uses one pooled `httpx.AsyncClient(follow_redirects=False)` with `asyncio.Semaphore(4)`. Each hop resolves DNS and invokes `validate_url(..., require_resolved_ips=True)` before sending any HTTP request (`EC-02`), streams bodies with a hard `5 MB` cap (`EC-04`), and drops robots-disallowed URLs without transport calls (`EC-04`).
+- **SSRF & Redirect Defense (`http_batch_client.py`, `robots_adapter.py`):** `HttpBatchClient` uses one pooled `httpx.AsyncClient(follow_redirects=False)` with `asyncio.Semaphore(4)`. Each hop resolves DNS and invokes `validate_url(..., require_resolved_ips=True)` before sending any HTTP request (`EC-02`), streams bodies with a hard `5 MB` cap (`EC-04`), and `CachedRobotsGuard` streams `robots.txt` without auto-redirects while dropping disallowed URLs with zero transport calls (`EC-04`).
 - **O(1) SQLite WAL Transactions (`sqlite_repository.py`):** All 7 schema tables (`SOURCES`, `CONTENT_ITEMS`, `CONTENT_REVISIONS`, `TRIAGE_EVALUATIONS`, `HITL_DECISIONS`, `SYNTHESIS_BRIEFS`, `API_BUDGET_LEDGER`) run with `WAL` mode, `foreign_keys=ON`, and single-transaction `executemany` batch commits (`EC-09`). `MonthlyBudgetGuard` halts paid LLM calls at `USD 25.00` soft stop (`USD 30.00` hard cap).
 - **Zero Brittle Selectors (`tier1_feed_adapter.py`, `tier2_doc_adapter.py`, `tier3_browser_adapter.py`):** Extraction follows RSS/Atom/Sitemap -> XHR JSON / JSON-LD / `__NEXT_DATA__` -> semantic HTML5 `<article>`/`<main>` -> `<body>` readability fallback. Tier 2 escalates `< 200`-char JS shells to Tier 3 (`EC-05`) and `PlaywrightBrowserAdapter` intercepts XHR JSON while blocking images, fonts, and media (`EC-06`).
-- **Fail-Closed LLM Triage (`gemini_triage_adapter.py`):** Rejects unfenced inputs, enforces `MonthlyBudgetGuard` before each `<= 10`-item RPC, parses responses with `parse_llm_triage_batch` (`extra="forbid"`), and logs spend to `StoragePort`.
+- **Fail-Closed LLM Triage (`gemini_triage_adapter.py`):** `fence_triage_inputs` wraps articles via `fence_untrusted_content`, rejects unfenced inputs, enforces `MonthlyBudgetGuard` before each `<= 10`-item RPC, parses responses with `parse_llm_triage_batch` (`extra="forbid"`), and logs spend to `StoragePort`.
 
 ## Alternatives Considered
 
@@ -204,7 +205,7 @@ class GeminiBatchTriageAdapter:
 | Slice 1a: Dependencies, Packages & Registry | Infra & Adapters | `pyproject.toml`, `src/adapters/__init__.py`, `src/adapters/fakes/__init__.py`, `src/adapters/source_registry.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "registry"` | 220 |
 | Slice 1b: Stateful In-Memory Fakes | Fakes | `src/adapters/fakes/fake_ports.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "fake"` | 300 |
 | Slice 2: SQLite WAL & MonthlyBudgetGuard | Storage | `src/adapters/sqlite_repository.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "sqlite or budget or ec09"` | 340 |
-| Slice 3: Pooled HTTP Batch Client & Robots Guard | Network | `src/adapters/http_batch_client.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "ec02 or ec04 or ec09"` | 330 |
+| Slice 3: Pooled HTTP Batch Client & Robots Guard | Network | `src/adapters/http_batch_client.py`, `src/adapters/robots_adapter.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "ec02 or ec04 or ec09"` | 330 |
 | Slice 4a: Tier 1 Feed & Sitemap Adapter | Scrapers | `src/adapters/tier1_feed_adapter.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "tier1 or feed"` | 250 |
 | Slice 4b: Tier 2 Semantic HTML & Bounded BFS | Scrapers | `src/adapters/tier2_doc_adapter.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "tier2 or bfs"` | 290 |
 | Slice 5a: Tier 3 Playwright XHR-First Adapter | Browser | `src/adapters/tier3_browser_adapter.py`, `src/adapters/test_adapters.py` | `pytest -q src/adapters/test_adapters.py -k "ec05 or ec06"` | 280 |
