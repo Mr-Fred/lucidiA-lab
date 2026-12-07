@@ -21,16 +21,25 @@ from src.curation.content_models import (
     SourceTier,
     VideoFormat,
 )
+from src.curation.content_normalizer import fence_untrusted_content
 from src.curation.exceptions import (
     ContentStateError,
     PayloadTooLargeError,
+    SchemaValidationError,
     StorageError,
     UrlPolicyError,
 )
 from src.curation.locale_policy import get_audience_profile
 from src.curation.synthesis_brief import build_synthesis_brief
 from src.curation.triage_scoring import TriageScores, evaluate_triage_item
-from src.ports.fetcher_port import FetcherPort, FetchRequest, FetchResponse, RobotsPolicyPort
+from src.ports.fetcher_port import (
+    BrowserFetcherPort,
+    FetcherPort,
+    FetchRequest,
+    FetchResponse,
+    RobotsPolicyPort,
+)
+from src.ports.llm_port import BatchTriageLlmPort
 from src.ports.storage_port import StoragePort
 
 # Keep all non-test helpers private (`_`) so `hb drift` flags only test functions.
@@ -293,6 +302,8 @@ def test_s1_source_registry_unknown_source_and_attribution_formatting() -> None:
 def test_s2_fakes_satisfy_port_protocols_and_storage_metrics() -> None:
     """S2: Check `isinstance` against all 5 ports and `FakeStorage` commit/FSM telemetry."""
     from src.adapters.fakes.fake_ports import (
+        FakeBatchTriageLlm,
+        FakeBrowserFetcher,
         FakeFetcher,
         FakeRobotsPolicy,
         FakeStorage,
@@ -302,11 +313,15 @@ def test_s2_fakes_satisfy_port_protocols_and_storage_metrics() -> None:
     storage = FakeStorage()
     robots = FakeRobotsPolicy()
     fetcher = FakeFetcher(allowed_hosts=frozenset({"developer.chrome.com"}))
+    browser = FakeBrowserFetcher()
+    llm = FakeBatchTriageLlm()
 
     # Verify structural protocol conformance for all 5 Hexagonal Port contracts.
     assert isinstance(storage, StoragePort)
     assert isinstance(robots, RobotsPolicyPort)
     assert isinstance(fetcher, FetcherPort)
+    assert isinstance(browser, BrowserFetcherPort)
+    assert isinstance(llm, BatchTriageLlmPort)
 
     # Empty batch writes incur zero commits; populated writes commit O(1) once per call.
     assert storage.upsert_sources([]) == 0 and storage.db_commit_calls == 0
@@ -364,7 +379,10 @@ def test_s2_fakes_satisfy_port_protocols_and_storage_metrics() -> None:
 
 
 def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
+    """S2: Verify `FakeRobotsPolicy`, `FakeFetcher`, `FakeBrowserFetcher`, and fake LLM."""
     from src.adapters.fakes.fake_ports import (
+        FakeBatchTriageLlm,
+        FakeBrowserFetcher,
         FakeFetcher,
         FakeRobotsPolicy,
     )
@@ -408,3 +426,24 @@ def test_s2_fakes_track_fetcher_robots_browser_and_llm_metrics() -> None:
             )
 
     asyncio.run(_run_fake_fetches())
+
+    # Verify browser `closed` resets to True in `try/finally` and LLM tracks RPC batches.
+    browser = FakeBrowserFetcher({"https://developer.chrome.com/blog/fail": RuntimeError("boom")})
+    assert browser.closed is True
+    with pytest.raises(RuntimeError, match="boom"):
+        asyncio.run(browser.fetch_rendered("https://developer.chrome.com/blog/fail"))
+    assert browser.closed is True and browser.render_calls == 1
+
+    # Unfenced prompts must fail closed with 0 RPC calls; 12 fenced items chunk 10 + 2.
+    llm = FakeBatchTriageLlm(max_batch_size=10)
+    profile = get_audience_profile("francophone_africa_v1")
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(llm.evaluate_batch(["unfenced text"], profile))
+    assert llm.llm_rpc_calls == 0
+    fenced = [
+        fence_untrusted_content(f"id-{i}", f"https://developer.chrome.com/blog/{i}", "body")
+        for i in range(12)
+    ]
+    parsed = asyncio.run(llm.evaluate_batch(fenced, profile))
+    assert len(parsed) == 12
+    assert llm.llm_rpc_calls == 2 and llm.batch_sizes == [10, 2]

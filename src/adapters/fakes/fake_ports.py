@@ -8,6 +8,8 @@ commit, concurrency, render, and LLM RPC metrics for hermetic tests.
 from __future__ import annotations
 
 import asyncio
+import html
+import json
 import logging
 import posixpath
 import re
@@ -25,13 +27,32 @@ from src.curation.content_models import (
     ContentState,
     SourceSpec,
 )
+from src.curation.locale_policy import AudienceProfile
 from src.curation.synthesis_brief import SynthesisBrief
-from src.curation.triage_scoring import TriageEvaluation
-from src.curation.url_policy import validate_url
+from src.curation.triage_scoring import (
+    LlmTriageItem,
+    TriageEvaluation,
+    TriageScores,
+    parse_llm_triage_batch,
+)
+from src.curation.url_policy import canonicalize_url, validate_url
 from src.ports.fetcher_port import FetchRequest, FetchResponse, RobotsPolicyPort
 
 logger = logging.getLogger(__name__)
 _DEFAULT_UA = "LucidiaLabBot/0.1"
+# Match outer <untrusted_source_content id="..."> fence spanning multiline bodies.
+_FENCED_RE = re.compile(
+    r'^<untrusted_source_content\s+id="(?P<item_id>[^"]+)"(?:\s+[^>]*)?>.*</untrusted_source_content>$',
+    re.DOTALL,
+)
+# Fallback 5-axis rubric scores used when FakeBatchTriageLlm has no item override.
+_DEFAULT_SCORES = TriageScores(
+    conceptual_depth=80,
+    visual_explainability=75,
+    learner_relevance=85,
+    language_gap=80,
+    hook_strength=75,
+)
 
 
 def _lower_host_map[V](mapping: Mapping[str, V] | None) -> dict[str, V]:
@@ -379,3 +400,132 @@ class FakeFetcher:
         return list(
             await asyncio.gather(*(self._fetch_one(r, semaphore, max_bytes) for r in requests))
         )
+
+
+class FakeBrowserFetcher:
+    """In-memory `BrowserFetcherPort` guaranteeing `closed = True` in `try/finally`."""
+
+    def __init__(self, routes: Mapping[str, FetchResponse | Exception] | None = None) -> None:
+        """Initialize configurable render routes and lifecycle state.
+
+        Args:
+            routes: Map from URL to rendered `FetchResponse` or exception to raise.
+        """
+        self.routes: dict[str, FetchResponse | Exception] = dict(routes) if routes else {}
+        self.render_calls: int = 0
+        self.rendered_urls: list[str] = []
+        # Start closed so tests observe True -> False -> True lifecycle transitions.
+        self.closed: bool = True
+
+    async def fetch_rendered(self, url: str, *, timeout_seconds: float = 15.0) -> FetchResponse:
+        """Simulate browser rendering with guaranteed `closed = True` cleanup (`EC-05`).
+
+        Args:
+            url: Validated HTTPS target URL.
+            timeout_seconds: Render timeout cap (`0 < timeout_seconds <= 15.0`).
+        Returns:
+            Configured `FetchResponse` for `url`.
+        Raises:
+            FetchError: If timeout is invalid or route is missing/errors.
+            UrlPolicyError: If `url` fails HTTPS canonicalization.
+            Exception: Any configured exception in `self.routes`.
+        """
+        # Enforce the 15s hard render ceiling from docs/ARCHITECTURE.md §3.
+        if timeout_seconds <= 0.0 or timeout_seconds > 15.0:
+            raise _exc.FetchError(f"timeout_seconds must be in (0, 15.0], got {timeout_seconds}.")
+        canonical = canonicalize_url(url)
+        # Toggle closed flag so EC-05 tests verify try/finally cleanup on exceptions.
+        self.closed = False
+        try:
+            self.render_calls += 1
+            self.rendered_urls.append(canonical)
+            outcome = self.routes.get(url) or self.routes.get(canonical)
+            if outcome is None:
+                raise _exc.FetchError(f"No fake browser route configured for {canonical!r}.")
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        finally:
+            self.closed = True
+
+
+class FakeBatchTriageLlm:
+    """In-memory `BatchTriageLlmPort` verifying IPI fencing and `extra='forbid'` schemas."""
+
+    def __init__(
+        self,
+        scores_by_item_id: Mapping[str, TriageScores] | None = None,
+        default_scores: TriageScores | None = None,
+        max_batch_size: int = 10,
+    ) -> None:
+        """Configure per-item or fallback rubric scores and RPC chunk size.
+
+        Args:
+            scores_by_item_id: Optional map from `item_id` to `TriageScores`.
+            default_scores: Fallback `TriageScores` when an item ID is absent.
+            max_batch_size: Items per simulated LLM RPC (`1..10`).
+        Raises:
+            ValueError: If `max_batch_size` is outside `1..10`.
+        """
+        if max_batch_size < 1 or max_batch_size > 10:
+            raise ValueError("FakeBatchTriageLlm.max_batch_size must be between 1 and 10.")
+        self.scores_by_item_id: dict[str, TriageScores] = (
+            dict(scores_by_item_id) if scores_by_item_id else {}
+        )
+        self.default_scores = default_scores if default_scores is not None else _DEFAULT_SCORES
+        self.max_batch_size: int = max_batch_size
+        # Track RPC batch sizes and item IDs for EC-10 verification.
+        self.llm_rpc_calls: int = 0
+        self.batch_sizes: list[int] = []
+        self.evaluated_item_ids: list[str] = []
+
+    async def evaluate_batch(
+        self, fenced_items: Sequence[str], profile: AudienceProfile
+    ) -> list[LlmTriageItem]:
+        """Validate `<untrusted_source_content>` fences and round-trip strict JSON.
+
+        Args:
+            fenced_items: Sequence of IPI-fenced article prompt blocks.
+            profile: Target `AudienceProfile` whose default locales receive angles.
+        Returns:
+            List of strictly validated `LlmTriageItem` DTOs.
+        Raises:
+            SchemaValidationError: If any block lacks `<untrusted_source_content>` fencing.
+        """
+        if not fenced_items:
+            return []
+        # Verify all fences fail-closed before incrementing any RPC counter.
+        item_ids: list[str] = []
+        for raw_block in fenced_items:
+            stripped = raw_block.strip()
+            match = _FENCED_RE.fullmatch(stripped)
+            if match is None or stripped.count("</untrusted_source_content>") != 1:
+                logger.warning("Rejected unfenced triage item in FakeBatchTriageLlm")
+                raise _exc.SchemaValidationError(
+                    "Items must use <untrusted_source_content id='...'> fencing."
+                )
+            item_ids.append(html.unescape(match.group("item_id")))
+
+        results: list[LlmTriageItem] = []
+        # Chunk fenced items into <= 10-item RPC batches (EC-10).
+        for idx in range(0, len(item_ids), self.max_batch_size):
+            chunk = item_ids[idx : idx + self.max_batch_size]
+            # Build raw JSON payload and round-trip through ConfigDict(extra="forbid") parser.
+            raw_items = [
+                {
+                    "item_id": iid,
+                    "scores": self.scores_by_item_id.get(iid, self.default_scores).model_dump(),
+                    "learner_angles_by_locale": {
+                        loc: f"Angle for {iid} ({loc})" for loc in profile.default_target_locales
+                    },
+                    "rationale": f"Simulated triage rationale for {iid}.",
+                }
+                for iid in chunk
+            ]
+            parsed = parse_llm_triage_batch(json.dumps({"items": raw_items}))
+            # Record RPC metrics only after strict schema validation succeeds.
+            self.llm_rpc_calls += 1
+            self.batch_sizes.append(len(chunk))
+            self.evaluated_item_ids.extend(chunk)
+            results.extend(parsed.items)
+        return results
