@@ -505,3 +505,103 @@ def test_ec11_and_stage0_triage_scoring_rubric_and_strict_parsing() -> None:
         parse_llm_triage_batch(bad_extra)
     with pytest.raises(SchemaValidationError):
         parse_llm_triage_batch('{"items": [{"item_id": "x", "scores": NaN}]}')
+
+
+def test_brief_synthesis_contract_determinism_and_gate1_digest() -> None:
+    """Verify SynthesisBrief v1 canonical SHA-256, attribution merge, and Gate 1 digest."""
+    from pydantic import ValidationError
+
+    from src.curation.content_models import ContentItem, ContentState, VideoFormat
+    from src.curation.locale_policy import get_audience_profile
+    from src.curation.synthesis_brief import (
+        build_synthesis_brief,
+        render_gate1_digest_markdown,
+    )
+    from src.curation.triage_scoring import (
+        LlmTriageItem,
+        TriageScores,
+        evaluate_triage_item,
+    )
+
+    primary = ContentItem(
+        item_id="item-1",
+        source_id="android",
+        canonical_url="https://developer.android.com/ai-in-android/gemini-nano",
+        source_locale="en-US",
+        title="Gemini Nano On-Device",
+        lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        latest_content_sha256="1" * 64,
+        simhash_64="a" * 16,
+        attribution_text="Android Developers — CC-BY-4.0",
+        discovered_at="2026-12-07T00:00:00Z",
+        updated_at="2026-12-07T00:00:00Z",
+    )
+    duplicate = ContentItem(
+        item_id="item-2",
+        source_id="googleblog",
+        canonical_url="https://developers.googleblog.com/gemini-nano-launch",
+        source_locale="en-US",
+        title="Gemini Nano Launch",
+        lifecycle_state=ContentState.DUPLICATE_CLUSTERED,
+        latest_content_sha256="2" * 64,
+        simhash_64="a" * 16,
+        attribution_text="Google Developers Blog — Canonical Attribution",
+        discovered_at="2026-12-07T00:00:00Z",
+        updated_at="2026-12-07T00:00:00Z",
+        cluster_parent_id="item-1",
+    )
+    ev = evaluate_triage_item(
+        LlmTriageItem(
+            item_id="item-1",
+            scores=TriageScores(
+                conceptual_depth=88,
+                visual_explainability=82,
+                learner_relevance=92,
+                language_gap=84,
+                hook_strength=80,
+            ),
+            learner_angles_by_locale={"fr-fr": "Inférence hors-ligne pour étudiants"},
+            rationale="Offline AI removes cloud cost barriers.",
+        ),
+        eval_id="eval-1",
+        revision_id="rev-1",
+        word_count=1400,
+        profile=get_audience_profile("francophone_africa_v1"),
+        model_name="gemini-2.5-flash",
+        evaluated_at="2026-12-07T00:00:00Z",
+    )
+    brief_a = build_synthesis_brief(
+        brief_id="brief-001",
+        primary_item=primary,
+        evaluation=ev,
+        clustered_items=[duplicate],
+        target_locales=["fr-fr", "en-US", "ar-MA"],
+        target_format=VideoFormat.DUAL_FUNNEL,
+        merged_source_markdown="# Gemini Nano\n\nOn-device inference architecture.",
+        preserved_tech_terms=["Gemini Nano", "KV-Cache", "Gemini Nano"],
+    )
+    brief_b = build_synthesis_brief(
+        brief_id="brief-001",
+        primary_item=primary,
+        evaluation=ev,
+        clustered_items=[duplicate],
+        target_locales=["fr-FR", "en-us", "ar-ma"],
+        target_format=VideoFormat.DUAL_FUNNEL,
+        merged_source_markdown="# Gemini Nano\n\nOn-device inference architecture.",
+        preserved_tech_terms=["Gemini Nano", "KV-Cache"],
+    )
+    assert brief_a.brief_sha256 == brief_b.brief_sha256
+    assert brief_a.target_locales == ("fr-FR", "en-US", "ar-MA")
+    assert brief_a.cc_by_attribution_lines == (
+        "Android Developers — CC-BY-4.0",
+        "Google Developers Blog — Canonical Attribution",
+    )
+    assert brief_a.preserved_tech_terms == ("Gemini Nano", "KV-Cache")
+    # Brief is strictly frozen (immutable).
+    with pytest.raises(ValidationError):
+        brief_a.brief_id = "mutated"
+
+    digest = render_gate1_digest_markdown([ev], {"item-1": primary}, "2026-12-07T00:00:00Z")
+    assert "Gemini Nano On-Device" in digest
+    assert "DUAL_FUNNEL" in digest
+    assert primary.canonical_url in digest
