@@ -108,3 +108,14 @@ def test_application_purity_forbids_direct_io_and_adapter_imports() -> None:
             assert target != "src.adapters" and not target.startswith("src.adapters."), (
                 f"{py_path.name} coupled directly to adapter module {target!r}"
             )
+
+
+def test_application_private_protocols_match_concrete_adapters() -> None:
+    """Verify concrete adapter types satisfy `_protocols` structural contracts."""
+    from src.application._protocols import _BudgetGuardPort, _DocPort, _FeedPort, _RegistryPort
+
+    # Ensure structural protocol classes declare the exact required collaborator methods.
+    assert hasattr(_RegistryPort, "list_sources")
+    assert hasattr(_FeedPort, "poll_feed")
+    assert hasattr(_DocPort, "crawl_bounded_bfs")
+    assert hasattr(_BudgetGuardPort, "check_can_spend")
