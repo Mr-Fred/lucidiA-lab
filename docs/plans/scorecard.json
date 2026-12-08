@@ -18,7 +18,7 @@
       "verification_command": "pytest -q src/application/test_pipelines.py -k \"purity\"",
       "est_loc": 210,
       "status": "passed",
-      "evidence": "pytest -q 55 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits e239391"
+      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits e239391"
     },
     {
       "id": "S2",
@@ -28,7 +28,7 @@
       "verification_command": "pytest -q src/adapters/test_adapters.py -k \"sqlite\"",
       "est_loc": 190,
       "status": "passed",
-      "evidence": "pytest -q 55 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 4de4e8d, e684ec2"
+      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 4de4e8d, e684ec2"
     },
     {
       "id": "S3",
@@ -38,7 +38,7 @@
       "verification_command": "pytest -q -k \"batched or markdown\"",
       "est_loc": 260,
       "status": "passed",
-      "evidence": "pytest -q 55 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 767466b, e684ec2"
+      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 767466b, e684ec2"
     },
     {
       "id": "S4",
@@ -48,7 +48,7 @@
       "verification_command": "pytest -q src/application/test_pipelines.py -k \"ec07 or ec08 or ec09 or discovery\"",
       "est_loc": 340,
       "status": "passed",
-      "evidence": "pytest -q 55 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits be06568, d1fb767, ab16c99"
+      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits be06568, d1fb767, ab16c99"
     },
     {
       "id": "S5",
@@ -58,7 +58,7 @@
       "verification_command": "pytest -q src/application/test_pipelines.py -k \"ec10 or ec13 or ec14 or curation\"",
       "est_loc": 350,
       "status": "passed",
-      "evidence": "pytest -q 55 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 1b42cf8, 4f7220c"
+      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 1b42cf8, 4f7220c"
     },
     {
       "id": "S6",
@@ -68,7 +68,7 @@
       "verification_command": "pytest -q && ruff check . && mypy src lucidia_tool.py",
       "est_loc": 310,
       "status": "passed",
-      "evidence": "pytest -q 55 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits e1d9858"
+      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits e1d9858"
     },
     {
       "id": "S7",
@@ -78,7 +78,7 @@
       "verification_command": "hb check && hb drift --mode blocking docs/designs/0003-phase1-pipelines-cli.md .",
       "est_loc": 160,
       "status": "passed",
-      "evidence": "pytest -q 55 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits this commit"
+      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits this commit"
     }
   ],
   "rubric": [
@@ -100,5 +100,6 @@
       "status": "pending",
       "evidence": ""
     }
-  ]
+  ],
+  "review_round_2": "commits 311c1c6, 03a3fb5: trailing-slash wire fix, BFS fallback, Gate 1 atomicity, dry-run ledger isolation, docstrings; live 6/6 sources, errors=()"
 }
