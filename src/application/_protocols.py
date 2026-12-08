@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from src.curation.content_models import SourceSpec
-from src.ports.fetcher_port import FetchRequest, FetchResponse
+from src.ports.fetcher_port import FetchRequest
 
 
 # Structural views avoid coupling application pipelines to concrete adapter dataclasses.
@@ -137,7 +137,3 @@ class _BudgetGuardPort(Protocol):
         allow_soft_override: bool = False,
     ) -> float:
         """Assert monthly spend ceiling before paid RPC calls."""
-
-
-# Touch FetchResponse so runtime type usage stays clean under F401/mypy.
-_BROWSER_RESPONSE_TYPE = FetchResponse

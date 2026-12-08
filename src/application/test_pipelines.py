@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import ast
 import socket
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from src.ports.fetcher_port import FetchResponse
 
 _APPLICATION_DIR = Path(__file__).resolve().parent
 # Application pipelines depend strictly on pure curation and protocol ports.
@@ -163,3 +166,260 @@ def test_discovery_ec09_single_batch_commit_with_real_adapters() -> None:
     assert (rep.sources_polled, rep.new_or_updated_items) == (2, 2)
     # Strictly O(1) commits: 1 for upsert_sources + 1 for save_discovery_batch.
     assert db.db_commit_calls == 2
+
+
+def _make_discovery_pipe(
+    routes: Mapping[str, FetchResponse | Exception],
+    *,
+    redirects: Mapping[str, tuple[str, ...]] | None = None,
+    browser_routes: Mapping[str, FetchResponse | Exception] | None = None,
+    max_items: int = 15,
+) -> tuple[Any, Any, Any]:
+    """Build hermetic DiscoveryPipeline backed by FakeStorage and real Tier 1/2 adapters.
+
+    Args:
+        routes: FakeFetcher URL response or exception map.
+        redirects: Optional simulated HTTP redirect chains per URL.
+        browser_routes: Optional Playwright render routes for Tier 3 hubs.
+        max_items: Maximum items retained per source per pass.
+    Returns:
+        Tuple `(pipeline, fake_storage, fake_fetcher)` for assertions.
+    """
+    from src.adapters import (
+        source_registry,
+        tier1_feed_adapter,
+        tier2_doc_adapter,
+        tier3_browser_adapter,
+    )
+    from src.adapters.fakes import fake_ports
+    from src.application import DiscoveryPipeline
+
+    reg, db, rob = (
+        source_registry.SourceRegistry(),
+        fake_ports.FakeStorage(),
+        fake_ports.FakeRobotsPolicy(),
+    )
+    fet = fake_ports.FakeFetcher(
+        routes=routes,
+        redirect_chains=redirects,
+        allowed_hosts=reg.all_allowed_hosts(),
+        robots_policy=rob,
+    )
+    brw = fake_ports.FakeBrowserFetcher(routes=browser_routes)
+    pipe = DiscoveryPipeline(
+        registry=reg,
+        storage=db,
+        feed_adapter=tier1_feed_adapter.Tier1FeedAdapter(fet, robots_guard=rob),
+        doc_adapter=tier2_doc_adapter.Tier2DocAdapter(fet, browser_fetcher=brw, robots_guard=rob),
+        browser_adapter=brw,
+        catalog_extractor=tier3_browser_adapter.extract_catalog_entries,
+        max_items_per_source=max_items,
+    )
+    return pipe, db, fet
+
+
+def test_discovery_ec07_bounded_bfs_evergreen_skip_and_protected_states() -> None:
+    """EC-07: Verify depth-2 BFS bounds, <15% evergreen skips, r2 updates, and protected rows."""
+    import asyncio
+    from dataclasses import replace
+
+    from src.curation.content_models import ContentItem, ContentRevision, ContentState
+    from src.ports.fetcher_port import FetchResponse
+
+    base = "https://developer.android.com/ai-in-android"
+    d1 = "https://developer.android.com/ai-in-android/gemini-nano"
+    d2 = "https://developer.android.com/ai-in-android/ml-kit"
+    d3 = "https://developer.android.com/ai-in-android/depth3-too-far"
+    off = "https://developer.android.com/games/ignored-prefix"
+    prose = " ".join(f"tensor{i}" for i in range(60))
+    routes: dict[str, FetchResponse | Exception] = {
+        base: FetchResponse(
+            base,
+            200,
+            f"<article><h1>AI</h1><a href='{d1}'>1</a>"
+            f"<a href='{off}'>x</a><p>{prose}</p></article>",
+        ),
+        d1: FetchResponse(
+            d1, 200, f"<article><h1>Nano</h1><a href='{d2}'>2</a><p>{prose}</p></article>"
+        ),
+        d2: FetchResponse(
+            d2, 200, f"<article><h1>ML</h1><a href='{d3}'>3</a><p>{prose}</p></article>"
+        ),
+        d3: FetchResponse(
+            d3, 200, "<article><h1>Depth 3</h1><p>Ignored beyond max depth 2.</p></article>"
+        ),
+        off: FetchResponse(
+            off, 200, "<article><h1>Off Prefix</h1><p>Should not crawl.</p></article>"
+        ),
+    }
+    pipe, db, fet = _make_discovery_pipe(routes)
+    rep1 = asyncio.run(pipe.run(source_ids=("android_ai",), now_iso="2026-06-01T00:00:00Z"))
+    assert rep1.new_or_updated_items == 3
+    assert set(db.items_by_url) == {base, d1, d2}
+
+    # Pass 2: unchanged content increments unchanged_skips without creating revision r2.
+    rep2 = asyncio.run(pipe.run(source_ids=("android_ai",), now_iso="2026-06-02T00:00:00Z"))
+    assert rep2.unchanged_skips == 3
+    assert all(len(revs) == 1 for revs in db.revisions_by_item.values())
+
+    # Simulate an item in DISCOVERED remaining unchanged -> FSM transitions to UNCHANGED_SKIPPED.
+    d1_item: ContentItem = db.items_by_url[d1]
+    db.items_by_id[d1_item.item_id] = db.items_by_url[d1] = replace(
+        d1_item, lifecycle_state=ContentState.DISCOVERED
+    )
+    # Simulate an APPROVED_FOR_SYNTHESIS item whose body updates on origin -> remains protected!
+    d2_item: ContentItem = db.items_by_url[d2]
+    db.items_by_id[d2_item.item_id] = db.items_by_url[d2] = replace(
+        d2_item, lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS
+    )
+    fet.routes[base] = FetchResponse(
+        base,
+        200,
+        f"<article><h1>AI</h1><a href='{d1}'>1</a><h2>New Benchmark</h2>"
+        f"<p>{prose} extra new section content</p></article>",
+    )
+    fet.routes[d2] = FetchResponse(
+        d2, 200, f"<article><h1>ML v2</h1><h2>Updated</h2><p>{prose} rewritten</p></article>"
+    )
+    rep3 = asyncio.run(pipe.run(source_ids=("android_ai",), now_iso="2026-06-03T00:00:00Z"))
+    assert rep3.unchanged_skips == 1
+    assert db.items_by_url[d1].lifecycle_state is ContentState.UNCHANGED_SKIPPED
+    assert db.items_by_url[d2].lifecycle_state is ContentState.APPROVED_FOR_SYNTHESIS
+    revs_base: list[ContentRevision] = db.revisions_by_item[db.items_by_url[base].item_id]
+    assert len(revs_base) == 2 and revs_base[-1].revision_number == 2
+
+
+def test_discovery_tier1_304_fallback_sitemapindex_cap_and_url_isolation() -> None:
+    """Verify 304 skips, candidate feed fallback, <=2 sitemapindex fan-out, and URL isolation."""
+    import asyncio
+
+    from src.curation.exceptions import FetchError
+    from src.ports.fetcher_port import FetchResponse
+
+    ag_bad = "https://antigravity.google/blog/sitemap.xml"
+    ag_rss = "https://antigravity.google/blog/feed.xml"
+    ag_post = "https://antigravity.google/blog/release-v1"
+    gb_map = "https://developers.googleblog.com/feeds/posts/default"
+    subs = [f"https://developers.googleblog.com/sub-{i}.xml" for i in range(4)]
+    idx_xml = (
+        "<sitemapindex>"
+        + "".join(f"<sitemap><loc>{u}</loc></sitemap>" for u in subs)
+        + "</sitemapindex>"
+    )
+    p0 = "https://developers.googleblog.com/post-0"
+    p1 = "https://developers.googleblog.com/post-1"
+    p2 = "https://developers.googleblog.com/post-2-ignored-beyond-cap"
+    bad_redir = "https://developers.googleblog.com/offhost-bounce"
+    routes: dict[str, FetchResponse | Exception] = {
+        ag_bad: FetchError("HTTP 404 Not Found"),
+        ag_rss: FetchResponse(
+            ag_rss,
+            200,
+            f"<rss><channel><item><title>AG</title><link>{ag_post}</link></item></channel></rss>",
+            "application/xml",
+            etag='"v1"',
+        ),
+        ag_post: FetchResponse(
+            ag_post, 200, "<article><h1>AG</h1><p>" + ("agent " * 50) + "</p></article>"
+        ),
+        gb_map: FetchResponse(gb_map, 200, idx_xml, "application/xml"),
+        subs[0]: FetchResponse(
+            subs[0],
+            200,
+            f"<urlset><url><loc>{p0}</loc></url><url><loc>{bad_redir}</loc></url></urlset>",
+            "application/xml",
+        ),
+        subs[1]: FetchResponse(
+            subs[1], 200, f"<urlset><url><loc>{p1}</loc></url></urlset>", "application/xml"
+        ),
+        subs[2]: FetchResponse(
+            subs[2], 200, f"<urlset><url><loc>{p2}</loc></url></urlset>", "application/xml"
+        ),
+        p0: FetchResponse(p0, 200, "<article><h1>P0</h1><p>" + ("depth " * 50) + "</p></article>"),
+        p1: FetchResponse(p1, 200, "<article><h1>P1</h1><p>" + ("webgl " * 50) + "</p></article>"),
+        p2: FetchResponse(
+            p2, 200, "<article><h1>P2</h1><p>Should not be polled beyond cap 2.</p></article>"
+        ),
+    }
+    redirs = {bad_redir: (bad_redir, "https://evil.example.com/phish")}
+    pipe, db, fet = _make_discovery_pipe(routes, redirects=redirs)
+    rep = asyncio.run(
+        pipe.run(
+            source_ids=("antigravity_blog", "google_developers_blog"),
+            now_iso="2026-06-01T00:00:00Z",
+        )
+    )
+    # First 2 sub-sitemaps ran + evil redirect isolated without aborting p0/p1/ag_post.
+    assert set(db.items_by_url) == {ag_post, p0, p1}
+    assert any("offhost-bounce" in e for e in rep.errors)
+    # Third nested sitemap must remain unpolled due to the <=2 sitemapindex fan-out cap.
+    assert subs[2] not in fet.requested_urls
+
+    # Conditional 304 on antigravity Pass 2 skips polling cleanly.
+    fet.routes[ag_rss] = FetchResponse(ag_rss, 304, "", etag='"v1"')
+    rep2 = asyncio.run(pipe.run(source_ids=("antigravity_blog",), now_iso="2026-06-02T00:00:00Z"))
+    assert rep2.not_modified_skips == 1
+
+
+def test_discovery_tier3_catalog_and_ec08_cross_source_clustering() -> None:
+    """EC-08 & Tier 3: Verify XHR catalog ingestion and flat 1-level cross-source clustering."""
+    import asyncio
+    import json
+
+    from src.curation.content_models import ContentState
+    from src.ports.fetcher_port import FetchResponse
+
+    cat_seed = "https://developers.google.com/solutions/catalog"
+    cat_item = "https://developers.google.com/solutions/catalog/gemini-rag"
+    # Give catalog card unrelated prose so it does not cross-cluster with Android/Chrome twin.
+    cat_text = " ".join(f"solutionkit{i}" for i in range(60))
+    shared_text = " ".join(f"architecture{i}" for i in range(60))
+    u_a = "https://developer.android.com/ai-in-android"
+    u_c_feed = "https://developer.chrome.com/blog/feed.xml"
+    u_c = "https://developer.chrome.com/blog/same-launch"
+    # Simulate Playwright XHR interception payload extracted via extract_catalog_entries.
+    xhr = json.dumps(
+        {"solutions": [{"url": cat_item, "title": "RAG Blueprint", "summary": "Vector catalog"}]}
+    )
+    routes: dict[str, FetchResponse | Exception] = {
+        cat_item: FetchResponse(
+            cat_item,
+            200,
+            f"<article><h1>RAG Blueprint</h1><p>{cat_text} vector database</p></article>",
+        ),
+        u_a: FetchResponse(
+            u_a, 200, f"<article><h1>Gemini Launch</h1><p>{shared_text} unique</p></article>"
+        ),
+        u_c_feed: FetchResponse(
+            u_c_feed,
+            200,
+            f"<rss><channel><item><title>Twin</title><link>{u_c}</link></item></channel></rss>",
+            "application/xml",
+        ),
+        u_c: FetchResponse(
+            u_c, 200, f"<article><h1>Gemini Launch</h1><p>{shared_text} unique</p></article>"
+        ),
+    }
+    # Pass intercepted XHR payload only on Tier 3 seed page via FakeBrowserFetcher.
+    pipe, db, _ = _make_discovery_pipe(
+        routes,
+        browser_routes={
+            cat_seed: FetchResponse(cat_seed, 200, "<html></html>", intercepted_json=xhr)
+        },
+    )
+    rep = asyncio.run(
+        pipe.run(
+            source_ids=("google_solutions_catalog", "android_ai", "chrome_blog"),
+            now_iso="2026-06-01T00:00:00Z",
+        )
+    )
+    assert rep.tier3_fetches == 1
+    assert rep.clustered_duplicates == 1
+    assert db.items_by_url[cat_item].lifecycle_state is ContentState.FETCHED
+    # Primary Chrome item (polled first) remains FETCHED while Android twin clusters underneath.
+    primary = db.items_by_url[u_c]
+    child = db.items_by_url[u_a]
+    assert child.lifecycle_state is ContentState.DUPLICATE_CLUSTERED
+    assert child.cluster_parent_id == primary.item_id
+    # Confirm StoragePort.list_clustered_children exposes the linked duplicate cleanly.
+    assert [k.item_id for k in db.list_clustered_children(primary.item_id)] == [child.item_id]

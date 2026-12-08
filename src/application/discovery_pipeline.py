@@ -96,7 +96,15 @@ class DiscoveryPipeline:
     async def _fetch_docs(
         self, src: SourceSpec, reqs: Sequence[FetchRequest], errs: list[str]
     ) -> list[_DocItem]:
-        """Fetch docs in batch, isolating individual URL failures if batch fails."""
+        """Fetch docs in batch, isolating individual URL failures if batch fails.
+
+        Args:
+            src: Owning `SourceSpec` defining allowlists.
+            reqs: Conditional fetch requests.
+            errs: Mutable error list recording per-URL failures.
+        Returns:
+            Successfully extracted documents.
+        """
         if not reqs:
             return []
         try:
@@ -115,7 +123,15 @@ class DiscoveryPipeline:
     async def _poll_tier1(
         self, src: SourceSpec, ts: str, errs: list[str]
     ) -> tuple[bool, bool, list[_DocItem]]:
-        """Poll candidate feeds with `304` checks and `<= 2` sub-sitemap fan-out."""
+        """Poll candidate feeds with `304` checks and `<= 2` sub-sitemap fan-out.
+
+        Args:
+            src: Tier 1 `SourceSpec`.
+            ts: Run ISO-8601 UTC timestamp string.
+            errs: Mutable error collector.
+        Returns:
+            Tuple `(feed_hit, not_modified_skip, extracted_docs)`.
+        """
         etag, lm = self._db.get_source_poll_metadata(src.source_id)
         cap, urls, ok = min(src.max_items_per_run, self._cap), list[str](), False
         # Try candidate feeds sequentially (e.g., 404 sitemap.xml before rss.xml).
@@ -170,6 +186,7 @@ class DiscoveryPipeline:
         ts = now_iso or datetime.now(UTC).isoformat().replace("+00:00", "Z")
         all_src = list(self._reg.list_sources())
         if source_ids is not None:
+            # Fail fast on typos in caller-provided source IDs before touching DB state.
             if unk := sorted(set(source_ids) - {s.source_id for s in all_src}):
                 raise ValueError(f"Unknown source_ids requested: {unk}")
             selected = [s for s in all_src if s.source_id in set(source_ids)]
@@ -189,6 +206,7 @@ class DiscoveryPipeline:
                     hit, skip, docs = await self._poll_tier1(src, ts, errs)
                     t1, nm = t1 + int(hit), nm + int(skip)
                 elif src.primary_tier is SourceTier.TIER2_HTML:
+                    # Enforce depth <= 2 BFS and path prefix allowlists via Tier2DocAdapter.
                     docs = list(await self._docs.crawl_bounded_bfs(src))[: self._cap]
                 else:
                     # Render Tier 3 SPA hub, extract catalog cards, then enrich details.
@@ -196,6 +214,7 @@ class DiscoveryPipeline:
                     rnd = await self._browser.fetch_rendered(src.seed_url)
                     cap = min(src.max_items_per_run, self._cap)
                     cats = list(self._extractor(rnd, src))[:cap] if self._extractor else []
+                    # Fetch full article Markdown for each allowlisted catalog entry URL.
                     docs = await self._fetch_docs(src, [FetchRequest(c.url) for c in cats], errs)
                     by_u = {d.canonical_url: d for d in docs if d.markdown_body.strip()}
                     for c in cats:
@@ -225,7 +244,14 @@ class DiscoveryPipeline:
     def _persist_candidates(
         self, cands: dict[str, tuple[SourceSpec, str, str, str]], ts: str
     ) -> tuple[int, int, int]:
-        """Diff revisions, cluster cross-source duplicates (`EC-08`), and commit once (`EC-09`)."""
+        """Diff existing revisions, cluster cross-source duplicates (`EC-08`), and commit (`EC-09`).
+
+        Args:
+            cands: Mapping from canonical URL to `(source, title, markdown, locale)`.
+            ts: Run ISO-8601 UTC timestamp string.
+        Returns:
+            Tuple `(unchanged_skips, clustered_duplicates, new_or_updated_items)`.
+        """
         if not cands:
             return 0, 0, 0
         ex_map = self._db.get_items_by_canonical_urls(list(cands.keys()))
@@ -331,14 +357,29 @@ class DiscoveryPipeline:
 
 
 def _is_xml(url: str) -> bool:
-    """Return whether URL path targets an `.xml` sitemap."""
+    """Return whether URL path targets an `.xml` sitemap.
+
+    Args:
+        url: Candidate HTTPS URL discovered in a feed or sitemap.
+    Returns:
+        `True` if URL path ends with `.xml`.
+    """
     return url.split("?", 1)[0].split("#", 1)[0].lower().endswith(".xml")
 
 
 def _find_parent(
     source_id: str, sh: str, md: str, primaries: Sequence[tuple[str, str, str, str | None]]
 ) -> str | None:
-    """Return cross-source primary `item_id` when near-duplicate similarity reaches `0.75`."""
+    """Return cross-source primary `item_id` when near-duplicate similarity reaches `0.75`.
+
+    Args:
+        source_id: Candidate item source identifier.
+        sh: Candidate 64-bit hex SimHash.
+        md: Candidate normalized Markdown body.
+        primaries: Existing primary tuples `(item_id, source_id, simhash_64, markdown)`.
+    Returns:
+        Matching canonical primary `item_id`, or `None` if distinct.
+    """
     # Check full Jaccard+SimHash when Markdown body is available, else SimHash distance.
     for p_id, p_src, p_sh, p_md in primaries:
         if p_src != source_id and (
