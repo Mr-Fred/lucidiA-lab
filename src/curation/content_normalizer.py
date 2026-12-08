@@ -449,19 +449,26 @@ def _extract_subheadings(markdown: str) -> tuple[str, ...]:
 
 
 def normalize_document(
-    raw_html: str, *, previous_markdown: str | None = None
+    raw_html: str, *, previous_markdown: str | None = None, is_markdown: bool = False
 ) -> NormalizedDocument:
     """Run full pure normalization, hashing, SimHash, and evergreen heading diff.
 
     Args:
-        raw_html: Untrusted raw HTML document.
+        raw_html: Untrusted raw HTML document or pre-normalized Markdown when
+            `is_markdown` is `True`.
         previous_markdown: Optional previous revision Markdown for delta detection.
+        is_markdown: When `True`, bypass HTML parsing so Markdown generics like
+            `<Tensor>` and `<pre>` formatting remain intact.
 
     Returns:
         Frozen `NormalizedDocument` carrying Markdown, hashes, word count, delta,
         and H2/H3 subheading change signal.
     """
-    markdown = html_to_clean_markdown(raw_html)
+    # Pre-normalized Markdown from Tier 2/3 still gets NFC & excess-blank normalization.
+    if is_markdown:
+        markdown = re.sub(r"\n{3,}", "\n\n", normalize_unicode_nfc(raw_html)).strip()
+    else:
+        markdown = html_to_clean_markdown(raw_html)
     sha = compute_content_sha256(markdown)
     simhash = compute_simhash64(markdown)
     word_count = len(_tokenize_words(markdown))

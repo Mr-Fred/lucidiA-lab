@@ -101,7 +101,7 @@ def simhash_similarity(hash_a: str, hash_b: str) -> float: ...
 def is_near_duplicate(text_a: str, text_b: str, *, threshold: float = 0.75) -> bool: ...
 def fence_untrusted_content(item_id: str, url: str, body: str) -> str: ...
 def normalize_document(
-    raw_html: str, *, previous_markdown: str | None = None
+    raw_html: str, *, previous_markdown: str | None = None, is_markdown: bool = False
 ) -> NormalizedDocument: ...
 ```
 
@@ -175,6 +175,26 @@ class StoragePort(Protocol):
     def update_item_state(
         self, item_id: str, new_state: ContentState, *, updated_at: str
     ) -> None: ...
+```
+
+```python
+class StoragePort(Protocol):
+    def get_latest_revisions_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, ContentRevision]: ...
+    def get_latest_evaluations_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, TriageEvaluation]: ...
+    def list_clustered_children(self, parent_item_id: str) -> list[ContentItem]: ...
+    def update_source_poll_metadata(
+        self,
+        source_id: str,
+        *,
+        etag: str | None,
+        last_modified: str | None,
+        last_polled_at: str,
+    ) -> None: ...
+    def get_source_poll_metadata(self, source_id: str) -> tuple[str | None, str | None]: ...
 ```
 
 ```python

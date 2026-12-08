@@ -84,7 +84,7 @@ class CurationPipeline:
     async def run_triage(
         self,
         *,
-        profile_id: str = "dual_funnel_default",
+        profile_id: str = "francophone_africa_v1",
         billing_month: str | None = None,
         allow_soft_override: bool = False,
         batch_size: int = 8,
@@ -104,7 +104,7 @@ class CurationPipeline:
         briefs_dir: Path,
         *,
         target_locales: Sequence[str],
-        target_format: SynthesisFormat = SynthesisFormat.DUAL_FUNNEL,
+        target_format: VideoFormat = VideoFormat.DUAL_FUNNEL,
         preserved_tech_terms: Sequence[str] = (),
         now_iso: str | None = None,
     ) -> tuple[SynthesisBrief, Path]: ...
