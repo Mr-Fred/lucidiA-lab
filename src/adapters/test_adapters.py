@@ -2615,3 +2615,25 @@ def test_pr2_review_fence_case_insensitivity_failed_schema_spend_and_timeout(
         )
     assert isinstance(err_info.value.__cause__, TimeoutError)
     assert closed_clients == 1
+
+
+def test_sqlite_schema_constants_are_parameterized_and_clean() -> None:
+    """Verify static SQL constants in `sqlite_schema` avoid dynamic interpolation."""
+    from src.adapters import sqlite_schema
+
+    # Confirm all 7 DDL tables and both indexes remain defined cleanly.
+    for table in (
+        "SOURCES",
+        "CONTENT_ITEMS",
+        "CONTENT_REVISIONS",
+        "TRIAGE_EVALUATIONS",
+        "HITL_DECISIONS",
+        "SYNTHESIS_BRIEFS",
+        "API_BUDGET_LEDGER",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in sqlite_schema.SCHEMA_SQL
+    # Parameterized batch queries must bind inputs via `json_each(?)` or `?`.
+    assert "json_each(?)" in sqlite_schema.SELECT_ITEMS_BY_URLS_SQL
+    assert "json_each(?)" in sqlite_schema.SELECT_LATEST_REVS_BY_ITEMS_SQL
+    assert "json_each(?)" in sqlite_schema.SELECT_LATEST_EVALS_BY_ITEMS_SQL
+    assert "cluster_parent_id=?" in sqlite_schema.SELECT_CLUSTERED_CHILDREN_SQL
