@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from collections.abc import Callable, Sequence
@@ -35,10 +36,8 @@ from src.ports.storage_port import StoragePort
 
 logger = logging.getLogger(__name__)
 _CS = ContentState
-# Lock reviewed, rejected, duplicated, and Context B items from auto-reopening.
-_EDITABLE = frozenset(
-    {_CS.DISCOVERED, _CS.UNCHANGED_SKIPPED, _CS.FETCHED, _CS.TRIAGE_PENDING, _CS.TRIAGED_CANDIDATE}
-)
+# Lock reviewed, rejected, duplicated, Context B, and Gate 1-pending candidates (stale scores).
+_EDITABLE = frozenset({_CS.DISCOVERED, _CS.UNCHANGED_SKIPPED, _CS.FETCHED, _CS.TRIAGE_PENDING})
 # Active primary states supply canonical parents for EC-08 cross-source deduplication.
 _PRIM_STATES = (
     _CS.FETCHED,
@@ -112,12 +111,18 @@ class DiscoveryPipeline:
         except LucidiaError as err:
             # Isolate cross-domain redirects or 404s so valid sibling URLs ingest.
             logger.warning("Batch fetch failed for %s (%s); isolating per URL", src.source_id, err)
+            # Retry each URL concurrently; exceptions are collected, never raised.
+            outs = await asyncio.gather(
+                *(self._docs.fetch_documents(src, [req]) for req in reqs), return_exceptions=True
+            )
             kept: list[_DocItem] = []
-            for req in reqs:
-                try:
-                    kept.extend(await self._docs.fetch_documents(src, [req]))
-                except LucidiaError as item_err:
-                    errs.append(f"{src.source_id}:{req.url}: {item_err}")
+            for req, out in zip(reqs, outs, strict=True):
+                if isinstance(out, LucidiaError):
+                    errs.append(f"{src.source_id}:{req.url}: {out}")
+                elif isinstance(out, BaseException):
+                    raise LucidiaError(f"Unexpected fetch failure for {req.url}") from out
+                else:
+                    kept.extend(out)
             return kept
 
     async def _poll_tier1(
@@ -160,12 +165,12 @@ class DiscoveryPipeline:
                     errs.append(f"{src.source_id}:{sub}: {sub_err}")
             break
         if not ok:
-            # Fall back to Tier 2 seed URL if every configured feed endpoint failed.
-            return (
-                False,
-                False,
-                (await self._fetch_docs(src, [FetchRequest(src.seed_url)], errs))[:cap],
-            )
+            # Every feed failed: discover posts by bounded BFS from the hub page instead.
+            try:
+                return False, False, list(await self._docs.crawl_bounded_bfs(src))[:cap]
+            except LucidiaError as err:
+                errs.append(f"{src.source_id}:{src.seed_url}: {err}")
+                return False, False, []
         reqs = [FetchRequest(u) for u in list(dict.fromkeys(urls))[:cap]]
         return True, False, await self._fetch_docs(src, reqs, errs)
 

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import tempfile
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -92,6 +93,7 @@ class CurationPipeline:
         llm: BatchTriageLlmPort,
         budget_guard: _BudgetGuardPort | None = None,
         model_name: str = "gemini-2.5-flash",
+        record_fallback_cost: bool = True,
     ) -> None:
         """Bind storage, LLM port, and optional budget guard without creating clients.
 
@@ -100,9 +102,12 @@ class CurationPipeline:
             llm: `BatchTriageLlmPort` evaluating `5-10` fenced articles per RPC.
             budget_guard: Optional `MonthlyBudgetGuard` enforcing USD 25/30 spend caps.
             model_name: Model name recorded on saved `TriageEvaluation` rows.
+            record_fallback_cost: Write estimated spend to the ledger when the LLM adapter
+                did not; disable for dry-runs so fake spend never hits the real ledger.
         """
         # Hold injected ports cleanly without instantiating network or DB resources.
         self._db, self._llm, self._guard, self._model = storage, llm, budget_guard, model_name
+        self._record_fallback = record_fallback_cost
 
     def run_stage0(
         self, *, limit: int = 200, now_iso: str | None = None
@@ -196,9 +201,10 @@ class CurationPipeline:
             batches += 1
             if (delta := self._db.get_monthly_spend_usd(month) - spend_before) > 0:
                 total_usd += delta
-            elif est_usd > 0:
+            elif est_usd > 0 and self._record_fallback:
                 # Record fallback charge only if adapter did not write ledger spend itself.
-                eid = f"triage-{month}-{ts}-{batches}"
+                # uuid keeps entry_id unique even when repeated runs share one now_iso.
+                eid = f"triage-{uuid.uuid4().hex}"
                 self._db.record_budget_usage(
                     BudgetUsageEntry(eid, month, "gemini", "batch_triage", est_usd, ts)
                 )
@@ -341,11 +347,11 @@ class CurationPipeline:
         )
         if not verify_brief_integrity(brief):
             raise StorageError(f"SynthesisBrief checksum verification failed for {brief_id!r}")
-        # Write JSON atomically before recording DB provenance and advancing Gate 1 state.
-        _atomic_write_text(out_file, brief.model_dump_json(indent=2) + "\n")
-        self._db.save_synthesis_brief(item_id, brief, str(out_file))
+        # Advance state first so a rejected transition leaves no orphan file or brief row.
         if item.lifecycle_state is _CS.TRIAGED_CANDIDATE:
             self._db.update_item_state(
                 item_id, approved_item.lifecycle_state, updated_at=approved_item.updated_at
             )
+        _atomic_write_text(out_file, brief.model_dump_json(indent=2) + "\n")
+        self._db.save_synthesis_brief(item_id, brief, str(out_file))
         return brief, out_file

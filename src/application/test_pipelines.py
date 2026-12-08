@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ast
 import socket
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -426,7 +426,11 @@ def test_discovery_tier3_catalog_and_ec08_cross_source_clustering() -> None:
 
 
 def test_curation_ec10_stage0_and_batched_triage(tmp_path: Path) -> None:
-    """EC-10: Verify Stage-0 zero-token filter, Stage-1 batching, and O(1) commits."""
+    """EC-10: Verify Stage-0 zero-token filter, Stage-1 batching, and O(1) commits.
+
+    Args:
+        tmp_path: Pytest temporary directory (unused by in-memory fakes).
+    """
     import asyncio
 
     from src.adapters.budget_guard import MonthlyBudgetGuard
@@ -476,7 +480,6 @@ def test_curation_ec10_15items_100item_stage0_speed_and_unknown_ids() -> None:
     """EC-10: Filter 15 items (<=2 RPCs), benchmark 100 Stage-0 items <50ms, skip unknown IDs."""
     import asyncio
     import time
-    from collections.abc import Sequence
 
     from src.adapters.fakes.fake_ports import FakeBatchTriageLlm, FakeStorage
     from src.adapters.source_registry import SourceRegistry
@@ -491,7 +494,15 @@ def test_curation_ec10_15items_100item_stage0_speed_and_unknown_ids() -> None:
         async def evaluate_batch(
             self, fenced_items: Sequence[str], profile: AudienceProfile
         ) -> list[LlmTriageItem]:
-            """Append fake phantom + duplicate IDs to the parent batch output."""
+            """Append fake phantom + duplicate IDs to the parent batch output.
+
+            Args:
+                fenced_items: IPI-fenced article prompt blocks.
+                profile: Target `AudienceProfile` for angle locales.
+
+            Returns:
+                Real items plus one phantom and one duplicate ID.
+            """
             real = await super().evaluate_batch(fenced_items, profile)
             sc = TriageScores(
                 conceptual_depth=85,
@@ -660,7 +671,11 @@ def test_curation_ec13_budget_guard_soft_stop_override_and_hard_cap() -> None:
 
 
 def test_curation_ec08_ec14_multi_source_trilocale_brief_and_path_traversal(tmp_path: Path) -> None:
-    """EC-08 & EC-14: Export tri-locale DUAL_FUNNEL brief merging clustered duplicate cleanly."""
+    """EC-08 & EC-14: Export tri-locale DUAL_FUNNEL brief merging clustered duplicate cleanly.
+
+    Args:
+        tmp_path: Pytest temporary directory receiving exported brief JSON.
+    """
     from src.adapters.fakes.fake_ports import FakeBatchTriageLlm, FakeStorage
     from src.adapters.source_registry import SourceRegistry
     from src.application import CurationPipeline
@@ -839,3 +854,185 @@ def test_cli_module_meets_loc_comment_and_security_gates() -> None:
     assert len(non_empty) <= 350
     for banned in ("pickle.load", "shell=True", "eval(", "exec(", "except:"):
         assert banned not in text
+
+
+# Shared seeding keeps the PR #3 review regression tests short and focused.
+def _seed_fetched(db: Any, src: Any, ids: Sequence[str], ts: str) -> None:
+    """Persist `FETCHED` items with Stage-0-passing 280-word revisions.
+
+    Args:
+        db: `StoragePort` receiving the batch.
+        src: Owning `SourceSpec` (already upserted).
+        ids: Item identifiers to create.
+        ts: ISO-8601 UTC timestamp for all rows.
+    """
+    from src.curation.content_models import ContentItem, ContentRevision, ContentState
+
+    # 280 words clears the Stage-0 minimum so seeded items reach LLM triage.
+    body = "## Architecture\n\n" + " ".join(f"webgpu{i}" for i in range(280))
+    items = [
+        ContentItem(
+            i,
+            src.source_id,
+            f"https://developer.chrome.com/blog/{i}",
+            "en-US",
+            f"Title {i}",
+            ContentState.FETCHED,
+            f"{n:064x}",
+            "0" * 16,
+            "attr",
+            ts,
+            ts,
+        )
+        for n, i in enumerate(ids, 1)
+    ]
+    revs = [
+        ContentRevision(f"r-{i}", i, 1, f"{n:064x}", 1.0, 280, body, ts)
+        for n, i in enumerate(ids, 1)
+    ]
+    db.save_discovery_batch(items, revs)
+
+
+def test_pr3_review_repeated_triage_same_now_iso_has_unique_ledger_ids(tmp_path: Path) -> None:
+    """Repeated `run_triage()` calls sharing one `now_iso` never collide on `entry_id`.
+
+    Args:
+        tmp_path: Pytest temporary directory holding the SQLite database.
+    """
+    import asyncio
+
+    from src.adapters.fakes.fake_ports import FakeBatchTriageLlm
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.sqlite_repository import SqliteRepository
+    from src.application import CurationPipeline
+
+    src, ts = SourceRegistry().get_source("chrome_blog"), "2026-06-01T00:00:00Z"
+    # SQLite enforces the entry_id PRIMARY KEY, unlike the in-memory fake ledger.
+    with SqliteRepository(tmp_path / "t.db") as db:
+        db.upsert_sources([src])
+        pipe = CurationPipeline(storage=db, llm=FakeBatchTriageLlm())
+        # Second run reuses ts, which collided under the old triage-{month}-{ts}-{n} id.
+        for ids in (["item-a"], ["item-b"]):
+            _seed_fetched(db, src, ids, ts)
+            asyncio.run(pipe.run_triage(billing_month="2026-06", now_iso=ts))
+        assert db.get_monthly_spend_usd("2026-06") > 0
+
+
+def test_pr3_review_dry_run_skips_ledger_and_failed_transition_leaves_no_artifacts(
+    tmp_path: Path,
+) -> None:
+    """`record_fallback_cost=False` keeps the ledger clean; failed approval writes nothing.
+
+    Args:
+        tmp_path: Pytest temporary directory receiving briefs.
+    """
+    import asyncio
+
+    from src.adapters.fakes.fake_ports import FakeBatchTriageLlm, FakeStorage
+    from src.adapters.source_registry import SourceRegistry
+    from src.application import CurationPipeline
+    from src.curation.exceptions import StorageError
+
+    src, ts = SourceRegistry().get_source("chrome_blog"), "2026-06-01T00:00:00Z"
+    db = FakeStorage()
+    db.upsert_sources([src])
+    _seed_fetched(db, src, ["item-a"], ts)
+    # Dry-run mode must never write fake "gemini" spend into the real ledger.
+    pipe = CurationPipeline(storage=db, llm=FakeBatchTriageLlm(), record_fallback_cost=False)
+    asyncio.run(pipe.run_triage(billing_month="2026-06", now_iso=ts))
+    assert db.get_monthly_spend_usd("2026-06") == 0.0
+
+    def _boom(*_a: Any, **_k: Any) -> None:
+        """Simulate a rejected lifecycle transition.
+
+        Args:
+            *_a: Ignored positional arguments.
+            **_k: Ignored keyword arguments.
+
+        Raises:
+            StorageError: Always.
+        """
+        raise StorageError("transition rejected")
+
+    # Force the state transition to fail before any artifact may be written.
+    db.update_item_state = _boom  # type: ignore[method-assign]
+    briefs = tmp_path / "briefs"
+    with pytest.raises(StorageError):
+        pipe.approve_and_export_brief("item-a", briefs, target_locales=["fr-FR", "en-US"])
+    # Neither a JSON file nor a SYNTHESIS_BRIEFS-equivalent row may exist.
+    assert not briefs.exists() or list(briefs.glob("*.json")) == []
+    assert db.briefs == {}
+
+
+def test_pr3_review_tier1_all_feeds_fail_falls_back_to_bounded_bfs() -> None:
+    """When every Tier 1 feed fails, `crawl_bounded_bfs(src)` supplies the posts."""
+    import asyncio
+
+    from src.curation.exceptions import FetchError
+
+    pipe, db, fet = _make_discovery_pipe({})
+    calls: list[str] = []
+
+    class _Doc:
+        """Minimal extracted document satisfying the pipeline's `_DocItem` shape."""
+
+    async def _bfs(src: Any) -> list[Any]:
+        """Record the crawl call and return no documents.
+
+        Args:
+            src: Source being crawled.
+
+        Returns:
+            Empty list.
+        """
+        calls.append(src.source_id)
+        return []
+
+    async def _fail(*_a: Any, **_k: Any) -> Any:
+        """Fail every feed poll like a 404.
+
+        Args:
+            *_a: Ignored positional arguments.
+            **_k: Ignored keyword arguments.
+
+        Raises:
+            FetchError: Always.
+        """
+        raise FetchError("HTTP 404")
+
+    # Swap in failing feed polling and a recording BFS to observe the fallback path.
+    pipe._feed.poll_feed = _fail
+    pipe._docs.crawl_bounded_bfs = _bfs
+    report = asyncio.run(pipe.run(source_ids=["antigravity_blog"]))
+    # Fallback must call BFS exactly once and still surface the feed errors.
+    assert calls == ["antigravity_blog"] and report.tier1_hits == 0
+    assert any("404" in e for e in report.errors)
+    assert fet is not None and db is not None
+
+
+def test_pr3_review_cli_dry_run_keeps_budget_zero_and_format_case_insensitive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`triage --dry-run-llm` leaves `budget` at USD 0.0000; `--format` ignores case.
+
+    Args:
+        tmp_path: Temporary directory holding the SQLite file.
+        capsys: Pytest fixture capturing stdout.
+    """
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.sqlite_repository import SqliteRepository
+
+    db_path = tmp_path / "t.db"
+    ts = "2026-06-01T00:00:00Z"
+    with SqliteRepository(db_path) as db:
+        src = SourceRegistry().get_source("chrome_blog")
+        db.upsert_sources([src])
+        _seed_fetched(db, src, ["item-a"], ts)
+    # Dry-run triage scores via the fake LLM and must leave the budget untouched.
+    assert _run_cli("triage", "--dry-run-llm", "--db", str(db_path)) == 0
+    capsys.readouterr()
+    assert _run_cli("budget", "--db", str(db_path), "--billing-month", ts[:7]) == 0
+    assert "USD 0.0000" in capsys.readouterr().out
+    # Mixed-case, padded format names are normalized before enum lookup.
+    args = ["approve", "item-a", "--db", str(db_path), "--briefs-dir", str(tmp_path / "b")]
+    assert _run_cli(*args, "--format", " dual_funnel ") == 0

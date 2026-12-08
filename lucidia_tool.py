@@ -113,6 +113,7 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
         llm=llm,
         budget_guard=MonthlyBudgetGuard(repo),
         model_name="dry-run-fake-llm" if dry else "gemini-2.5-flash",
+        record_fallback_cost=not dry,
     )
     print(
         await pipe.run_triage(
@@ -145,7 +146,7 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
             args.item_id,
             Path(args.briefs_dir),
             target_locales=_csv(args.locales),
-            target_format=VideoFormat[args.format],
+            target_format=VideoFormat[args.format.strip().upper()],
             preserved_tech_terms=_csv(args.terms),
         )
         print(f"{brief.brief_id} -> {path}")

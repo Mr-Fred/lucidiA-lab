@@ -18,6 +18,7 @@ class _UrlEntry(Protocol):
         """URL."""
 
 
+# Feed results expose validators so callers can persist ETag/Last-Modified for 304s.
 class _FeedResult(Protocol):
     """Conditional Tier 1 feed poll result."""
 
@@ -92,10 +93,25 @@ class _RegistryPort(Protocol):
         """List registered sources."""
 
     def get_feed_urls(self, source_id: str) -> tuple[str, ...]:
-        """Get candidate feed URLs."""
+        """Get candidate feed URLs.
+
+        Args:
+            source_id: Registered seed source identifier.
+
+        Returns:
+            Ordered candidate feed/sitemap URLs.
+        """
 
     def format_attribution(self, source_id: str, canonical_url: str) -> str:
-        """Format license attribution string."""
+        """Format license attribution string.
+
+        Args:
+            source_id: Registered seed source identifier.
+            canonical_url: Canonical article URL being credited.
+
+        Returns:
+            Attribution line including license and URL.
+        """
 
 
 # Feed and document ports shield DiscoveryPipeline from concrete HTTPX/BeautifulSoup classes.
@@ -110,19 +126,45 @@ class _FeedPort(Protocol):
         etag: str | None = None,
         last_modified: str | None = None,
     ) -> _FeedResult:
-        """Poll conditional feed URL."""
+        """Poll conditional feed URL.
+
+        Args:
+            source: Owning `SourceSpec` defining allowlists.
+            feed_url: Feed or sitemap URL to poll.
+            etag: Cached `ETag` validator for conditional GET.
+            last_modified: Cached `Last-Modified` validator.
+
+        Returns:
+            Parsed feed result with entries and validators.
+        """
 
 
+# Doc port covers batched fetches plus the BFS fallback used when all feeds fail.
 class _DocPort(Protocol):
     """Structural `Tier2DocAdapter` interface."""
 
     async def fetch_documents(
         self, source: SourceSpec, requests: Sequence[FetchRequest]
     ) -> Sequence[_DocItem]:
-        """Fetch and extract documents concurrently."""
+        """Fetch and extract documents concurrently.
+
+        Args:
+            source: Owning `SourceSpec` defining allowlists.
+            requests: Conditional fetch requests to issue.
+
+        Returns:
+            Extracted documents.
+        """
 
     async def crawl_bounded_bfs(self, source: SourceSpec) -> Sequence[_DocItem]:
-        """Crawl bounded-depth HTML pages."""
+        """Crawl bounded-depth HTML pages.
+
+        Args:
+            source: Hub `SourceSpec` whose seed URL starts the crawl.
+
+        Returns:
+            Documents discovered within depth and page limits.
+        """
 
 
 # Budget guard port prevents CurationPipeline from exceeding USD 25/30 spend caps.
@@ -136,4 +178,13 @@ class _BudgetGuardPort(Protocol):
         estimated_next_usd: float = 0.0,
         allow_soft_override: bool = False,
     ) -> float:
-        """Assert monthly spend ceiling before paid RPC calls."""
+        """Assert monthly spend ceiling before paid RPC calls.
+
+        Args:
+            billing_month: Ledger month formatted `YYYY-MM`.
+            estimated_next_usd: Estimated cost of the upcoming call.
+            allow_soft_override: Permit spend between soft stop and hard cap.
+
+        Returns:
+            Current cumulative spend in USD.
+        """
