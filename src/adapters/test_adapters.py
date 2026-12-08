@@ -2637,3 +2637,117 @@ def test_sqlite_schema_constants_are_parameterized_and_clean() -> None:
     assert "json_each(?)" in sqlite_schema.SELECT_LATEST_REVS_BY_ITEMS_SQL
     assert "json_each(?)" in sqlite_schema.SELECT_LATEST_EVALS_BY_ITEMS_SQL
     assert "cluster_parent_id=?" in sqlite_schema.SELECT_CLUSTERED_CHILDREN_SQL
+
+
+def test_sqlite_and_fake_storage_batched_queries_and_poll_metadata(tmp_path: Path) -> None:
+    """Verify batched rev/eval/cluster reads & poll validators match across SQLite and Fake."""
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.sqlite_repository import SqliteRepository
+    from src.curation.content_models import ContentItem, ContentRevision, ContentState, VideoFormat
+    from src.curation.locale_policy import get_audience_profile
+    from src.curation.triage_scoring import LlmTriageItem, TriageScores, evaluate_triage_item
+    from src.ports.storage_port import StoragePort
+
+    # Seed primary and child items across all storage engines to verify query parity.
+    reg = SourceRegistry()
+    sources = reg.list_sources()
+    primary = ContentItem(
+        item_id="i-primary",
+        source_id=sources[0].source_id,
+        canonical_url="https://developer.chrome.com/blog/p1",
+        source_locale="en-US",
+        title="Primary Guide",
+        lifecycle_state=ContentState.TRIAGED_CANDIDATE,
+        latest_content_sha256="a" * 64,
+        simhash_64="0000000000000001",
+        attribution_text=reg.format_attribution(
+            sources[0].source_id, "https://developer.chrome.com/blog/p1"
+        ),
+        discovered_at="2026-06-01T00:00:00Z",
+        updated_at="2026-06-01T01:00:00Z",
+    )
+    child = ContentItem(
+        item_id="i-child",
+        source_id=sources[1].source_id,
+        canonical_url="https://developers.googleblog.com/p1",
+        source_locale="en-US",
+        title="Child Mirror",
+        lifecycle_state=ContentState.DUPLICATE_CLUSTERED,
+        latest_content_sha256="b" * 64,
+        simhash_64="0000000000000001",
+        attribution_text=reg.format_attribution(
+            sources[1].source_id, "https://developers.googleblog.com/p1"
+        ),
+        discovered_at="2026-06-01T00:05:00Z",
+        updated_at="2026-06-01T00:05:00Z",
+        cluster_parent_id="i-primary",
+    )
+    rev1 = ContentRevision(
+        "r1", "i-primary", 1, "a" * 64, 1.0, 200, "# Old", "2026-06-01T00:00:00Z"
+    )
+    rev2 = ContentRevision(
+        "r2", "i-primary", 2, "c" * 64, 0.4, 240, "# New", "2026-06-01T01:00:00Z"
+    )
+    profile = get_audience_profile("francophone_africa_v1")
+    llm_item = LlmTriageItem(
+        item_id="i-primary",
+        scores=TriageScores(
+            conceptual_depth=85,
+            visual_explainability=80,
+            learner_relevance=85,
+            language_gap=75,
+            hook_strength=80,
+        ),
+        learner_angles_by_locale={"fr-FR": "Angle FR", "en-US": "Angle EN"},
+        rationale="Strong visual and architectural depth.",
+    )
+    ev1 = evaluate_triage_item(
+        llm_item,
+        eval_id="ev1",
+        revision_id="r1",
+        word_count=200,
+        profile=profile,
+        model_name="fake-llm",
+        evaluated_at="2026-06-01T00:10:00Z",
+    )
+    ev2 = evaluate_triage_item(
+        llm_item,
+        eval_id="ev2",
+        revision_id="r2",
+        word_count=240,
+        profile=profile,
+        model_name="fake-llm",
+        evaluated_at="2026-06-01T01:10:00Z",
+    )
+
+    with SqliteRepository(tmp_path / "batched.db") as repo:
+        fake = FakeStorage()
+        assert isinstance(repo, StoragePort)
+        assert isinstance(fake, StoragePort)
+        stores: list[StoragePort] = [repo, fake]
+        for st in stores:
+            st.upsert_sources(sources)
+            st.save_discovery_batch([primary, child], [rev1, rev2])
+            st.save_triage_evaluations([ev1, ev2])
+            st.update_source_poll_metadata(
+                sources[0].source_id,
+                etag='"v1"',
+                last_modified="Mon, 01 Jun 2026 00:00:00 GMT",
+                last_polled_at="2026-06-01T02:00:00Z",
+            )
+            # Poll metadata round-trips identically for SQLite and FakeStorage.
+            assert st.get_source_poll_metadata(sources[0].source_id) == (
+                '"v1"',
+                "Mon, 01 Jun 2026 00:00:00 GMT",
+            )
+            assert st.get_latest_revisions_by_item_ids([]) == {}
+            assert st.get_latest_evaluations_by_item_ids([]) == {}
+            # Batched queries return newest revision/eval per item and skip missing IDs.
+            revs = st.get_latest_revisions_by_item_ids(["i-primary", "missing"])
+            assert revs["i-primary"].revision_id == "r2"
+            evals = st.get_latest_evaluations_by_item_ids(["i-primary", "missing"])
+            assert evals["i-primary"].eval_id == "ev2"
+            assert evals["i-primary"].recommended_format == VideoFormat.DUAL_FUNNEL
+            kids = st.list_clustered_children("i-primary")
+            assert [k.item_id for k in kids] == ["i-child"]

@@ -11,29 +11,20 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
+from src.adapters import sqlite_schema as _sql
 from src.adapters.budget_guard import MonthlyBudgetGuard as MonthlyBudgetGuard
-from src.adapters.sqlite_schema import (
-    INSERT_BUDGET_SQL,
-    SCHEMA_SQL,
-    SELECT_ITEMS_BY_STATE_SQL,
-    SELECT_ITEMS_BY_URLS_SQL,
-    UPSERT_BRIEF_SQL,
-    UPSERT_EVAL_SQL,
-    UPSERT_ITEM_SQL,
-    UPSERT_REV_SQL,
-    UPSERT_SOURCE_SQL,
-)
 from src.curation.content_models import (
     BudgetUsageEntry,
     ContentItem,
     ContentRevision,
     ContentState,
     SourceSpec,
+    VideoFormat,
 )
 from src.curation.exceptions import StorageError
 from src.curation.lifecycle_fsm import validate_transition
 from src.curation.synthesis_brief import SynthesisBrief
-from src.curation.triage_scoring import TriageEvaluation
+from src.curation.triage_scoring import TriageEvaluation, TriageScores
 
 logger = logging.getLogger(__name__)
 # Chunk canonical URL lookups safely beneath SQLite's bind-parameter ceiling.
@@ -109,7 +100,7 @@ class SqliteRepository:
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             # Initialize all 7 tables and indexes idempotently on connection startup.
-            conn.executescript(SCHEMA_SQL)
+            conn.executescript(_sql.SCHEMA_SQL)
         except (sqlite3.Error, OSError) as err:
             if conn is not None:
                 conn.close()
@@ -226,7 +217,7 @@ class SqliteRepository:
         try:
             # Execute entire source batch inside one WAL transaction (O(1) commit).
             with self._conn:
-                self._conn.executemany(UPSERT_SOURCE_SQL, rows)
+                self._conn.executemany(_sql.UPSERT_SOURCE_SQL, rows)
         except sqlite3.Error as err:
             raise StorageError(f"Failed to upsert sources: {err}") from err
         self.commit_count += 1
@@ -266,9 +257,9 @@ class SqliteRepository:
             # Items commit before revisions inside one WAL transaction for O(1) fsync.
             with self._conn:
                 if item_rows:
-                    self._conn.executemany(UPSERT_ITEM_SQL, item_rows)
+                    self._conn.executemany(_sql.UPSERT_ITEM_SQL, item_rows)
                 if rev_rows:
-                    self._conn.executemany(UPSERT_REV_SQL, rev_rows)
+                    self._conn.executemany(_sql.UPSERT_REV_SQL, rev_rows)
         except sqlite3.Error as err:
             raise StorageError(f"Failed to save discovery batch: {err}") from err
         self.commit_count += 1
@@ -304,7 +295,7 @@ class SqliteRepository:
         try:
             # Single executemany transaction commits the whole evaluation batch atomically.
             with self._conn:
-                self._conn.executemany(UPSERT_EVAL_SQL, rows)
+                self._conn.executemany(_sql.UPSERT_EVAL_SQL, rows)
         except sqlite3.Error as err:
             raise StorageError(f"Failed to save triage evaluations: {err}") from err
         self.commit_count += 1
@@ -344,7 +335,7 @@ class SqliteRepository:
         h = (entry.entry_id, entry.billing_month, entry.provider, entry.operation)
         c = (entry.input_tokens, entry.output_tokens, entry.tts_chars)
         self._tx_one(
-            INSERT_BUDGET_SQL,
+            _sql.INSERT_BUDGET_SQL,
             (*h, *c, entry.estimated_usd, entry.recorded_at),
             "record budget usage",
         )
@@ -365,7 +356,7 @@ class SqliteRepository:
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         h = (brief.brief_id, item_id, brief.schema_version, locs)
         self._tx_one(
-            UPSERT_BRIEF_SQL, (*h, json_path, brief.brief_sha256, ts), "save synthesis brief"
+            _sql.UPSERT_BRIEF_SQL, (*h, json_path, brief.brief_sha256, ts), "save synthesis brief"
         )
 
     def get_items_by_canonical_urls(self, canonical_urls: Sequence[str]) -> dict[str, ContentItem]:
@@ -390,7 +381,7 @@ class SqliteRepository:
         for start in range(0, len(unique_urls), _URL_CHUNK_SIZE):
             chunk = unique_urls[start : start + _URL_CHUNK_SIZE]
             for row in self._query_all(
-                SELECT_ITEMS_BY_URLS_SQL, (_jdump(chunk),), "load items by canonical URLs"
+                _sql.SELECT_ITEMS_BY_URLS_SQL, (_jdump(chunk),), "load items by canonical URLs"
             ):
                 item = _row_to_item(row)
                 found[item.canonical_url] = item
@@ -441,7 +432,7 @@ class SqliteRepository:
         return [
             _row_to_item(r)
             for r in self._query_all(
-                SELECT_ITEMS_BY_STATE_SQL, (state.value, limit), "list items by state"
+                _sql.SELECT_ITEMS_BY_STATE_SQL, (state.value, limit), "list items by state"
             )
         ]
 
@@ -534,3 +525,114 @@ class SqliteRepository:
         etag = str(row["etag"]) if row["etag"] is not None else None
         last_mod = str(row["last_modified"]) if row["last_modified"] is not None else None
         return etag, last_mod
+
+    def get_latest_revisions_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, ContentRevision]:
+        """Load the latest `ContentRevision` per `item_id` using chunked `json_each(?)`.
+
+        Args:
+            item_ids: Item identifiers to fetch revisions for.
+
+        Returns:
+            Mapping from `item_id` to its newest stored `ContentRevision`.
+
+        Raises:
+            StorageError: If reading `CONTENT_REVISIONS` fails.
+        """
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+        found: dict[str, ContentRevision] = {}
+        # Chunk bind arrays below SQLite's bind ceiling while preserving O(1) queries.
+        for start in range(0, len(unique_ids), _URL_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _URL_CHUNK_SIZE]
+            rows = self._query_all(
+                _sql.SELECT_LATEST_REVS_BY_ITEMS_SQL, (_jdump(chunk),), "load latest revisions"
+            )
+            for r in rows:
+                iid = str(r["item_id"])
+                found[iid] = ContentRevision(
+                    str(r["revision_id"]),
+                    iid,
+                    int(r["revision_number"]),
+                    str(r["content_sha256"]),
+                    float(r["delta_ratio"]),
+                    int(r["word_count"]),
+                    str(r["markdown_body"]),
+                    str(r["retrieved_at"]),
+                )
+        return found
+
+    def get_latest_evaluations_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, TriageEvaluation]:
+        """Load the latest `TriageEvaluation` per `item_id` using chunked `json_each(?)`.
+
+        Args:
+            item_ids: Item identifiers to fetch evaluations for.
+
+        Returns:
+            Mapping from `item_id` to its newest `TriageEvaluation`.
+
+        Raises:
+            StorageError: If reading or decoding `TRIAGE_EVALUATIONS` fails.
+        """
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+        found: dict[str, TriageEvaluation] = {}
+        for start in range(0, len(unique_ids), _URL_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _URL_CHUNK_SIZE]
+            rows = self._query_all(
+                _sql.SELECT_LATEST_EVALS_BY_ITEMS_SQL, (_jdump(chunk),), "load latest evaluations"
+            )
+            for r in rows:
+                ang = {str(k): str(v) for k, v in json.loads(str(r["learner_angles_json"])).items()}
+                fmt_raw = r["recommended_format"]
+                w = float(r["weighted_score"])
+                # Derive Stage-1 routing state consistently from stored weighted_score.
+                triaged, dropped = ContentState.TRIAGED_CANDIDATE, ContentState.REJECTED_LOW_SIGNAL
+                nxt = triaged if w >= 65.0 else dropped
+                sc = TriageScores(
+                    conceptual_depth=int(r["depth_score"]),
+                    visual_explainability=int(r["visual_score"]),
+                    learner_relevance=int(r["learner_relevance_score"]),
+                    language_gap=int(r["language_gap_score"]),
+                    hook_strength=int(r["hook_score"]),
+                )
+                iid = str(r["item_id"])
+                found[iid] = TriageEvaluation(
+                    str(r["eval_id"]),
+                    iid,
+                    str(r["revision_id"]),
+                    str(r["audience_profile_id"]),
+                    sc,
+                    w,
+                    VideoFormat(str(fmt_raw)) if fmt_raw is not None else None,
+                    nxt,
+                    ang,
+                    str(json.loads(str(r["rationale_json"]))),
+                    str(r["model_name"]),
+                    str(r["evaluated_at"]),
+                )
+        return found
+
+    def list_clustered_children(self, parent_item_id: str) -> list[ContentItem]:
+        """Return child `ContentItem` rows pointing at canonical `parent_item_id`.
+
+        Args:
+            parent_item_id: Canonical primary `ContentItem` identifier.
+
+        Returns:
+            Ordered list of clustered duplicate child items.
+
+        Raises:
+            StorageError: If querying `CONTENT_ITEMS` fails.
+        """
+        return [
+            _row_to_item(r)
+            for r in self._query_all(
+                _sql.SELECT_CLUSTERED_CHILDREN_SQL, (parent_item_id,), "list clustered children"
+            )
+        ]

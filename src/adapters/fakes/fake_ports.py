@@ -81,6 +81,7 @@ class FakeStorage:
         self.evaluations: dict[str, TriageEvaluation] = {}
         self.briefs: dict[str, tuple[SynthesisBrief, str]] = {}
         self.budget_entries: list[BudgetUsageEntry] = []
+        self.poll_metadata: dict[str, tuple[str | None, str | None]] = {}
         self.db_commit_calls: int = 0
 
     def upsert_sources(self, sources: Sequence[SourceSpec]) -> int:
@@ -241,6 +242,96 @@ class FakeStorage:
         updated = replace(existing, lifecycle_state=validated, updated_at=updated_at)
         self.items_by_id[item_id] = self.items_by_url[updated.canonical_url] = updated
         self.db_commit_calls += 1
+
+    def update_source_poll_metadata(
+        self,
+        source_id: str,
+        *,
+        etag: str | None,
+        last_modified: str | None,
+        last_polled_at: str,
+    ) -> None:
+        """Persist HTTP validator headers for an in-memory `SourceSpec`.
+
+        Args:
+            source_id: Source identifier.
+            etag: Optional `ETag` validator.
+            last_modified: Optional `Last-Modified` timestamp string.
+            last_polled_at: Poll timestamp string.
+        Raises:
+            StorageError: If `source_id` has not been upserted yet.
+        """
+        if source_id not in self.sources:
+            raise _exc.StorageError(f"Source not found: {source_id!r}")
+        self.poll_metadata[source_id] = (etag, last_modified)
+        self.db_commit_calls += 1
+
+    def get_source_poll_metadata(self, source_id: str) -> tuple[str | None, str | None]:
+        """Return cached `(etag, last_modified)` pair for a source.
+
+        Args:
+            source_id: Source identifier.
+        Returns:
+            Stored validator pair or `(None, None)`.
+        """
+        return self.poll_metadata.get(source_id, (None, None))
+
+    def get_latest_revisions_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, ContentRevision]:
+        """Return newest revision per requested `item_id`.
+
+        Args:
+            item_ids: Item identifiers to look up.
+        Returns:
+            Mapping from `item_id` to newest `ContentRevision`.
+        """
+        out: dict[str, ContentRevision] = {}
+        for iid in dict.fromkeys(item_ids):
+            revs = self.revisions_by_item.get(iid)
+            if revs:
+                out[iid] = max(revs, key=lambda r: (r.revision_number, r.retrieved_at))
+        return out
+
+    def get_latest_evaluations_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, TriageEvaluation]:
+        """Return newest `TriageEvaluation` per requested `item_id`.
+
+        Args:
+            item_ids: Item identifiers to look up.
+        Returns:
+            Mapping from `item_id` to newest `TriageEvaluation`.
+        """
+        target = set(item_ids)
+        rev_nums = {
+            r.revision_id: r.revision_number
+            for iid in target
+            for r in self.revisions_by_item.get(iid, ())
+        }
+        best: dict[str, TriageEvaluation] = {}
+        for ev in self.evaluations.values():
+            if ev.item_id not in target:
+                continue
+            prev = best.get(ev.item_id)
+            if prev is None or (ev.evaluated_at, rev_nums.get(ev.revision_id, 0)) > (
+                prev.evaluated_at,
+                rev_nums.get(prev.revision_id, 0),
+            ):
+                best[ev.item_id] = ev
+        return best
+
+    def list_clustered_children(self, parent_item_id: str) -> list[ContentItem]:
+        """Return ordered child `ContentItem` records for `parent_item_id`.
+
+        Args:
+            parent_item_id: Canonical primary `ContentItem` identifier.
+        Returns:
+            Sorted list of child items sharing `cluster_parent_id`.
+        """
+        kids = [it for it in self.items_by_id.values() if it.cluster_parent_id == parent_item_id]
+        kids.sort(key=lambda it: (it.discovered_at, it.item_id))
+        return kids
 
 
 class FakeRobotsPolicy:
