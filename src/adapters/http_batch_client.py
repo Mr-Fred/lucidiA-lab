@@ -29,6 +29,7 @@ from src.adapters.robots_adapter import (
     DnsResolver as DnsResolver,
 )
 from src.adapters.robots_adapter import (
+    _preserve_trailing_slash,
     _read_bounded_body,
     _validate_with_dns,
 )
@@ -271,7 +272,9 @@ class HttpBatchClient:
             headers["If-Modified-Since"] = req.last_modified
 
         client = self._get_client()
-        http_req = client.build_request("GET", canonical_url, headers=headers)
+        # Wire URL keeps the origin's trailing "/" so 301 -> ".../" cannot self-loop.
+        wire_url = _preserve_trailing_slash(req.url, canonical_url)
+        http_req = client.build_request("GET", wire_url, headers=headers)
         resp: httpx.Response | None = None
         redirect_target: str | None = None
         try:
@@ -284,7 +287,7 @@ class HttpBatchClient:
                 if not loc:
                     raise FetchError(f"Redirect {status} missing Location for {canonical_url}.")
                 # Resolve relative Location headers before hop + 1 policy validation.
-                redirect_target = urljoin(canonical_url, loc)
+                redirect_target = urljoin(wire_url, loc)
             else:
                 # Skip body streaming on 304 Not Modified while preserving validators.
                 body = (

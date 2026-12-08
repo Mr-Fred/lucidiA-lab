@@ -29,6 +29,23 @@ _REDIRECT_STATUSES = frozenset({301, 302, 307, 308})
 _LOGGER = logging.getLogger(__name__)
 
 
+# Canonicalization drops trailing "/", so wire URLs must restore it or 301 -> ".../" loops.
+def _preserve_trailing_slash(raw_url: str, canonical_url: str) -> str:
+    """Re-append a trailing `/` on the path of `canonical_url` when `raw_url` had one.
+
+    Args:
+        raw_url: Validated URL as requested or redirected by the origin.
+        canonical_url: Slashless canonical form returned by `validate_url`.
+
+    Returns:
+        `canonical_url`, with `/` appended to its path (before any query) if needed.
+    """
+    raw, can = urlsplit(raw_url), urlsplit(canonical_url)
+    if raw.path.endswith("/") and not can.path.endswith("/"):
+        return can._replace(path=can.path + "/").geturl()
+    return canonical_url
+
+
 async def _validate_with_dns(
     url: str,
     allowed_hosts: AbstractSet[str],
@@ -183,9 +200,9 @@ class CachedRobotsGuard:
         validated_url, _ = await _validate_with_dns(
             candidate_url, allowed, resolver=self._dns_resolver, hop=hop
         )
-        http_req = client.build_request(
-            "GET", validated_url, headers={"User-Agent": self._user_agent}
-        )
+        # Send the slash-preserved URL on the wire; keep validated_url for logs/results.
+        wire_url = _preserve_trailing_slash(candidate_url, validated_url)
+        http_req = client.build_request("GET", wire_url, headers={"User-Agent": self._user_agent})
         resp: httpx.Response | None = None
         redirect_target: str | None = None
         # Close each streamed response inside the open client pool before recursing or exiting.
@@ -197,7 +214,7 @@ class CachedRobotsGuard:
                     raise FetchError(
                         f"Redirect {resp.status_code} missing Location for {validated_url}."
                     )
-                redirect_target = urljoin(validated_url, loc)
+                redirect_target = urljoin(wire_url, loc)
             else:
                 body = await _read_bounded_body(
                     resp, url=validated_url, max_bytes=self._max_robots_bytes

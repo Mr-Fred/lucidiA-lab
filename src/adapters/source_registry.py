@@ -50,10 +50,13 @@ SOURCE_FEED_URLS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "chrome_blog": ("https://developer.chrome.com/blog/feed.xml",),
         "google_developers_blog": (
+            # /rss/ answers 200 in one hop (verified live); the others redirect via "/".
+            "https://developers.googleblog.com/rss/",
             "https://developers.googleblog.com/feeds/posts/default",
             "https://developers.googleblog.com/sitemap.xml",
         ),
         "antigravity_blog": (
+            "https://antigravity.google/blog/rss.xml",
             "https://antigravity.google/blog/sitemap.xml",
             "https://antigravity.google/blog/feed.xml",
         ),

@@ -286,8 +286,8 @@ def test_s1_source_registry_seed_sources_allowlists_and_feeds() -> None:
 
     # Tier 1 sources expose HTTPS feed/sitemap endpoints; Tier 2/3 return empty tuples.
     assert registry.get_feed_urls("chrome_blog") == ("https://developer.chrome.com/blog/feed.xml",)
-    assert len(registry.get_feed_urls("google_developers_blog")) == 2
-    assert len(registry.get_feed_urls("antigravity_blog")) == 2
+    assert len(registry.get_feed_urls("google_developers_blog")) == 3
+    assert len(registry.get_feed_urls("antigravity_blog")) == 3
     assert registry.get_feed_urls("chrome_new") == ()
     # Ensure SOURCE_FEED_URLS is wrapped in MappingProxyType and immutable.
     with pytest.raises(TypeError):
@@ -2640,7 +2640,11 @@ def test_sqlite_schema_constants_are_parameterized_and_clean() -> None:
 
 
 def test_sqlite_and_fake_storage_batched_queries_and_poll_metadata(tmp_path: Path) -> None:
-    """Verify batched rev/eval/cluster reads & poll validators match across SQLite and Fake."""
+    """Verify batched rev/eval/cluster reads & poll validators match across SQLite and Fake.
+
+    Args:
+        tmp_path: Pytest temporary directory holding the SQLite WAL database.
+    """
     from src.adapters.fakes.fake_ports import FakeStorage
     from src.adapters.source_registry import SourceRegistry
     from src.adapters.sqlite_repository import SqliteRepository
@@ -2751,3 +2755,58 @@ def test_sqlite_and_fake_storage_batched_queries_and_poll_metadata(tmp_path: Pat
             assert evals["i-primary"].recommended_format == VideoFormat.DUAL_FUNNEL
             kids = st.list_clustered_children("i-primary")
             assert [k.item_id for k in kids] == ["i-child"]
+
+
+# Regression: origins that 301 "/blog" -> "/blog/" must not loop after canonicalization.
+def test_pr3_review_trailing_slash_redirect_resolves_in_one_hop() -> None:
+    """Verify `301 /blog -> /blog/` yields `200` with a slashless canonical `FetchResponse.url`."""
+    import asyncio
+
+    from src.adapters.http_batch_client import HostRateLimiter, HttpBatchClient
+    from src.adapters.robots_adapter import _preserve_trailing_slash
+    from src.ports.fetcher_port import FetchRequest
+
+    wire_paths: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        """Redirect the slashless path once and serve the slash path.
+
+        Args:
+            req: Outgoing `httpx.Request`.
+
+        Returns:
+            `301` for `/blog`, otherwise `200`.
+        """
+        wire_paths.append(req.url.path)
+        if req.url.path == "/blog":
+            return httpx.Response(301, headers={"Location": "https://developer.chrome.com/blog/"})
+        return httpx.Response(200, text="ok")
+
+    async def _dns(_host: str) -> tuple[str, ...]:
+        """Resolve every host to a public IP.
+
+        Args:
+            _host: Requested hostname.
+
+        Returns:
+            Public IPv4 tuple.
+        """
+        return ("93.184.216.34",)
+
+    async def _run() -> None:
+        """Fetch `/blog` through the mock origin and assert a single redirect hop."""
+        async with HttpBatchClient(
+            allowed_hosts={"developer.chrome.com"},
+            rate_limiter=HostRateLimiter(min_interval_seconds=0.0),
+            dns_resolver=_dns,
+            transport=httpx.MockTransport(_handler),
+        ) as client:
+            out = await client.fetch_batch([FetchRequest("https://developer.chrome.com/blog")])
+            assert out[0].status_code == 200
+            assert out[0].url == "https://developer.chrome.com/blog"
+
+    asyncio.run(_run())
+    assert wire_paths == ["/blog", "/blog/"]
+    assert _preserve_trailing_slash("https://a.com/x/?q=1", "https://a.com/x?q=1") == (
+        "https://a.com/x/?q=1"
+    )
