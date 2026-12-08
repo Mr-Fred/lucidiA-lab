@@ -141,3 +141,70 @@ class StoragePort(Protocol):
             updated_at: ISO-8601 UTC timestamp recorded on the row.
         """
         ...
+
+    # O(1) batched read helpers eliminate per-item N+1 storage loops in pipelines.
+    def get_latest_revisions_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, ContentRevision]:
+        """Return the newest `ContentRevision` per requested `item_id`.
+
+        Args:
+            item_ids: Sequence of item identifiers to look up in batch.
+
+        Returns:
+            Mapping from `item_id` to its highest-numbered/latest `ContentRevision`.
+        """
+        ...
+
+    def get_latest_evaluations_by_item_ids(
+        self, item_ids: Sequence[str]
+    ) -> dict[str, TriageEvaluation]:
+        """Return the newest `TriageEvaluation` per requested `item_id`.
+
+        Args:
+            item_ids: Sequence of item identifiers to look up in batch.
+
+        Returns:
+            Mapping from `item_id` to its latest `TriageEvaluation`.
+        """
+        ...
+
+    def list_clustered_children(self, parent_item_id: str) -> list[ContentItem]:
+        """Return child `ContentItem` rows clustered beneath `parent_item_id`.
+
+        Args:
+            parent_item_id: Canonical primary `ContentItem` identifier.
+
+        Returns:
+            Ordered list of flat child `ContentItem` records referencing the parent.
+        """
+        ...
+
+    def update_source_poll_metadata(
+        self,
+        source_id: str,
+        *,
+        etag: str | None,
+        last_modified: str | None,
+        last_polled_at: str,
+    ) -> None:
+        """Persist conditional HTTP validators (`ETag`, `Last-Modified`) for a source.
+
+        Args:
+            source_id: Identifier of the polled `SourceSpec`.
+            etag: Optional HTTP `ETag` validator returned by origin.
+            last_modified: Optional HTTP `Last-Modified` header string.
+            last_polled_at: ISO-8601 UTC timestamp of the poll.
+        """
+        ...
+
+    def get_source_poll_metadata(self, source_id: str) -> tuple[str | None, str | None]:
+        """Return cached `(etag, last_modified)` conditional validators for a source.
+
+        Args:
+            source_id: Identifier of the `SourceSpec` to query.
+
+        Returns:
+            Two-tuple of `(etag, last_modified)`, defaulting to `(None, None)`.
+        """
+        ...

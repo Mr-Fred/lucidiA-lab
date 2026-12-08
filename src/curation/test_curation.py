@@ -146,7 +146,9 @@ def test_purity_curation_has_zero_forbidden_imports_or_calls() -> None:
 # Module-size cap keeps every file reviewable and single-purpose.
 def test_purity_non_test_modules_respect_350_logical_loc_cap() -> None:
     """Verify every non-test `.py` file under `src/` stays at or under 350 logical LOC."""
-    for py_file in _iter_non_test_python_files(_SRC_DIR):
+    # The root CLI composition root is held to the same cap as src/ modules.
+    cli = _SRC_DIR.parent / "lucidia_tool.py"
+    for py_file in [*_iter_non_test_python_files(_SRC_DIR), cli]:
         count = _count_logical_executable_lines(py_file.read_text(encoding="utf-8"))
         assert count <= 350, f"{py_file.name} has {count} logical LOC (max 350)"
 
@@ -780,6 +782,68 @@ def test_ports_protocols_are_runtime_checkable_and_structurally_typed() -> None:
             """
             return None
 
+        def get_latest_revisions_by_item_ids(
+            self, item_ids: Sequence[str]
+        ) -> dict[str, ContentRevision]:
+            """Return empty batched revisions mapping.
+
+            Args:
+                item_ids: Item identifiers.
+            Returns:
+                Empty revision dictionary.
+            """
+            return {}
+
+        def get_latest_evaluations_by_item_ids(
+            self, item_ids: Sequence[str]
+        ) -> dict[str, TriageEvaluation]:
+            """Return empty batched evaluations mapping.
+
+            Args:
+                item_ids: Item identifiers.
+            Returns:
+                Empty evaluation dictionary.
+            """
+            return {}
+
+        def list_clustered_children(self, parent_item_id: str) -> list[ContentItem]:
+            """Return empty list of clustered child items.
+
+            Args:
+                parent_item_id: Canonical primary item identifier.
+            Returns:
+                Empty list.
+            """
+            return []
+
+        def update_source_poll_metadata(
+            self,
+            source_id: str,
+            *,
+            etag: str | None,
+            last_modified: str | None,
+            last_polled_at: str,
+        ) -> None:
+            """Discard conditional HTTP polling metadata.
+
+            Args:
+                source_id: Seed source identifier.
+                etag: Optional HTTP `ETag`.
+                last_modified: Optional HTTP `Last-Modified`.
+                last_polled_at: ISO-8601 UTC timestamp.
+            """
+            return None
+
+        def get_source_poll_metadata(self, source_id: str) -> tuple[str | None, str | None]:
+            """Return empty `(etag, last_modified)` pair.
+
+            Args:
+                source_id: Seed source identifier.
+            Returns:
+                Unset `(None, None)` validators.
+            """
+            return None, None
+
     class _StubFetcher:
         """Structural double for both `FetcherPort` and `BrowserFetcherPort`."""
 
@@ -994,7 +1058,7 @@ def test_regressions_zero_trust_security_and_edge_cases() -> None:
 # Counts every non-blank line (docstrings included) as the density denominator.
 def test_purity_all_src_modules_meet_5_percent_comment_density() -> None:
     """Verify every `.py` file under `src/` (tests included) has >= 5% `#` comment lines."""
-    for py_file in sorted(_SRC_DIR.rglob("*.py")):
+    for py_file in [*sorted(_SRC_DIR.rglob("*.py")), _SRC_DIR.parent / "lucidia_tool.py"]:
         lines = [ln.strip() for ln in py_file.read_text(encoding="utf-8").splitlines()]
         non_empty = [ln for ln in lines if ln]
         if not non_empty:
@@ -1208,3 +1272,19 @@ def test_pr1_review_ports_url_and_locale_hardening() -> None:
             parse_llm_triage_batch(_payload(bad_key))
     parsed = parse_llm_triage_batch(_payload("fr-fr"))
     assert dict(parsed.items[0].learner_angles_by_locale) == {"fr-FR": "angle"}
+
+
+def test_normalize_document_is_markdown_preserves_generics_and_pre_blocks() -> None:
+    """Verify `is_markdown=True` skips HTML stripping while running NFC and hashing."""
+    from src.curation.content_normalizer import normalize_document
+
+    # Pre-normalized Markdown containing generics `<Tensor>` and indented code must stay verbatim.
+    md = "## API Guide\n\nUse `List<Tensor>` safely.\n\n\n\n```python\n  x = 1\n```\u200b"
+    doc_md = normalize_document(md, previous_markdown="## Old", is_markdown=True)
+    assert "`List<Tensor>`" in doc_md.markdown_body
+    assert "\u200b" not in doc_md.markdown_body
+    assert "\n\n\n" not in doc_md.markdown_body
+    assert doc_md.has_new_subheadings is True
+    # Raw HTML without is_markdown continues sanitizing embedded tags cleanly.
+    doc_html = normalize_document("<article><h2>Intro</h2><p>Hi</p></article>")
+    assert doc_html.markdown_body.startswith("## Intro")

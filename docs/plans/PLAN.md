@@ -1,70 +1,62 @@
-# Execution Plan: Phase 1 PR #1 — Repo Scaffold, CI & Pure Curation Core
+# Execution Plan: Phase 1 PR #3: Context A Application Pipelines & CLI
 
-- **Design Document:** `0001-phase1-domain-ports.md`
+- **Design Document:** `0003-phase1-pipelines-cli.md`
 - **Tier:** `full`
-- **Total Slices:** 8
-- **Total Est. LOC:** 1930
-- **Max Slice LOC:** 330
+- **Total Slices:** 7
+- **Total Est. LOC:** 1820
+- **Max Slice LOC:** 350
 
 ## Slice Summary
 
 | ID | Slice | Layer | Files / Scope | Verification Command | Est. LOC |
 | --- | --- | --- | --- | --- | --- |
-| S1 | Slice 1a: Scaffold, CI & Purity Gate | Infra | `pyproject.toml`, `.gitignore`, `.github/workflows/ci.yml`, `src/__init__.py`, `src/curation/__init__.py`, `src/curation/test_curation.py` | `pytest -q src/curation/test_curation.py -k "purity"` | 160 |
-| S2 | Slice 1b: Exceptions & Content Models | Curation | `src/curation/exceptions.py`, `src/curation/content_models.py`, `src/curation/test_curation.py` | `pytest -q src/curation/test_curation.py -k "models or purity"` | 210 |
-| S3 | Slice 2: Lifecycle FSM & URL Policy | Curation | `src/curation/lifecycle_fsm.py`, `src/curation/url_policy.py`, `src/curation/test_curation.py` | `pytest -q src/curation/test_curation.py -k "ec01 or ec12"` | 290 |
-| S4 | Slice 3a: Multi-Lingual Locale Policy | Curation | `src/curation/locale_policy.py`, `src/curation/test_curation.py` | `pytest -q src/curation/test_curation.py -k "ec15"` | 240 |
-| S5 | Slice 3b: Content Normalizer & IPI Fence | Curation | `src/curation/content_normalizer.py`, `src/curation/test_curation.py` | `pytest -q src/curation/test_curation.py -k "ec03 or ec16"` | 330 |
-| S6 | Slice 4a: Triage Scoring & Stage-0 | Curation | `src/curation/triage_scoring.py`, `src/curation/test_curation.py` | `pytest -q src/curation/test_curation.py -k "ec11 or stage0"` | 290 |
-| S7 | Slice 4b: Synthesis Brief & Gate 1 Digest | Curation | `src/curation/synthesis_brief.py`, `src/curation/test_curation.py` | `pytest -q src/curation/test_curation.py -k "brief"` | 220 |
-| S8 | Slice 5: Hexagonal Ports & Full CI Gate | Ports | `src/ports/__init__.py`, `src/ports/storage_port.py`, `src/ports/fetcher_port.py`, `src/ports/llm_port.py`, `src/curation/test_curation.py` | `pytest -q && ruff check . && ruff format --check . && mypy src` | 210 |
+| S1 | Slice 1: Design & Application Purity Gate | Docs & Tests | `docs/designs/0003-phase1-pipelines-cli.md`, `src/application/__init__.py`, `src/application/test_pipelines.py` | `pytest -q src/application/test_pipelines.py -k "purity"` | 210 |
+| S2 | Slice 2: SQLite Static Schema Extraction | Storage | `src/adapters/sqlite_schema.py`, `src/adapters/sqlite_repository.py`, `docs/designs/0002-phase1-adapters-fakes.md` | `pytest -q src/adapters/test_adapters.py -k "sqlite"` | 190 |
+| S3 | Slice 3: Normalizer Flag & Batched Port Reads | Ports & Storage | `src/curation/content_normalizer.py`, `src/ports/storage_port.py`, `src/adapters/sqlite_repository.py`, `src/adapters/fakes/fake_ports.py` | `pytest -q -k "batched or markdown"` | 260 |
+| S4 | Slice 4: Adaptive 3-Tier Discovery Pipeline | Application | `src/application/_protocols.py`, `src/application/discovery_pipeline.py`, `src/application/test_pipelines.py` | `pytest -q src/application/test_pipelines.py -k "ec07 or ec08 or ec09 or discovery"` | 340 |
+| S5 | Slice 5: Guarded Curation & HITL Brief Export | Application | `src/application/curation_pipeline.py`, `src/application/test_pipelines.py` | `pytest -q src/application/test_pipelines.py -k "ec10 or ec13 or ec14 or curation"` | 350 |
+| S6 | Slice 6: Thin CLI & Extended CI Gate | CLI & CI | `lucidia_tool.py`, `.github/workflows/ci.yml`, `src/application/test_pipelines.py` | `pytest -q && ruff check . && mypy src lucidia_tool.py` | 310 |
+| S7 | Slice 7: Scorecard & Evidence Sync | Docs | `docs/plans/PLAN.md`, `docs/plans/scorecard.json` | `hb check && hb drift --mode blocking docs/designs/0003-phase1-pipelines-cli.md .` | 160 |
 
 ## Execution Checklist
 
-### S1: Slice 1a: Scaffold, CI & Purity Gate (Infra, ~160 LOC)
-- [x] Implement scoped files: `pyproject.toml`, `.gitignore`, `.github/workflows/ci.yml`, `src/__init__.py`, `src/curation/__init__.py`, `src/curation/test_curation.py`
+### S1: Slice 1: Design & Application Purity Gate (Docs & Tests, ~210 LOC)
+- [x] Implement scoped files: `docs/designs/0003-phase1-pipelines-cli.md`, `src/application/__init__.py`, `src/application/test_pipelines.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q src/curation/test_curation.py -k "purity"`
+- [x] Verify command passes: `pytest -q src/application/test_pipelines.py -k "purity"`
 
-### S2: Slice 1b: Exceptions & Content Models (Curation, ~210 LOC)
-- [x] Implement scoped files: `src/curation/exceptions.py`, `src/curation/content_models.py`, `src/curation/test_curation.py`
+### S2: Slice 2: SQLite Static Schema Extraction (Storage, ~190 LOC)
+- [x] Implement scoped files: `src/adapters/sqlite_schema.py`, `src/adapters/sqlite_repository.py`, `docs/designs/0002-phase1-adapters-fakes.md`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q src/curation/test_curation.py -k "models or purity"`
+- [x] Verify command passes: `pytest -q src/adapters/test_adapters.py -k "sqlite"`
 
-### S3: Slice 2: Lifecycle FSM & URL Policy (Curation, ~290 LOC)
-- [x] Implement scoped files: `src/curation/lifecycle_fsm.py`, `src/curation/url_policy.py`, `src/curation/test_curation.py`
+### S3: Slice 3: Normalizer Flag & Batched Port Reads (Ports & Storage, ~260 LOC)
+- [x] Implement scoped files: `src/curation/content_normalizer.py`, `src/ports/storage_port.py`, `src/adapters/sqlite_repository.py`, `src/adapters/fakes/fake_ports.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q src/curation/test_curation.py -k "ec01 or ec12"`
+- [x] Verify command passes: `pytest -q -k "batched or markdown"`
 
-### S4: Slice 3a: Multi-Lingual Locale Policy (Curation, ~240 LOC)
-- [x] Implement scoped files: `src/curation/locale_policy.py`, `src/curation/test_curation.py`
+### S4: Slice 4: Adaptive 3-Tier Discovery Pipeline (Application, ~340 LOC)
+- [x] Implement scoped files: `src/application/_protocols.py`, `src/application/discovery_pipeline.py`, `src/application/test_pipelines.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q src/curation/test_curation.py -k "ec15"`
+- [x] Verify command passes: `pytest -q src/application/test_pipelines.py -k "ec07 or ec08 or ec09 or discovery"`
 
-### S5: Slice 3b: Content Normalizer & IPI Fence (Curation, ~330 LOC)
-- [x] Implement scoped files: `src/curation/content_normalizer.py`, `src/curation/test_curation.py`
+### S5: Slice 5: Guarded Curation & HITL Brief Export (Application, ~350 LOC)
+- [x] Implement scoped files: `src/application/curation_pipeline.py`, `src/application/test_pipelines.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q src/curation/test_curation.py -k "ec03 or ec16"`
+- [x] Verify command passes: `pytest -q src/application/test_pipelines.py -k "ec10 or ec13 or ec14 or curation"`
 
-### S6: Slice 4a: Triage Scoring & Stage-0 (Curation, ~290 LOC)
-- [x] Implement scoped files: `src/curation/triage_scoring.py`, `src/curation/test_curation.py`
+### S6: Slice 6: Thin CLI & Extended CI Gate (CLI & CI, ~310 LOC)
+- [x] Implement scoped files: `lucidia_tool.py`, `.github/workflows/ci.yml`, `src/application/test_pipelines.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q src/curation/test_curation.py -k "ec11 or stage0"`
+- [x] Verify command passes: `pytest -q && ruff check . && mypy src lucidia_tool.py`
 
-### S7: Slice 4b: Synthesis Brief & Gate 1 Digest (Curation, ~220 LOC)
-- [x] Implement scoped files: `src/curation/synthesis_brief.py`, `src/curation/test_curation.py`
+### S7: Slice 7: Scorecard & Evidence Sync (Docs, ~160 LOC)
+- [x] Implement scoped files: `docs/plans/PLAN.md`, `docs/plans/scorecard.json`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q src/curation/test_curation.py -k "brief"`
-
-### S8: Slice 5: Hexagonal Ports & Full CI Gate (Ports, ~210 LOC)
-- [x] Implement scoped files: `src/ports/__init__.py`, `src/ports/storage_port.py`, `src/ports/fetcher_port.py`, `src/ports/llm_port.py`, `src/curation/test_curation.py`
-- [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `pytest -q && ruff check . && ruff format --check . && mypy src`
+- [x] Verify command passes: `hb check && hb drift --mode blocking docs/designs/0003-phase1-pipelines-cli.md .`
 
 ## Acceptance Rubric
 
-- [x] **R1:** AC-1 (Slice 1a/1b): AST purity and <=350-LOC gates pass; exceptions and content models enforce strict invariants — verify via `pytest -q src/curation/test_curation.py -k "models or purity"`
-- [x] **R2:** AC-2 (Slice 2): EC-01 blocks non-HTTPS, userinfo, non-443, CGNAT/NAT64/private IPs, traversal, >3 hops; EC-12 blocks illegal transitions across 16 states — verify via `pytest -q src/curation/test_curation.py -k "ec01 or ec12"`
-- [x] **R3:** AC-3 (Slice 3a/3b): EC-03 strips scripts/comments/hidden DOM and neutralizes fence escapes; EC-15 validates BCP-47/RTL/path safety; EC-16 preserves Arabic ZWNJ/ZWJ/LRM/RLM and NFC==NFD SHA-256 — verify via `pytest -q src/curation/test_curation.py -k "ec03 or ec15 or ec16"`
-- [x] **R4:** AC-4 (Slice 4a/4b): EC-11 maps all score bands including >=65 fallback; Stage-0 drops <250w prose; Pydantic rejects extra keys/bools; SynthesisBrief emits deterministic SHA-256 — verify via `pytest -q src/curation/test_curation.py -k "ec11 or stage0 or brief"`
-- [x] **R5:** AC-5 (Slice 5): Full hermetic suite passes <2s with sockets blocked; ruff check/format, mypy --strict, and hb drift blocking pass with 0 errors — verify via `pytest -q && ruff check . && ruff format --check . && mypy src && hb drift --mode blocking docs/designs/0001-phase1-domain-ports.md src`
+- [x] **R1:** All `EC-01`–`EC-16` edge-case requirements have automated green tests under `pytest -q` in `< 2s`.
+- [x] **R2:** `ruff check .`, `ruff format --check .`, `mypy src lucidia_tool.py`, `hb check`, and `hb drift --mode blocking` exit `0`.
+- [x] **R3:** Live 6-source dry-run produces conditional `304`/unchanged skips on pass 2 and exports a schema-valid `SynthesisBrief` (`["fr-FR", "en-US"]`) with verified SHA-256 checksums.
