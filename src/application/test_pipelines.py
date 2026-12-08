@@ -772,3 +772,70 @@ def test_curation_ec08_ec14_multi_source_trilocale_brief_and_path_traversal(tmp_
         now_iso=ts,
     )
     assert re_brief.brief_sha256 == brief.brief_sha256
+
+
+# CLI tests run against a temp SQLite file and never open sockets (autouse guard).
+def _run_cli(*argv: str) -> int:
+    """Invoke `lucidia_tool.main()` synchronously and return its exit code.
+
+    Args:
+        *argv: CLI arguments after the program name.
+
+    Returns:
+        Process exit code reported by the CLI.
+    """
+    import lucidia_tool
+
+    return lucidia_tool.main(list(argv))
+
+
+def test_cli_parser_subcommands_and_budget_digest_on_empty_db(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify parser routing plus `budget` and `digest` against an empty database.
+
+    Args:
+        tmp_path: Temporary directory holding the SQLite file and digest.
+        capsys: Pytest fixture capturing stdout.
+    """
+    import lucidia_tool
+
+    parser = lucidia_tool.build_parser()
+    assert parser.parse_args(["triage", "--dry-run-llm"]).dry_run_llm is True
+    with pytest.raises(SystemExit):
+        parser.parse_args([])
+    db = str(tmp_path / "t.db")
+    assert _run_cli("budget", "--db", db, "--billing-month", "2026-01") == 0
+    assert "2026-01: USD 0.0000" in capsys.readouterr().out
+    out = tmp_path / "d" / "digest.md"
+    assert _run_cli("digest", "--db", db, "--out", str(out)) == 0
+    assert out.is_file()
+
+
+def test_cli_triage_dry_run_and_approve_unknown_item_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify dry-run triage succeeds offline and bad approvals exit non-zero.
+
+    Args:
+        tmp_path: Temporary directory holding the SQLite file.
+        capsys: Pytest fixture capturing stdout.
+        monkeypatch: Pytest fixture clearing API keys.
+    """
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    db = str(tmp_path / "t.db")
+    assert _run_cli("triage", "--dry-run-llm", "--db", db) == 0
+    assert "TriageRunReport" in capsys.readouterr().out
+    assert _run_cli("approve", "missing-item", "--db", db, "--briefs-dir", str(tmp_path)) == 1
+    assert _run_cli("approve", "../evil", "--db", db, "--briefs-dir", str(tmp_path)) == 1
+
+
+def test_cli_module_meets_loc_comment_and_security_gates() -> None:
+    """Verify `lucidia_tool.py` stays small, commented, and free of banned constructs."""
+    text = (_APPLICATION_DIR.parents[1] / "lucidia_tool.py").read_text(encoding="utf-8")
+    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    assert sum(ln.startswith("#") for ln in non_empty) / len(non_empty) >= 0.05
+    assert len(non_empty) <= 350
+    for banned in ("pickle.load", "shell=True", "eval(", "exec(", "except:"):
+        assert banned not in text

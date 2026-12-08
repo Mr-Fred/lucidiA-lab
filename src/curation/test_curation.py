@@ -146,7 +146,9 @@ def test_purity_curation_has_zero_forbidden_imports_or_calls() -> None:
 # Module-size cap keeps every file reviewable and single-purpose.
 def test_purity_non_test_modules_respect_350_logical_loc_cap() -> None:
     """Verify every non-test `.py` file under `src/` stays at or under 350 logical LOC."""
-    for py_file in _iter_non_test_python_files(_SRC_DIR):
+    # The root CLI composition root is held to the same cap as src/ modules.
+    cli = _SRC_DIR.parent / "lucidia_tool.py"
+    for py_file in [*_iter_non_test_python_files(_SRC_DIR), cli]:
         count = _count_logical_executable_lines(py_file.read_text(encoding="utf-8"))
         assert count <= 350, f"{py_file.name} has {count} logical LOC (max 350)"
 
@@ -1056,7 +1058,7 @@ def test_regressions_zero_trust_security_and_edge_cases() -> None:
 # Counts every non-blank line (docstrings included) as the density denominator.
 def test_purity_all_src_modules_meet_5_percent_comment_density() -> None:
     """Verify every `.py` file under `src/` (tests included) has >= 5% `#` comment lines."""
-    for py_file in sorted(_SRC_DIR.rglob("*.py")):
+    for py_file in [*sorted(_SRC_DIR.rglob("*.py")), _SRC_DIR.parent / "lucidia_tool.py"]:
         lines = [ln.strip() for ln in py_file.read_text(encoding="utf-8").splitlines()]
         non_empty = [ln for ln in lines if ln]
         if not non_empty:

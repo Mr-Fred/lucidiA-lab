@@ -23,7 +23,7 @@ jobs:
             test -f "$f" || { echo "::error::Missing $f"; exit 1; }
           done
           if grep -rnE --include='*.py' --exclude='test_*.py' \
-              -e 'pickle\.load' -e 'shell=True' -e '\beval\(' -e '\bexec\(' src/; then
+              -e 'pickle\.load' -e 'shell=True' -e '\beval\(' -e '\bexec\(' src/ lucidia_tool.py; then
             echo "::error::Forbidden construct found in src/"
             exit 1
           fi
@@ -43,7 +43,7 @@ jobs:
         run: ruff format --check .
 
       - name: Strict mypy typecheck
-        run: mypy src
+        run: mypy src lucidia_tool.py
 
       - name: Hermetic pytest suite (domain purity & edge cases)
         run: pytest -q
