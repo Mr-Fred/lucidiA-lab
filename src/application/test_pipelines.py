@@ -470,3 +470,305 @@ def test_curation_ec10_stage0_and_batched_triage(tmp_path: Path) -> None:
     assert db.db_commit_calls - commits_before == 4
     digest = pipe.export_gate1_digest(tmp_path / "digest.md", now_iso=ts)
     assert "Post 2" in digest.read_text(encoding="utf-8")
+
+
+def test_curation_ec10_15items_100item_stage0_speed_and_unknown_ids() -> None:
+    """EC-10: Filter 15 items (<=2 RPCs), benchmark 100 Stage-0 items <50ms, skip unknown IDs."""
+    import asyncio
+    import time
+    from collections.abc import Sequence
+
+    from src.adapters.fakes.fake_ports import FakeBatchTriageLlm, FakeStorage
+    from src.adapters.source_registry import SourceRegistry
+    from src.application import CurationPipeline
+    from src.curation.content_models import ContentItem, ContentRevision, ContentState
+    from src.curation.locale_policy import AudienceProfile
+    from src.curation.triage_scoring import LlmTriageItem, TriageScores
+
+    class _HallucinatingLlm(FakeBatchTriageLlm):
+        """Inject one phantom ID and one duplicate ID alongside real scored items."""
+
+        async def evaluate_batch(
+            self, fenced_items: Sequence[str], profile: AudienceProfile
+        ) -> list[LlmTriageItem]:
+            """Append fake phantom + duplicate IDs to the parent batch output."""
+            real = await super().evaluate_batch(fenced_items, profile)
+            sc = TriageScores(
+                conceptual_depth=85,
+                visual_explainability=85,
+                learner_relevance=85,
+                language_gap=80,
+                hook_strength=80,
+            )
+            phantom = LlmTriageItem(
+                item_id="ghost-id-999",
+                scores=sc,
+                learner_angles_by_locale={"fr-FR": "x", "en-US": "y"},
+                rationale="Hallucinated id.",
+            )
+            return [*real, phantom, real[0]] if real else [phantom]
+
+    src, db, ts = SourceRegistry().get_source("chrome_blog"), FakeStorage(), "2026-06-01T00:00:00Z"
+    db.upsert_sources([src])
+    items, revs = [], []
+    # Seed 5 noise items (short blurbs or promo title) plus 10 substantive articles.
+    for idx in range(15):
+        iid = f"e10-{idx}"
+        is_noise = idx < 5
+        title = "Register now for Webinar" if idx == 4 else f"Deep Dive {idx}"
+        words = 20 if idx < 4 else 280
+        body = "## Section\n\n" + " ".join(f"kernel{i}" for i in range(words))
+        if is_noise and idx == 4:
+            body = "Short marketing blurb under threshold."
+        items.append(
+            ContentItem(
+                iid,
+                src.source_id,
+                f"https://developer.chrome.com/blog/e{idx}",
+                "en-US",
+                title,
+                ContentState.FETCHED,
+                "a" * 64,
+                "0" * 16,
+                "attr",
+                ts,
+                ts,
+            )
+        )
+        revs.append(ContentRevision(f"rev-{iid}", iid, 1, "a" * 64, 1.0, words, body, ts))
+    db.save_discovery_batch(items, revs)
+    llm = _HallucinatingLlm(max_batch_size=8)
+    pipe = CurationPipeline(storage=db, llm=llm)
+    rep = asyncio.run(pipe.run_triage(now_iso=ts, batch_size=8))
+    # 5 noise skipped, 10 passed scored in 2 RPCs (8+2), and 4 unknown/dup IDs dropped cleanly.
+    assert (rep.stage0_rejected, rep.stage0_passed, rep.llm_batches) == (5, 10, 2)
+    assert rep.triaged_candidates == 10
+    assert rep.unknown_ids_skipped == 4
+
+    # Benchmark 100-item Stage-0 pass cleanly beneath 50ms latency bound.
+    bench_db = FakeStorage()
+    bench_db.upsert_sources([src])
+    b_items, b_revs = [], []
+    b_text = "## Perf\n\n" + " ".join(f"shader{i}" for i in range(280))
+    for idx in range(100):
+        iid = f"b-{idx}"
+        b_items.append(
+            ContentItem(
+                iid,
+                src.source_id,
+                f"https://developer.chrome.com/blog/b{idx}",
+                "en-US",
+                f"Bench {idx}",
+                ContentState.FETCHED,
+                "b" * 64,
+                "0" * 16,
+                "attr",
+                ts,
+                ts,
+            )
+        )
+        b_revs.append(ContentRevision(f"rb-{iid}", iid, 1, "b" * 64, 1.0, 280, b_text, ts))
+    bench_db.save_discovery_batch(b_items, b_revs)
+    b_pipe = CurationPipeline(storage=bench_db, llm=FakeBatchTriageLlm())
+    # Measure pure Stage-0 throughput excluding batch construction overhead.
+    t0 = time.perf_counter()
+    passed, rej = b_pipe.run_stage0(limit=200, now_iso=ts)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(passed) == 100 and rej == []
+    assert elapsed_ms < 50.0, f"Stage-0 took {elapsed_ms:.2f}ms (max 50ms)"
+
+
+def test_curation_ec13_budget_guard_soft_stop_override_and_hard_cap() -> None:
+    """EC-13: Halt at USD 25.00 soft stop before calling LLM; allow override below USD 30.00."""
+    import asyncio
+
+    from src.adapters.budget_guard import MonthlyBudgetGuard
+    from src.adapters.fakes.fake_ports import FakeBatchTriageLlm, FakeStorage
+    from src.adapters.source_registry import SourceRegistry
+    from src.application import CurationPipeline
+    from src.curation.content_models import (
+        BudgetUsageEntry,
+        ContentItem,
+        ContentRevision,
+        ContentState,
+    )
+    from src.curation.exceptions import BudgetExceededError
+
+    src, db, ts = SourceRegistry().get_source("chrome_blog"), FakeStorage(), "2026-06-05T00:00:00Z"
+    db.upsert_sources([src])
+    body = "## WebGPU\n\n" + " ".join(f"compute{i}" for i in range(280))
+    # Stage pending item directly in TRIAGE_PENDING to isolate Stage-1 budget guard checks.
+    db.save_discovery_batch(
+        [
+            ContentItem(
+                "item-b",
+                src.source_id,
+                "https://developer.chrome.com/blog/b",
+                "en-US",
+                "WebGPU Compute",
+                ContentState.TRIAGE_PENDING,
+                "c" * 64,
+                "0" * 16,
+                "attr",
+                ts,
+                ts,
+            )
+        ],
+        [ContentRevision("rev-b", "item-b", 1, "c" * 64, 1.0, 280, body, ts)],
+    )
+    # Seed exact soft-stop spend boundary before invoking run_triage.
+    db.record_budget_usage(
+        BudgetUsageEntry("e-soft", "2026-06", "gemini", "batch_triage", 25.00, ts)
+    )
+    llm = FakeBatchTriageLlm()
+    pipe = CurationPipeline(storage=db, llm=llm, budget_guard=MonthlyBudgetGuard(db))
+    # Soft stop at USD 25.00 must block BEFORE any paid LLM RPC executes.
+    with pytest.raises(BudgetExceededError):
+        asyncio.run(pipe.run_triage(billing_month="2026-06", now_iso=ts))
+    assert llm.llm_rpc_calls == 0
+
+    # Explicit soft override succeeds cleanly when below USD 30.00 hard cap.
+    rep = asyncio.run(
+        pipe.run_triage(billing_month="2026-06", allow_soft_override=True, now_iso=ts)
+    )
+    assert rep.triaged_candidates == 1 and llm.llm_rpc_calls == 1
+
+    # Hard cap at USD 30.00 blocks unconditionally even when allow_soft_override=True.
+    db.save_discovery_batch(
+        [
+            ContentItem(
+                "item-h",
+                src.source_id,
+                "https://developer.chrome.com/blog/h",
+                "en-US",
+                "Hard Cap Test",
+                ContentState.TRIAGE_PENDING,
+                "d" * 64,
+                "0" * 16,
+                "attr",
+                ts,
+                ts,
+            )
+        ],
+        [ContentRevision("rev-h", "item-h", 1, "d" * 64, 1.0, 280, body, ts)],
+    )
+    # Push cumulative monthly ledger usage to exact USD 30.00 hard stop.
+    db.record_budget_usage(BudgetUsageEntry("e-hard", "2026-06", "gemini", "tts", 5.00, ts))
+    with pytest.raises(BudgetExceededError):
+        asyncio.run(pipe.run_triage(billing_month="2026-06", allow_soft_override=True, now_iso=ts))
+    assert llm.llm_rpc_calls == 1
+
+
+def test_curation_ec08_ec14_multi_source_trilocale_brief_and_path_traversal(tmp_path: Path) -> None:
+    """EC-08 & EC-14: Export tri-locale DUAL_FUNNEL brief merging clustered duplicate cleanly."""
+    from src.adapters.fakes.fake_ports import FakeBatchTriageLlm, FakeStorage
+    from src.adapters.source_registry import SourceRegistry
+    from src.application import CurationPipeline
+    from src.curation.content_models import ContentItem, ContentRevision, ContentState, VideoFormat
+    from src.curation.locale_policy import get_audience_profile
+    from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
+    from src.curation.triage_scoring import LlmTriageItem, TriageScores, evaluate_triage_item
+
+    reg, db, ts = SourceRegistry(), FakeStorage(), "2026-06-01T00:00:00Z"
+    s_ch, s_an = reg.get_source("chrome_blog"), reg.get_source("android_ai")
+    db.upsert_sources([s_ch, s_an])
+    u_p = "https://developer.chrome.com/blog/nano"
+    u_k = "https://developer.android.com/ai-in-android/nano"
+    # Seed primary candidate plus a flat clustered duplicate from Android Developers.
+    primary = ContentItem(
+        "item-pri",
+        s_ch.source_id,
+        u_p,
+        "en-US",
+        "Gemini Nano Launch",
+        ContentState.TRIAGED_CANDIDATE,
+        "a" * 64,
+        "0" * 16,
+        reg.format_attribution(s_ch.source_id, u_p),
+        ts,
+        ts,
+    )
+    child = ContentItem(
+        "item-kid",
+        s_an.source_id,
+        u_k,
+        "en-US",
+        "Android Nano Recap",
+        ContentState.DUPLICATE_CLUSTERED,
+        "b" * 64,
+        "0" * 16,
+        reg.format_attribution(s_an.source_id, u_k),
+        ts,
+        ts,
+        cluster_parent_id="item-pri",
+    )
+    db.save_discovery_batch(
+        [primary, child],
+        [
+            ContentRevision("rp", "item-pri", 1, "a" * 64, 1.0, 280, "# Primary Notes", ts),
+            ContentRevision("rk", "item-kid", 1, "b" * 64, 1.0, 260, "# Android Details", ts),
+        ],
+    )
+    # Persist matching evaluation scores and tri-locale angles prior to Gate 1 approval.
+    ev = evaluate_triage_item(
+        LlmTriageItem(
+            item_id="item-pri",
+            scores=TriageScores(
+                conceptual_depth=90,
+                visual_explainability=85,
+                learner_relevance=90,
+                language_gap=80,
+                hook_strength=85,
+            ),
+            learner_angles_by_locale={
+                "fr-FR": "Angle FR",
+                "en-US": "Angle EN",
+                "ar-MA": "Angle AR",
+            },
+            rationale="High technical leverage across web and mobile.",
+        ),
+        eval_id="ev-rp",
+        revision_id="rp",
+        word_count=280,
+        profile=get_audience_profile("francophone_africa_v1"),
+        model_name="fake-llm",
+        evaluated_at=ts,
+    )
+    db.save_triage_evaluations([ev])
+
+    pipe = CurationPipeline(storage=db, llm=FakeBatchTriageLlm())
+    # Reject path-traversal attempts before resolving brief JSON output destinations.
+    with pytest.raises(ValueError, match="Unsafe item_id"):
+        pipe.approve_and_export_brief(
+            "../etc/passwd", tmp_path / "briefs", target_locales=["fr-FR", "en-US"]
+        )
+    # Export approved brief with tri-locale fanout and verify idempotent re-approval.
+    brief, json_path = pipe.approve_and_export_brief(
+        "item-pri",
+        tmp_path / "briefs",
+        target_locales=["fr-FR", "en-US", "ar-MA"],
+        target_format=VideoFormat.DUAL_FUNNEL,
+        preserved_tech_terms=["Gemini Nano", "WebGPU"],
+        now_iso=ts,
+    )
+    # Validated JSON carries merged Markdown, both URLs, tri-locale fanout, and CC-BY lines.
+    loaded = SynthesisBrief.model_validate_json(json_path.read_text(encoding="utf-8"))
+    assert verify_brief_integrity(loaded) is True
+    assert loaded.brief_sha256 == brief.brief_sha256
+    assert loaded.target_locales == ("fr-FR", "en-US", "ar-MA")
+    assert loaded.target_format is VideoFormat.DUAL_FUNNEL
+    assert loaded.primary_url == u_p
+    assert loaded.clustered_source_urls == (u_k,)
+    assert "Corroborating Source: Android Nano Recap" in loaded.merged_source_markdown
+    assert len(loaded.cc_by_attribution_lines) == 2
+    # Confirm Gate 1 state advanced cleanly in storage and re-export stays idempotent.
+    assert db.items_by_id["item-pri"].lifecycle_state is ContentState.APPROVED_FOR_SYNTHESIS
+    re_brief, _ = pipe.approve_and_export_brief(
+        "item-pri",
+        tmp_path / "briefs",
+        target_locales=["fr-FR", "en-US", "ar-MA"],
+        target_format=VideoFormat.DUAL_FUNNEL,
+        preserved_tech_terms=["Gemini Nano", "WebGPU"],
+        now_iso=ts,
+    )
+    assert re_brief.brief_sha256 == brief.brief_sha256

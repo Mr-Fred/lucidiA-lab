@@ -318,9 +318,20 @@ class CurationPipeline:
         if not out_file.is_relative_to(base_dir):
             raise ValueError(f"Brief path escaped output directory: {out_file}")
 
+        approved_item = (
+            replace(
+                item,
+                lifecycle_state=validate_transition(
+                    _CS.TRIAGED_CANDIDATE, _CS.APPROVED_FOR_SYNTHESIS
+                ),
+                updated_at=_utc_now(now_iso),
+            )
+            if item.lifecycle_state is _CS.TRIAGED_CANDIDATE
+            else item
+        )
         brief = build_synthesis_brief(
             brief_id=brief_id,
-            primary_item=item,
+            primary_item=approved_item,
             evaluation=evals[item_id],
             clustered_items=kids,
             target_locales=target_locales,
@@ -334,6 +345,7 @@ class CurationPipeline:
         _atomic_write_text(out_file, brief.model_dump_json(indent=2) + "\n")
         self._db.save_synthesis_brief(item_id, brief, str(out_file))
         if item.lifecycle_state is _CS.TRIAGED_CANDIDATE:
-            approved = validate_transition(_CS.TRIAGED_CANDIDATE, _CS.APPROVED_FOR_SYNTHESIS)
-            self._db.update_item_state(item_id, approved, updated_at=_utc_now(now_iso))
+            self._db.update_item_state(
+                item_id, approved_item.lifecycle_state, updated_at=approved_item.updated_at
+            )
         return brief, out_file
