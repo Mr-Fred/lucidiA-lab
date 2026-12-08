@@ -423,3 +423,50 @@ def test_discovery_tier3_catalog_and_ec08_cross_source_clustering() -> None:
     assert child.cluster_parent_id == primary.item_id
     # Confirm StoragePort.list_clustered_children exposes the linked duplicate cleanly.
     assert [k.item_id for k in db.list_clustered_children(primary.item_id)] == [child.item_id]
+
+
+def test_curation_ec10_stage0_and_batched_triage(tmp_path: Path) -> None:
+    """EC-10: Verify Stage-0 zero-token filter, Stage-1 batching, and O(1) commits."""
+    import asyncio
+
+    from src.adapters.budget_guard import MonthlyBudgetGuard
+    from src.adapters.fakes.fake_ports import FakeBatchTriageLlm, FakeStorage
+    from src.adapters.source_registry import SourceRegistry
+    from src.application import CurationPipeline
+    from src.curation.content_models import ContentItem, ContentRevision, ContentState
+
+    src = SourceRegistry().get_source("chrome_blog")
+    db, ts = FakeStorage(), "2026-06-01T00:00:00Z"
+    db.upsert_sources([src])
+    items, revs = [], []
+    # Seed 2 noise items (filtered at Stage-0) plus 3 substantive engineering posts.
+    for idx, words in enumerate((15, 25, 280, 300, 320)):
+        iid = f"item-{idx}"
+        body = "## Architecture\n\n" + " ".join(f"webgpu{i}" for i in range(words))
+        items.append(
+            ContentItem(
+                iid,
+                src.source_id,
+                f"https://developer.chrome.com/blog/p{idx}",
+                "en-US",
+                f"Post {idx}",
+                ContentState.FETCHED,
+                f"{idx}" * 64,
+                "0" * 16,
+                "attr",
+                ts,
+                ts,
+            )
+        )
+        revs.append(ContentRevision(f"rev-{iid}", iid, 1, f"{idx}" * 64, 1.0, words, body, ts))
+    db.save_discovery_batch(items, revs)
+    llm = FakeBatchTriageLlm(max_batch_size=5)
+    pipe = CurationPipeline(storage=db, llm=llm, budget_guard=MonthlyBudgetGuard(db))
+    commits_before = db.db_commit_calls
+    rep = asyncio.run(pipe.run_triage(now_iso=ts, batch_size=5))
+    # 2 noise filtered cleanly at Stage-0; 3 passed scored in 1 RPC and O(1) commits.
+    assert (rep.stage0_rejected, rep.stage0_passed, rep.llm_batches) == (2, 3, 1)
+    assert rep.triaged_candidates == 3
+    assert db.db_commit_calls - commits_before == 4
+    digest = pipe.export_gate1_digest(tmp_path / "digest.md", now_iso=ts)
+    assert "Post 2" in digest.read_text(encoding="utf-8")

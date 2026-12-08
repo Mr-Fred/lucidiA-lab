@@ -8,6 +8,12 @@ from __future__ import annotations
 
 # Exports populate incrementally as discovery and curation modules land.
 # Keep this package strictly decoupled from concrete adapter implementations.
+from src.application.curation_pipeline import CurationPipeline, TriageRunReport
 from src.application.discovery_pipeline import DiscoveryPipeline, DiscoveryRunReport
 
-__all__: tuple[str, ...] = ("DiscoveryPipeline", "DiscoveryRunReport")
+__all__: tuple[str, ...] = (
+    "CurationPipeline",
+    "DiscoveryPipeline",
+    "DiscoveryRunReport",
+    "TriageRunReport",
+)
