@@ -164,4 +164,7 @@ Supports `discover`, `triage [--profile ...] [--allow-soft-override] [--dry-run-
 - `ruff check .`, `ruff format --check .`, `mypy src lucidia_tool.py`, `hb check`, and `hb drift --mode blocking` exit `0`.
 - Live 6-source dry-run produces conditional `304`/unchanged skips on pass 2 and exports a schema-valid `SynthesisBrief` (`["fr-FR", "en-US"]`) with verified SHA-256 checksums.
 
-<!-- Updated for OllamaJsonTransport and model CLI flags -->
+
+
+## Model Config and Ollama
+Added `OllamaJsonTransport` for local, zero-dependency LLM inference with SSRF protections. The CLI supports `--llm-backend ollama` (defaulting to `gemma4`), `--ollama-url`, and `--model`. Zero-cost inference is tracked with `cost_usd=0.0`. `GeminiBatchTriageAdapter` disables Automatic Function Calling (AFC) if supported.

@@ -239,4 +239,7 @@ class GeminiBatchTriageAdapter:
 | AC-4 | Slice 4a/4b/5a | Tier 1 parses RSS/Atom/Sitemap & rejects DTD; Tier 2 runs JSON-LD/HTML5/BFS; EC-05 escalates JS shells & closes browser; EC-06 parses XHR first | `pytest -q src/adapters/test_adapters.py -k "tier1 or tier2 or ec05 or ec06"` |
 | AC-5 | Slice 5b | GeminiBatchTriageAdapter rejects unfenced input, enforces budget, batches <=10 items/RPC; full pytest/ruff/mypy/hb checks pass with 0 errors | `pytest -q && ruff check . && ruff format --check . && mypy src && hb drift --mode blocking docs/designs/0002-phase1-adapters-fakes.md src/adapters` |
 
-<!-- Updated for OllamaJsonTransport and model CLI flags -->
+
+
+## Model Config and Ollama
+Added `OllamaJsonTransport` for local, zero-dependency LLM inference with SSRF protections. The CLI supports `--llm-backend ollama` (defaulting to `gemma4`), `--ollama-url`, and `--model`. Zero-cost inference is tracked with `cost_usd=0.0`. `GeminiBatchTriageAdapter` disables Automatic Function Calling (AFC) if supported.

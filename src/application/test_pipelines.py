@@ -1038,5 +1038,28 @@ def test_pr3_review_cli_dry_run_keeps_budget_zero_and_format_case_insensitive(
     assert _run_cli(*args, "--format", " dual_funnel ") == 0
 
 
+from lucidia_tool import main, build_parser
+import pytest
+from pathlib import Path
+
 def test_cli_ollama_backend_args() -> None:
-    pass
+    """Test CLI parser defaults and overrides for Ollama flags."""
+    parser = build_parser()
+    args = parser.parse_args(["triage"])
+    assert args.llm_backend == "gemini"
+    assert args.model is None
+    assert args.ollama_url == "http://127.0.0.1:11434"
+
+    args2 = parser.parse_args(["triage", "--llm-backend", "ollama", "--model", "fake", "--ollama-url", "http://test"])
+    assert args2.llm_backend == "ollama"
+    assert args2.model == "fake"
+    assert args2.ollama_url == "http://test"
+
+@pytest.mark.asyncio
+async def test_run_async_cli_ollama_fail(tmp_path: Path) -> None:
+    """Test that invalid ollama URL fails closed."""
+    import os
+    from lucidia_tool import run_async_cli
+    with pytest.raises(SystemExit) as exc:
+        await run_async_cli(["triage", "--llm-backend", "ollama", "--ollama-url", "https://evil.example.com", "--db", str(tmp_path / "db")])
+    assert exc.value.code == 1
