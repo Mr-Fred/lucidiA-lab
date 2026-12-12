@@ -25,6 +25,9 @@ from src.curation.locale_policy import AudienceProfile
 from src.curation.triage_scoring import LlmTriageItem, parse_llm_triage_batch
 from src.ports.storage_port import StoragePort
 
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_OLLAMA_MODEL = "gemma4"
+
 _logger = logging.getLogger(__name__)
 # Gemini 2.5 Flash pricing constants (USD per 1M tokens) for budget guards and ledger rows.
 _FLASH_IN_USD_M, _FLASH_OUT_USD_M, _EST_OUT_PER_ITEM = 0.30, 2.50, 160

@@ -17,19 +17,13 @@ from typing import Any
 
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_ports import FakeBatchTriageLlm
-from src.adapters.gemini_triage_adapter import GeminiBatchTriageAdapter
-from src.adapters.http_batch_client import HttpBatchClient
-from src.adapters.robots_adapter import CachedRobotsGuard
-from src.adapters.source_registry import SourceRegistry
-from src.adapters.sqlite_repository import SqliteRepository
-from src.adapters.tier1_feed_adapter import Tier1FeedAdapter
-from src.adapters.tier2_doc_adapter import Tier2DocAdapter
-from src.adapters.tier3_browser_adapter import PlaywrightBrowserAdapter, extract_catalog_entries
-from src.application import CurationPipeline, DiscoveryPipeline
-from src.curation.content_models import VideoFormat
-from src.curation.exceptions import LucidiaError
-
-logger = logging.getLogger("lucidia_tool")
+from src.adapters.gemini_triage_adapter import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OLLAMA_MODEL,
+    GeminiBatchTriageAdapter,
+    GoogleGenAiTransport,
+)
+from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
 _DEFAULT_DB = "data/lucidia.db"
 
 
