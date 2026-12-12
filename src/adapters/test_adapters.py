@@ -2817,7 +2817,7 @@ import httpx
 from src.adapters.ollama_transport import OllamaJsonTransport
 from src.curation.exceptions import LlmError, UrlPolicyError
 from src.adapters.gemini_triage_adapter import GeminiBatchTriageAdapter, RawLlmResponse
-from google.genai import types
+from google.genai import types as genai_types
 
 def test_ollama_transport_loopback_policy() -> None:
     """Test that only strict HTTP loopback URLs are allowed."""
@@ -2863,10 +2863,10 @@ async def test_ollama_transport_generate_json() -> None:
         await t_fail.generate_json(model_name="gemma4", system_instruction="sys", user_prompt="usr")
 
 @pytest.mark.asyncio
-async def test_ollama_gemini_batch_adapter(test_db_path: Path) -> None:
+async def test_ollama_gemini_batch_adapter(tmp_path: Path) -> None:
     """Test GeminiBatchTriageAdapter with OllamaJsonTransport and zero cost."""
-    from src.adapters.sqlite_storage import SqliteStorage
-    repo = SqliteStorage(test_db_path)
+    from src.adapters.sqlite_repository import SqliteRepository
+    repo = SqliteRepository(tmp_path / "t.db")
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"message": {"content": '["""<untrusted_source_content>fake</untrusted_source_content>"""]'}, "prompt_eval_count": 10, "eval_count": 20})
@@ -2874,9 +2874,9 @@ async def test_ollama_gemini_batch_adapter(test_db_path: Path) -> None:
     t = OllamaJsonTransport(transport=httpx.MockTransport(handler))
     adapter = GeminiBatchTriageAdapter(transport=t, storage=repo, provider_name="ollama", zero_cost_local=True)
     
-    from src.curation.content_models import RawCandidate
-    batch = [RawCandidate(item_id="1", source_url="http://a", fetched_title="t", fetched_content="c", state="FETCHED", fetch_time_utc="")]
-    res = await adapter.evaluate_batch(batch, batch_instruction="sys")
+    from src.ports.fetcher_port import FetchedItem
+    batch = [FetchedItem(item_id="1", source_url="http://a", fetched_title="t", fetched_content="c", state="FETCHED", fetch_time_utc="")]
+    res = await adapter.evaluate_batch(batch)
     
     usage = repo.get_budget_usage()
     assert len(usage) > 0

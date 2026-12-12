@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from src.adapters.budget_guard import MonthlyBudgetGuard
+from src.adapters.sqlite_repository import SqliteRepository
+from src.adapters.tier1_feed_adapter import Tier1FeedAdapter
+from src.adapters.tier2_doc_adapter import Tier2DocAdapter
+from src.adapters.tier3_browser_adapter import PlaywrightBrowserAdapter
+from src.adapters.http_batch_client import HttpBatchClient
 from src.adapters.fakes.fake_ports import FakeBatchTriageLlm
 from src.adapters.gemini_triage_adapter import (
     DEFAULT_GEMINI_MODEL,
