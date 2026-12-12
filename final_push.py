@@ -1,0 +1,44 @@
+
+import os
+import subprocess
+
+cwd = '/content/lucidiA-lab'
+os.chdir(cwd)
+
+# 1. Fix gemini_triage_adapter.py E402
+with open('src/adapters/gemini_triage_adapter.py', 'r') as f:
+    text = f.read()
+
+text = text.replace('DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"\n', '')
+text = text.replace('DEFAULT_OLLAMA_MODEL = "gemma4"\n', '')
+text = text.replace('class GeminiBatchTriageAdapter(TriageLlmPort):', 'DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"\nDEFAULT_OLLAMA_MODEL = "gemma4"\n\nclass GeminiBatchTriageAdapter(TriageLlmPort):')
+
+with open('src/adapters/gemini_triage_adapter.py', 'w') as f:
+    f.write(text)
+
+# 2. Clean up temporary scripts so ruff doesn't check them
+for p in ['finish_task.py', 'fix_lint.py', 'patch_tool.py']:
+    if os.path.exists(p):
+        os.remove(p)
+
+# 3. Re-run Quality Gates
+cmds = [
+    '.venv/bin/pytest -q',
+    '.venv/bin/ruff check .',
+    '.venv/bin/ruff format --check .',
+    '.venv/bin/mypy src lucidia_tool.py'
+]
+
+for cmd in cmds:
+    print(f"Running {cmd}...")
+    res = subprocess.run(cmd.split(), capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Failed: {cmd}\n{res.stdout}\n{res.stderr}")
+        exit(1)
+
+# 4. Push branch
+print("Pushing to origin...")
+res = subprocess.run('git add . && git commit -m "fix: final lint issues" && git push origin feat/model-config-and-ollama', shell=True, capture_output=True, text=True)
+print(res.stdout)
+if res.returncode != 0:
+    print(res.stderr)

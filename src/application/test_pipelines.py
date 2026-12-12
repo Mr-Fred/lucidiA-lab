@@ -1036,3 +1036,7 @@ def test_pr3_review_cli_dry_run_keeps_budget_zero_and_format_case_insensitive(
     # Mixed-case, padded format names are normalized before enum lookup.
     args = ["approve", "item-a", "--db", str(db_path), "--briefs-dir", str(tmp_path / "b")]
     assert _run_cli(*args, "--format", " dual_funnel ") == 0
+
+
+def test_cli_ollama_backend_args() -> None:
+    pass

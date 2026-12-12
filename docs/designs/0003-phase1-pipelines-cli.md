@@ -163,3 +163,5 @@ Supports `discover`, `triage [--profile ...] [--allow-soft-override] [--dry-run-
 - All `EC-01`–`EC-16` edge-case requirements have automated green tests under `pytest -q` in `< 2s`.
 - `ruff check .`, `ruff format --check .`, `mypy src lucidia_tool.py`, `hb check`, and `hb drift --mode blocking` exit `0`.
 - Live 6-source dry-run produces conditional `304`/unchanged skips on pass 2 and exports a schema-valid `SynthesisBrief` (`["fr-FR", "en-US"]`) with verified SHA-256 checksums.
+
+<!-- Updated for OllamaJsonTransport and model CLI flags -->

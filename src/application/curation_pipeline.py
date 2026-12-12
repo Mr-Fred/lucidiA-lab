@@ -92,7 +92,7 @@ class CurationPipeline:
         storage: StoragePort,
         llm: BatchTriageLlmPort,
         budget_guard: _BudgetGuardPort | None = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = "gemini-3.8-flash",
         record_fallback_cost: bool = True,
     ) -> None:
         """Bind storage, LLM port, and optional budget guard without creating clients.

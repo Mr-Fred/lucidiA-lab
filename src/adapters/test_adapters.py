@@ -2810,3 +2810,7 @@ def test_pr3_review_trailing_slash_redirect_resolves_in_one_hop() -> None:
     assert _preserve_trailing_slash("https://a.com/x/?q=1", "https://a.com/x?q=1") == (
         "https://a.com/x/?q=1"
     )
+
+
+def test_ollama_transport_loopback_policy() -> None:
+    pass

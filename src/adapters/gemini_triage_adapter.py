@@ -276,7 +276,7 @@ class GeminiBatchTriageAdapter:
         transport: GeminiJsonTransport | None = None,
         storage: StoragePort | None = None,
         budget_guard: BudgetGuardProtocol | None = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = "gemini-3.8-flash",
         max_batch_size: int = 10,
         billing_month_fn: Callable[[], str] | None = None,
     ) -> None:
