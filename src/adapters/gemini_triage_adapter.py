@@ -295,6 +295,7 @@ class GeminiBatchTriageAdapter:
         billing_month_fn: Callable[[], str] | None = None,
         provider_name: str = "gemini",
         zero_cost_local: bool = False,
+        allow_soft_override: bool = False,
     ) -> None:
         """Initialize the batched LLM triage adapter.
 
@@ -307,6 +308,7 @@ class GeminiBatchTriageAdapter:
             billing_month_fn: Optional clock hook returning `YYYY-MM`.
             provider_name: Ledger provider label recorded in `API_BUDGET_LEDGER`.
             zero_cost_local: When True, bypass paid budget caps and record `0.0` USD.
+            allow_soft_override: Permit spending between soft stop and hard cap.
 
         Raises:
             ValueError: If `max_batch_size` is outside `1..10`, `model_name` is blank,
@@ -325,6 +327,7 @@ class GeminiBatchTriageAdapter:
         self._storage, self._budget_guard = storage, budget_guard
         self._model_name, self._max_batch_size = model_name.strip(), max_batch_size
         self._provider_name, self._zero_cost_local = provider_name.strip(), zero_cost_local
+        self._allow_soft_override = allow_soft_override
         # Allow deterministic month injection in tests without mutating system clock.
         self._billing_month_fn: Callable[[], str] = billing_month_fn or (
             lambda: datetime.now(UTC).strftime("%Y-%m")
@@ -363,7 +366,11 @@ class GeminiBatchTriageAdapter:
             month = self._billing_month_fn()
             # Pre-check monthly soft/hard cap only before issuing paid LLM RPCs (EC-13).
             if not self._zero_cost_local and self._budget_guard is not None:
-                self._budget_guard.check_can_spend(month, estimated_next_usd=est)
+                self._budget_guard.check_can_spend(
+                    month,
+                    estimated_next_usd=est,
+                    allow_soft_override=self._allow_soft_override,
+                )
             # Execute structured JSON generation and log RPC usage before schema validation.
             raw = await self._transport.generate_json(
                 model_name=self._model_name, system_instruction=sys_inst, user_prompt=prompt

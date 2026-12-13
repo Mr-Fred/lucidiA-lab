@@ -11,7 +11,7 @@ import asyncio
 import logging
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +132,21 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
     """
     llm: BatchTriageLlmPort
     guard: MonthlyBudgetGuard | None
+    # Propagate explicit --billing-month into the adapter to prevent wall-clock drift.
+    billing_month_fn: Callable[[], str] | None = None
+    if args.billing_month is not None:
+        fixed_month = str(args.billing_month)
+
+        def _fixed_billing_month() -> str:
+            """Return the CLI-supplied `YYYY-MM` billing month override.
+
+            Returns:
+                Explicit billing month string from `--billing-month`.
+            """
+            return fixed_month
+
+        billing_month_fn = _fixed_billing_month
+
     if args.dry_run_llm:
         # Dry-run keeps highest precedence, avoiding paid spend and network calls.
         llm = FakeBatchTriageLlm()
@@ -147,6 +162,7 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
             storage=repo,
             budget_guard=None,
             model_name=model,
+            billing_month_fn=billing_month_fn,
             provider_name="ollama",
             zero_cost_local=True,
         )
@@ -160,8 +176,10 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
             storage=repo,
             budget_guard=guard,
             model_name=model,
+            billing_month_fn=billing_month_fn,
             provider_name="gemini",
             zero_cost_local=False,
+            allow_soft_override=bool(args.allow_soft_override),
         )
         record_fallback = True
     pipe = CurationPipeline(

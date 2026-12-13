@@ -1196,6 +1196,20 @@ def test_cli_triage_wiring_gemini_default_ollama_zero_cost_and_dry_run(
         ev_g = db.get_latest_evaluations_by_item_ids(["item-a"])["item-a"]
         assert ev_g.model_name == "gemini-3.8-flash"
         assert db.get_monthly_spend_usd(ts[:7]) > 0.0
+    # Confirm exactly one ledger row recorded under 2026-06 (zero drift or double-billing).
+    with sqlite3.connect(gemini_db) as conn:
+        g_rows = conn.execute(
+            "SELECT billing_month, provider, estimated_usd, input_tokens, output_tokens "
+            "FROM API_BUDGET_LEDGER"
+        ).fetchall()
+    assert len(g_rows) == 1
+    assert (g_rows[0][0], g_rows[0][1], g_rows[0][3], g_rows[0][4]) == (
+        "2026-06",
+        "gemini",
+        200,
+        80,
+    )
+    assert g_rows[0][2] > 0.0
 
     # 2. Ollama backend must default to gemma4, use OllamaJsonTransport, and log USD 0.00.
     ollama_db = _seed_db("ollama.db")
@@ -1257,12 +1271,13 @@ def test_cli_triage_wiring_gemini_default_ollama_zero_cost_and_dry_run(
         ev_o = db.get_latest_evaluations_by_item_ids(["item-a"])["item-a"]
         assert ev_o.model_name == "gemma4"
         assert db.get_monthly_spend_usd(ts[:7]) == 0.0
-    # Confirm ledger entry stored provider='ollama', USD 0.0, and real token counters.
+    # Confirm ledger entry stored billing_month='2026-06', provider='ollama', USD 0.0, tokens.
     with sqlite3.connect(ollama_db) as conn:
         rows = conn.execute(
-            "SELECT provider, estimated_usd, input_tokens, output_tokens FROM API_BUDGET_LEDGER"
+            "SELECT billing_month, provider, estimated_usd, input_tokens, output_tokens "
+            "FROM API_BUDGET_LEDGER"
         ).fetchall()
-    assert rows == [("ollama", 0.0, 321, 123)]
+    assert rows == [("2026-06", "ollama", 0.0, 321, 123)]
     # Budget CLI subcommand must print USD 0.0000 after local Ollama triage.
     capsys.readouterr()
     assert _run_cli("budget", "--db", str(ollama_db), "--billing-month", ts[:7]) == 0
@@ -1294,3 +1309,142 @@ def test_cli_triage_wiring_gemini_default_ollama_zero_cost_and_dry_run(
         ev_d = db.get_latest_evaluations_by_item_ids(["item-a"])["item-a"]
         assert ev_d.model_name == "dry-run-fake-llm"
         assert db.get_monthly_spend_usd(ts[:7]) == 0.0
+
+
+def test_cli_triage_gemini_soft_override_and_hard_cap_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--allow-soft-override` clears USD 26 soft stop but not USD 30 hard cap.
+
+    Args:
+        tmp_path: Temporary directory holding seeded SQLite test databases.
+        monkeypatch: Pytest monkeypatch fixture for stubbing `GoogleGenAiTransport`.
+    """
+    import asyncio
+    import json
+
+    import lucidia_tool
+    from src.adapters.gemini_triage_adapter import GoogleGenAiTransport, RawLlmResponse
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.sqlite_repository import SqliteRepository
+    from src.curation.content_models import BudgetUsageEntry
+
+    src, ts = SourceRegistry().get_source("chrome_blog"), "2026-06-01T00:00:00Z"
+    sample_json = json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": "item-a",
+                    "scores": {
+                        "conceptual_depth": 85,
+                        "visual_explainability": 82,
+                        "learner_relevance": 88,
+                        "language_gap": 79,
+                        "hook_strength": 80,
+                    },
+                    "learner_angles_by_locale": {"fr-FR": "Angle FR", "en-US": "Angle EN"},
+                    "rationale": "Strong fit for Francophone technical explainers.",
+                }
+            ]
+        }
+    )
+
+    async def _fake_gemini_generate(
+        _self: GoogleGenAiTransport,
+        *,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+    ) -> RawLlmResponse:
+        """Return valid triage JSON without making outbound network requests.
+
+        Args:
+            _self: Bound `GoogleGenAiTransport` instance.
+            model_name: Requested Gemini model identifier.
+            system_instruction: System prompt passed by adapter.
+            user_prompt: Fenced article prompt passed by adapter.
+
+        Returns:
+            Mocked `RawLlmResponse` carrying token counters.
+        """
+        assert model_name and system_instruction and user_prompt
+        return RawLlmResponse(json_text=sample_json, input_tokens=200, output_tokens=80)
+
+    def _seed_budget_db(name: str, prior_usd: float) -> Path:
+        """Create a seeded SQLite DB with one `FETCHED` item and prior monthly spend.
+
+        Args:
+            name: Filename for the temporary SQLite database.
+            prior_usd: Prior `2026-06` spend recorded before CLI execution.
+
+        Returns:
+            Path to the seeded SQLite database file.
+        """
+        path = tmp_path / name
+        with SqliteRepository(path) as db:
+            db.upsert_sources([src])
+            _seed_fetched(db, src, ["item-a"], ts)
+            db.record_budget_usage(
+                BudgetUsageEntry("seed-prior", "2026-06", "gemini", "batch_triage", prior_usd, ts)
+            )
+        return path
+
+    monkeypatch.setattr(GoogleGenAiTransport, "generate_json", _fake_gemini_generate)
+
+    # USD 26.00 crosses the USD 25.00 soft stop and must fail closed without override.
+    soft_db = _seed_budget_db("soft.db", 26.0)
+    assert (
+        asyncio.run(
+            lucidia_tool.run_async_cli(
+                [
+                    "triage",
+                    "--llm-backend",
+                    "gemini",
+                    "--billing-month",
+                    "2026-06",
+                    "--db",
+                    str(soft_db),
+                ]
+            )
+        )
+        == 1
+    )
+
+    # Passing --allow-soft-override must forward to GeminiBatchTriageAdapter and succeed.
+    assert (
+        asyncio.run(
+            lucidia_tool.run_async_cli(
+                [
+                    "triage",
+                    "--llm-backend",
+                    "gemini",
+                    "--billing-month",
+                    "2026-06",
+                    "--allow-soft-override",
+                    "--db",
+                    str(soft_db),
+                ]
+            )
+        )
+        == 0
+    )
+
+    # USD 30.00 meets the hard cap and must remain blocked even with --allow-soft-override.
+    hard_db = _seed_budget_db("hard.db", 30.0)
+    assert (
+        asyncio.run(
+            lucidia_tool.run_async_cli(
+                [
+                    "triage",
+                    "--llm-backend",
+                    "gemini",
+                    "--billing-month",
+                    "2026-06",
+                    "--allow-soft-override",
+                    "--db",
+                    str(hard_db),
+                ]
+            )
+        )
+        == 1
+    )
