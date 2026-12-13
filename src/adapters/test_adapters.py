@@ -2810,3 +2810,187 @@ def test_pr3_review_trailing_slash_redirect_resolves_in_one_hop() -> None:
     assert _preserve_trailing_slash("https://a.com/x/?q=1", "https://a.com/x?q=1") == (
         "https://a.com/x/?q=1"
     )
+
+
+def _sample_ollama_triage_json(item_id: str) -> str:
+    """Build strict schema-valid triage JSON for mocked Ollama responses.
+
+    Args:
+        item_id: Canonical content item identifier echoed in the JSON payload.
+
+    Returns:
+        JSON string matching `parse_llm_triage_batch()`.
+    """
+    return json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": item_id,
+                    "scores": {
+                        "conceptual_depth": 88,
+                        "visual_explainability": 84,
+                        "learner_relevance": 90,
+                        "language_gap": 76,
+                        "hook_strength": 82,
+                    },
+                    "learner_angles_by_locale": {
+                        "fr-FR": "Visualiser les GPU locaux pour les apprenants.",
+                        "en-US": "Visualize local GPU workflows cleanly.",
+                    },
+                    "rationale": "High technical leverage and clear visual structure.",
+                }
+            ]
+        }
+    )
+
+
+def test_ollama_transport_loopback_ssrf_matrix_and_timeout_bounds() -> None:
+    """Enforce strict HTTP loopback policy, protocol satisfaction, and timeout bounds."""
+    from src.adapters.gemini_triage_adapter import GeminiJsonTransport
+    from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
+    from src.curation.exceptions import LucidiaError
+
+    assert DEFAULT_OLLAMA_BASE_URL == "http://127.0.0.1:11434"
+    # Verify structural satisfaction of GeminiJsonTransport at runtime and under mypy --strict.
+    default_transport = OllamaJsonTransport()
+    typed_proto: GeminiJsonTransport = default_transport
+    assert isinstance(typed_proto, GeminiJsonTransport)
+
+    # Loopback HTTP origins (with optional root slash) must construct cleanly.
+    for allowed_url in (
+        "http://127.0.0.1:11434",
+        "http://localhost:11434/",
+        "http://localhost/",
+        "http://[::1]:11434",
+        "http://[::1]:11434/",
+    ):
+        instance = OllamaJsonTransport(base_url=allowed_url)
+        assert isinstance(instance, GeminiJsonTransport)
+
+    # Non-HTTP schemes, non-loopback hosts, userinfo, paths, queries, fragments must fail closed.
+    for blocked_url in (
+        "https://127.0.0.1:11434",
+        "http://169.254.169.254",
+        "http://169.254.169.254:11434",
+        "http://example.com:11434",
+        "http://user:pass@127.0.0.1:11434",
+        "http://@127.0.0.1:11434",
+        "http://127.0.0.1:11434/evil",
+        "http://127.0.0.1:11434?q=1",
+        "http://127.0.0.1:11434#frag",
+        "http://127.0.0.1:abc",
+    ):
+        with pytest.raises(UrlPolicyError) as err_info:
+            OllamaJsonTransport(base_url=blocked_url)
+        assert isinstance(err_info.value, LucidiaError)
+
+    # Non-positive or non-finite timeouts must be rejected deterministically.
+    for bad_timeout in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            OllamaJsonTransport(timeout_seconds=bad_timeout)
+
+
+def test_ollama_transport_generate_json_mock_transport_and_errors() -> None:
+    """Verify Ollama `/api/chat` serialization, trailing-slash normalization, and `LlmError`."""
+    from src.adapters.ollama_transport import OllamaJsonTransport
+    from src.curation.exceptions import LlmError, LucidiaError
+
+    captured_requests: list[tuple[str, str, dict[str, Any]]] = []
+    expected_json = _sample_ollama_triage_json("item-ollama-1")
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        """Capture outbound request details and return valid Ollama `/api/chat` JSON.
+
+        Args:
+            request: Outgoing `httpx.Request` produced by `OllamaJsonTransport`.
+
+        Returns:
+            Simulated `200 OK` Ollama chat JSON response with token counts.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append((request.method, str(request.url), body))
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": expected_json},
+                "prompt_eval_count": 412,
+                "eval_count": 98,
+            },
+        )
+
+    transport = OllamaJsonTransport(
+        base_url="http://localhost:11434/",
+        transport=httpx.MockTransport(_ok_handler),
+    )
+    raw = asyncio.run(
+        transport.generate_json(
+            model_name="gemma4",
+            system_instruction="sys-rubric",
+            user_prompt="<untrusted_source_content id='x'>hi</untrusted_source_content>",
+        )
+    )
+    assert len(captured_requests) == 1
+    method, url_str, req_body = captured_requests[0]
+    # Trailing slash in base_url must normalize cleanly without double slashes (`//api/chat`).
+    assert method == "POST"
+    assert url_str == "http://localhost:11434/api/chat"
+    assert req_body == {
+        "model": "gemma4",
+        "messages": [
+            {"role": "system", "content": "sys-rubric"},
+            {
+                "role": "user",
+                "content": "<untrusted_source_content id='x'>hi</untrusted_source_content>",
+            },
+        ],
+        "format": "json",
+        "stream": False,
+        "options": {"temperature": 0.1},
+    }
+    assert raw.json_text == expected_json
+    assert raw.input_tokens == 412
+    assert raw.output_tokens == 98
+
+    # HTTP 500, whitespace-only content, and malformed JSON must fail closed with LlmError.
+    def _error_500(_request: httpx.Request) -> httpx.Response:
+        """Return HTTP 500 Internal Server Error.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            `500` error response.
+        """
+        return httpx.Response(500, text="daemon crashed")
+
+    def _whitespace_content(_request: httpx.Request) -> httpx.Response:
+        """Return HTTP 200 carrying whitespace-only message content.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            `200` response with blank `message.content`.
+        """
+        return httpx.Response(200, json={"message": {"content": "   \n\t "}})
+
+    def _bad_json(_request: httpx.Request) -> httpx.Response:
+        """Return HTTP 200 carrying unparseable response bytes.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            `200` response with invalid JSON body.
+        """
+        return httpx.Response(200, content=b"{not-valid-json")
+
+    for bad_handler in (_error_500, _whitespace_content, _bad_json):
+        bad_transport = OllamaJsonTransport(transport=httpx.MockTransport(bad_handler))
+        with pytest.raises(LlmError) as err_info:
+            asyncio.run(
+                bad_transport.generate_json(
+                    model_name="gemma4", system_instruction="s", user_prompt="u"
+                )
+            )
+        assert isinstance(err_info.value, LucidiaError)
