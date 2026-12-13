@@ -2810,3 +2810,354 @@ def test_pr3_review_trailing_slash_redirect_resolves_in_one_hop() -> None:
     assert _preserve_trailing_slash("https://a.com/x/?q=1", "https://a.com/x?q=1") == (
         "https://a.com/x/?q=1"
     )
+
+
+def _sample_ollama_triage_json(item_id: str) -> str:
+    """Build strict schema-valid triage JSON for mocked Ollama responses.
+
+    Args:
+        item_id: Canonical content item identifier echoed in the JSON payload.
+
+    Returns:
+        JSON string matching `parse_llm_triage_batch()`.
+    """
+    return json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": item_id,
+                    "scores": {
+                        "conceptual_depth": 88,
+                        "visual_explainability": 84,
+                        "learner_relevance": 90,
+                        "language_gap": 76,
+                        "hook_strength": 82,
+                    },
+                    "learner_angles_by_locale": {
+                        "fr-FR": "Visualiser les GPU locaux pour les apprenants.",
+                        "en-US": "Visualize local GPU workflows cleanly.",
+                    },
+                    "rationale": "High technical leverage and clear visual structure.",
+                }
+            ]
+        }
+    )
+
+
+def test_ollama_transport_loopback_ssrf_matrix_and_timeout_bounds() -> None:
+    """Enforce strict HTTP loopback policy, protocol satisfaction, and timeout bounds."""
+    from src.adapters.gemini_triage_adapter import GeminiJsonTransport
+    from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
+    from src.curation.exceptions import LucidiaError
+
+    assert DEFAULT_OLLAMA_BASE_URL == "http://127.0.0.1:11434"
+    # Verify structural satisfaction of GeminiJsonTransport at runtime and under mypy --strict.
+    default_transport = OllamaJsonTransport()
+    typed_proto: GeminiJsonTransport = default_transport
+    assert isinstance(typed_proto, GeminiJsonTransport)
+
+    # Loopback HTTP origins (with optional root slash) must construct cleanly.
+    for allowed_url in (
+        "http://127.0.0.1:11434",
+        "http://localhost:11434/",
+        "http://localhost/",
+        "http://[::1]:11434",
+        "http://[::1]:11434/",
+    ):
+        instance = OllamaJsonTransport(base_url=allowed_url)
+        assert isinstance(instance, GeminiJsonTransport)
+
+    # Non-HTTP schemes, non-loopback hosts, userinfo, paths, queries, fragments must fail closed.
+    for blocked_url in (
+        "https://127.0.0.1:11434",
+        "http://169.254.169.254",
+        "http://169.254.169.254:11434",
+        "http://example.com:11434",
+        "http://user:pass@127.0.0.1:11434",
+        "http://@127.0.0.1:11434",
+        "http://127.0.0.1:11434/evil",
+        "http://127.0.0.1:11434?q=1",
+        "http://127.0.0.1:11434#frag",
+        "http://127.0.0.1:abc",
+    ):
+        with pytest.raises(UrlPolicyError) as err_info:
+            OllamaJsonTransport(base_url=blocked_url)
+        assert isinstance(err_info.value, LucidiaError)
+
+    # Non-positive or non-finite timeouts must be rejected deterministically.
+    for bad_timeout in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            OllamaJsonTransport(timeout_seconds=bad_timeout)
+
+
+def test_ollama_transport_generate_json_mock_transport_and_errors() -> None:
+    """Verify Ollama `/api/chat` serialization, trailing-slash normalization, and `LlmError`."""
+    from src.adapters.ollama_transport import OllamaJsonTransport
+    from src.curation.exceptions import LlmError, LucidiaError
+
+    captured_requests: list[tuple[str, str, dict[str, Any]]] = []
+    expected_json = _sample_ollama_triage_json("item-ollama-1")
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        """Capture outbound request details and return valid Ollama `/api/chat` JSON.
+
+        Args:
+            request: Outgoing `httpx.Request` produced by `OllamaJsonTransport`.
+
+        Returns:
+            Simulated `200 OK` Ollama chat JSON response with token counts.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append((request.method, str(request.url), body))
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": expected_json},
+                "prompt_eval_count": 412,
+                "eval_count": 98,
+            },
+        )
+
+    transport = OllamaJsonTransport(
+        base_url="http://localhost:11434/",
+        transport=httpx.MockTransport(_ok_handler),
+    )
+    raw = asyncio.run(
+        transport.generate_json(
+            model_name="gemma4",
+            system_instruction="sys-rubric",
+            user_prompt="<untrusted_source_content id='x'>hi</untrusted_source_content>",
+        )
+    )
+    assert len(captured_requests) == 1
+    method, url_str, req_body = captured_requests[0]
+    # Trailing slash in base_url must normalize cleanly without double slashes (`//api/chat`).
+    assert method == "POST"
+    assert url_str == "http://localhost:11434/api/chat"
+    assert req_body == {
+        "model": "gemma4",
+        "messages": [
+            {"role": "system", "content": "sys-rubric"},
+            {
+                "role": "user",
+                "content": "<untrusted_source_content id='x'>hi</untrusted_source_content>",
+            },
+        ],
+        "format": "json",
+        "stream": False,
+        "options": {"temperature": 0.1},
+    }
+    assert raw.json_text == expected_json
+    assert raw.input_tokens == 412
+    assert raw.output_tokens == 98
+
+    # HTTP 500, whitespace-only content, and malformed JSON must fail closed with LlmError.
+    def _error_500(_request: httpx.Request) -> httpx.Response:
+        """Return HTTP 500 Internal Server Error.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            `500` error response.
+        """
+        return httpx.Response(500, text="daemon crashed")
+
+    def _whitespace_content(_request: httpx.Request) -> httpx.Response:
+        """Return HTTP 200 carrying whitespace-only message content.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            `200` response with blank `message.content`.
+        """
+        return httpx.Response(200, json={"message": {"content": "   \n\t "}})
+
+    def _bad_json(_request: httpx.Request) -> httpx.Response:
+        """Return HTTP 200 carrying unparseable response bytes.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            `200` response with invalid JSON body.
+        """
+        return httpx.Response(200, content=b"{not-valid-json")
+
+    for bad_handler in (_error_500, _whitespace_content, _bad_json):
+        bad_transport = OllamaJsonTransport(transport=httpx.MockTransport(bad_handler))
+        with pytest.raises(LlmError) as err_info:
+            asyncio.run(
+                bad_transport.generate_json(
+                    model_name="gemma4", system_instruction="s", user_prompt="u"
+                )
+            )
+        assert isinstance(err_info.value, LucidiaError)
+
+
+def test_gemini_triage_adapter_with_ollama_zero_cost_local_and_exceeded_budget() -> None:
+    """Verify Ollama local triage enforces IPI fencing, bypasses paid caps, and logs USD 0.0."""
+    from src.adapters.budget_guard import MonthlyBudgetGuard
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.gemini_triage_adapter import (
+        DEFAULT_GEMINI_MODEL,
+        DEFAULT_OLLAMA_MODEL,
+        GeminiBatchTriageAdapter,
+        fence_triage_inputs,
+    )
+    from src.adapters.ollama_transport import OllamaJsonTransport
+
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+    assert DEFAULT_OLLAMA_MODEL == "gemma4"
+
+    with pytest.raises(ValueError, match="provider_name"):
+        GeminiBatchTriageAdapter(provider_name="   ")
+
+    storage = FakeStorage()
+    # Seed paid spend well above the USD 30 hard cap so paid RPCs would immediately fail.
+    storage.record_budget_usage(
+        BudgetUsageEntry("seed-over-cap", "2026-06", "gemini", "batch_triage", 35.0, "2026-06-01Z")
+    )
+    guard = MonthlyBudgetGuard(storage)
+    with pytest.raises(BudgetExceededError):
+        guard.check_can_spend("2026-06")
+
+    def _local_handler(_request: httpx.Request) -> httpx.Response:
+        """Return mocked local Ollama JSON response with token usage counts.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            Mock `200 OK` chat JSON payload for `item-local-1`.
+        """
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": _sample_ollama_triage_json("item-local-1")},
+                "prompt_eval_count": 510,
+                "eval_count": 140,
+            },
+        )
+
+    adapter = GeminiBatchTriageAdapter(
+        transport=OllamaJsonTransport(transport=httpx.MockTransport(_local_handler)),
+        storage=storage,
+        budget_guard=guard,
+        model_name=DEFAULT_OLLAMA_MODEL,
+        provider_name="ollama",
+        zero_cost_local=True,
+        billing_month_fn=lambda: "2026-06",
+    )
+    profile = get_audience_profile("francophone_africa_v1")
+
+    # IPI fencing must still reject unfenced article bodies on the local Ollama path.
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(adapter.evaluate_batch(["unfenced article body"], profile))
+
+    fenced = fence_triage_inputs(
+        [("item-local-1", "https://developer.chrome.com/blog/gpu", "Local GPU explainer body.")]
+    )
+    items = asyncio.run(adapter.evaluate_batch(fenced, profile))
+    assert len(items) == 1
+    assert items[0].item_id == "item-local-1"
+
+    # Paid cap stayed intact while local Ollama recorded provider="ollama" and USD 0.0.
+    assert storage.get_monthly_spend_usd("2026-06") == 35.0
+    latest_entry = storage.budget_entries[-1]
+    assert latest_entry.provider == "ollama"
+    assert latest_entry.estimated_usd == 0.0
+    assert latest_entry.input_tokens == 510
+    assert latest_entry.output_tokens == 140
+
+
+def test_google_genai_transport_disables_automatic_function_calling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `GoogleGenAiTransport` disables AFC when `AutomaticFunctionCallingConfig` exists.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture for stubbing `google.genai` modules.
+    """
+    from src.adapters.gemini_triage_adapter import DEFAULT_GEMINI_MODEL, GoogleGenAiTransport
+
+    captured_cfg: dict[str, Any] = {}
+
+    class _FakeAfcConfig:
+        """Minimal `AutomaticFunctionCallingConfig` stub recording `disable` flag."""
+
+        def __init__(self, *, disable: bool = False) -> None:
+            """Store AFC disable configuration flag.
+
+            Args:
+                disable: Whether automatic function calling is disabled.
+            """
+            self.disable = disable
+
+    class _FakeModels:
+        """Fake async Gemini models client returning valid JSON text."""
+
+        async def generate_content(self, **_kw: Any) -> Any:
+            """Return minimal response object carrying JSON text and token usage.
+
+            Args:
+                **_kw: Keyword arguments passed by `GoogleGenAiTransport`.
+
+            Returns:
+                Simple response object with `.text` and `.usage_metadata`.
+            """
+            usage = type("_Usage", (), {"prompt_token_count": 21, "candidates_token_count": 11})()
+            return type("_Resp", (), {"text": '{"items": []}', "usage_metadata": usage})()
+
+    class _FakeClient:
+        """Fake `genai.Client` exposing async models and clean close hook."""
+
+        def __init__(self, **_kw: Any) -> None:
+            """Initialize fake client with async namespace.
+
+            Args:
+                **_kw: Client keyword arguments (`api_key`).
+            """
+            self.aio = type("_Aio", (), {"models": _FakeModels(), "aclose": self._aclose})()
+
+        async def _aclose(self) -> None:
+            """Mark fake async client closed cleanly."""
+            self.closed = True
+
+    def _capture_config(**kwargs: Any) -> dict[str, Any]:
+        """Record `GenerateContentConfig` arguments for assertion.
+
+        Args:
+            **kwargs: Configuration arguments passed by `GoogleGenAiTransport`.
+
+        Returns:
+            Dictionary of captured configuration values.
+        """
+        captured_cfg.update(kwargs)
+        return kwargs
+
+    fake_types = types.ModuleType("google.genai.types")
+    fake_types.GenerateContentConfig = _capture_config  # type: ignore[attr-defined]
+    fake_types.AutomaticFunctionCallingConfig = _FakeAfcConfig  # type: ignore[attr-defined]
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = _FakeClient  # type: ignore[attr-defined]
+    fake_genai.types = fake_types  # type: ignore[attr-defined]
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    raw = asyncio.run(
+        GoogleGenAiTransport(api_key="AIzaTestKey").generate_json(
+            model_name=DEFAULT_GEMINI_MODEL,
+            system_instruction="sys",
+            user_prompt="user",
+        )
+    )
+    assert raw.input_tokens == 21
+    assert raw.output_tokens == 11
+    afc = captured_cfg.get("automatic_function_calling")
+    assert isinstance(afc, _FakeAfcConfig)
+    assert afc.disable is True

@@ -26,7 +26,10 @@ from src.curation.triage_scoring import LlmTriageItem, parse_llm_triage_batch
 from src.ports.storage_port import StoragePort
 
 _logger = logging.getLogger(__name__)
-# Gemini 2.5 Flash pricing constants (USD per 1M tokens) for budget guards and ledger rows.
+# Default model identifiers for paid Gemini Flash and local Ollama triage backends.
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_OLLAMA_MODEL = "gemma4"
+# Paid Gemini Flash pricing constants (USD per 1M tokens) for budget guards and ledger rows.
 _FLASH_IN_USD_M, _FLASH_OUT_USD_M, _EST_OUT_PER_ITEM = 0.30, 2.50, 160
 _FENCE_OPEN, _FENCE_CLOSE = "<untrusted_source_content ", "</untrusted_source_content>"
 _FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_source_content\b[^>]*>", re.IGNORECASE)
@@ -204,7 +207,7 @@ class GoogleGenAiTransport:
         """Invoke Gemini `generate_content` asynchronously requesting JSON output.
 
         Args:
-            model_name: Gemini model identifier (e.g., `gemini-2.5-flash`).
+            model_name: Gemini model identifier (e.g., `gemini-3.8-flash`).
             system_instruction: Rubric and IPI isolation instructions.
             user_prompt: Prompt containing fenced untrusted article blocks.
 
@@ -229,10 +232,21 @@ class GoogleGenAiTransport:
         client = genai.Client(api_key=key)
         # Always close async SDK transport cleanly regardless of RPC outcome or timeout.
         try:
-            cfg = types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                response_mime_type="application/json",
-                temperature=0.1,
+            # Disable automatic function calling when exposed by google.genai.types (or stubs).
+            afc_cls = getattr(types, "AutomaticFunctionCallingConfig", None)
+            cfg = (
+                types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                    automatic_function_calling=afc_cls(disable=True),
+                )
+                if afc_cls is not None
+                else types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                )
             )
             resp = await asyncio.wait_for(
                 client.aio.models.generate_content(
@@ -276,32 +290,44 @@ class GeminiBatchTriageAdapter:
         transport: GeminiJsonTransport | None = None,
         storage: StoragePort | None = None,
         budget_guard: BudgetGuardProtocol | None = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = DEFAULT_GEMINI_MODEL,
         max_batch_size: int = 10,
         billing_month_fn: Callable[[], str] | None = None,
+        provider_name: str = "gemini",
+        zero_cost_local: bool = False,
+        allow_soft_override: bool = False,
     ) -> None:
-        """Initialize the batched Gemini triage adapter.
+        """Initialize the batched LLM triage adapter.
 
         Args:
             transport: Optional `GeminiJsonTransport`; defaults to `GoogleGenAiTransport`.
             storage: Optional `StoragePort` for persisting `BudgetUsageEntry` rows.
-            budget_guard: Optional `BudgetGuardProtocol` checked before each RPC.
-            model_name: Target Gemini Flash model identifier.
+            budget_guard: Optional `BudgetGuardProtocol` checked before each paid RPC.
+            model_name: Target Gemini Flash or local Ollama model identifier.
             max_batch_size: Chunk size in `[1, 10]` (default `10`).
             billing_month_fn: Optional clock hook returning `YYYY-MM`.
+            provider_name: Ledger provider label recorded in `API_BUDGET_LEDGER`.
+            zero_cost_local: When True, bypass paid budget caps and record `0.0` USD.
+            allow_soft_override: Permit spending between soft stop and hard cap.
+
         Raises:
-            ValueError: If `max_batch_size` is outside `1..10` or `model_name` is blank.
+            ValueError: If `max_batch_size` is outside `1..10`, `model_name` is blank,
+                or `provider_name` is blank.
         """
         # Enforce 1-10 items per RPC per docs/ARCHITECTURE.md §4.
         if not (1 <= max_batch_size <= 10):
             raise ValueError(f"max_batch_size must be in 1..10, got {max_batch_size}")
         if not model_name.strip():
             raise ValueError("model_name must be non-empty.")
+        if not provider_name.strip():
+            raise ValueError("provider_name must be non-empty.")
         self._transport: GeminiJsonTransport = (
             transport if transport is not None else GoogleGenAiTransport()
         )
         self._storage, self._budget_guard = storage, budget_guard
         self._model_name, self._max_batch_size = model_name.strip(), max_batch_size
+        self._provider_name, self._zero_cost_local = provider_name.strip(), zero_cost_local
+        self._allow_soft_override = allow_soft_override
         # Allow deterministic month injection in tests without mutating system clock.
         self._billing_month_fn: Callable[[], str] = billing_month_fn or (
             lambda: datetime.now(UTC).strftime("%Y-%m")
@@ -338,22 +364,37 @@ class GeminiBatchTriageAdapter:
                 max(1, (len(sys_inst) + len(prompt)) // 4), len(chunk) * _EST_OUT_PER_ITEM
             )
             month = self._billing_month_fn()
-            # Pre-check monthly soft/hard cap before issuing any paid LLM RPC (EC-13).
-            if self._budget_guard is not None:
-                self._budget_guard.check_can_spend(month, estimated_next_usd=est)
-            # Execute structured JSON generation and bill RPC usage before schema validation.
+            # Pre-check monthly soft/hard cap only before issuing paid LLM RPCs (EC-13).
+            if not self._zero_cost_local and self._budget_guard is not None:
+                self._budget_guard.check_can_spend(
+                    month,
+                    estimated_next_usd=est,
+                    allow_soft_override=self._allow_soft_override,
+                )
+            # Execute structured JSON generation and log RPC usage before schema validation.
             raw = await self._transport.generate_json(
                 model_name=self._model_name, system_instruction=sys_inst, user_prompt=prompt
             )
             if self._storage is not None:
-                # Fall back to estimated cost when test transports report zero token counters.
+                # Local backends always log USD 0.0; paid backends fall back to est when 0 tokens.
                 in_t, out_t = raw.input_tokens, raw.output_tokens
-                usd = _compute_usd(in_t, out_t) if (in_t or out_t) else est
+                usd = (
+                    0.0
+                    if self._zero_cost_local
+                    else (_compute_usd(in_t, out_t) if (in_t or out_t) else est)
+                )
                 now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
                 eid = f"triage-{uuid.uuid4().hex}"
                 self._storage.record_budget_usage(
                     BudgetUsageEntry(
-                        eid, month, "gemini", "batch_triage", usd, now_iso, in_t, out_t
+                        eid,
+                        month,
+                        self._provider_name,
+                        "batch_triage",
+                        usd,
+                        now_iso,
+                        in_t,
+                        out_t,
                     )
                 )
             # Reject unexpected/injected keys via ConfigDict(extra="forbid") schema checks.
