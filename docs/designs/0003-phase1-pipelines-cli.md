@@ -111,7 +111,7 @@ class CurationPipeline:
 ```
 
 Key invariants:
-- Enforces `MonthlyBudgetGuard` (`USD 25` soft stop / `USD 30` hard cap) prior to every LLM RPC (`EC-13`), skips hallucinated/duplicate `item_id` values with warning logs, and commits batches in `O(1)` writes (`EC-10`).
+- `CurationPipeline` defaults `model_name` to `"gemini-3.8-flash"`, enforces `MonthlyBudgetGuard` (`USD 25` soft stop / `USD 30` hard cap) prior to every paid LLM RPC (`EC-13`), skips hallucinated/duplicate `item_id` values with warning logs, and commits batches in `O(1)` writes (`EC-10`).
 - Merges clustered children (`list_clustered_children`), validates locale profiles (`EC-14`), asserts `verify_brief_integrity(brief)`, rejects path-traversal `item_id` escapes, and writes files atomically.
 
 ### Thin Composition CLI (`lucidia_tool.py`)
@@ -124,7 +124,7 @@ async def run_async_cli(argv: Sequence[str] | None = None) -> int: ...
 def main(argv: Sequence[str] | None = None) -> int: ...
 ```
 
-Supports `discover`, `triage [--profile ...] [--allow-soft-override] [--dry-run-llm]`, `digest`, `approve`, and `budget`.
+Supports `discover`, `triage [--profile ...] [--allow-soft-override] [--dry-run-llm] [--llm-backend {gemini,ollama}] [--model ...] [--ollama-url ...]`, `digest`, `approve`, and `budget`. Precedence in `_triage`: `--dry-run-llm` uses `FakeBatchTriageLlm` (`dry-run-fake-llm`, zero ledger writes); `--llm-backend ollama` defaults to `gemma4` via `OllamaJsonTransport` with `zero_cost_local=True` (no paid budget caps); `--llm-backend gemini` defaults to `gemini-3.8-flash` guarded by `MonthlyBudgetGuard`.
 
 ## Alternatives Considered
 

@@ -50,7 +50,14 @@ class TriageRunReport:
 
 
 def _utc_now(now_iso: str | None) -> str:
-    """Return provided UTC timestamp or current `Z`-suffixed ISO-8601 string."""
+    """Return provided UTC timestamp or current `Z`-suffixed ISO-8601 string.
+
+    Args:
+        now_iso: Optional explicit ISO-8601 UTC timestamp override.
+
+    Returns:
+        Provided timestamp or current UTC ISO-8601 string ending in `Z`.
+    """
     return now_iso or datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
@@ -92,7 +99,7 @@ class CurationPipeline:
         storage: StoragePort,
         llm: BatchTriageLlmPort,
         budget_guard: _BudgetGuardPort | None = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = "gemini-3.8-flash",
         record_fallback_cost: bool = True,
     ) -> None:
         """Bind storage, LLM port, and optional budget guard without creating clients.

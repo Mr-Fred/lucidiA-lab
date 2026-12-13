@@ -1036,3 +1036,261 @@ def test_pr3_review_cli_dry_run_keeps_budget_zero_and_format_case_insensitive(
     # Mixed-case, padded format names are normalized before enum lookup.
     args = ["approve", "item-a", "--db", str(db_path), "--briefs-dir", str(tmp_path / "b")]
     assert _run_cli(*args, "--format", " dual_funnel ") == 0
+
+
+def test_cli_parser_triage_llm_backend_defaults_and_overrides() -> None:
+    """Verify `build_parser()` defaults and overrides for LLM backend flags."""
+    import lucidia_tool
+
+    # Default CLI flags must keep paid Gemini Flash active and point Ollama at loopback.
+    parser = lucidia_tool.build_parser()
+    defaults = parser.parse_args(["triage"])
+    assert defaults.llm_backend == "gemini"
+    assert defaults.model is None
+    assert defaults.ollama_url == "http://127.0.0.1:11434"
+
+    # Explicit backend, model, and loopback URL flags override all three defaults cleanly.
+    custom = parser.parse_args(
+        [
+            "triage",
+            "--llm-backend",
+            "ollama",
+            "--model",
+            "gemma4:26b",
+            "--ollama-url",
+            "http://localhost:11434/",
+        ]
+    )
+    assert custom.llm_backend == "ollama"
+    assert custom.model == "gemma4:26b"
+    assert custom.ollama_url == "http://localhost:11434/"
+
+    # Invalid backend choices must fail fast during argument parsing.
+    with pytest.raises(SystemExit):
+        parser.parse_args(["triage", "--llm-backend", "openai"])
+
+
+def test_cli_triage_ollama_non_loopback_url_fails_closed(tmp_path: Path) -> None:
+    """Reject non-loopback `--ollama-url` cleanly via `LucidiaError` with exit code `1`.
+
+    Args:
+        tmp_path: Temporary directory holding the test SQLite database.
+    """
+    import asyncio
+
+    import lucidia_tool
+
+    # Non-loopback URLs must trigger UrlPolicyError caught as exit code 1.
+    db_path = tmp_path / "t.db"
+    exit_code = asyncio.run(
+        lucidia_tool.run_async_cli(
+            [
+                "triage",
+                "--llm-backend",
+                "ollama",
+                "--ollama-url",
+                "https://evil.example.com",
+                "--db",
+                str(db_path),
+            ]
+        )
+    )
+    assert exit_code == 1
+
+
+def test_cli_triage_wiring_gemini_default_ollama_zero_cost_and_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CLI wiring for Gemini (`gemini-3.8-flash`), Ollama (`gemma4`), and dry-run.
+
+    Args:
+        tmp_path: Temporary directory holding per-mode SQLite databases.
+        monkeypatch: Pytest monkeypatch fixture for transport stubs.
+        capsys: Pytest fixture capturing CLI output.
+    """
+    import asyncio
+    import json
+    import sqlite3
+
+    import httpx
+
+    import lucidia_tool
+    from src.adapters.gemini_triage_adapter import GoogleGenAiTransport, RawLlmResponse
+    from src.adapters.ollama_transport import OllamaJsonTransport
+    from src.adapters.source_registry import SourceRegistry
+    from src.adapters.sqlite_repository import SqliteRepository
+
+    src, ts = SourceRegistry().get_source("chrome_blog"), "2026-06-01T00:00:00Z"
+    sample_json = json.dumps(
+        {
+            "items": [
+                {
+                    "item_id": "item-a",
+                    "scores": {
+                        "conceptual_depth": 85,
+                        "visual_explainability": 82,
+                        "learner_relevance": 88,
+                        "language_gap": 79,
+                        "hook_strength": 80,
+                    },
+                    "learner_angles_by_locale": {"fr-FR": "Angle FR", "en-US": "Angle EN"},
+                    "rationale": "Strong fit for Francophone technical explainers.",
+                }
+            ]
+        }
+    )
+
+    def _seed_db(name: str) -> Path:
+        """Create and seed a SQLite DB with one Stage-0-passing `FETCHED` item.
+
+        Args:
+            name: Filename for the temporary SQLite database.
+
+        Returns:
+            Path to the initialized database file.
+        """
+        path = tmp_path / name
+        with SqliteRepository(path) as db:
+            db.upsert_sources([src])
+            _seed_fetched(db, src, ["item-a"], ts)
+        return path
+
+    # 1. Default Gemini backend must wire gemini-3.8-flash and record paid ledger spend.
+    gemini_db = _seed_db("gemini.db")
+    gemini_models: list[str] = []
+
+    async def _fake_gemini_generate(
+        _self: GoogleGenAiTransport,
+        *,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+    ) -> RawLlmResponse:
+        """Record requested Gemini model name and return strict triage JSON.
+
+        Args:
+            _self: Bound `GoogleGenAiTransport` instance.
+            model_name: Model identifier requested by the adapter.
+            system_instruction: System prompt passed to transport.
+            user_prompt: Fenced article prompt passed to transport.
+
+        Returns:
+            Mocked `RawLlmResponse` carrying token counters.
+        """
+        assert system_instruction and user_prompt
+        gemini_models.append(model_name)
+        return RawLlmResponse(json_text=sample_json, input_tokens=200, output_tokens=80)
+
+    monkeypatch.setattr(GoogleGenAiTransport, "generate_json", _fake_gemini_generate)
+    assert (
+        asyncio.run(
+            lucidia_tool.run_async_cli(
+                ["triage", "--db", str(gemini_db), "--billing-month", ts[:7]]
+            )
+        )
+        == 0
+    )
+    # Confirm Gemini evaluation persisted default model_name and positive spend.
+    assert gemini_models == ["gemini-3.8-flash"]
+    with SqliteRepository(gemini_db) as db:
+        ev_g = db.get_latest_evaluations_by_item_ids(["item-a"])["item-a"]
+        assert ev_g.model_name == "gemini-3.8-flash"
+        assert db.get_monthly_spend_usd(ts[:7]) > 0.0
+
+    # 2. Ollama backend must default to gemma4, use OllamaJsonTransport, and log USD 0.00.
+    ollama_db = _seed_db("ollama.db")
+    ollama_models: list[str] = []
+
+    def _mock_ollama_handler(request: httpx.Request) -> httpx.Response:
+        """Capture Ollama request model and return valid `/api/chat` JSON.
+
+        Args:
+            request: Outgoing `httpx.Request` from `OllamaJsonTransport`.
+
+        Returns:
+            Mock `200 OK` chat payload with token counts.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        ollama_models.append(body["model"])
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": sample_json},
+                "prompt_eval_count": 321,
+                "eval_count": 123,
+            },
+        )
+
+    def _make_mock_ollama_transport(*, base_url: str) -> OllamaJsonTransport:
+        """Construct a real `OllamaJsonTransport` backed by `httpx.MockTransport`.
+
+        Args:
+            base_url: Loopback base URL forwarded from CLI wiring.
+
+        Returns:
+            Configured `OllamaJsonTransport` with mocked HTTP layer.
+        """
+        return OllamaJsonTransport(
+            base_url=base_url, transport=httpx.MockTransport(_mock_ollama_handler)
+        )
+
+    # Inject MockTransport into the real OllamaJsonTransport so URL checks still run.
+    monkeypatch.setattr(lucidia_tool, "OllamaJsonTransport", _make_mock_ollama_transport)
+    assert (
+        asyncio.run(
+            lucidia_tool.run_async_cli(
+                [
+                    "triage",
+                    "--llm-backend",
+                    "ollama",
+                    "--db",
+                    str(ollama_db),
+                    "--billing-month",
+                    ts[:7],
+                ]
+            )
+        )
+        == 0
+    )
+    assert ollama_models == ["gemma4"]
+    with SqliteRepository(ollama_db) as db:
+        ev_o = db.get_latest_evaluations_by_item_ids(["item-a"])["item-a"]
+        assert ev_o.model_name == "gemma4"
+        assert db.get_monthly_spend_usd(ts[:7]) == 0.0
+    # Confirm ledger entry stored provider='ollama', USD 0.0, and real token counters.
+    with sqlite3.connect(ollama_db) as conn:
+        rows = conn.execute(
+            "SELECT provider, estimated_usd, input_tokens, output_tokens FROM API_BUDGET_LEDGER"
+        ).fetchall()
+    assert rows == [("ollama", 0.0, 321, 123)]
+    # Budget CLI subcommand must print USD 0.0000 after local Ollama triage.
+    capsys.readouterr()
+    assert _run_cli("budget", "--db", str(ollama_db), "--billing-month", ts[:7]) == 0
+    assert "USD 0.0000" in capsys.readouterr().out
+
+    # 3. --dry-run-llm takes highest precedence even when Ollama flags are supplied.
+    dry_db = _seed_db("dry.db")
+    assert (
+        asyncio.run(
+            lucidia_tool.run_async_cli(
+                [
+                    "triage",
+                    "--dry-run-llm",
+                    "--llm-backend",
+                    "ollama",
+                    "--model",
+                    "custom-ignored",
+                    "--db",
+                    str(dry_db),
+                    "--billing-month",
+                    ts[:7],
+                ]
+            )
+        )
+        == 0
+    )
+    # Dry-run writes dry-run-fake-llm on the evaluation row and leaves monthly spend at zero.
+    with SqliteRepository(dry_db) as db:
+        ev_d = db.get_latest_evaluations_by_item_ids(["item-a"])["item-a"]
+        assert ev_d.model_name == "dry-run-fake-llm"
+        assert db.get_monthly_spend_usd(ts[:7]) == 0.0
