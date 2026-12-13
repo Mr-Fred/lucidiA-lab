@@ -2994,3 +2994,170 @@ def test_ollama_transport_generate_json_mock_transport_and_errors() -> None:
                 )
             )
         assert isinstance(err_info.value, LucidiaError)
+
+
+def test_gemini_triage_adapter_with_ollama_zero_cost_local_and_exceeded_budget() -> None:
+    """Verify Ollama local triage enforces IPI fencing, bypasses paid caps, and logs USD 0.0."""
+    from src.adapters.budget_guard import MonthlyBudgetGuard
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.gemini_triage_adapter import (
+        DEFAULT_GEMINI_MODEL,
+        DEFAULT_OLLAMA_MODEL,
+        GeminiBatchTriageAdapter,
+        fence_triage_inputs,
+    )
+    from src.adapters.ollama_transport import OllamaJsonTransport
+
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+    assert DEFAULT_OLLAMA_MODEL == "gemma4"
+
+    with pytest.raises(ValueError, match="provider_name"):
+        GeminiBatchTriageAdapter(provider_name="   ")
+
+    storage = FakeStorage()
+    # Seed paid spend well above the USD 30 hard cap so paid RPCs would immediately fail.
+    storage.record_budget_usage(
+        BudgetUsageEntry("seed-over-cap", "2026-06", "gemini", "batch_triage", 35.0, "2026-06-01Z")
+    )
+    guard = MonthlyBudgetGuard(storage)
+    with pytest.raises(BudgetExceededError):
+        guard.check_can_spend("2026-06")
+
+    def _local_handler(_request: httpx.Request) -> httpx.Response:
+        """Return mocked local Ollama JSON response with token usage counts.
+
+        Args:
+            _request: Incoming `httpx.Request`.
+
+        Returns:
+            Mock `200 OK` chat JSON payload for `item-local-1`.
+        """
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": _sample_ollama_triage_json("item-local-1")},
+                "prompt_eval_count": 510,
+                "eval_count": 140,
+            },
+        )
+
+    adapter = GeminiBatchTriageAdapter(
+        transport=OllamaJsonTransport(transport=httpx.MockTransport(_local_handler)),
+        storage=storage,
+        budget_guard=guard,
+        model_name=DEFAULT_OLLAMA_MODEL,
+        provider_name="ollama",
+        zero_cost_local=True,
+        billing_month_fn=lambda: "2026-06",
+    )
+    profile = get_audience_profile("francophone_africa_v1")
+
+    # IPI fencing must still reject unfenced article bodies on the local Ollama path.
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(adapter.evaluate_batch(["unfenced article body"], profile))
+
+    fenced = fence_triage_inputs(
+        [("item-local-1", "https://developer.chrome.com/blog/gpu", "Local GPU explainer body.")]
+    )
+    items = asyncio.run(adapter.evaluate_batch(fenced, profile))
+    assert len(items) == 1
+    assert items[0].item_id == "item-local-1"
+
+    # Paid cap stayed intact while local Ollama recorded provider="ollama" and USD 0.0.
+    assert storage.get_monthly_spend_usd("2026-06") == 35.0
+    latest_entry = storage.budget_entries[-1]
+    assert latest_entry.provider == "ollama"
+    assert latest_entry.estimated_usd == 0.0
+    assert latest_entry.input_tokens == 510
+    assert latest_entry.output_tokens == 140
+
+
+def test_google_genai_transport_disables_automatic_function_calling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `GoogleGenAiTransport` disables AFC when `AutomaticFunctionCallingConfig` exists.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture for stubbing `google.genai` modules.
+    """
+    from src.adapters.gemini_triage_adapter import DEFAULT_GEMINI_MODEL, GoogleGenAiTransport
+
+    captured_cfg: dict[str, Any] = {}
+
+    class _FakeAfcConfig:
+        """Minimal `AutomaticFunctionCallingConfig` stub recording `disable` flag."""
+
+        def __init__(self, *, disable: bool = False) -> None:
+            """Store AFC disable configuration flag.
+
+            Args:
+                disable: Whether automatic function calling is disabled.
+            """
+            self.disable = disable
+
+    class _FakeModels:
+        """Fake async Gemini models client returning valid JSON text."""
+
+        async def generate_content(self, **_kw: Any) -> Any:
+            """Return minimal response object carrying JSON text and token usage.
+
+            Args:
+                **_kw: Keyword arguments passed by `GoogleGenAiTransport`.
+
+            Returns:
+                Simple response object with `.text` and `.usage_metadata`.
+            """
+            usage = type("_Usage", (), {"prompt_token_count": 21, "candidates_token_count": 11})()
+            return type("_Resp", (), {"text": '{"items": []}', "usage_metadata": usage})()
+
+    class _FakeClient:
+        """Fake `genai.Client` exposing async models and clean close hook."""
+
+        def __init__(self, **_kw: Any) -> None:
+            """Initialize fake client with async namespace.
+
+            Args:
+                **_kw: Client keyword arguments (`api_key`).
+            """
+            self.aio = type("_Aio", (), {"models": _FakeModels(), "aclose": self._aclose})()
+
+        async def _aclose(self) -> None:
+            """Mark fake async client closed cleanly."""
+            self.closed = True
+
+    def _capture_config(**kwargs: Any) -> dict[str, Any]:
+        """Record `GenerateContentConfig` arguments for assertion.
+
+        Args:
+            **kwargs: Configuration arguments passed by `GoogleGenAiTransport`.
+
+        Returns:
+            Dictionary of captured configuration values.
+        """
+        captured_cfg.update(kwargs)
+        return kwargs
+
+    fake_types = types.ModuleType("google.genai.types")
+    fake_types.GenerateContentConfig = _capture_config  # type: ignore[attr-defined]
+    fake_types.AutomaticFunctionCallingConfig = _FakeAfcConfig  # type: ignore[attr-defined]
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = _FakeClient  # type: ignore[attr-defined]
+    fake_genai.types = fake_types  # type: ignore[attr-defined]
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    raw = asyncio.run(
+        GoogleGenAiTransport(api_key="AIzaTestKey").generate_json(
+            model_name=DEFAULT_GEMINI_MODEL,
+            system_instruction="sys",
+            user_prompt="user",
+        )
+    )
+    assert raw.input_tokens == 21
+    assert raw.output_tokens == 11
+    afc = captured_cfg.get("automatic_function_calling")
+    assert isinstance(afc, _FakeAfcConfig)
+    assert afc.disable is True
