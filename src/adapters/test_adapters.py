@@ -54,11 +54,12 @@ from src.ports.storage_port import StoragePort
 # Keep all non-test helpers private (`_`) so `hb drift` flags only test functions.
 _ORIG_SOCKET = socket.socket
 _ORIG_SOCKETPAIR = socket.socketpair
+_ORIG_CONNECT = socket.socket.connect
 
 
 @pytest.fixture(autouse=True)
 def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block real network sockets while allowing `asyncio` AF_UNIX self-pipes.
+    """Block real network sockets while allowing `asyncio` event-loop self-pipes.
 
     Args:
         monkeypatch: Pytest monkeypatch fixture used to patch `socket` helpers.
@@ -66,52 +67,96 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     in_self_pipe = False
 
     def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
-        """Allow only local AF_UNIX socketpairs created by `asyncio` event loops.
+        """Allow only local self-pipe socketpairs created by `asyncio` event loops.
 
         Args:
             *args: Positional arguments passed to `socket.socketpair`.
             **kwargs: Keyword arguments passed to `socket.socketpair`.
 
         Returns:
-            Connected local AF_UNIX socket pair for event-loop wakeup pipes.
+            Connected local socket pair for event-loop wakeup pipes.
 
         Raises:
-            AssertionError: If a non-AF_UNIX socketpair is requested.
+            AssertionError: If a disallowed socketpair family is requested.
         """
         nonlocal in_self_pipe
-        # Block AF_INET/AF_INET6 socketpair calls before setting the bypass flag.
-        if args and args[0] != getattr(socket, "AF_UNIX", None):
+        af_unix: int | None = getattr(socket, "AF_UNIX", None)
+        if sys.platform == "win32":
+            allowed_win: set[int] = {socket.AF_INET, socket.AF_INET6}
+            if af_unix is not None:
+                allowed_win.add(af_unix)
+            # On Windows, `asyncio` calls `socketpair()` with no args (defaulting to AF_INET).
+            if args and args[0] not in allowed_win:
+                raise AssertionError("Non-loopback socketpair is forbidden in hermetic tests.")
+        elif args and args[0] != af_unix:
+            # Block AF_INET/AF_INET6 socketpair calls on POSIX before setting the bypass flag.
             raise AssertionError("Non-UNIX socketpair is forbidden in hermetic tests.")
-        # Permit socket() wrapper solely inside this AF_UNIX self-pipe handoff.
+        # Permit socket() and loopback connect() wrappers solely inside this self-pipe handoff.
         in_self_pipe = True
         try:
             return _ORIG_SOCKETPAIR(*args, **kwargs)
         finally:
             in_self_pipe = False
 
-    def _forbid_socket(
-        family: int = socket.AF_INET,
-        type_: int = socket.SOCK_STREAM,
-        proto: int = 0,
-        fileno: int | None = None,
-    ) -> socket.socket:
-        """Fail immediately if code attempts to open any real network socket.
+    class _GuardedSocket(_ORIG_SOCKET):
+        """Socket subclass blocking direct construction outside event-loop `socketpair`."""
+
+        def __new__(
+            cls,
+            family: int = socket.AF_INET,
+            type_: int = socket.SOCK_STREAM,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> _GuardedSocket:
+            """Allocate a socket strictly while `_guarded_socketpair` is active.
+
+            Args:
+                family: Socket address family.
+                type_: Socket type constant.
+                proto: Protocol number.
+                fileno: Optional pre-existing file descriptor from `socketpair`.
+
+            Returns:
+                Self-pipe socket created strictly during `_guarded_socketpair`.
+
+            Raises:
+                AssertionError: On any direct socket construction attempt.
+            """
+            # Permit AF_INET/AF_INET6 creation on Windows or AF_UNIX FD wrapping on POSIX.
+            if (
+                sys.platform == "win32"
+                and in_self_pipe
+                and family in {socket.AF_INET, socket.AF_INET6}
+            ):
+                return super().__new__(cls)
+            if (
+                sys.platform != "win32"
+                and in_self_pipe
+                and family == getattr(socket, "AF_UNIX", None)
+                and fileno is not None
+            ):
+                return super().__new__(cls)
+            raise AssertionError("Real network sockets are forbidden in hermetic tests.")
+
+    def _guarded_connect(self: socket.socket, address: Any) -> None:
+        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup.
 
         Args:
-            family: Socket address family.
-            type_: Socket type constant.
-            proto: Protocol number.
-            fileno: Optional pre-existing file descriptor from `socketpair`.
-
-        Returns:
-            Wrapped `AF_UNIX` self-pipe socket strictly during `socketpair`.
+            self: Socket instance on which `connect` was invoked.
+            address: Target address tuple or filesystem socket path.
 
         Raises:
-            AssertionError: On any direct socket construction attempt.
+            AssertionError: On any non-loopback or non-self-pipe connect attempt.
         """
-        # Only wrap pre-allocated AF_UNIX FDs while `_guarded_socketpair` is active.
-        if in_self_pipe and family == getattr(socket, "AF_UNIX", None) and fileno is not None:
-            return _ORIG_SOCKET(family, type_, proto, fileno)
+        if (
+            sys.platform == "win32"
+            and in_self_pipe
+            and isinstance(address, tuple)
+            and len(address) >= 2
+            and address[0] in {"127.0.0.1", "::1"}
+        ):
+            _ORIG_CONNECT(self, address)
+            return
         raise AssertionError("Real network sockets are forbidden in hermetic tests.")
 
     def _forbid_net(*args: Any, **kwargs: Any) -> Any:
@@ -129,9 +174,10 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
         """
         raise AssertionError("Real DNS or network connections are forbidden in hermetic tests.")
 
-    # Guard socket creation, DNS resolution, and high-level connection helpers.
+    # Guard socket creation, connect, DNS resolution, and high-level connection helpers.
     monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
-    monkeypatch.setattr(socket, "socket", _forbid_socket)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
+    monkeypatch.setattr(_ORIG_SOCKET, "connect", _guarded_connect)
     monkeypatch.setattr(socket, "getaddrinfo", _forbid_net)
     monkeypatch.setattr(socket, "create_connection", _forbid_net)
 
