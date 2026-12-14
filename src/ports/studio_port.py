@@ -272,6 +272,33 @@ class VisionCriticPort(Protocol):
         ...
 
 
+# Port 7: Monthly USD spend circuit breaker structurally matching `MonthlyBudgetGuard`.
+@runtime_checkable
+class StudioBudgetGuardPort(Protocol):
+    """Structural protocol matching `MonthlyBudgetGuard` spend checks."""
+
+    # Enforces USD 25 soft stop / USD 30 hard cap before non-local RPCs execute.
+    def check_can_spend(
+        self,
+        billing_month: str,
+        *,
+        estimated_next_usd: float = 0.0,
+        allow_soft_override: bool = False,
+    ) -> float:
+        """Verify projected monthly spend remains within configured budget caps.
+
+        Args:
+            billing_month: Billing period (`YYYY-MM`).
+            estimated_next_usd: Non-negative finite USD estimate for the next call.
+            allow_soft_override: Permit spend above soft stop up to hard cap.
+
+        Returns:
+            Remaining USD budget under the active cap.
+        """
+        # Implemented structurally by `MonthlyBudgetGuard` without importing adapters.
+        ...
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "AudioTranscriptionPort",
@@ -280,6 +307,7 @@ __all__ = [
     "RendererPort",
     "SceneCoderPort",
     "ScriptSynthesisPort",
+    "StudioBudgetGuardPort",
     "TtsPort",
     "TtsSynthesisResult",
     "VisionCriticPort",

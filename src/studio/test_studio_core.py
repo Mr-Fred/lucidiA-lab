@@ -15,6 +15,7 @@ import dataclasses
 import inspect
 import math
 import socket
+import sys
 import typing
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,7 @@ from src.studio import __all__ as studio_all
 # Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
 _ORIG_SOCKET = socket.socket
 _ORIG_SOCKETPAIR = socket.socketpair
+_ORIG_CONNECT = socket.socket.connect
 
 # Paths inspected by AST purity tests.
 _STUDIO_DIR = Path(__file__).resolve().parent
@@ -120,10 +122,10 @@ _FORBIDDEN_PORT_AND_STUDIO_IMPORTS: frozenset[str] = frozenset(
 _FORBIDDEN_AST_CALLS: frozenset[str] = frozenset({"__import__", "eval", "exec", "open"})
 
 
-# Guard real network sockets while permitting `asyncio.run(...)` AF_UNIX wakeup pipes.
+# Guard real network sockets while permitting `asyncio.run(...)` event-loop self-pipes.
 @pytest.fixture(autouse=True)
 def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block real network sockets while allowing `asyncio` AF_UNIX self-pipes.
+    """Block real network sockets while allowing `asyncio` event-loop self-pipes.
 
     Args:
         monkeypatch: Pytest monkeypatch fixture used to patch `socket` helpers.
@@ -131,21 +133,29 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     in_self_pipe = False
 
     def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
-        """Allow only local AF_UNIX socketpairs created by `asyncio` event loops.
+        """Allow only local self-pipe socketpairs created by `asyncio` event loops.
 
         Args:
             *args: Positional arguments forwarded to `socket.socketpair`.
             **kwargs: Keyword arguments forwarded to `socket.socketpair`.
 
         Returns:
-            Connected local AF_UNIX socket pair for event-loop self-pipes.
+            Connected local socket pair for event-loop self-pipes.
 
         Raises:
-            AssertionError: If a non-AF_UNIX socketpair is requested.
+            AssertionError: If a disallowed socketpair family is requested.
         """
         nonlocal in_self_pipe
-        # Reject non-AF_UNIX families before enabling the self-pipe bypass flag.
-        if args and args[0] != getattr(socket, "AF_UNIX", None):
+        af_unix: int | None = getattr(socket, "AF_UNIX", None)
+        if sys.platform == "win32":
+            allowed_win: set[int] = {socket.AF_INET, socket.AF_INET6}
+            if af_unix is not None:
+                allowed_win.add(af_unix)
+            # On Windows, `asyncio` calls `socketpair()` with no args (defaulting to AF_INET).
+            if args and args[0] not in allowed_win:
+                raise AssertionError("Non-loopback socketpair is forbidden in hermetic tests.")
+        elif args and args[0] != af_unix:
+            # Reject non-AF_UNIX families on POSIX before enabling the self-pipe bypass flag.
             raise AssertionError("Non-UNIX socketpair is forbidden in hermetic tests.")
         in_self_pipe = True
         try:
@@ -153,29 +163,65 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
         finally:
             in_self_pipe = False
 
-    def _forbid_socket(
-        family: int = socket.AF_INET,
-        type_: int = socket.SOCK_STREAM,
-        proto: int = 0,
-        fileno: int | None = None,
-    ) -> socket.socket:
-        """Fail immediately if code attempts to open any real network socket.
+    class _GuardedSocket(_ORIG_SOCKET):
+        """Socket subclass blocking direct construction outside event-loop `socketpair`."""
+
+        def __new__(
+            cls,
+            family: int = socket.AF_INET,
+            type_: int = socket.SOCK_STREAM,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> _GuardedSocket:
+            """Allocate a socket strictly while `_guarded_socketpair` is active.
+
+            Args:
+                family: Socket address family.
+                type_: Socket type constant.
+                proto: Protocol number.
+                fileno: Optional pre-existing descriptor created by `socketpair`.
+
+            Returns:
+                Self-pipe socket created strictly during `_guarded_socketpair`.
+
+            Raises:
+                AssertionError: On any direct socket construction attempt.
+            """
+            # Permit AF_INET/AF_INET6 creation on Windows or AF_UNIX FD wrapping on POSIX.
+            if (
+                sys.platform == "win32"
+                and in_self_pipe
+                and family in {socket.AF_INET, socket.AF_INET6}
+            ):
+                return super().__new__(cls)
+            if (
+                sys.platform != "win32"
+                and in_self_pipe
+                and family == getattr(socket, "AF_UNIX", None)
+                and fileno is not None
+            ):
+                return super().__new__(cls)
+            raise AssertionError("Real network sockets are forbidden in hermetic tests.")
+
+    def _guarded_connect(self: socket.socket, address: Any) -> None:
+        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup.
 
         Args:
-            family: Socket address family.
-            type_: Socket type constant.
-            proto: Protocol number.
-            fileno: Optional pre-existing descriptor created by `socketpair`.
-
-        Returns:
-            Wrapped `AF_UNIX` self-pipe socket strictly during `_guarded_socketpair`.
+            self: Socket instance on which `connect` was invoked.
+            address: Target address tuple or filesystem socket path.
 
         Raises:
-            AssertionError: On any direct socket construction attempt.
+            AssertionError: On any non-loopback or non-self-pipe connect attempt.
         """
-        # Allow wrapping pre-allocated AF_UNIX FDs only during asyncio self-pipe setup.
-        if in_self_pipe and family == getattr(socket, "AF_UNIX", None) and fileno is not None:
-            return _ORIG_SOCKET(family, type_, proto, fileno)
+        if (
+            sys.platform == "win32"
+            and in_self_pipe
+            and isinstance(address, tuple)
+            and len(address) >= 2
+            and address[0] in {"127.0.0.1", "::1"}
+        ):
+            _ORIG_CONNECT(self, address)
+            return
         raise AssertionError("Real network sockets are forbidden in hermetic tests.")
 
     def _forbid_net(*args: Any, **kwargs: Any) -> Any:
@@ -193,9 +239,10 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
         """
         raise AssertionError("Real DNS or network connections are forbidden in hermetic tests.")
 
-    # Patch socket construction, DNS resolution, and high-level TCP helpers.
+    # Patch socket construction, connect, DNS resolution, and high-level TCP helpers.
     monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
-    monkeypatch.setattr(socket, "socket", _forbid_socket)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
+    monkeypatch.setattr(_ORIG_SOCKET, "connect", _guarded_connect)
     monkeypatch.setattr(socket, "getaddrinfo", _forbid_net)
     monkeypatch.setattr(socket, "create_connection", _forbid_net)
 
@@ -214,6 +261,21 @@ def _is_forbidden_module(module_name: str) -> bool:
         module_name == bad or module_name.startswith(f"{bad}.")
         for bad in _FORBIDDEN_PORT_AND_STUDIO_IMPORTS
     )
+
+
+# Private helper allowing `google.adk.*` exclusively inside quarantined `src/studio/graph.py`.
+def _is_forbidden_for_graph(module_name: str) -> bool:
+    """Return True if `module_name` violates `graph.py` ADK-only quarantine rules.
+
+    Args:
+        module_name: Dotted import path extracted from `src/studio/graph.py`.
+
+    Returns:
+        True when `module_name` is a forbidden SDK, I/O, or adapter dependency.
+    """
+    if module_name == "google.adk" or module_name.startswith("google.adk."):
+        return False
+    return _is_forbidden_module(module_name)
 
 
 # Private fixture helper building a deterministic `SynthesisBrief` v1 handoff.
@@ -350,40 +412,52 @@ def _make_blueprint(
     )
 
 
-# Purity Test: Verify `src/studio/` and `src/ports/studio_port.py` stay dependency-pure.
+# Purity Test: Enforce `P2-G1` ADK 2.0 quarantine and Studio dependency purity.
 def test_purity_studio_and_ports_zero_forbidden_imports_and_no_graph() -> None:
-    """Verify Plane 1/2 AST purity, absence of `graph.py`, and Studio export contract."""
-    # Confirm ADK 2.0 graph orchestration remains deferred to PR #6b.
-    assert not (_STUDIO_DIR / "graph.py").exists()
-
+    """Verify `P2-G1` ADK quarantine (`graph.py` only), AST purity, and 42 exports."""
     # Collect all non-test modules under `src/studio/` plus `src/ports/studio_port.py`.
     non_test_studio = sorted(
         path for path in _STUDIO_DIR.rglob("*.py") if not path.name.startswith("test_")
     )
-    inspected_files = [*non_test_studio, _STUDIO_PORT_PATH]
-    assert len(inspected_files) == 9
+    graph_files = [path for path in non_test_studio if path.name == "graph.py"]
+    pure_studio = [path for path in non_test_studio if path.name != "graph.py"]
+    pure_files = [*pure_studio, _STUDIO_PORT_PATH]
+    # Enforce 1 quarantined ADK module (`graph.py`) and 10 pure modules (9 studio + studio_port).
+    assert len(graph_files) == 1
+    assert len(pure_files) == 10
 
-    # Walk every AST node in all 8 studio modules plus studio_port.py.
+    # Walk every AST node across all 10 pure files and 1 quarantined `graph.py`.
     violations: list[str] = []
-    for py_file in inspected_files:
+    graph_imports_adk = False
+    for py_file in [*pure_files, *graph_files]:
+        is_graph = py_file.name == "graph.py"
+        checker = _is_forbidden_for_graph if is_graph else _is_forbidden_module
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 # Check dotted module names on plain `import ...` statements.
                 for alias in node.names:
-                    if _is_forbidden_module(alias.name):
+                    if is_graph and (
+                        alias.name == "google.adk" or alias.name.startswith("google.adk.")
+                    ):
+                        graph_imports_adk = True
+                    if checker(alias.name):
                         violations.append(f"{py_file.name}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom):
                 # Reject parent-climbing relative imports outside local package scope.
                 if node.level > 1:
                     violations.append(f"{py_file.name}: relative import level {node.level}")
                 mod = node.module or ""
-                if _is_forbidden_module(mod):
+                if is_graph and (mod == "google.adk" or mod.startswith("google.adk.")):
+                    graph_imports_adk = True
+                if not (is_graph and mod == "google") and checker(mod):
                     violations.append(f"{py_file.name}: from {mod} import ...")
                 # Check `from pkg import subpkg` combinations as well.
                 for alias in node.names:
                     dotted = f"{mod}.{alias.name}" if mod else alias.name
-                    if _is_forbidden_module(dotted):
+                    if is_graph and (dotted == "google.adk" or dotted.startswith("google.adk.")):
+                        graph_imports_adk = True
+                    if checker(dotted):
                         violations.append(f"{py_file.name}: from {mod} import {alias.name}")
             elif (
                 isinstance(node, ast.Call)
@@ -392,10 +466,11 @@ def test_purity_studio_and_ports_zero_forbidden_imports_and_no_graph() -> None:
             ):
                 # Reject dynamic code evaluation or raw file open calls.
                 violations.append(f"{py_file.name}: forbidden call {node.func.id}()")
+    assert graph_imports_adk is True
     assert violations == []
 
-    # Verify all 34 sorted public symbols and exception inheritance chain.
-    assert len(studio_all) == 34
+    # Verify all 42 sorted public symbols and exception inheritance chain.
+    assert len(studio_all) == 42
     assert studio_all == sorted(studio_all)
     for err_cls in (
         StaticGuardError,
