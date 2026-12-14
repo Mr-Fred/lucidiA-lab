@@ -1,11 +1,14 @@
-"""Pure Phase 2 Studio Core package (`src.studio`).
+"""Phase 2 Studio Core & ADK 2.0 Graph package (`src.studio`).
 
 Exposes immutable domain contracts, model routing tables, localized script
-packs, static AST/regex scene guards, Unicode audio QA, and Gate A pixel QA
-with zero external I/O or SDK dependencies.
+packs, static AST/regex scene guards, Unicode audio QA, Gate A pixel QA,
+pure ADK-free graph state models, and the quarantined ADK 2.0 orchestrator.
 """
 
 from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
 
 # Re-export audio QA models and scoring helpers.
 from src.studio.audio_qa import (
@@ -22,6 +25,16 @@ from src.studio.exceptions import (
     RenderError,
     StaticGuardError,
     StudioError,
+)
+
+# Re-export pure ADK-free graph state models and Gate 2 helpers.
+from src.studio.graph_state import (
+    LocaleSceneResult,
+    StudioGraphCheckpoint,
+    StudioRunResult,
+    StudioRunStatus,
+    order_locales_french_first,
+    write_gate2_review_sheet,
 )
 
 # Re-export localization pack contracts and term-masking helpers.
@@ -69,6 +82,34 @@ from src.studio.static_guard import (
     validate_scene_source,
 )
 
+if TYPE_CHECKING:
+    from src.studio.graph import StudioGraphOrchestrator, build_studio_workflow
+
+# Quarantined ADK 2.0 exports resolved lazily so Context A stays free of google-adk.
+_LAZY_GRAPH_EXPORTS: frozenset[str] = frozenset(
+    {"StudioGraphOrchestrator", "build_studio_workflow"}
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve quarantined ADK 2.0 workflow symbols from `src.studio.graph`.
+
+    Args:
+        name: Public attribute name requested on `src.studio`.
+
+    Returns:
+        Resolved `StudioGraphOrchestrator` class or `build_studio_workflow` factory.
+
+    Raises:
+        AttributeError: If `name` is not a lazy Studio graph export.
+    """
+    if name in _LAZY_GRAPH_EXPORTS:
+        # Defer importing `src.studio.graph` until callers explicitly access ADK orchestration.
+        module = importlib.import_module("src.studio.graph")
+        return getattr(module, name)
+    raise AttributeError(f"module 'src.studio' has no attribute {name!r}")
+
+
 # Explicit alphabetically sorted package exports required by Ruff RUF022.
 __all__ = [
     "AlignmentTrack",
@@ -78,6 +119,7 @@ __all__ = [
     "BoundingBox",
     "FrameTelemetry",
     "GateAReport",
+    "LocaleSceneResult",
     "LocalizedScriptPack",
     "ModelEndpointSpec",
     "ModelRoutingError",
@@ -92,12 +134,18 @@ __all__ = [
     "SceneBlueprint",
     "StaticGuardError",
     "StudioError",
+    "StudioGraphCheckpoint",
+    "StudioGraphOrchestrator",
+    "StudioRunResult",
+    "StudioRunStatus",
     "VisualCritiqueVerdict",
     "VisualStyle",
     "WordTiming",
+    "build_studio_workflow",
     "evaluate_gate_a",
     "get_model_routing_profile",
     "mask_preserved_terms",
+    "order_locales_french_first",
     "render_hitl_gate2_review_markdown",
     "restore_preserved_terms",
     "score_transcript_alignment",
@@ -105,4 +153,5 @@ __all__ = [
     "validate_js_scene_source",
     "validate_manim_source",
     "validate_scene_source",
+    "write_gate2_review_sheet",
 ]
