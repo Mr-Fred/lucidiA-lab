@@ -546,7 +546,7 @@ def test_p2_ec08_zero_history_gate_b_isolation_and_visual_retry_cap(tmp_path: Pa
         assert call.font_profile == expected_fp
         assert call.blueprint.brief_id == brief.brief_id
 
-    # 2. Three consecutive REVISE verdicts cap visual_tries at 3 and emit HITL_GATE2_RESCUE.
+    # 2. Three consecutive REVISE verdicts cap visual_tries at 3 and escalate attempt 3.
     bundle_cap = _make_orchestrator(("fr-FR",), vision_outcomes=[revise, revise, revise])
     res_cap = asyncio.run(
         bundle_cap.orchestrator.run(
@@ -560,6 +560,11 @@ def test_p2_ec08_zero_history_gate_b_isolation_and_visual_retry_cap(tmp_path: Pa
     assert fr_cap.compile_tries == 0
     assert bundle_cap.vision.call_count == 3
     assert bundle_cap.coder.call_count == 3
+    assert [(c.endpoint.provider, c.endpoint.model_name) for c in bundle_cap.coder.calls] == [
+        ("ollama", "gemma4:26b"),
+        ("ollama", "gemma4:26b"),
+        ("gemini", "gemini-3.8-flash"),
+    ]
 
 
 # P2-EC-09: French-first ordering, zero-LLM reuse, and RTL override + Vision skip.
