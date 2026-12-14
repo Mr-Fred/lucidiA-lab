@@ -204,20 +204,70 @@ stateDiagram-v2
 
 ---
 
-## 5. Context B Blueprint: Multi-Lingual Clean-Room Manim Studio (Phase 2)
+## 5. Context B Blueprint: Multi-Lingual Clean-Room Studio (Phase 2)
 
-1.  **Handoff Contract (`SynthesisBrief` v1)**: Language-neutral JSON carrying `brief_id`, `schema_version`, `source_locale`, `target_locales`, `audience_profile_id`, `primary_url`, `clustered_source_urls`, `cc_by_attribution_lines`, `merged_source_markdown`, `target_format`, `learner_angles_by_locale`, `preserved_tech_terms`, and `brief_sha256`.
-2.  **Master `SceneBlueprint` + Externalized `locales/<bcp47>.json`**:
-    -   Scene Python code contains **zero hardcoded natural-language literals** — only string keys (`scene1.hook_title`).
-    -   Each target locale bundle (`locales/fr-FR.json`, `locales/en-US.json`, `locales/ar-MA.json`, etc.) stores localized strings, narration beats, `LocaleFontProfile` (`DejaVu Sans Mono` / `Noto Sans` / `Noto Sans Arabic` + RTL bidi shaping / `Noto Sans Ethiopic`), `visual_qa_supported` flag, localized metadata/CC-BY footer, and a **`PhoneticGlossary`** (`term -> {display, tts_ssml_or_phonetic}`) so non-English TTS pronounces English CS jargon (*KV-Cache, Fine-tuning, LoRA, WebGPU, Gemini Nano*) naturally.
-    -   Technical keywords are protected during batched translation using opaque tokens (`X1000X`).
-3.  **Audio-First Beat Clock + `lucidia_manim_kit` (`Manim CE v0.20+`)**:
-    -   Generate per-segment TTS FIRST -> verify with Unicode round-trip Whisper QA (`AudioQaPort`: recall `>= 0.55`, precision `>= 0.40`, `< 4` unknown-word run, `<= 3` retries) -> emit `audio/<locale>/alignment.json`.
-    -   Shared clean-room `lucidia_manim_kit` provides: `CanvasLayout` (`16:9` vs `9:16` safe zones: `x ∈ [-3.3, +3.3]`, `bottom buff >= 1.2` for Shorts), `BeatClock.spend(beat_id, used)`, `safe_text()` with `scale_to_fit()` + `LocaleFontProfile`, `code_card()` using Manim `Code()` (never `Text()`), `Group`-only containers (never `VGroup` with `Text`), `Create(arrow)` (never unstable `GrowArrow`), progressive `architecture_dag()`, and `dim_and_reveal_tex()`.
-4.  **Dual Visual QA + FFmpeg Stitcher (`shell=False`)**:
-    -   **QA Gate A**: Deterministic RGB edge-margin pixel scanner (`10%` L/R + `7%` T/B for `9:16`; `7%` all edges for `16:9`).
-    -   **QA Gate B**: Independent Vision-Model critic sampling frames every `2.5s`/`5s` (`<= 2` repair loops, separate context from author).
-    -   **Stitcher**: FFmpeg `tpad=stop_mode=clone` extends any clip whose localized audio overflows duration (zero truncated speech), muxes H.264/AAC (1080p + data-saver bitrate option), and writes synchronized `.srt` captions.
+### 5.1 3-Plane Architecture & Zero-Touch Firewall
+
+Context B is factored into three strictly isolated architectural planes so pure domain contracts and deterministic QA remain testable with zero external SDKs or real sockets:
+
+1.  **Plane 1 — Pure Studio Core (`src/studio/`, PR #6a):** Zero external I/O or SDK imports (`pydantic>=2.7,<3.0`, Python 3.12 stdlib, and pure `src.curation.*` imports ONLY — zero `google-adk`, `google-genai`, `httpx`, `playwright`, `subprocess`, `sqlite3`, `PIL`, `cv2`, `faster_whisper`, or `src.adapters`). Modules: `exceptions.py`, `models.py`, `model_routing.py`, `locale_pack.py`, `static_guard.py`, `audio_qa.py`, `pixel_qa.py`, `__init__.py`.
+2.  **Plane 2 — Hexagonal Ports & Imperative Adapters (`src/ports/studio_port.py`, `src/adapters/`, PR #6a+):** Six `@runtime_checkable` async `Protocol` ports (`ScriptSynthesisPort`, `TtsPort`, `AudioTranscriptionPort`, `SceneCoderPort`, `RendererPort`, `VisionCriticPort`) backed in PR #6a by deterministic in-memory fakes (`src/adapters/fakes/fake_studio_ports.py`). `VisionCriticPort.critique_contact_sheet` accepts ONLY `(contact_sheet_path, blueprint, font_profile, endpoint)` — enforcing **Zero-History Gate B critic isolation** at the type level (zero prior code, error logs, or chat history).
+3.  **Plane 3 — ADK 2.0 Orchestration Graph (`src/studio/graph.py`, Deferred to PR #6b):** Explicitly out of scope in PR #6a (`src/studio/graph.py` MUST NOT exist in PR #6a; `src/curation/` and `pyproject.toml` remain untouched under the Zero-Touch Firewall).
+
+### 5.2 Handoff Contract, Clean-Room `VisualStyle` Engines & Dual QA
+
+1.  **Handoff Contract (`SynthesisBrief` v1):** Language-neutral JSON carrying `brief_id`, `schema_version`, `source_locale`, `target_locales`, `audience_profile_id`, `primary_url`, `clustered_source_urls`, `cc_by_attribution_lines`, `merged_source_markdown`, `target_format`, `learner_angles_by_locale`, `preserved_tech_terms`, and `brief_sha256`.
+2.  **Master `SceneBlueprint` + Externalized `locales/<bcp47>.json` (`locale_pack.py`):**
+    -   Scene code contains **zero hardcoded natural-language literals** — `SceneBeatSpec` references only `string_keys` (`scene1.hook_title`).
+    -   `LocalizedScriptPack` reuses `src.curation.locale_policy` (`validate_bcp47_locale`, `resolve_locale_font_profile`) for `script_direction` (`LTR`/`RTL`), `font_family`, `code_font_family` (`DejaVu Sans Mono` / `Noto Sans` / `Noto Sans Arabic` + RTL bidi shaping / `Noto Sans Ethiopic`), `visual_qa_supported`, localized metadata, non-empty `cc_by_attribution_footer`, and `phonetic_glossary: tuple[PhoneticEntry, ...]` (`term`, `display`, `tts_hint`) so non-English TTS pronounces English CS jargon (*KV-Cache, Fine-tuning, LoRA, WebGPU, Gemini Nano*) naturally.
+    -   Technical terms are shielded longest-first during translation via opaque `X1000X` placeholders (`mask_preserved_terms` / `restore_preserved_terms`, failing closed with `SchemaValidationError` on missing or stray `X\d{4,}X` tokens) and reviewed via `render_hitl_gate2_review_markdown` (**HITL Gate 2**).
+3.  **Three Clean-Room `VisualStyle` Engines & `AspectProfile` (`models.py`, `static_guard.py`):**
+    -   **`VisualStyle.MANIM_TECHNICAL`:** Clean-room `Manim CE (v0.20+)` + `lucidia_manim_kit` (`CanvasLayout`, `BeatClock.spend(beat_id, used)`, `safe_text()` with `scale_to_fit()` + `LocaleFontProfile`, `code_card()` using Manim `Code()`, `Group`-only containers, `Create(arrow)`, `architecture_dag()`, `dim_and_reveal_tex()`); AST-sandboxed via `validate_manim_source`.
+    -   **`VisualStyle.CANVAS_THEATER`:** Clean-room interactive HTML5 Canvas 2D animated explainers; guarded via `validate_js_scene_source`.
+    -   **`VisualStyle.REMOTION_MOTION`:** Clean-room Remotion TypeScript motion-graphics UI demos; guarded via `validate_js_scene_source`.
+    -   **`AspectProfile`:** `LANDSCAPE_16X9` (`5–8 min` deep dive) and `PORTRAIT_9X16` (`60–90s` Shorts hook; safe zone `x ∈ [-3.3, +3.3]`, `bottom buff >= 1.2`).
+4.  **Audio-First Beat Clock, Dual Visual QA & FFmpeg Stitcher (`shell=False`):**
+    -   **Audio-First + Unicode QA (`audio_qa.py`):** Generate per-segment TTS FIRST -> verify with Unicode `NFC` `L`/`M`/`N` round-trip Whisper QA (`score_transcript_alignment`: `min_recall=0.55`, `min_precision=0.40`, `max_unknown_run=3`, `<= 3` retries; preserves Latin diacritics, Arabic, Ethiopic) -> emit monotonic `AlignmentTrack` (`at_word(word, occurrence=1)`).
+    -   **QA Gate A (`pixel_qa.py`):** Deterministic telemetry validator (`evaluate_gate_a`) checking `3–5%` normalized border clipping (`safe_margin=0.04`), blank/frozen frames, pairwise bbox IoU (`max_overlap_iou=0.15`), and audio-vs-scene drift (`max_duration_drift=0.35`), complementing concrete RGB edge scanners (`10%` L/R + `7%` T/B for `9:16`; `7%` all edges for `16:9` in PR #6b+).
+    -   **QA Gate B (`VisionCriticPort`):** Zero-History independent Vision-Model critic sampling frames/contact sheets every `2.5s`/`5s` (`<= 2` repair loops, strict `VisualCritiqueVerdict`), separate context from scene author.
+    -   **Stitcher (PR #6b+):** FFmpeg `tpad=stop_mode=clone` extends any clip whose localized audio overflows duration (zero truncated speech, `shell=False`), muxes H.264/AAC (1080p + data-saver bitrate option), and writes synchronized `.srt` captions.
+
+### 5.3 Role-Based Tiered Model Routing (`model_routing.py`, `P2-EC-13`)
+
+Ten `NodeRole` entries map across five `ModelTier` levels (`ZERO_LLM`, `LITE_FAST`, `FRONTIER_FLASH`, `HEAVY_REASONING_VISION`, `TTS_NARRATION`) via three built-in `ModelRoutingProfile` presets (`get_model_routing_profile(profile_id, *, overrides=...)`):
+
+<!-- mdformat off(reason: wide role-based model routing matrix) -->
+| `NodeRole` | `cloud_gemini_v1` | `local_ollama_gpu_v1` (`zero_cost_local=True`) | `hybrid_ultra_v1` |
+| :--- | :--- | :--- | :--- |
+| `DETERMINISTIC_GATES` | `none` / `none` (`ZERO_LLM`) | `none` / `none` (`ZERO_LLM`) | `none` / `none` (`ZERO_LLM`) |
+| `STAGE1_BATCH_TRIAGE` | `gemini` / `gemini-3.5-flash-lite` (`LITE_FAST`) | `ollama` / `gemma4` (`LITE_FAST`) | `ollama` / `gemma4:26b` (`FRONTIER_FLASH`, local) |
+| `METADATA_PACKAGING` | `gemini` / `gemini-3.5-flash-lite` (`LITE_FAST`) | `ollama` / `gemma4` (`LITE_FAST`) | `ollama` / `gemma4` (`LITE_FAST`, local) |
+| `BLUEPRINT_ARCHITECT` | `gemini` / `gemini-3.8-flash` (`HEAVY_REASONING_VISION`) | `ollama` / `gemma4:31b` (`HEAVY_REASONING_VISION`) | `gemini` / `gemini-3.8-flash` (`HEAVY_REASONING_VISION`, cloud) |
+| `LOCALE_TRANSLATOR` | `gemini` / `gemini-3.8-flash` (`FRONTIER_FLASH`) | `ollama` / `gemma4:26b` (`FRONTIER_FLASH`) | `gemini` / `gemini-3.8-flash` (`FRONTIER_FLASH`, cloud) |
+| `TTS_NARRATOR_DRAFT` | `gemini` / `gemini-3.8-flash-lite-tts` (`TTS_NARRATION`) | `piper` / `fr_FR-siwis-medium` (`TTS_NARRATION`) | `piper` / `fr_FR-siwis-medium` (`TTS_NARRATION`, local) |
+| `TTS_NARRATOR_FINAL` | `gemini` / `gemini-3.8-flash-tts` (`TTS_NARRATION`) | `piper` / `fr_FR-siwis-medium` (`TTS_NARRATION`) | `gemini` / `gemini-3.8-flash-tts` (`TTS_NARRATION`, cloud) |
+| `SCENE_CODER_INITIAL` | `gemini` / `gemini-3.8-flash` (`FRONTIER_FLASH`) | `ollama` / `gemma4:26b` (`FRONTIER_FLASH`) | `ollama` / `gemma4:26b` (`FRONTIER_FLASH`, local) |
+| `SCENE_CODER_ESCALATION` | `gemini` / `gemini-3.8-flash` (`HEAVY_REASONING_VISION`) | `ollama` / `gemma4:31b` (`HEAVY_REASONING_VISION`) | `gemini` / `gemini-3.8-flash` (`HEAVY_REASONING_VISION`, cloud) |
+| `VISION_CRITIC_GATE_B` | `gemini` / `gemini-3.8-flash` (`HEAVY_REASONING_VISION`) | `ollama` / `gemma4:31b` (`HEAVY_REASONING_VISION`) | `gemini` / `gemini-3.8-flash` (`HEAVY_REASONING_VISION`, cloud) |
+<!-- mdformat on -->
+
+-   **Attempt-3 Escalation:** `ModelRoutingProfile.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=N)` automatically escalates to `NodeRole.SCENE_CODER_ESCALATION` whenever `attempt >= 3` (`attempt < 1` or `bool` raises `ModelRoutingError`).
+-   **Cross-Family Gate B Critic:** In `hybrid_ultra_v1`, initial scene coding (`ollama`/`gemma4:26b`) and Gate B visual critique (`gemini`/`gemini-3.8-flash`) run across distinct model families with zero shared conversation history.
+
+### 5.4 Phase 2 Edge-Case Matrix (`P2-EC-01` – `P2-EC-13`)
+
+<!-- mdformat off(reason: wide Phase 2 edge-case matrix) -->
+| ID | Scenario Under Test | Deterministic Expected Outcome |
+| :--- | :--- | :--- |
+| **P2-EC-01** | **Manim AST Sandbox & Import Allowlist** | `validate_manim_source()` allowlists only `manim`, `lucidia_manim_kit` (`lucidia_manim_kit.*`), `math`, `numpy`, `typing`, `__future__`; rejects relative imports, forbidden calls/names (`eval`, `exec`, `compile`, `open`, `__import__`, `getattr`, etc.), dangerous runtime/NumPy I/O attributes, and dunder gadgets (`__class__`, `__subclasses__`, `__globals__`, etc.) with `StaticGuardError`. |
+| **P2-EC-02** | **JS/TS Scene Static Guard** | `validate_js_scene_source()` rejects `child_process`, `fs`/`node:fs`, `net`, `http`/`https`, `process.env`, `fetch(`, `XMLHttpRequest`, `WebSocket`, `eval(`, `new Function`/`Function(`, dynamic `import(`, and external `<script src="http...">` / `@import url("http...")` with `StaticGuardError`. |
+| **P2-EC-03** | **Locale Pack & Fail-Closed `X1000X` Masking** | `LocalizedScriptPack` reuses `src.curation.locale_policy` and requires non-empty `cc_by_attribution_footer`; `mask_preserved_terms()` shields longest-first with `X1000X`+; `restore_preserved_terms()` raises `SchemaValidationError` on missing/corrupted or stray `X\d{4,}X` tokens; `render_hitl_gate2_review_markdown()` escapes untrusted Markdown. |
+| **P2-EC-04** | **Unicode-Safe Audio QA** | `tokenize_unicode_words()` preserves NFC Latin diacritics (`é, è, ç, œ`), Arabic, and Ethiopic `L`/`M`/`N` tokens (zero ASCII stripping); `score_transcript_alignment()` enforces `min_recall=0.55`, `min_precision=0.40`, and `max_unknown_run=3`. |
+| **P2-EC-05** | **Audio-First `AlignmentTrack` & `at_word()`** | `AlignmentTrack` validates canonical BCP-47 `locale` and strictly monotonic non-overlapping `WordTiming` spans bounded by `total_duration_seconds`; `at_word(word, occurrence=1)` returns start timestamp or raises `AudioQaError`. |
+| **P2-EC-06** | **Gate A Telemetry & Gate B Verdict Schema** | `evaluate_gate_a()` detects `3–5%` border clipping (`safe_margin=0.04`), blank/frozen frames, bbox IoU `> 0.15`, and duration drift `> 0.35s`; `VisualCritiqueVerdict` enforces `extra="forbid"`, `allow_inf_nan=False`, and `0.0 <= confidence <= 1.0`. |
+| **P2-EC-07 – P2-EC-12** | **Reserved / Unimplemented (PR #6b+)** | Reserved Phase 2 edge-case IDs not yet specified or implemented in PR #6a; deferred to ADK 2.0 graph and concrete renderer/FFmpeg/Whisper adapters in PR #6b+. |
+| **P2-EC-13** | **Tiered Model Routing & Attempt-3 Escalation** | `get_model_routing_profile()` serves `cloud_gemini_v1`, `local_ollama_gpu_v1`, and `hybrid_ultra_v1` (raising `ModelRoutingError` on unknown profile); `resolve(SCENE_CODER_INITIAL, attempt=3)` escalates to `SCENE_CODER_ESCALATION`; `hybrid_ultra_v1` routes Gate B critic cross-family. |
+<!-- mdformat on -->
 
 ---
 
