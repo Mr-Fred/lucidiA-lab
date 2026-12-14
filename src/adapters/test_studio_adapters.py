@@ -1,0 +1,895 @@
+"""Co-located hermetic tests for concrete Phase 2 Studio adapters (`src/adapters/`).
+
+Enforces zero real network sockets via a Windows-compatible `socketpair` guard,
+exercises `P2-EC-12` scrubbed `shell=False` / `<= 60s` subprocess sandboxing
+for Manim, FFprobe, FFmpeg (`tpad`, `.srt`, `tile=2x2`), and Piper TTS, verifies
+Gemini AFC/redaction + Ollama loopback multimodal Vision + `X1000X` restoration,
+and validates phonetic glossary TTS + local Whisper ASR alignment.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import base64
+import io
+import json
+import socket
+import sys
+import types
+import wave
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from src.adapters.fakes.fake_ports import FakeStorage
+from src.adapters.manim_renderer_adapter import (
+    SAFE_SUBPROCESS_ENV_KEYS,
+    DefaultSubprocessRunner,
+    ManimRendererAdapter,
+    SubprocessResult,
+    build_scrubbed_env,
+)
+from src.adapters.studio_audio_adapter import (
+    LocalFasterWhisperAdapter,
+    PiperTtsAdapter,
+    StudioTtsAdapter,
+    apply_phonetic_glossary,
+)
+from src.adapters.studio_llm_adapter import StudioLlmAdapter
+from src.curation.content_models import ContentItem, ContentState, VideoFormat
+from src.curation.exceptions import SchemaValidationError, UrlPolicyError
+from src.curation.locale_policy import resolve_locale_font_profile
+from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
+from src.curation.triage_scoring import TriageEvaluation, TriageScores
+from src.ports.studio_port import (
+    AudioTranscriptionPort,
+    RendererPort,
+    SceneCoderPort,
+    ScriptSynthesisPort,
+    TtsPort,
+    VisionCriticPort,
+)
+from src.studio.exceptions import PixelQaError, RenderError, StaticGuardError, StudioError
+from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
+from src.studio.model_routing import NodeRole, get_model_routing_profile
+from src.studio.models import (
+    AlignmentTrack,
+    AspectProfile,
+    SceneBeatSpec,
+    SceneBlueprint,
+    VisualStyle,
+    WordTiming,
+)
+
+# Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
+_ORIG_SOCKET = socket.socket
+_ORIG_SOCKETPAIR = socket.socketpair
+_ORIG_CONNECT = socket.socket.connect
+
+_CLEAN_MANIM_CODE = (
+    "from __future__ import annotations\n"
+    "from manim import Scene, Text\n\n"
+    "class KvCacheScene(Scene):\n"
+    "    def construct(self) -> None:\n"
+    "        self.add(Text('KV-Cache'))\n"
+)
+
+
+# Guard real network sockets while permitting asyncio event-loop self-pipes.
+@pytest.fixture(autouse=True)
+def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block real network sockets while allowing `asyncio` event-loop self-pipes.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture used to patch `socket` helpers.
+    """
+    in_self_pipe = False
+
+    def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
+        """Allow only local self-pipe socketpairs created by `asyncio` event loops.
+
+        Args:
+            *args: Positional arguments forwarded to `socket.socketpair`.
+            **kwargs: Keyword arguments forwarded to `socket.socketpair`.
+
+        Returns:
+            Connected local socket pair for event-loop self-pipes.
+
+        Raises:
+            AssertionError: If a disallowed socketpair family is requested.
+        """
+        # Permit self-pipe socketpairs only on local loopback or UNIX domain families.
+        nonlocal in_self_pipe
+        af_unix: int | None = getattr(socket, "AF_UNIX", None)
+        if sys.platform == "win32":
+            allowed_win: set[int] = {socket.AF_INET, socket.AF_INET6}
+            if af_unix is not None:
+                allowed_win.add(af_unix)
+            if args and args[0] not in allowed_win:
+                raise AssertionError("Non-loopback socketpair is forbidden in hermetic tests.")
+        elif args and args[0] != af_unix:
+            raise AssertionError("Non-UNIX socketpair is forbidden in hermetic tests.")
+        in_self_pipe = True
+        try:
+            return _ORIG_SOCKETPAIR(*args, **kwargs)
+        finally:
+            in_self_pipe = False
+
+    class _GuardedSocket(_ORIG_SOCKET):
+        """Socket subclass blocking direct construction outside event-loop `socketpair`."""
+
+        def __new__(
+            cls,
+            family: int = socket.AF_INET,
+            type_: int = socket.SOCK_STREAM,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> _GuardedSocket:
+            """Allocate a socket strictly while `_guarded_socketpair` is active.
+
+            Args:
+                family: Socket address family.
+                type_: Socket type constant.
+                proto: Protocol number.
+                fileno: Optional pre-existing file descriptor from `socketpair`.
+
+            Returns:
+                Self-pipe socket created strictly during `_guarded_socketpair`.
+
+            Raises:
+                AssertionError: On any direct socket construction attempt.
+            """
+            # Allow socket allocation solely inside `_guarded_socketpair`.
+            if (
+                sys.platform == "win32"
+                and in_self_pipe
+                and family in {socket.AF_INET, socket.AF_INET6}
+            ):
+                return super().__new__(cls)
+            if (
+                sys.platform != "win32"
+                and in_self_pipe
+                and family == getattr(socket, "AF_UNIX", None)
+                and fileno is not None
+            ):
+                return super().__new__(cls)
+            raise AssertionError("Real network sockets are forbidden in hermetic tests.")
+
+    def _guarded_connect(self: socket.socket, address: Any) -> None:
+        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup.
+
+        Args:
+            self: Socket instance on which `connect` was invoked.
+            address: Target address tuple or filesystem socket path.
+
+        Raises:
+            AssertionError: On any non-loopback or non-self-pipe connect attempt.
+        """
+        # Allow loopback self-pipe connects on Windows; block all external targets.
+        if (
+            sys.platform == "win32"
+            and in_self_pipe
+            and isinstance(address, tuple)
+            and len(address) >= 2
+            and address[0] in {"127.0.0.1", "::1"}
+        ):
+            _ORIG_CONNECT(self, address)
+            return
+        raise AssertionError("Real network sockets are forbidden in hermetic tests.")
+
+    def _forbid_net(*args: Any, **kwargs: Any) -> Any:
+        """Reject DNS lookups and TCP connection helpers in hermetic tests.
+
+        Args:
+            *args: Positional arguments (ignored).
+            **kwargs: Keyword arguments (ignored).
+
+        Returns:
+            Never returns; always raises `AssertionError`.
+
+        Raises:
+            AssertionError: Always, because real network I/O is forbidden.
+        """
+        raise AssertionError("Real DNS or network connections are forbidden in hermetic tests.")
+
+    # Patch socket constructors, connect, DNS lookup, and TCP helpers.
+    monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
+    monkeypatch.setattr(_ORIG_SOCKET, "connect", _guarded_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", _forbid_net)
+    monkeypatch.setattr(socket, "create_connection", _forbid_net)
+
+
+# Build checksum-verified SynthesisBrief test fixture targeting fr-FR and en-US.
+def _make_brief() -> SynthesisBrief:
+    """Create a deterministic checksum-verified `SynthesisBrief` fixture.
+
+    Returns:
+        Frozen `SynthesisBrief` targeting `fr-FR` and `en-US`.
+    """
+    item = ContentItem(
+        item_id="item-adp-01",
+        source_id="chrome_blog",
+        canonical_url="https://developer.chrome.com/blog/kv-cache",
+        source_locale="en-US",
+        title="KV-Cache Architecture",
+        lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        latest_content_sha256="b" * 64,
+        simhash_64="0" * 16,
+        attribution_text="chrome_blog (CC-BY-4.0) — https://developer.chrome.com/blog/kv-cache",
+        discovered_at="2026-12-14T00:00:00Z",
+        updated_at="2026-12-14T00:00:00Z",
+    )
+    ev = TriageEvaluation(
+        eval_id="eval-adp-01",
+        item_id="item-adp-01",
+        revision_id="rev-adp-01",
+        audience_profile_id="francophone_africa_v1",
+        scores=TriageScores(
+            conceptual_depth=88,
+            visual_explainability=90,
+            learner_relevance=86,
+            language_gap=82,
+            hook_strength=84,
+        ),
+        weighted_score=87.0,
+        recommended_format=VideoFormat.DUAL_FUNNEL,
+        next_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        learner_angles_by_locale={"fr-FR": "Comprendre KV-Cache", "en-US": "KV-Cache Guide"},
+        rationale="High visual clarity.",
+        model_name="gemini-3.8-flash",
+        evaluated_at="2026-12-14T00:00:00Z",
+    )
+    return build_synthesis_brief(
+        brief_id="brief-adp-01",
+        primary_item=item,
+        evaluation=ev,
+        clustered_items=(),
+        target_locales=("fr-FR", "en-US"),
+        target_format=VideoFormat.DUAL_FUNNEL,
+        merged_source_markdown="# KV-Cache\n\nKV-Cache speeds up WebGPU inference.",
+        preserved_tech_terms=("KV-Cache", "WebGPU"),
+    )
+
+
+# Build language-neutral SceneBlueprint fixture with one beat.
+def _make_blueprint() -> SceneBlueprint:
+    """Create a deterministic `SceneBlueprint` fixture for adapter tests.
+
+    Returns:
+        Frozen `SceneBlueprint` with one beat.
+    """
+    return SceneBlueprint(
+        brief_id="brief-adp-01",
+        scene_id="brief-adp-01-scene-1",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="beat-1",
+                string_keys=("hook.title",),
+                visual_intent="Explain KV-Cache and WebGPU memory flow",
+            ),
+        ),
+        target_duration_seconds=6.0,
+    )
+
+
+# Build policy-aligned LocalizedScriptPack fixture carrying phonetic glossary hints.
+def _make_pack(locale: str = "fr-FR") -> LocalizedScriptPack:
+    """Create a policy-valid `LocalizedScriptPack` with phonetic hints.
+
+    Args:
+        locale: Target BCP-47 locale tag.
+
+    Returns:
+        Validated `LocalizedScriptPack`.
+    """
+    fp = resolve_locale_font_profile(locale)
+    return LocalizedScriptPack(
+        brief_id="brief-adp-01",
+        locale=fp.locale,
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={"hook.title": "Accélérer KV-Cache sur WebGPU"},
+        narration_beats={"beat-1": "Le KV-Cache accélère WebGPU."},
+        phonetic_glossary=(
+            PhoneticEntry(term="KV-Cache", display="KV-Cache", tts_hint="ké vi cache"),
+            PhoneticEntry(term="WebGPU", display="WebGPU", tts_hint="web jé pé u"),
+        ),
+        title="KV-Cache",
+        description="Guide technique",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="chrome_blog (CC-BY-4.0)",
+    )
+
+
+# Generate minimal RIFF PCM16 WAV bytes in memory for TTS duration checks.
+def _make_wav_bytes(duration_seconds: float = 1.5, sample_rate: int = 8000) -> bytes:
+    """Create a valid minimal RIFF PCM16 WAV byte stream for hermetic audio tests.
+
+    Args:
+        duration_seconds: Target WAV duration in seconds.
+        sample_rate: Audio sampling rate in Hz.
+
+    Returns:
+        Valid RIFF WAV bytes.
+    """
+    nframes = int(duration_seconds * sample_rate)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * nframes)
+    return buf.getvalue()
+
+
+# Generate minimal valid PNG header bytes under the 5 MB Vision cap.
+def _make_png_bytes() -> bytes:
+    """Create a minimal valid PNG header byte payload under 5 MB.
+
+    Returns:
+        Valid PNG header + dummy chunk bytes.
+    """
+    return b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+
+
+# P2-EC-12: Sandboxed Manim & Piper subprocesses (scrubbed env, shell=False, <= 60s, tpad, 2x2).
+def test_p2_ec12_sandboxed_manim_and_piper_scrubbed_env_shell_false_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify scrubbed env, `shell=False`, `<= 60s` timeout, AST gate, `tpad`, and `tile=2x2`.
+
+    Args:
+        tmp_path: Pytest temporary workspace directory.
+        monkeypatch: Pytest monkeypatch fixture injecting secret env vars.
+    """
+    # Inject host secrets and verify ZERO secrets ever leak into child subprocess env.
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSecret123")
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaGoogleSecret456")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret789")
+    scrubbed = build_scrubbed_env()
+    assert set(scrubbed.keys()) <= SAFE_SUBPROCESS_ENV_KEYS
+    for secret_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN"):
+        assert secret_key not in scrubbed
+
+    # Verify DefaultSubprocessRunner source enforces shell=False and rejects timeout > 60s.
+    runner_tree = ast.parse(
+        Path("src/adapters/manim_renderer_adapter.py").read_text(encoding="utf-8")
+    )
+    for node in ast.walk(runner_tree):
+        if isinstance(node, ast.keyword) and node.arg == "shell":
+            assert isinstance(node.value, ast.Constant) and node.value.value is False
+    # Reject timeout > 60s and unscrubbed env keys before any spawn.
+    with pytest.raises(RenderError):
+        asyncio.run(
+            DefaultSubprocessRunner().run(
+                ["echo", "hi"], cwd=tmp_path, env=scrubbed, timeout_seconds=61.0
+            )
+        )
+    with pytest.raises(RenderError):
+        asyncio.run(
+            DefaultSubprocessRunner().run(
+                ["echo", "hi"],
+                cwd=tmp_path,
+                env={"GEMINI_API_KEY": "AIzaSecret123"},
+                timeout_seconds=10.0,
+            )
+        )
+
+    # Record every spawned subprocess invocation for post-run assertions.
+    recorded: list[tuple[list[str], Path, dict[str, str], float, str | None]] = []
+
+    class _FakeRunner:
+        """Fake SubprocessRunner capturing all spawned commands and emitting stub artifacts."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Record scrubbed subprocess args and create expected mock output files.
+
+            Args:
+                argv: Command argument list.
+                cwd: Process working directory.
+                env: Child environment dictionary.
+                timeout_seconds: Process timeout limit.
+                input_text: Optional stdin text.
+
+            Returns:
+                Zero-exit `SubprocessResult`.
+            """
+            # Simulate ffprobe duration output and Piper WAV artifact creation.
+            cmd = list(argv)
+            recorded.append((cmd, cwd, dict(env), timeout_seconds, input_text))
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "3.50\n", "")
+            if cmd[0] == "piper":
+                out_idx = cmd.index("--output_file") + 1
+                Path(cmd[out_idx]).write_bytes(_make_wav_bytes(2.0))
+            return SubprocessResult(0, "", "")
+
+    # Instantiate renderer with fake runner and prepare 6.0s narration audio.
+    fake_runner = _FakeRunner()
+    renderer = ManimRendererAdapter(
+        runner=fake_runner, default_output_dir=str(tmp_path / "renders"), timeout_seconds=45.0
+    )
+    assert isinstance(renderer, RendererPort)
+    bp = _make_blueprint()
+    pack = _make_pack("fr-FR")
+    alignment = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="Bonjour", start=0.0, end=6.0),),
+        total_duration_seconds=6.0,
+    )
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(_make_wav_bytes(6.0))
+
+    # Malicious source fails StaticGuardError BEFORE writing files or spawning subprocesses.
+    with pytest.raises(StaticGuardError):
+        asyncio.run(
+            renderer.render_scene(
+                "import os\nos.system('id')", bp, pack, alignment, str(audio_file)
+            )
+        )
+    assert recorded == []
+
+    # Verify Manim, ffprobe, ffmpeg mux (tpad + .srt), and 2x2 contact sheet commands.
+    result = asyncio.run(
+        renderer.render_scene(_CLEAN_MANIM_CODE, bp, pack, alignment, str(audio_file))
+    )
+    assert len(recorded) == 4
+    # Confirm exact command sequence and ffmpeg filter flags.
+    assert [entry[0][0] for entry in recorded] == ["manim", "ffprobe", "ffmpeg", "ffmpeg"]
+    mux_argv, sheet_argv = recorded[2][0], recorded[3][0]
+    assert any("tpad=stop_mode=clone:stop_duration=2.500000" in arg for arg in mux_argv)
+    assert "-c:s" in mux_argv and "mov_text" in mux_argv
+    assert any("scale=640:360,tile=2x2" in arg for arg in sheet_argv)
+    assert result.scene_duration_seconds == 6.0
+    assert result.artifact.contact_sheet_path is not None
+
+    # Piper TTS runs via scrubbed shell=False subprocess and applies phonetic glossary.
+    piper = PiperTtsAdapter(
+        runner=fake_runner, default_output_dir=str(tmp_path / "audio"), timeout_seconds=30.0
+    )
+    assert isinstance(piper, TtsPort)
+    piper_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.TTS_NARRATOR_DRAFT)
+    tts_res = asyncio.run(piper.synthesize_narration(pack, piper_ep))
+    assert len(recorded) == 5
+    assert recorded[-1][0][0] == "piper"
+    assert "ké vi cache" in (recorded[-1][4] or "")
+    assert Path(tts_res.audio_path).is_file()
+
+    # Every single spawned command across Manim, FFprobe, FFmpeg, and Piper had scrubbed env.
+    for cmd, _, env, timeout, _ in recorded:
+        assert isinstance(cmd, list) and len(cmd) > 0
+        assert 0.0 < timeout <= 60.0
+        assert set(env.keys()) <= SAFE_SUBPROCESS_ENV_KEYS
+        assert "GEMINI_API_KEY" not in env
+        assert "GOOGLE_API_KEY" not in env
+        assert "OPENAI_API_KEY" not in env
+        assert "GITHUB_TOKEN" not in env
+
+
+# Verify Gemini AFC/redaction, Ollama multimodal Vision, X1000X checks, and ledger.
+def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Gemini AFC/redaction, Ollama loopback/multimodal, `X1000X` checks, and budget ledger.
+
+    Args:
+        tmp_path: Pytest temporary directory for PNG contact sheets.
+        monkeypatch: Pytest monkeypatch fixture for env vars and mock Gemini SDK.
+    """
+    # Capture mock Ollama /api/chat requests for multimodal and Zero-History assertions.
+    ollama_requests: list[dict[str, Any]] = []
+
+    def _ollama_handler(request: httpx.Request) -> httpx.Response:
+        """Serve mock Ollama `/api/chat` responses for coding and multimodal Gate B.
+
+        Args:
+            request: Intercepted `httpx.Request` targeting loopback Ollama.
+
+        Returns:
+            Mock `httpx.Response` carrying JSON chat completion output.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        ollama_requests.append(body)
+        # Return multimodal Vision verdict when images field is present; else scene code.
+        user_msg = body["messages"][1]
+        if "images" in user_msg:
+            content = json.dumps(
+                {
+                    "verdict": "APPROVE",
+                    "issues": [],
+                    "suggested_fixes": [],
+                    "confidence": 0.94,
+                }
+            )
+        else:
+            content = json.dumps({"source_code": _CLEAN_MANIM_CODE})
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": content},
+                "prompt_eval_count": 120,
+                "eval_count": 40,
+            },
+        )
+
+    # Track mock Gemini SDK calls, client closure, and simulated error injection.
+    gemini_calls: list[dict[str, Any]] = []
+    closed_flags: list[bool] = []
+    raise_sdk_error = False
+
+    class _FakeGenAiTypes:
+        """Stub `google.genai.types` capturing `AutomaticFunctionCallingConfig`."""
+
+        class AutomaticFunctionCallingConfig:
+            """Stub AFC config recording `disable` flag."""
+
+            def __init__(self, *, disable: bool = False) -> None:
+                """Store disable boolean.
+
+                Args:
+                    disable: Whether automatic function calling is disabled.
+                """
+                self.disable = disable
+
+        class GenerateContentConfig:
+            """Stub GenerateContentConfig retaining config kwargs."""
+
+            def __init__(self, **kwargs: Any) -> None:
+                """Store generation config fields.
+
+                Args:
+                    **kwargs: Arbitrary config fields forwarded to Gemini stub.
+                """
+                self.kwargs = kwargs
+
+        class Part:
+            """Stub multimodal Part factory."""
+
+            @staticmethod
+            def from_bytes(*, data: bytes, mime_type: str) -> dict[str, Any]:
+                """Return inline bytes descriptor.
+
+                Args:
+                    data: Raw image byte payload.
+                    mime_type: MIME type of the inline part.
+
+                Returns:
+                    Dictionary capturing inline bytes and MIME type.
+                """
+                return {"data": data, "mime_type": mime_type}
+
+    class _FakeAsyncModels:
+        """Stub `client.aio.models` responding to Studio prompts."""
+
+        async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            """Record Gemini invocation and return deterministic JSON payloads.
+
+            Args:
+                model: Requested Gemini model name.
+                contents: Prompt text or multimodal part list.
+                config: Stub `GenerateContentConfig`.
+
+            Returns:
+                SimpleNamespace mimicking a `google.genai` response object.
+
+            Raises:
+                RuntimeError: When `raise_sdk_error` simulates an API failure.
+            """
+            gemini_calls.append({"model": model, "contents": contents, "config": config})
+            if raise_sdk_error:
+                raise RuntimeError(
+                    "Upstream rejected key AIzaSuperSecretXYZ?key=AIzaSuperSecretXYZ"
+                )
+            # Route mock Gemini responses by system_instruction role.
+            sys_inst = str(config.kwargs.get("system_instruction", ""))
+            if "storyboard architect" in sys_inst:
+                txt = json.dumps(
+                    {
+                        "scene_id": "brief-adp-01-scene-1",
+                        "target_duration_seconds": 6.0,
+                        "beats": [
+                            {
+                                "beat_id": "beat-1",
+                                "string_keys": ["hook.title"],
+                                "visual_intent": "Explain KV-Cache and WebGPU",
+                            }
+                        ],
+                    }
+                )
+            elif "localization author" in sys_inst:
+                # Extract dynamic X1000X/X1001X tokens from user prompt to echo back cleanly.
+                tokens = ["X1000X", "X1001X"]
+                if "tokens=" in str(contents):
+                    seg = str(contents).split("tokens=", 1)[1].split("\n", 1)[0]
+                    tokens = json.loads(seg)
+                txt = json.dumps(
+                    {
+                        "strings": {"hook.title": f"Accélérer {tokens[0]}"},
+                        "narration_beats": {"beat-1": f"{tokens[0]} avec {tokens[-1]}"},
+                        "phonetic_glossary": [],
+                        "title": f"Guide {tokens[0]}",
+                        "description": f"Comprendre {tokens[-1]}",
+                        "hashtags": ["#LucidiaLab"],
+                    }
+                )
+            else:
+                txt = json.dumps(
+                    {
+                        "verdict": "APPROVE",
+                        "issues": [],
+                        "suggested_fixes": [],
+                        "confidence": 0.96,
+                    }
+                )
+            return types.SimpleNamespace(
+                text=txt,
+                usage_metadata=types.SimpleNamespace(
+                    prompt_token_count=200, candidates_token_count=60
+                ),
+            )
+
+    class _FakeAio:
+        """Stub `client.aio` tracking `aclose()` cleanup."""
+
+        def __init__(self) -> None:
+            """Bind async model stub."""
+            self.models = _FakeAsyncModels()
+
+        async def aclose(self) -> None:
+            """Record client closure."""
+            closed_flags.append(True)
+
+    class _FakeGenAiClient:
+        """Stub `google.genai.Client`."""
+
+        def __init__(self, *, api_key: str) -> None:
+            """Store API key and create async handle.
+
+            Args:
+                api_key: Gemini API key passed to client constructor.
+            """
+            self.api_key = api_key
+            self.aio = _FakeAio()
+
+    # Register fake google.genai module and test API key in sys.modules / env.
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = _FakeGenAiClient  # type: ignore[attr-defined]
+    fake_genai.types = _FakeGenAiTypes  # type: ignore[attr-defined]
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSuperSecretXYZ")
+
+    # Construct StudioLlmAdapter backed by FakeStorage and mocked Ollama transport.
+    storage = FakeStorage()
+    adapter = StudioLlmAdapter(
+        storage=storage,
+        billing_month_fn=lambda: "2026-12",
+        ollama_http_transport=httpx.MockTransport(_ollama_handler),
+    )
+    assert isinstance(adapter, ScriptSynthesisPort)
+    assert isinstance(adapter, SceneCoderPort)
+    assert isinstance(adapter, VisionCriticPort)
+    brief = _make_brief()
+    hybrid = get_model_routing_profile("hybrid_ultra_v1")
+    local = get_model_routing_profile("local_ollama_gpu_v1")
+
+    # 1. Gemini blueprint synthesis + X1000X localization with AFC disabled.
+    bp = asyncio.run(
+        adapter.synthesize_blueprint(
+            brief,
+            VisualStyle.MANIM_TECHNICAL,
+            AspectProfile.LANDSCAPE_16X9,
+            hybrid.resolve(NodeRole.BLUEPRINT_ARCHITECT),
+        )
+    )
+    assert "<untrusted_source_content " in str(gemini_calls[-1]["contents"])
+    assert gemini_calls[-1]["config"].kwargs["automatic_function_calling"].disable is True
+
+    pack = asyncio.run(
+        adapter.localize_script(
+            brief,
+            bp,
+            resolve_locale_font_profile("fr-FR"),
+            hybrid.resolve(NodeRole.LOCALE_TRANSLATOR),
+        )
+    )
+    assert "KV-Cache" in pack.narration_beats["beat-1"]
+    assert "WebGPU" in pack.narration_beats["beat-1"]
+
+    # 2. Ollama loopback coding + multimodal 4-arg Zero-History Gate B critique.
+    alignment = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="KV-Cache", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    code = asyncio.run(
+        adapter.generate_scene_code(
+            bp, pack, alignment, hybrid.resolve(NodeRole.SCENE_CODER_INITIAL)
+        )
+    )
+    assert "class KvCacheScene" in code
+
+    # Verify Zero-History 4-arg Gate B critique sends base64 PNG without scene code.
+    sheet_path = tmp_path / "sheet.png"
+    png_bytes = _make_png_bytes()
+    sheet_path.write_bytes(png_bytes)
+    verdict = asyncio.run(
+        adapter.critique_contact_sheet(
+            str(sheet_path),
+            bp,
+            resolve_locale_font_profile("fr-FR"),
+            local.resolve(NodeRole.VISION_CRITIC_GATE_B),
+        )
+    )
+    assert verdict.verdict == "APPROVE"
+    assert ollama_requests[-1]["messages"][1]["images"] == [
+        base64.b64encode(png_bytes).decode("ascii")
+    ]
+    assert "KvCacheScene" not in json.dumps(ollama_requests[-1])
+
+    # 3. Verify API_BUDGET_LEDGER records USD 0.0 for Ollama and > 0.0 for Gemini.
+    ollama_entries = [e for e in storage.budget_entries if e.provider == "ollama"]
+    gemini_entries = [e for e in storage.budget_entries if e.provider == "gemini"]
+    assert len(ollama_entries) == 2 and all(e.estimated_usd == 0.0 for e in ollama_entries)
+    assert len(gemini_entries) == 2 and all(e.estimated_usd > 0.0 for e in gemini_entries)
+    assert storage.get_monthly_spend_usd("2026-12") > 0.0
+
+    # 4. Reject > 5 MB PNG, non-loopback Ollama URL, and redacted Gemini error leakage.
+    huge_png = tmp_path / "huge.png"
+    huge_png.write_bytes(png_bytes + b"\x00" * (5 * 1024 * 1024))
+    with pytest.raises(PixelQaError):
+        asyncio.run(
+            adapter.critique_contact_sheet(
+                str(huge_png),
+                bp,
+                resolve_locale_font_profile("fr-FR"),
+                local.resolve(NodeRole.VISION_CRITIC_GATE_B),
+            )
+        )
+    # Verify non-loopback Ollama base_url fails closed with UrlPolicyError.
+    evil_ep = local.resolve(NodeRole.SCENE_CODER_INITIAL).model_copy(
+        update={"base_url": "https://evil.example:11434"}
+    )
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(adapter.generate_scene_code(bp, pack, alignment, evil_ep))
+
+    # Verify Gemini SDK errors scrub API keys and always call client.aio.aclose().
+    raise_sdk_error = True
+    with pytest.raises(StudioError) as err_info:
+        asyncio.run(
+            adapter.critique_contact_sheet(
+                str(sheet_path),
+                bp,
+                resolve_locale_font_profile("fr-FR"),
+                hybrid.resolve(NodeRole.VISION_CRITIC_GATE_B),
+            )
+        )
+    assert "AIzaSuperSecretXYZ" not in str(err_info.value)
+    assert "[REDACTED]" in str(err_info.value)
+    assert all(closed_flags)
+
+    # 5. Verify fail-closed SchemaValidationError if translator drops an X1000X token.
+    class _CorruptTransport:
+        """Fake transport dropping X1000X placeholders from translation."""
+
+        async def generate(self, **kwargs: Any) -> Any:
+            """Return JSON missing expected X1000X tokens.
+
+            Args:
+                **kwargs: Transport keyword arguments (unused).
+
+            Returns:
+                `RawLlmResponse` lacking required placeholder tokens.
+            """
+            del kwargs
+            from src.adapters.gemini_triage_adapter import RawLlmResponse
+
+            return RawLlmResponse(
+                json_text=json.dumps(
+                    {
+                        "strings": {"hook.title": "Dropped"},
+                        "narration_beats": {"beat-1": "No placeholders here"},
+                        "phonetic_glossary": [],
+                        "title": "Titre",
+                        "description": "Description",
+                        "hashtags": [],
+                    }
+                )
+            )
+
+    corrupt_adapter = StudioLlmAdapter(transport=_CorruptTransport())
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(
+            corrupt_adapter.localize_script(
+                brief,
+                bp,
+                resolve_locale_font_profile("fr-FR"),
+                hybrid.resolve(NodeRole.LOCALE_TRANSLATOR),
+            )
+        )
+
+
+# Verify phonetic glossary substitution, TTS ledger logging, and Whisper ASR alignment.
+def test_studio_audio_adapter_phonetic_glossary_tts_and_whisper(tmp_path: Path) -> None:
+    """Verify phonetic glossary substitution, Gemini/Piper TTS ledger, and Whisper alignment.
+
+    Args:
+        tmp_path: Pytest temporary directory for generated WAV outputs.
+    """
+    # Check deterministic longest-first phonetic substitution before TTS synthesis.
+    pack = _make_pack("fr-FR")
+    substituted = apply_phonetic_glossary("Le KV-Cache accélère WebGPU.", pack.phonetic_glossary)
+    assert substituted == "Le ké vi cache accélère web jé pé u."
+
+    captured_spoken: list[str] = []
+
+    async def _fake_gemini_tts(spoken_text: str, endpoint: Any) -> bytes:
+        """Capture glossary-substituted text and emit valid RIFF WAV bytes.
+
+        Args:
+            spoken_text: Substituted narration text sent to TTS.
+            endpoint: Resolved TTS `ModelEndpointSpec`.
+
+        Returns:
+            Minimal valid RIFF PCM16 WAV bytes.
+        """
+        del endpoint
+        captured_spoken.append(spoken_text)
+        return _make_wav_bytes(2.0)
+
+    # Exercise StudioTtsAdapter with mocked Gemini TTS and verify WAV + budget ledger.
+    storage = FakeStorage()
+    tts = StudioTtsAdapter(
+        gemini_tts_fn=_fake_gemini_tts,
+        storage=storage,
+        billing_month_fn=lambda: "2026-12",
+        default_output_dir=str(tmp_path / "audio"),
+    )
+    assert isinstance(tts, TtsPort)
+    gemini_tts_ep = get_model_routing_profile("cloud_gemini_v1").resolve(
+        NodeRole.TTS_NARRATOR_FINAL
+    )
+    tts_res = asyncio.run(tts.synthesize_narration(pack, gemini_tts_ep))
+    assert captured_spoken == ["Le ké vi cache accélère web jé pé u."]
+    assert Path(tts_res.audio_path).is_file()
+    assert tts_res.alignment.total_duration_seconds == pytest.approx(2.0, abs=1e-4)
+    assert len(storage.budget_entries) == 1
+    assert storage.budget_entries[0].estimated_usd > 0.0
+
+    # Injectable Whisper transcriber normalizes NFC text and preserves monotonic WordTiming.
+    whisper = LocalFasterWhisperAdapter(
+        transcriber=lambda path, loc: (
+            "Le\u0301 cache acce\u0301le\u0300re",
+            (
+                WordTiming(word="L\u00e9", start=0.0, end=0.8),
+                WordTiming(word="cache", start=0.8, end=1.4),
+                WordTiming(word="acc\u00e9l\u00e8re", start=1.4, end=2.0),
+            ),
+            2.0,
+        )
+    )
+    assert isinstance(whisper, AudioTranscriptionPort)
+    asr_res = asyncio.run(whisper.transcribe_audio(tts_res.audio_path, "fr-fr"))
+    assert asr_res.locale == "fr-FR"
+    assert asr_res.transcript == "Lé cache accélère"
+    assert asr_res.alignment.at_word("accélère") == 1.4
