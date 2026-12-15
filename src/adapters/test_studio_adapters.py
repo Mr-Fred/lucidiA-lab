@@ -64,6 +64,7 @@ from src.studio.models import (
     VisualStyle,
     WordTiming,
 )
+from src.studio.pixel_qa import evaluate_gate_a
 
 # Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
 _ORIG_SOCKET = socket.socket
@@ -995,3 +996,167 @@ def test_cli_studio_draft_and_render_dry_run_end_to_end(
     assert "COMPLETED" in render_out
     assert "APPROVED" in render_out
     assert "fr-FR" in render_out and "en-US" in render_out
+
+
+# Verify 4 live-render hardening items (9:16 resolution, luma Gate A, Piper locales, ADK guard).
+def test_live_render_polish_portrait_9x16_real_luma_telemetry_piper_locales_and_missing_adk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify `PORTRAIT_9X16` flags, raw FFmpeg luma Gate A, multi-locale Piper, and ADK guard.
+
+    Args:
+        tmp_path: Pytest temporary directory for media artifacts and briefs.
+        monkeypatch: Pytest monkeypatch fixture simulating missing `google-adk`.
+        caplog: Pytest log capture fixture verifying clean `StudioError` message.
+    """
+    import lucidia_tool
+
+    # Build 90x160 8-bit grayscale helper frames for clean, blank, frozen, and clipped tests.
+    w, h = 90, 160
+
+    def _gray_frame(box: tuple[int, int, int, int] | None, *, val: int = 220) -> bytes:
+        """Create a single `w x h` 8-bit grayscale frame with optional bright rectangle.
+
+        Args:
+            box: Optional `(x0, y0, x1, y1)` pixel coordinates for foreground content.
+            val: Foreground pixel luminance value (`0..255`).
+
+        Returns:
+            Raw `w * h` grayscale byte buffer.
+        """
+        buf = bytearray(w * h)
+        if box is not None:
+            x0, y0, x1, y1 = box
+            for yy in range(y0, y1):
+                for xx in range(x0, x1):
+                    buf[yy * w + xx] = val
+        return bytes(buf)
+
+    # 4 distinct centered frames pass Gate A; second sequence exercises blank/frozen/clipped.
+    clean_seq = b"".join(_gray_frame((20, 30, 70, 130), val=180 + idx * 15) for idx in range(4))
+    defect_seq = b"".join(
+        [
+            _gray_frame(None),
+            _gray_frame((20, 30, 70, 130), val=200),
+            _gray_frame((20, 30, 70, 130), val=200),
+            _gray_frame((0, 30, 50, 130), val=210),
+        ]
+    )
+    current_seq = clean_seq
+    recorded: list[list[str]] = []
+
+    class _LumaRunner:
+        """Fake SubprocessRunner emitting real `telemetry.gray` and WAV artifacts."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Record argv and materialize grayscale telemetry or WAV files when requested.
+
+            Args:
+                argv: Spawned command arguments.
+                cwd: Working directory for the command.
+                env: Scrubbed environment dictionary.
+                timeout_seconds: Bounded execution timeout.
+                input_text: Optional stdin text.
+
+            Returns:
+                Zero-exit `SubprocessResult` with ffprobe duration `2.0`.
+            """
+            del env, timeout_seconds, input_text
+            cmd = list(argv)
+            recorded.append(cmd)
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "2.00\n", "")
+            if cmd[0] == "ffmpeg" and "rawvideo" in cmd:
+                Path(cmd[-1]).write_bytes(current_seq)
+            if cmd[0] == "piper":
+                Path(cmd[cmd.index("--output_file") + 1]).write_bytes(_make_wav_bytes(2.0))
+            return SubprocessResult(0, "", "")
+
+    runner = _LumaRunner()
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(_make_wav_bytes(2.0))
+    align = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="Bonjour", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    bp_916 = _make_blueprint().model_copy(update={"aspect_profile": AspectProfile.PORTRAIT_9X16})
+    pack_fr = _make_pack("fr-FR")
+
+    # 1. Preview PORTRAIT_9X16 passes -r 480,854, scale=360:640, and clean luma passes Gate A.
+    prev_ren = ManimRendererAdapter(
+        runner=runner, default_output_dir=str(tmp_path / "r1"), preview_quality=True
+    )
+    res_clean = asyncio.run(
+        prev_ren.render_scene(_CLEAN_MANIM_CODE, bp_916, pack_fr, align, str(audio_file))
+    )
+    assert "-r" in recorded[0] and "480,854" in recorded[0]
+    assert any("scale=360:640,tile=2x2" in a for a in recorded[3])
+    assert not (
+        Path(res_clean.artifact.contact_sheet_path or "").parent / "telemetry.gray"
+    ).exists()
+    gate_ok = evaluate_gate_a(
+        res_clean.frame_telemetry,
+        scene_duration_seconds=res_clean.scene_duration_seconds,
+        alignment_duration_seconds=align.total_duration_seconds,
+    )
+    assert gate_ok.passed is True
+
+    # 2. Production PORTRAIT_9X16 passes -r 1080,1920, and real luma catches blank/frozen/clipped.
+    recorded.clear()
+    current_seq = defect_seq
+    prod_ren = ManimRendererAdapter(
+        runner=runner, default_output_dir=str(tmp_path / "r2"), preview_quality=False
+    )
+    res_bad = asyncio.run(
+        prod_ren.render_scene(_CLEAN_MANIM_CODE, bp_916, pack_fr, align, str(audio_file))
+    )
+    assert "-r" in recorded[0] and "1080,1920" in recorded[0]
+    gate_bad = evaluate_gate_a(
+        res_bad.frame_telemetry,
+        scene_duration_seconds=res_bad.scene_duration_seconds,
+        alignment_duration_seconds=align.total_duration_seconds,
+    )
+    assert gate_bad.passed is False
+    assert gate_bad.blank_frames == (0,)
+    assert gate_bad.frozen_frames == (2,)
+    assert gate_bad.clipped_frames == (3,)
+
+    # 3. Local Piper TTS resolves locale-matched .onnx voices under models_dir.
+    recorded.clear()
+    models_dir = tmp_path / "piper_models"
+    piper = PiperTtsAdapter(
+        runner=runner, default_output_dir=str(tmp_path / "audio"), models_dir=models_dir
+    )
+    piper_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.TTS_NARRATOR_DRAFT)
+    asyncio.run(piper.synthesize_narration(_make_pack("fr-FR"), piper_ep))
+    asyncio.run(piper.synthesize_narration(_make_pack("en-US"), piper_ep))
+    fr_model = recorded[0][recorded[0].index("--model") + 1]
+    en_model = recorded[1][recorded[1].index("--model") + 1]
+    assert Path(fr_model) == (models_dir / "fr_FR-siwis-medium.onnx").resolve()
+    assert Path(en_model) == (models_dir / "en_US-lessac-medium.onnx").resolve()
+
+    # 4. Missing optional .[studio] (google-adk) fails cleanly with exit code 1 and StudioError.
+    brief_path = tmp_path / "brief_missing_adk.json"
+    brief_path.write_text(_make_brief().model_dump_json(indent=2), encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "src.studio.graph", None)
+    caplog.clear()
+    rc = lucidia_tool.main(
+        [
+            "studio-draft",
+            str(brief_path),
+            "--db",
+            str(tmp_path / "no_adk.db"),
+            "--dry-run-studio",
+        ]
+    )
+    assert rc == 1
+    assert ".[studio]" in caplog.text

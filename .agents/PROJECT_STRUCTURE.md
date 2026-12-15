@@ -59,7 +59,8 @@ lucidiA-lab/
     │   ├── studio_json_transport.py       # [PR #7a] Dynamic Gemini (AFC disabled) & loopback Ollama JSON/multimodal transport
     │   ├── studio_llm_adapter.py          # [PR #7a] ScriptSynthesisPort, SceneCoderPort, Zero-History VisionCriticPort
     │   ├── studio_audio_adapter.py        # [PR #7a] PiperTtsAdapter, StudioTtsAdapter, LocalFasterWhisperAdapter, phonetic glossary
-│   │   ├── studio_cli_runner.py           # [PR #7a] Lazy Studio CLI draft/render handlers (keeps lucidia_tool.py <= 350 LOC)
+    │   ├── studio_cli_runner.py           # [PR #7a] Lazy Studio CLI draft/render handlers (keeps lucidia_tool.py <= 350 LOC)
+    │   ├── ffmpeg_frame_telemetry.py      # [PR #7a] Aspect-aware 9:16/16:9 flags and raw FFmpeg luma/hash Gate A parser
     │   ├── manim_renderer_adapter.py      # [PR #7a] Sandboxed Manim + FFmpeg (tpad, .srt, 2x2 contact sheet) with scrubbed env
     │   ├── test_adapters.py               # Co-located hermetic Context A adapter tests
     │   ├── test_studio_adapters.py        # [PR #7a] Hermetic Studio adapter, P2-EC-12, and CLI E2E tests

@@ -32,6 +32,7 @@ from src.adapters.studio_llm_adapter import StudioLlmAdapter
 from src.curation.exceptions import LucidiaError, SchemaValidationError
 from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
 from src.ports.studio_port import AudioTranscriptionResult
+from src.studio.exceptions import StudioError
 from src.studio.graph_state import StudioGraphCheckpoint
 from src.studio.model_routing import get_model_routing_profile
 from src.studio.models import AlignmentTrack, VisualStyle, WordTiming
@@ -162,9 +163,16 @@ def _build_studio_orchestrator(
 
     Returns:
         Configured `StudioGraphOrchestrator` instance.
+    Raises:
+        StudioError: If optional `.[studio]` (`google-adk`) extra is not installed.
     """
-    # Keep `google.adk` quarantined: import `src.studio.graph` only inside Studio calls.
-    from src.studio.graph import StudioGraphOrchestrator
+    # Keep `google.adk` quarantined and fail cleanly if optional `.[studio]` is absent.
+    try:
+        from src.studio.graph import StudioGraphOrchestrator
+    except ImportError as err:
+        raise StudioError(
+            "Studio commands require `google-adk`; install optional extra `.[studio]`."
+        ) from err
 
     month_fn = _fixed_month_fn(args.billing_month)
     routing = get_model_routing_profile(args.profile)

@@ -12,13 +12,12 @@ import asyncio
 import importlib
 import io
 import logging
-import math
 import os
 import re
 import tempfile
 import uuid
 import wave
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -42,6 +41,15 @@ from src.studio.models import AlignmentTrack, WordTiming
 _logger = logging.getLogger(__name__)
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _GEMINI_TTS_USD_PER_CHAR = 0.000015
+# Default per-language Piper ONNX voice stems overriding hardcoded French default.
+_DEFAULT_PIPER_VOICES: dict[str, str] = {
+    "fr": "fr_FR-siwis-medium",
+    "en": "en_US-lessac-medium",
+    "es": "es_ES-davefx-medium",
+    "pt": "pt_BR-faber-medium",
+    "ar": "ar_JO-kareem-medium",
+    "de": "de_DE-thorsten-medium",
+}
 
 # Injectable callback types supporting `< 2s` hermetic unit tests.
 type GeminiTtsSynthFn = Callable[[str, ModelEndpointSpec], Awaitable[bytes]]
@@ -63,24 +71,23 @@ def apply_phonetic_glossary(text: str, glossary: Sequence[PhoneticEntry]) -> str
     if not glossary or not normalized.strip():
         return normalized
     # Map both canonical English `term` and localized `display` longest-first.
-    replacements: dict[str, str] = {}
-    for entry in glossary:
-        for surface in (entry.term, entry.display):
-            cleaned = normalize_unicode_nfc(surface).strip()
-            if cleaned:
-                replacements[cleaned] = entry.tts_hint
+    replacements = {
+        cleaned: entry.tts_hint
+        for entry in glossary
+        for surface in (entry.term, entry.display)
+        if (cleaned := normalize_unicode_nfc(surface).strip())
+    }
     if not replacements:
         return normalized
-
     # Compile single-pass regex preserving word boundaries around alphanumeric terms.
-    ordered_keys = sorted(replacements.keys(), key=lambda s: (-len(s), s))
-    patterns: list[str] = []
-    for key in ordered_keys:
-        escaped = re.escape(key)
-        prefix = r"(?<!\w)" if re.match(r"\w", key[0]) else ""
-        suffix = r"(?!\w)" if re.match(r"\w", key[-1]) else ""
-        patterns.append(f"{prefix}{escaped}{suffix}")
-    return re.compile("|".join(patterns)).sub(lambda m: replacements[m.group(0)], normalized)
+    ordered = sorted(replacements, key=lambda s: (-len(s), s))
+    pats = [
+        (r"(?<!\w)" if re.match(r"\w", k[0]) else "")
+        + re.escape(k)
+        + (r"(?!\w)" if re.match(r"\w", k[-1]) else "")
+        for k in ordered
+    ]
+    return re.compile("|".join(pats)).sub(lambda m: replacements[m.group(0)], normalized)
 
 
 # Concatenate sorted localized beats and substitute phonetic glossary entries.
@@ -239,10 +246,45 @@ def _resolve_audio_output_path(
     return base_dir, wav_path
 
 
+# Resolve locale-appropriate Piper `.onnx` model path safely within `models_dir`.
+def _resolve_piper_model_arg(
+    locale: str, endpoint_model: str, models_dir: Path, locale_voices: Mapping[str, str]
+) -> str:
+    """Resolve a locale-matched `.onnx` Piper voice path from `endpoint_model`.
+
+    Args:
+        locale: Canonical BCP-47 locale tag of the active `LocalizedScriptPack`.
+        endpoint_model: Model identifier or `.onnx` path from `ModelEndpointSpec`.
+        models_dir: Base directory containing local Piper `.onnx` voice files.
+        locale_voices: Mapping from BCP-47 locale or language code to voice stem.
+
+    Returns:
+        Resolved `.onnx` voice file path passed to `piper --model`.
+
+    Raises:
+        AudioQaError: If the voice identifier fails slug/traversal checks.
+    """
+    cleaned = endpoint_model.strip()
+    if cleaned.endswith(".onnx"):
+        return cleaned
+    lang = locale.split("-", 1)[0]
+    mapped = locale_voices.get(locale) or locale_voices.get(lang)
+    # Override mismatched language defaults (e.g., fr_FR-siwis-medium on en-US).
+    stem = mapped if (mapped and not cleaned.lower().startswith(f"{lang}_")) else cleaned
+    if _SAFE_SLUG_RE.fullmatch(stem) is None or ".." in stem:
+        raise AudioQaError(f"Unsafe Piper voice identifier: {stem!r}")
+    base = models_dir.resolve()
+    onnx_path = (base / f"{stem}.onnx").resolve()
+    if not onnx_path.is_relative_to(base):
+        raise AudioQaError(f"Piper voice path {onnx_path} escapes {base}.")
+    return str(onnx_path)
+
+
 # Sandboxed local Piper TTS adapter running `piper` via `shell=False` subprocesses.
 class PiperTtsAdapter:
     """Local zero-cost Piper TTS adapter invoking `piper` via scrubbed `shell=False`."""
 
+    # Validate timeout bounds and configure optional model directory/voice map.
     def __init__(
         self,
         *,
@@ -250,6 +292,8 @@ class PiperTtsAdapter:
         default_output_dir: str = "data/studio/audio",
         piper_bin: str = "piper",
         timeout_seconds: float = 60.0,
+        models_dir: str | Path | None = None,
+        locale_voices: Mapping[str, str] | None = None,
     ) -> None:
         """Initialize the sandboxed local Piper TTS adapter.
 
@@ -258,21 +302,21 @@ class PiperTtsAdapter:
             default_output_dir: Default root directory for synthesized `.wav` files.
             piper_bin: Executable name/path for the local Piper CLI binary.
             timeout_seconds: Subprocess timeout cap (`<= 60.0` seconds).
+            models_dir: Optional directory containing `<voice>.onnx` Piper models.
+            locale_voices: Optional locale/language to Piper voice stem overrides.
 
         Raises:
             AudioQaError: If `timeout_seconds` is outside `(0.0, 60.0]`.
         """
         # Reject bools, NaN/Inf, and timeouts exceeding the 60s sandbox ceiling.
-        if (
-            isinstance(timeout_seconds, bool)
-            or not math.isfinite(timeout_seconds)
-            or not (0.0 < timeout_seconds <= 60.0)
-        ):
+        if isinstance(timeout_seconds, bool) or not (0.0 < timeout_seconds <= 60.0):
             raise AudioQaError(f"timeout_seconds must be in (0, 60], got {timeout_seconds!r}.")
         self._runner: SubprocessRunner = runner or DefaultSubprocessRunner()
-        self._default_output_dir = default_output_dir
-        self._piper_bin = piper_bin
+        self._default_output_dir, self._piper_bin = default_output_dir, piper_bin
         self._timeout_seconds = float(timeout_seconds)
+        env_dir = os.environ.get("PIPER_MODELS_DIR") or "data/models/piper"
+        self._models_dir = Path(models_dir if models_dir is not None else env_dir)
+        self._locale_voices = {**_DEFAULT_PIPER_VOICES, **(locale_voices or {})}
 
     async def synthesize_narration(
         self,
@@ -301,10 +345,14 @@ class PiperTtsAdapter:
         )
         wav_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_wav = wav_path.with_name(f".tmp-{uuid.uuid4().hex[:8]}.wav")
+        model_arg = _resolve_piper_model_arg(
+            script_pack.locale, endpoint.model_name, self._models_dir, self._locale_voices
+        )
         # Spawn Piper with shell=False, <= 60s timeout, and scrubbed child env.
         try:
+            argv = [self._piper_bin, "--model", model_arg, "--output_file", str(tmp_wav)]
             res = await self._runner.run(
-                [self._piper_bin, "--model", endpoint.model_name, "--output_file", str(tmp_wav)],
+                argv,
                 cwd=wav_path.parent,
                 env=build_scrubbed_env(),
                 timeout_seconds=self._timeout_seconds,
@@ -322,10 +370,9 @@ class PiperTtsAdapter:
         if not wav_path.resolve().is_relative_to(base_dir):
             raise AudioQaError(f"Audio output path {wav_path} escaped {base_dir}.")
         # Measure emitted WAV duration and synthesize uniform word timings.
-        duration = _measure_wav_duration_seconds(wav_path)
+        dur = _measure_wav_duration_seconds(wav_path)
         return TtsSynthesisResult(
-            audio_path=str(wav_path),
-            alignment=_estimate_word_alignment(script_pack.locale, spoken, duration),
+            str(wav_path), _estimate_word_alignment(script_pack.locale, spoken, dur)
         )
 
 
@@ -360,13 +407,12 @@ async def _default_gemini_tts_synth(spoken_text: str, endpoint: ModelEndpointSpe
         cfg_kw: dict[str, Any] = {"response_modalities": ["AUDIO"]}
         if afc_cls is not None:
             cfg_kw["automatic_function_calling"] = afc_cls(disable=True)
-        cfg = types.GenerateContentConfig(**cfg_kw)
-        resp = await asyncio.wait_for(
-            client.aio.models.generate_content(
-                model=endpoint.model_name, contents=spoken_text, config=cfg
-            ),
-            timeout=endpoint.timeout_seconds,
+        coro = client.aio.models.generate_content(
+            model=endpoint.model_name,
+            contents=spoken_text,
+            config=types.GenerateContentConfig(**cfg_kw),
         )
+        resp = await asyncio.wait_for(coro, timeout=endpoint.timeout_seconds)
     except Exception as err:
         safe_err = redact_secret(str(err), key)
         _logger.warning("Gemini TTS failed on %s: %s", endpoint.model_name, safe_err)
@@ -425,17 +471,16 @@ class StudioTtsAdapter:
         # Record local Piper usage at USD 0.0 or Gemini TTS usage by character count.
         usd = 0.0 if endpoint.zero_cost_local else round(char_count * _GEMINI_TTS_USD_PER_CHAR, 6)
         now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        self._storage.record_budget_usage(
-            BudgetUsageEntry(
-                f"tts-{uuid.uuid4().hex}",
-                self._billing_month_fn(),
-                endpoint.provider,
-                "tts_narration",
-                usd,
-                now_iso,
-                tts_chars=char_count,
-            )
+        entry = BudgetUsageEntry(
+            f"tts-{uuid.uuid4().hex}",
+            self._billing_month_fn(),
+            endpoint.provider,
+            "tts_narration",
+            usd,
+            now_iso,
+            tts_chars=char_count,
         )
+        self._storage.record_budget_usage(entry)
 
     async def synthesize_narration(
         self,
@@ -476,11 +521,10 @@ class StudioTtsAdapter:
             script_pack, output_dir, self._default_output_dir
         )
         written = _atomic_write_bytes(wav_path, base_dir, wav_bytes)
-        duration = _measure_wav_duration_seconds(written)
+        dur = _measure_wav_duration_seconds(written)
         self._record_tts_usage(endpoint, len(spoken))
         return TtsSynthesisResult(
-            audio_path=str(written),
-            alignment=_estimate_word_alignment(script_pack.locale, spoken, duration),
+            str(written), _estimate_word_alignment(script_pack.locale, spoken, dur)
         )
 
 
@@ -523,21 +567,17 @@ class LocalFasterWhisperAdapter:
 
         # Use injected test seam when supplied so CI runs without CTranslate2 wheels.
         if self._transcriber is not None:
-            transcript, words, total_dur = self._transcriber(cleaned_path, canonical)
+            text, words, dur = self._transcriber(cleaned_path, canonical)
             track = AlignmentTrack(
-                locale=canonical, words=tuple(words), total_duration_seconds=float(total_dur)
+                locale=canonical, words=tuple(words), total_duration_seconds=float(dur)
             )
-            return AudioTranscriptionResult(
-                locale=canonical, transcript=normalize_unicode_nfc(transcript), alignment=track
-            )
+            return AudioTranscriptionResult(canonical, normalize_unicode_nfc(text), track)
 
         # Lazily load `faster_whisper` so lightweight installs stay free of native deps.
         try:
             fw_mod = importlib.import_module("faster_whisper")
         except ImportError as err:
-            raise AudioQaError(
-                "faster-whisper is not installed; install optional extra `.[media]`."
-            ) from err
+            raise AudioQaError("faster-whisper is unavailable; install extra `.[media]`.") from err
 
         def _run_whisper() -> AudioTranscriptionResult:
             """Execute local CPU Whisper transcription off the asyncio event loop.
@@ -555,24 +595,20 @@ class LocalFasterWhisperAdapter:
             cursor = 0.0
             # Collect monotonic WordTiming intervals across Whisper segments.
             for seg in segments:
-                seg_text = normalize_unicode_nfc(str(getattr(seg, "text", ""))).strip()
-                if seg_text:
+                if seg_text := normalize_unicode_nfc(str(getattr(seg, "text", ""))).strip():
                     parts.append(seg_text)
                 for w in getattr(seg, "words", ()) or ():
-                    token = normalize_unicode_nfc(str(getattr(w, "word", ""))).strip()
-                    if not token:
+                    if not (token := normalize_unicode_nfc(str(getattr(w, "word", ""))).strip()):
                         continue
                     w_start = max(cursor, float(getattr(w, "start", cursor)))
                     w_end = max(w_start, float(getattr(w, "end", w_start)))
                     collected.append(WordTiming(word=token, start=w_start, end=w_end))
                     cursor = w_end
-            total_dur = max(cursor, float(getattr(info, "duration", 0.0) or 0.0), 0.1)
+            total_dur = round(max(cursor, float(getattr(info, "duration", 0.0) or 0.0), 0.1), 6)
             track = AlignmentTrack(
-                locale=canonical, words=tuple(collected), total_duration_seconds=round(total_dur, 6)
+                locale=canonical, words=tuple(collected), total_duration_seconds=total_dur
             )
-            return AudioTranscriptionResult(
-                locale=canonical, transcript=" ".join(parts), alignment=track
-            )
+            return AudioTranscriptionResult(canonical, " ".join(parts), track)
 
         return await asyncio.to_thread(_run_whisper)
 

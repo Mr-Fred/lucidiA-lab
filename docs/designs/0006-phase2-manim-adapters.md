@@ -45,9 +45,9 @@ flowchart LR
 ### Concrete Studio Adapters & CLI (`P2-EC-12`)
 
 - `src/adapters/studio_json_transport.py` & `src/adapters/studio_llm_adapter.py`: implements `ScriptSynthesisPort`, `SceneCoderPort`, and 4-arg Zero-History `VisionCriticPort`. Routes dynamically by `endpoint.provider` (`"gemini"` with `AutomaticFunctionCallingConfig(disable=True)` and secret redaction, or `"ollama"` via `OllamaJsonTransport` loopback rules with `follow_redirects=False` and base64 PNG `images`). Enforces `<untrusted_source_content>` IPI fencing, fail-closed `X1000X` restoration, `<= 5 MB` PNG validation, and `StoragePort` `BudgetUsageEntry` logging (`0.0` USD for local endpoints).
-- `src/adapters/studio_audio_adapter.py`: `apply_phonetic_glossary`, `PiperTtsAdapter` (`shell=False`, scrubbed `env`, `<= 60s`), `StudioTtsAdapter`, and `LocalFasterWhisperAdapter` with injectable seams.
-- `src/adapters/manim_renderer_adapter.py`: runs `static_guard.validate_manim_source()` before disk writes, creates traversal-safe per-scene workspaces, executes scrubbed `manim`, `ffprobe`, `ffmpeg` mux (`tpad=stop_mode=clone` + `.srt`), and `ffmpeg` `tile=2x2` contact sheet commands.
-- `lucidia_tool.py` & `src/adapters/studio_cli_runner.py`: adds `studio-draft <brief_json>` and `studio-render <checkpoint_json>` verifying `verify_brief_integrity(brief)` fail-closed with `--dry-run-studio` smoke support while keeping `lucidia_tool.py <= 350` lines.
+- `src/adapters/studio_audio_adapter.py`: `apply_phonetic_glossary`, `PiperTtsAdapter` (`shell=False`, scrubbed `env`, `<= 60s`, multi-locale `.onnx` resolution), `StudioTtsAdapter`, and `LocalFasterWhisperAdapter` with injectable seams.
+- `src/adapters/ffmpeg_frame_telemetry.py` & `src/adapters/manim_renderer_adapter.py`: runs `static_guard.validate_manim_source()` before disk writes, creates traversal-safe per-scene workspaces, applies aspect-aware `PORTRAIT_9X16` (`-r 480,854`/`1080,1920`, `360:640`) vs `16:9` flags, executes scrubbed `manim`, `ffprobe`, `ffmpeg` mux (`tpad=stop_mode=clone` + `.srt`), and `ffmpeg` `tile=2x2` + raw grayscale luma Gate A telemetry.
+- `lucidia_tool.py` & `src/adapters/studio_cli_runner.py`: adds `studio-draft <brief_json>` and `studio-render <checkpoint_json>` verifying `verify_brief_integrity(brief)` fail-closed with `--dry-run-studio` smoke support, clean `StudioError` when `.[studio]` is absent, and `lucidia_tool.py <= 350` lines.
 
 ## Alternatives Considered
 

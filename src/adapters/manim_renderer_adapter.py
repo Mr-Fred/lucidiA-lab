@@ -25,13 +25,17 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from lucidia_manim_kit.layout import srt_from_alignment
+from src.adapters.ffmpeg_frame_telemetry import (
+    analyze_raw_luma_frames,
+    build_fallback_frame_telemetry,
+    resolve_manim_aspect_args,
+)
 from src.curation.locale_policy import validate_bcp47_locale
 from src.ports.studio_port import RenderResult
 from src.studio import static_guard
 from src.studio.exceptions import RenderError
 from src.studio.locale_pack import LocalizedScriptPack
 from src.studio.models import AlignmentTrack, SceneArtifact, SceneBlueprint, VisualStyle
-from src.studio.pixel_qa import BoundingBox, FrameTelemetry
 
 _logger = logging.getLogger(__name__)
 # Strictly allowlisted OS environment keys passed to child media processes (`P2-EC-12`).
@@ -367,13 +371,16 @@ class ManimRendererAdapter:
         scene_cls = _extract_scene_class_name(source_code)
         media_dir = work_dir / "media"
         quality_flag = "-ql" if self._preview_quality else "-qh"
-        quality_sub = "480p15" if self._preview_quality else "1080p60"
+        res_flags, quality_sub, tile_scale, (luma_w, luma_h) = resolve_manim_aspect_args(
+            blueprint.aspect_profile, preview_quality=self._preview_quality
+        )
 
-        # 1. Render scene script via scrubbed Manim CLI.
+        # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
         manim_res = await self._runner.run(
             [
                 self._manim_bin,
                 quality_flag,
+                *res_flags,
                 "--media_dir",
                 str(media_dir),
                 str(scene_py),
@@ -439,10 +446,12 @@ class ManimRendererAdapter:
         if mux_res.returncode != 0:
             raise RenderError(f"ffmpeg mux failed (rc={mux_res.returncode}): {mux_res.stderr}")
 
-        # 4. Generate a single 2x2 beat contact sheet PNG for Zero-History Gate B critique.
+        # 4. Generate 2x2 contact sheet PNG + downsampled grayscale frames for Gate A.
         effective_dur = round(max(video_dur, float(alignment.total_duration_seconds)), 6)
         sample_fps = round(4.0 / effective_dur, 6)
         sheet_png = work_dir / f"{blueprint.scene_id}_{locale}_sheet.png"
+        telemetry_gray = work_dir / "telemetry.gray"
+        telemetry_gray.unlink(missing_ok=True)
         sheet_res = await self._runner.run(
             [
                 self._ffmpeg_bin,
@@ -450,18 +459,43 @@ class ManimRendererAdapter:
                 "-i",
                 str(final_mp4),
                 "-vf",
-                f"fps={sample_fps:.6f},scale=640:360,tile=2x2",
+                f"fps={sample_fps:.6f},scale={tile_scale},tile=2x2",
                 "-frames:v",
                 "1",
                 str(sheet_png),
+                "-vf",
+                f"fps={sample_fps:.6f},scale={luma_w}:{luma_h},format=gray",
+                "-frames:v",
+                "4",
+                "-f",
+                "rawvideo",
+                str(telemetry_gray),
             ],
             cwd=work_dir,
             env=env,
             timeout_seconds=self._timeout_seconds,
         )
         if sheet_res.returncode != 0:
+            telemetry_gray.unlink(missing_ok=True)
             raise RenderError(
                 f"ffmpeg sheet failed (rc={sheet_res.returncode}): {sheet_res.stderr}"
+            )
+
+        # Parse real FFmpeg luma/hash frames when written; else emit stub telemetry.
+        if telemetry_gray.is_file() and telemetry_gray.stat().st_size >= luma_w * luma_h:
+            try:
+                raw_gray = telemetry_gray.read_bytes()
+            except OSError as err:
+                raise RenderError(f"Failed reading luma telemetry {telemetry_gray}: {err}") from err
+            finally:
+                telemetry_gray.unlink(missing_ok=True)
+            frames = analyze_raw_luma_frames(
+                raw_gray, width=luma_w, height=luma_h, duration_seconds=float(effective_dur)
+            )
+        else:
+            telemetry_gray.unlink(missing_ok=True)
+            frames = build_fallback_frame_telemetry(
+                blueprint.scene_id, locale, float(effective_dur)
             )
 
         # Build final SceneArtifact descriptor for downstream Gate B and storage.
@@ -473,19 +507,6 @@ class ManimRendererAdapter:
             preview_path=str(raw_mp4),
             contact_sheet_path=str(sheet_png),
             final_mp4_path=str(final_mp4),
-        )
-        # Emit 4 deterministic safe-zone telemetry snapshots matching the 2x2 beat grid.
-        safe_box = BoundingBox(x_min=0.08, y_min=0.08, x_max=0.92, y_max=0.92, label="scene")
-        frames = tuple(
-            FrameTelemetry(
-                frame_index=idx,
-                timestamp_seconds=round(float(idx) * (effective_dur / 4.0), 6),
-                boxes=(safe_box,),
-                is_blank=False,
-                frame_hash=f"{blueprint.scene_id}-{locale}-beat-{idx}",
-                active_pixel_ratio=0.25,
-            )
-            for idx in range(4)
         )
         return RenderResult(
             artifact=artifact,
