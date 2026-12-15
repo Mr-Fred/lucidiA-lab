@@ -716,6 +716,9 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
     )
     assert "KV-Cache" in pack.narration_beats["beat-1"]
     assert "WebGPU" in pack.narration_beats["beat-1"]
+    loc_sys = str(gemini_calls[-1]["config"].kwargs["system_instruction"])
+    assert '"phonetic_glossary": [{"term": str, "display": str, "tts_hint": str}]' in loc_sys
+    assert '"hashtags": [str]' in loc_sys
 
     # 2. Ollama loopback coding + multimodal 4-arg Zero-History Gate B critique.
     alignment = AlignmentTrack(
