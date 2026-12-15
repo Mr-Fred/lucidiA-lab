@@ -1163,3 +1163,176 @@ def test_live_render_polish_portrait_9x16_real_luma_telemetry_piper_locales_and_
     )
     assert rc == 1
     assert ".[studio]" in caplog.text
+
+
+# Verify localize_script prompt grounding, attempt-2 recovery, and fail-closed schema retry.
+def test_studio_llm_adapter_localize_grounding_and_bounded_schema_retry() -> None:
+    """Verify prompt grounding before untrusted text, attempt-2 recovery, and fail-closed caps."""
+    from src.adapters.gemini_triage_adapter import RawLlmResponse
+
+    # Reject boolean and non-positive max_schema_attempts values at construction.
+    for bad_attempts in (0, -1, True):
+        with pytest.raises(StudioError):
+            StudioLlmAdapter(max_schema_attempts=bad_attempts)
+
+    brief = _make_brief()
+    bp = _make_blueprint()
+    fp = resolve_locale_font_profile("fr-FR")
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.LOCALE_TRANSLATOR)
+    bp_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+
+    class _SequenceTransport:
+        """Fake transport returning queued JSON responses and recording prompts."""
+
+        def __init__(self, responses: Sequence[str]) -> None:
+            """Initialize transport with an ordered sequence of JSON strings.
+
+            Args:
+                responses: JSON strings returned on successive `generate()` calls.
+            """
+            self._responses = list(responses)
+            self.calls: list[tuple[str, str]] = []
+
+        async def generate(
+            self,
+            *,
+            endpoint: Any,
+            system_instruction: str,
+            user_prompt: str,
+            image_png_bytes: bytes | None = None,
+        ) -> RawLlmResponse:
+            """Record system/user prompts and pop the next queued JSON payload.
+
+            Args:
+                endpoint: Target `ModelEndpointSpec` (unused).
+                system_instruction: System prompt passed by `StudioLlmAdapter`.
+                user_prompt: User prompt passed by `StudioLlmAdapter`.
+                image_png_bytes: Optional PNG bytes (unused).
+
+            Returns:
+                `RawLlmResponse` carrying the next queued JSON text and token counts.
+            """
+            del endpoint, image_png_bytes
+            self.calls.append((system_instruction, user_prompt))
+            return RawLlmResponse(
+                json_text=self._responses[len(self.calls) - 1],
+                input_tokens=150,
+                output_tokens=50,
+            )
+
+    # 1. Recover cleanly on attempt 2 when attempt 1 omits X1000X from translation JSON.
+    missing_x1000x = json.dumps(
+        {
+            "strings": {"hook.title": "Accélérer le cache"},
+            "narration_beats": {"beat-1": "Découvrir X1001X rapidement."},
+            "phonetic_glossary": [],
+            "title": "Guide rapide",
+            "description": "Comprendre X1001X",
+            "hashtags": ["#LucidiaLab"],
+        }
+    )
+    valid_loc = json.dumps(
+        {
+            "strings": {"hook.title": "Accélérer X1000X"},
+            "narration_beats": {"beat-1": "X1000X accélère X1001X."},
+            "phonetic_glossary": [],
+            "title": "Guide X1000X",
+            "description": "Comprendre X1001X",
+            "hashtags": ["#LucidiaLab"],
+        }
+    )
+    loc_storage = FakeStorage()
+    loc_transport = _SequenceTransport([missing_x1000x, valid_loc])
+    loc_adapter = StudioLlmAdapter(
+        transport=loc_transport,
+        storage=loc_storage,
+        billing_month_fn=lambda: "2026-12",
+    )
+    pack = asyncio.run(loc_adapter.localize_script(brief, bp, fp, ep))
+
+    # Confirm 2 transport calls and 2 recorded ledger rows, with tokens restored verbatim.
+    assert len(loc_transport.calls) == 2
+    assert len(loc_storage.budget_entries) == 2
+    assert pack.strings["hook.title"] == "Accélérer KV-Cache"
+    assert pack.narration_beats["beat-1"] == "KV-Cache accélère WebGPU."
+    assert "X1000X" not in pack.narration_beats["beat-1"]
+    assert "X1001X" not in pack.narration_beats["beat-1"]
+
+    # Confirm attempt 1 grounds tokens on its own line and masked beats before untrusted text.
+    sys1, prompt1 = loc_transport.calls[0]
+    assert "X1000X" in sys1 and "string_keys" in sys1 and "beat_ids" in sys1
+    assert "strings" in sys1 and "narration_beats" in sys1
+    parsed_tokens = json.loads(prompt1.split("tokens=", 1)[1].split("\n", 1)[0])
+    assert parsed_tokens == ["X1000X", "X1001X"]
+    beats_idx = prompt1.index("beats=")
+    fence_idx = prompt1.index("<untrusted_source_content")
+    assert beats_idx < fence_idx
+    beats_prefix = prompt1[beats_idx:fence_idx]
+    assert "beat-1" in beats_prefix and "hook.title" in beats_prefix
+    assert "X1000X" in beats_prefix and "X1001X" in beats_prefix
+
+    # Confirm attempt 2 appends RETRY feedback naming the missing X1000X token.
+    _, prompt2 = loc_transport.calls[1]
+    assert "RETRY:" in prompt2 and "X1000X" in prompt2
+
+    # 2. Fail closed with SchemaValidationError when both localization attempts omit X1000X.
+    fail_loc_storage = FakeStorage()
+    fail_loc_transport = _SequenceTransport([missing_x1000x, missing_x1000x])
+    fail_loc_adapter = StudioLlmAdapter(
+        transport=fail_loc_transport,
+        storage=fail_loc_storage,
+        billing_month_fn=lambda: "2026-12",
+    )
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(fail_loc_adapter.localize_script(brief, bp, fp, ep))
+    assert len(fail_loc_transport.calls) == 2
+    assert len(fail_loc_storage.budget_entries) == 2
+
+    # 3. Verify synthesize_blueprint recovers on attempt 2 and fails closed after 2 bad payloads.
+    bad_bp = json.dumps({"extra": 1})
+    valid_bp = json.dumps(
+        {
+            "scene_id": "brief-adp-01-scene-1",
+            "target_duration_seconds": 6.0,
+            "beats": [
+                {
+                    "beat_id": "beat-1",
+                    "string_keys": ["hook.title"],
+                    "visual_intent": "Explain KV-Cache and WebGPU",
+                }
+            ],
+        }
+    )
+    bp_storage = FakeStorage()
+    bp_transport = _SequenceTransport([bad_bp, valid_bp])
+    bp_adapter = StudioLlmAdapter(
+        transport=bp_transport,
+        storage=bp_storage,
+        billing_month_fn=lambda: "2026-12",
+    )
+    recovered_bp = asyncio.run(
+        bp_adapter.synthesize_blueprint(
+            brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9, bp_ep
+        )
+    )
+    assert recovered_bp.scene_id == "brief-adp-01-scene-1"
+    assert len(bp_transport.calls) == 2
+    assert len(bp_storage.budget_entries) == 2
+    assert "RETRY:" in bp_transport.calls[1][1]
+
+    # Exhausting both blueprint attempts still raises SchemaValidationError fail-closed.
+    fail_bp_storage = FakeStorage()
+    fail_bp_transport = _SequenceTransport([bad_bp, bad_bp])
+    fail_bp_adapter = StudioLlmAdapter(
+        transport=fail_bp_transport,
+        storage=fail_bp_storage,
+        billing_month_fn=lambda: "2026-12",
+    )
+    with pytest.raises(SchemaValidationError):
+        asyncio.run(
+            fail_bp_adapter.synthesize_blueprint(
+                brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9, bp_ep
+            )
+        )
+    assert len(fail_bp_transport.calls) == 2
+    assert len(fail_bp_storage.budget_entries) == 2
