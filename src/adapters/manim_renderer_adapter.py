@@ -1,0 +1,526 @@
+"""Sandboxed Manim & FFmpeg media renderer adapter (`P2-EC-12`).
+
+Implements `RendererPort` (`src.ports.studio_port`) with pre-execution
+`static_guard.validate_manim_source`, traversal-safe per-scene workspaces,
+strictly allowlisted scrubbed child environments (`build_scrubbed_env`),
+`shell=False` / `timeout <= 60s` subprocess execution, automatic FFmpeg
+`tpad=stop_mode=clone` audio-overflow padding, `.srt` muxing, and a single
+2x2 contact sheet PNG for Zero-History Gate B visual critique.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import logging
+import math
+import os
+import re
+import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+from lucidia_manim_kit.layout import srt_from_alignment
+from src.adapters.ffmpeg_frame_telemetry import (
+    analyze_raw_luma_frames,
+    build_fallback_frame_telemetry,
+    resolve_manim_aspect_args,
+)
+from src.curation.locale_policy import validate_bcp47_locale
+from src.ports.studio_port import RenderResult
+from src.studio import static_guard
+from src.studio.exceptions import RenderError
+from src.studio.locale_pack import LocalizedScriptPack
+from src.studio.models import AlignmentTrack, SceneArtifact, SceneBlueprint, VisualStyle
+
+_logger = logging.getLogger(__name__)
+# Strictly allowlisted OS environment keys passed to child media processes (`P2-EC-12`).
+SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {"PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH"}
+)
+_MAX_SUBPROCESS_TIMEOUT_SECONDS = 60.0
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+
+
+# Standard immutable subprocess output container for sandboxed media steps.
+@dataclass(frozen=True)
+class SubprocessResult:
+    """Captured result from a scrubbed `shell=False` subprocess execution."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+# Injectable subprocess seam enabling deterministic hermetic tests without real binaries.
+@runtime_checkable
+class SubprocessRunner(Protocol):
+    """Injectable subprocess seam allowing `< 2s` hermetic tests without real binaries."""
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        input_text: str | None = None,
+    ) -> SubprocessResult:
+        """Execute one explicit `argv` command without shell interpolation.
+
+        Args:
+            argv: Explicit command and arguments sequence.
+            cwd: Working directory for the child process.
+            env: Allowlisted scrubbed environment mapping.
+            timeout_seconds: Bounded execution timeout (`<= 60.0`).
+            input_text: Optional UTF-8 stdin payload passed to the process.
+
+        Returns:
+            `SubprocessResult` containing exit code and captured output streams.
+        """
+        ...
+
+
+# Build strictly allowlisted child environment stripping all host API secrets.
+def build_scrubbed_env(extra_pythonpath: str | None = None) -> dict[str, str]:
+    """Build a strictly allowlisted child environment stripping all host secrets (`P2-EC-12`).
+
+    Only `PATH`, `TMPDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, and `PYTHONPATH` are
+    copied from `os.environ`. API keys and tokens (`GEMINI_API_KEY`,
+    `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `GITHUB_TOKEN`, etc.) are never forwarded.
+
+    Args:
+        extra_pythonpath: Optional extra module root prepended to `PYTHONPATH`.
+
+    Returns:
+        Scrubbed `dict[str, str]` safe to pass to child processes.
+    """
+    # Keep only safe OS variables so credentials never reach child processes.
+    scrubbed = {
+        key: val for key in SAFE_SUBPROCESS_ENV_KEYS if (val := os.environ.get(key)) is not None
+    }
+    # Merge optional repository root into scrubbed PYTHONPATH cleanly.
+    if extra_pythonpath is not None and extra_pythonpath.strip():
+        existing = scrubbed.get("PYTHONPATH", "")
+        cleaned_extra = extra_pythonpath.strip()
+        scrubbed["PYTHONPATH"] = (
+            f"{cleaned_extra}{os.pathsep}{existing}" if existing else cleaned_extra
+        )
+    return scrubbed
+
+
+# Enforce non-empty argv, <= 60s timeout, and allowlisted env keys pre-spawn.
+def _validate_subprocess_args(
+    argv: Sequence[str], env: Mapping[str, str], timeout_seconds: float
+) -> tuple[list[str], dict[str, str], float]:
+    """Validate explicit `argv`, scrubbed `env`, and `<= 60s` timeout before spawn.
+
+    Args:
+        argv: Command argument sequence.
+        env: Child environment mapping.
+        timeout_seconds: Requested timeout in seconds.
+
+    Returns:
+        Tuple of `(argv_list, env_dict, float_timeout)`.
+
+    Raises:
+        RenderError: If `argv` is invalid, `timeout_seconds` exceeds `60s`, or
+            `env` contains non-allowlisted keys.
+    """
+    if isinstance(argv, (str, bytes)) or not argv or any(not str(a) for a in argv):
+        raise RenderError("Subprocess argv must be a non-empty sequence of non-blank strings.")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0.0
+        or timeout_seconds > _MAX_SUBPROCESS_TIMEOUT_SECONDS
+    ):
+        raise RenderError(
+            f"Subprocess timeout must be in (0, {_MAX_SUBPROCESS_TIMEOUT_SECONDS}], "
+            f"got {timeout_seconds!r}."
+        )
+    disallowed = set(env.keys()) - SAFE_SUBPROCESS_ENV_KEYS
+    if disallowed:
+        raise RenderError(
+            f"Unscrubbed environment keys forbidden in subprocess: {sorted(disallowed)}"
+        )
+    return [str(a) for a in argv], {str(k): str(v) for k, v in env.items()}, float(timeout_seconds)
+
+
+# Production SubprocessRunner invoking subprocess.run(..., shell=False).
+class DefaultSubprocessRunner:
+    """Production `SubprocessRunner` invoking `subprocess.run(..., shell=False)`."""
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        input_text: str | None = None,
+    ) -> SubprocessResult:
+        """Execute `argv` via `subprocess.run(..., shell=False)` off the event loop.
+
+        Args:
+            argv: Explicit command argument sequence.
+            cwd: Working directory for the child process.
+            env: Allowlisted scrubbed environment mapping.
+            timeout_seconds: Timeout strictly bounded by `<= 60.0` seconds.
+            input_text: Optional UTF-8 stdin text supplied to the child process.
+
+        Returns:
+            `SubprocessResult` with exit status and decoded stdout/stderr.
+
+        Raises:
+            RenderError: If pre-spawn checks fail, process times out, or OS error occurs.
+        """
+        cmd, clean_env, timeout = _validate_subprocess_args(argv, env, timeout_seconds)
+
+        # Spawn child process off the event loop with explicit shell=False and timeout.
+        def _exec() -> SubprocessResult:
+            """Execute the blocking `subprocess.run` call inside a worker thread.
+
+            Returns:
+                Captured `SubprocessResult` from the completed process.
+            """
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                env=clean_env,
+                input=input_text,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return SubprocessResult(proc.returncode, proc.stdout, proc.stderr)
+
+        try:
+            return await asyncio.to_thread(_exec)
+        except (subprocess.TimeoutExpired, OSError) as err:
+            _logger.warning("Subprocess %s failed: %s", cmd[0], err)
+            raise RenderError(f"Subprocess {cmd[0]!r} failed: {err}") from err
+
+
+# Atomic UTF-8 writer verifying containment inside the per-scene workspace root.
+def _atomic_write_text(path: Path, root: Path, content: str) -> Path:
+    """Atomically write UTF-8 text inside `root`, verifying traversal containment.
+
+    Args:
+        path: Target file path inside `root`.
+        root: Bounded directory root that `path` must remain inside.
+        content: UTF-8 string content to write.
+
+    Returns:
+        Resolved written `Path`.
+
+    Raises:
+        RenderError: If `path` escapes `root` or filesystem write fails.
+    """
+    base = root.resolve()
+    target = path.resolve()
+    if not target.is_relative_to(base):
+        raise RenderError(f"Artifact path {target} escapes working directory {base}.")
+    # Write to same-directory temp file and close before os.replace (Windows-safe).
+    tmp_name: str | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=target.parent, prefix=".tmp-", delete=False
+        ) as tmp:
+            tmp_name = tmp.name
+            tmp.write(content)
+            tmp.flush()
+        os.replace(tmp_name, target)
+    except OSError as err:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+        raise RenderError(f"Failed writing artifact {target}: {err}") from err
+    return target
+
+
+# Resolve primary Scene class name via AST without executing untrusted source.
+def _extract_scene_class_name(source_code: str) -> str:
+    """Extract the primary Manim `Scene` subclass name from validated Python AST.
+
+    Args:
+        source_code: Statically validated Manim Python scene script.
+
+    Returns:
+        First class name defined in `source_code`, defaulting to `"GeneratedScene"`.
+    """
+    tree = ast.parse(source_code)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            return node.name
+    return "GeneratedScene"
+
+
+# Sandboxed Manim + FFmpeg RendererPort implementation (`P2-EC-12`).
+class ManimRendererAdapter:
+    """Concrete sandboxed `RendererPort` adapter for `VisualStyle.MANIM_TECHNICAL`."""
+
+    def __init__(
+        self,
+        *,
+        runner: SubprocessRunner | None = None,
+        default_output_dir: str = "data/studio/renders",
+        preview_quality: bool = True,
+        timeout_seconds: float = 60.0,
+        manim_bin: str = "manim",
+        ffprobe_bin: str = "ffprobe",
+        ffmpeg_bin: str = "ffmpeg",
+        repo_root: Path | None = None,
+    ) -> None:
+        """Initialize the sandboxed Manim + FFmpeg renderer adapter.
+
+        Args:
+            runner: Optional injectable `SubprocessRunner` for hermetic testing.
+            default_output_dir: Fallback root directory when `output_dir` is omitted.
+            preview_quality: When True, render `-ql` (`480p15`); else `-qh` (`1080p`).
+            timeout_seconds: Per-subprocess timeout cap (`<= 60.0` seconds).
+            manim_bin: Executable name/path for Manim CE.
+            ffprobe_bin: Executable name/path for FFprobe.
+            ffmpeg_bin: Executable name/path for FFmpeg.
+            repo_root: Optional repository root added to scrubbed `PYTHONPATH`.
+
+        Raises:
+            RenderError: If `timeout_seconds` is outside `(0.0, 60.0]`.
+        """
+        if (
+            isinstance(timeout_seconds, bool)
+            or not math.isfinite(timeout_seconds)
+            or not (0.0 < timeout_seconds <= _MAX_SUBPROCESS_TIMEOUT_SECONDS)
+        ):
+            raise RenderError(f"timeout_seconds must be in (0, 60], got {timeout_seconds!r}.")
+        self._runner: SubprocessRunner = runner or DefaultSubprocessRunner()
+        self._default_output_dir = default_output_dir
+        self._preview_quality = preview_quality
+        self._timeout_seconds = float(timeout_seconds)
+        self._manim_bin = manim_bin
+        self._ffprobe_bin = ffprobe_bin
+        self._ffmpeg_bin = ffmpeg_bin
+        self._repo_root = repo_root or Path(__file__).resolve().parents[2]
+
+    async def render_scene(
+        self,
+        source_code: str,
+        blueprint: SceneBlueprint,
+        script_pack: LocalizedScriptPack,
+        alignment: AlignmentTrack,
+        audio_path: str,
+        *,
+        output_dir: str | None = None,
+    ) -> RenderResult:
+        """Validate, render, probe, `tpad`-mux, and contact-sheet a Manim scene (`P2-EC-12`).
+
+        Args:
+            source_code: Candidate Manim Python scene script.
+            blueprint: Storyboard blueprint matching `source_code`.
+            script_pack: Locale bundle supplying strings and typography metadata.
+            alignment: Monotonic `AlignmentTrack` synchronized with `audio_path`.
+            audio_path: Path to the synthesized narration audio file.
+            output_dir: Optional bounded root directory for scene artifacts.
+
+        Returns:
+            `RenderResult` containing `SceneArtifact`, 4 Gate A `FrameTelemetry`
+            snapshots, and effective `scene_duration_seconds`.
+
+        Raises:
+            StaticGuardError: If `source_code` fails AST sandbox verification.
+            RenderError: If style is non-Manim, slugs escape bounds, or any
+                scrubbed subprocess (`manim`, `ffprobe`, `ffmpeg`) fails.
+        """
+        if blueprint.visual_style != VisualStyle.MANIM_TECHNICAL:
+            raise RenderError(
+                f"ManimRendererAdapter supports MANIM_TECHNICAL only, got {blueprint.visual_style}."
+            )
+        # Run AST static guard fail-closed BEFORE writing files or spawning subprocesses.
+        static_guard.validate_manim_source(source_code)
+        # Reject invalid or unsafe scene identifiers before touching the filesystem.
+        if not audio_path.strip():
+            raise RenderError("audio_path must not be blank.")
+        if _SAFE_SLUG_RE.fullmatch(blueprint.scene_id) is None or ".." in blueprint.scene_id:
+            raise RenderError(f"Unsafe scene_id for render workspace: {blueprint.scene_id!r}")
+
+        # Resolve per-scene working directory and verify containment inside root_dir.
+        locale = validate_bcp47_locale(script_pack.locale)
+        root_dir = Path((output_dir or self._default_output_dir).strip()).resolve()
+        work_dir = (root_dir / blueprint.scene_id / locale).resolve()
+        if not work_dir.is_relative_to(root_dir):
+            raise RenderError(f"Render workspace {work_dir} escapes root {root_dir}.")
+
+        # Persist scene script, externalized locale JSON, alignment, and SRT captions safely.
+        scene_py = _atomic_write_text(work_dir / "scene.py", work_dir, source_code)
+        _atomic_write_text(
+            work_dir / "locales" / f"{locale}.json",
+            work_dir,
+            json.dumps({"locale": locale, "strings": script_pack.strings}, ensure_ascii=False),
+        )
+        _atomic_write_text(work_dir / "alignment.json", work_dir, alignment.model_dump_json())
+        srt_text = srt_from_alignment(alignment)
+        srt_path = _atomic_write_text(work_dir / "captions.srt", work_dir, srt_text)
+
+        env = build_scrubbed_env(str(self._repo_root))
+        scene_cls = _extract_scene_class_name(source_code)
+        media_dir = work_dir / "media"
+        quality_flag = "-ql" if self._preview_quality else "-qh"
+        res_flags, quality_sub, tile_scale, (luma_w, luma_h) = resolve_manim_aspect_args(
+            blueprint.aspect_profile, preview_quality=self._preview_quality
+        )
+
+        # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
+        manim_res = await self._runner.run(
+            [
+                self._manim_bin,
+                quality_flag,
+                *res_flags,
+                "--media_dir",
+                str(media_dir),
+                str(scene_py),
+                scene_cls,
+            ],
+            cwd=work_dir,
+            env=env,
+            timeout_seconds=self._timeout_seconds,
+        )
+        if manim_res.returncode != 0:
+            raise RenderError(
+                f"Manim render failed (rc={manim_res.returncode}): {manim_res.stderr}"
+            )
+        # Locate rendered MP4 deterministically whether real Manim or fake runner ran.
+        found_mp4 = sorted(media_dir.rglob("*.mp4")) if media_dir.exists() else []
+        raw_mp4 = (
+            found_mp4[0]
+            if found_mp4
+            else (media_dir / "videos" / "scene" / quality_sub / f"{scene_cls}.mp4")
+        )
+
+        # 2. Probe rendered video duration via ffprobe.
+        probe_res = await self._runner.run(
+            [
+                self._ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(raw_mp4),
+            ],
+            cwd=work_dir,
+            env=env,
+            timeout_seconds=self._timeout_seconds,
+        )
+        if probe_res.returncode != 0:
+            raise RenderError(f"ffprobe failed (rc={probe_res.returncode}): {probe_res.stderr}")
+        try:
+            video_dur = float(probe_res.stdout.strip())
+        except ValueError as err:
+            raise RenderError(f"Invalid ffprobe duration output: {probe_res.stdout!r}") from err
+        if not math.isfinite(video_dur) or video_dur <= 0.0:
+            raise RenderError(f"ffprobe duration must be finite and > 0.0, got {video_dur!r}.")
+
+        # 3. Mux video + narration audio + .srt captions, applying tpad clone if audio overflows.
+        final_mp4 = work_dir / f"{blueprint.scene_id}_{locale}.mp4"
+        mux_cmd: list[str] = [self._ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", audio_path.strip()]
+        if srt_text.strip():
+            mux_cmd.extend(["-i", str(srt_path)])
+        # Extend final frame via tpad clone whenever localized audio exceeds video duration.
+        pad_delta = round(float(alignment.total_duration_seconds) - video_dur, 6)
+        if pad_delta > 1e-6:
+            mux_cmd.extend(["-vf", f"tpad=stop_mode=clone:stop_duration={pad_delta:.6f}"])
+        mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac"])
+        if srt_text.strip():
+            mux_cmd.extend(["-c:s", "mov_text"])
+        mux_cmd.append(str(final_mp4))
+        mux_res = await self._runner.run(
+            mux_cmd, cwd=work_dir, env=env, timeout_seconds=self._timeout_seconds
+        )
+        if mux_res.returncode != 0:
+            raise RenderError(f"ffmpeg mux failed (rc={mux_res.returncode}): {mux_res.stderr}")
+
+        # 4. Generate 2x2 contact sheet PNG + downsampled grayscale frames for Gate A.
+        effective_dur = round(max(video_dur, float(alignment.total_duration_seconds)), 6)
+        sample_fps = round(4.0 / effective_dur, 6)
+        sheet_png = work_dir / f"{blueprint.scene_id}_{locale}_sheet.png"
+        telemetry_gray = work_dir / "telemetry.gray"
+        telemetry_gray.unlink(missing_ok=True)
+        sheet_res = await self._runner.run(
+            [
+                self._ffmpeg_bin,
+                "-y",
+                "-i",
+                str(final_mp4),
+                "-vf",
+                f"fps={sample_fps:.6f},scale={tile_scale},tile=2x2",
+                "-frames:v",
+                "1",
+                str(sheet_png),
+                "-vf",
+                f"fps={sample_fps:.6f},scale={luma_w}:{luma_h},format=gray",
+                "-frames:v",
+                "4",
+                "-f",
+                "rawvideo",
+                str(telemetry_gray),
+            ],
+            cwd=work_dir,
+            env=env,
+            timeout_seconds=self._timeout_seconds,
+        )
+        if sheet_res.returncode != 0:
+            telemetry_gray.unlink(missing_ok=True)
+            raise RenderError(
+                f"ffmpeg sheet failed (rc={sheet_res.returncode}): {sheet_res.stderr}"
+            )
+
+        # Parse real FFmpeg luma/hash frames when written; else emit stub telemetry.
+        if telemetry_gray.is_file() and telemetry_gray.stat().st_size >= luma_w * luma_h:
+            try:
+                raw_gray = telemetry_gray.read_bytes()
+            except OSError as err:
+                raise RenderError(f"Failed reading luma telemetry {telemetry_gray}: {err}") from err
+            finally:
+                telemetry_gray.unlink(missing_ok=True)
+            frames = analyze_raw_luma_frames(
+                raw_gray, width=luma_w, height=luma_h, duration_seconds=float(effective_dur)
+            )
+        else:
+            telemetry_gray.unlink(missing_ok=True)
+            frames = build_fallback_frame_telemetry(
+                blueprint.scene_id, locale, float(effective_dur)
+            )
+
+        # Build final SceneArtifact descriptor for downstream Gate B and storage.
+        artifact = SceneArtifact(
+            scene_id=blueprint.scene_id,
+            locale=locale,
+            visual_style=blueprint.visual_style,
+            source_code=source_code,
+            preview_path=str(raw_mp4),
+            contact_sheet_path=str(sheet_png),
+            final_mp4_path=str(final_mp4),
+        )
+        return RenderResult(
+            artifact=artifact,
+            frame_telemetry=frames,
+            scene_duration_seconds=float(effective_dur),
+        )
+
+
+# Explicit alphabetically sorted exports required by Ruff RUF022.
+__all__ = [
+    "SAFE_SUBPROCESS_ENV_KEYS",
+    "DefaultSubprocessRunner",
+    "ManimRendererAdapter",
+    "SubprocessResult",
+    "SubprocessRunner",
+    "build_scrubbed_env",
+]

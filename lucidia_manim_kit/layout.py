@@ -1,0 +1,510 @@
+"""Pure Python layout, timing, localization, and SRT primitives (`lucidia_manim_kit.layout`).
+
+Provides clean-room `CanvasLayout` safe-zone math (`16:9` and `9:16`), monotonic
+`BeatClock` narration synchronization, fail-closed `LocaleStringTable`,
+Unicode NFC/RTL-safe `wrap_localized_text`, and deterministic `.srt` caption
+generation with zero `manim` import at module load.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from src.curation.content_normalizer import normalize_unicode_nfc
+from src.curation.locale_policy import validate_bcp47_locale
+from src.studio.exceptions import AudioQaError, RenderError, StudioError
+from src.studio.models import AlignmentTrack, AspectProfile
+
+
+# Validate strictly positive non-bool integer bounds across layout and SRT options.
+def _require_positive_int(value: int, name: str) -> int:
+    """Validate that an integer parameter is non-bool and strictly positive.
+
+    Args:
+        value: Integer candidate to check.
+        name: Parameter name for error diagnostics.
+
+    Returns:
+        Validated integer `> 0`.
+
+    Raises:
+        ValueError: If `value` is a bool, non-int, or `<= 0`.
+    """
+    # Reject bools explicitly because `isinstance(True, int)` is True in Python.
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be an integer > 0, got {value!r}.")
+    return value
+
+
+# Reject bools, NaN/Inf, and negative or zero numeric bounds uniformly.
+def _require_finite_float(value: float, name: str, *, allow_zero: bool = False) -> float:
+    """Validate that a numeric parameter is a non-bool finite float.
+
+    Args:
+        value: Numeric candidate to validate.
+        name: Parameter name for error diagnostics.
+        allow_zero: When True, accept `0.0`; otherwise require `> 0.0`.
+
+    Returns:
+        Validated finite `float`.
+
+    Raises:
+        ValueError: If `value` is bool, non-numeric, non-finite, or out of bounds.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}.")
+    num = float(value)
+    if (allow_zero and num < 0.0) or (not allow_zero and num <= 0.0):
+        bound = ">= 0.0" if allow_zero else "> 0.0"
+        raise ValueError(f"{name} must be {bound}, got {value!r}.")
+    return num
+
+
+# Frozen aspect-ratio geometry specification with 4% safe-zone containment math.
+@dataclass(frozen=True)
+class CanvasLayout:
+    """Immutable Manim coordinate and pixel layout with safe-margin bounds."""
+
+    aspect_profile: AspectProfile
+    pixel_width: int
+    pixel_height: int
+    frame_width: float
+    frame_height: float
+    safe_margin: float = 0.04
+
+    def __post_init__(self) -> None:
+        """Validate dimensions, finite Manim frame units, and `(0.0, 0.5)` safe margin.
+
+        Raises:
+            ValueError: If any dimension or safe margin is invalid.
+        """
+        # Enforce positive pixel/frame dimensions and (0.0, 0.5) border margin.
+        _require_positive_int(self.pixel_width, "pixel_width")
+        _require_positive_int(self.pixel_height, "pixel_height")
+        fw = _require_finite_float(self.frame_width, "frame_width")
+        fh = _require_finite_float(self.frame_height, "frame_height")
+        margin = _require_finite_float(self.safe_margin, "safe_margin")
+        if not (0.0 < margin < 0.5):
+            raise ValueError(f"safe_margin must be in (0.0, 0.5), got {margin!r}.")
+        object.__setattr__(self, "frame_width", fw)
+        object.__setattr__(self, "frame_height", fh)
+        object.__setattr__(self, "safe_margin", margin)
+
+    @classmethod
+    def for_aspect(
+        cls, aspect_profile: AspectProfile, *, safe_margin: float = 0.04
+    ) -> CanvasLayout:
+        """Build the canonical `CanvasLayout` for `16:9` landscape or `9:16` portrait.
+
+        Args:
+            aspect_profile: Target `AspectProfile` (`LANDSCAPE_16X9` or `PORTRAIT_9X16`).
+            safe_margin: Normalized edge border fraction kept clear (default `0.04`).
+
+        Returns:
+            Frozen `CanvasLayout` matching the requested `aspect_profile`.
+
+        Raises:
+            ValueError: If `aspect_profile` is unsupported or `safe_margin` is invalid.
+        """
+        # Standard Manim CE 16:9 (14.222 x 8.0) and 9:16 (4.5 x 8.0) coordinate frames.
+        if aspect_profile == AspectProfile.LANDSCAPE_16X9:
+            return cls(
+                aspect_profile=aspect_profile,
+                pixel_width=1920,
+                pixel_height=1080,
+                frame_width=14.222,
+                frame_height=8.0,
+                safe_margin=safe_margin,
+            )
+        if aspect_profile == AspectProfile.PORTRAIT_9X16:
+            return cls(
+                aspect_profile=aspect_profile,
+                pixel_width=1080,
+                pixel_height=1920,
+                frame_width=4.5,
+                frame_height=8.0,
+                safe_margin=safe_margin,
+            )
+        raise ValueError(f"Unsupported AspectProfile: {aspect_profile!r}")
+
+    @property
+    def safe_width(self) -> float:
+        """Return usable horizontal span inside left and right safe margins.
+
+        Returns:
+            Safe horizontal width in Manim frame units.
+        """
+        return round(self.frame_width * (1.0 - 2.0 * self.safe_margin), 6)
+
+    @property
+    def safe_height(self) -> float:
+        """Return usable vertical span inside top and bottom safe margins.
+
+        Returns:
+            Safe vertical height in Manim frame units.
+        """
+        return round(self.frame_height * (1.0 - 2.0 * self.safe_margin), 6)
+
+    @property
+    def x_min_safe(self) -> float:
+        """Return minimum Manim X coordinate inside the left safe margin.
+
+        Returns:
+            Minimum safe X coordinate in Manim frame units.
+        """
+        return round(-self.safe_width / 2.0, 6)
+
+    @property
+    def x_max_safe(self) -> float:
+        """Return maximum Manim X coordinate inside the right safe margin.
+
+        Returns:
+            Maximum safe X coordinate in Manim frame units.
+        """
+        return round(self.safe_width / 2.0, 6)
+
+    @property
+    def y_min_safe(self) -> float:
+        """Return minimum Manim Y coordinate inside the bottom safe margin.
+
+        Returns:
+            Minimum safe Y coordinate in Manim frame units.
+        """
+        return round(-self.safe_height / 2.0, 6)
+
+    @property
+    def y_max_safe(self) -> float:
+        """Return maximum Manim Y coordinate inside the top safe margin.
+
+        Returns:
+            Maximum safe Y coordinate in Manim frame units.
+        """
+        return round(self.safe_height / 2.0, 6)
+
+    def clamp_box(
+        self, x_center: float, y_center: float, width: float, height: float
+    ) -> tuple[float, float, float, float]:
+        """Scale and clamp a box `(x_center, y_center, width, height)` into the safe zone.
+
+        Args:
+            x_center: Requested box center X coordinate in Manim frame units.
+            y_center: Requested box center Y coordinate in Manim frame units.
+            width: Positive requested box width in Manim units.
+            height: Positive requested box height in Manim units.
+
+        Returns:
+            Four-tuple `(clamped_x, clamped_y, fitted_width, fitted_height)` wholly
+            contained inside the layout safe zone.
+
+        Raises:
+            ValueError: If coordinates are non-finite or dimensions are `<= 0.0`.
+        """
+        # Validate center coordinates and positive box dimensions before clamping.
+        cx = float(x_center)
+        cy = float(y_center)
+        if (
+            isinstance(x_center, bool)
+            or isinstance(y_center, bool)
+            or not math.isfinite(cx)
+            or not math.isfinite(cy)
+        ):
+            raise ValueError("Box center coordinates must be finite numbers.")
+        w = _require_finite_float(width, "width")
+        h = _require_finite_float(height, "height")
+        # Uniformly shrink oversized boxes so aspect ratio stays intact inside safe margins.
+        scale = min(1.0, self.safe_width / w, self.safe_height / h)
+        fitted_w = round(w * scale, 6)
+        fitted_h = round(h * scale, 6)
+        # Clamp center coordinates so fitted box edges never cross safe margins.
+        half_w = fitted_w / 2.0
+        half_h = fitted_h / 2.0
+        clamped_x = round(min(max(cx, self.x_min_safe + half_w), self.x_max_safe - half_w), 6)
+        clamped_y = round(min(max(cy, self.y_min_safe + half_h), self.y_max_safe - half_h), 6)
+        return (clamped_x, clamped_y, fitted_w, fitted_h)
+
+
+# Monotonic synchronization clock wrapping `AlignmentTrack` for Manim `self.wait(...)`.
+class BeatClock:
+    """Monotonic cursor over an `AlignmentTrack` preventing negative `wait()` deltas."""
+
+    def __init__(self, alignment: AlignmentTrack) -> None:
+        """Initialize the monotonic clock cursor at `0.0` seconds.
+
+        Args:
+            alignment: Validated word-level `AlignmentTrack` for the active locale.
+        """
+        self._alignment = alignment
+        self._cursor: float = 0.0
+
+    @property
+    def cursor(self) -> float:
+        """Return current monotonic playback cursor in seconds.
+
+        Returns:
+            Current clock cursor position in seconds.
+        """
+        return self._cursor
+
+    @property
+    def total_duration(self) -> float:
+        """Return total narration alignment duration in seconds.
+
+        Returns:
+            Total track duration in seconds.
+        """
+        return float(self._alignment.total_duration_seconds)
+
+    def at(self, word: str, occurrence: int = 1) -> float:
+        """Resolve the start timestamp in seconds for the Nth matching spoken word.
+
+        Args:
+            word: Target word to locate (case-insensitive, outer punctuation ignored).
+            occurrence: 1-based occurrence index.
+
+        Returns:
+            Start timestamp in seconds from `AlignmentTrack.at_word`.
+
+        Raises:
+            AudioQaError: If `occurrence < 1` or the word occurrence is absent.
+        """
+        return self._alignment.at_word(word, occurrence=occurrence)
+
+    def spend(self, target_time: float) -> float:
+        """Advance the monotonic cursor toward `target_time` and return non-negative wait delta.
+
+        Args:
+            target_time: Target timeline timestamp in seconds (`>= 0.0`).
+
+        Returns:
+            Non-negative delta `max(0.0, target_time - previous_cursor)` safe to pass
+            to `Scene.wait(delta)`. Never moves the cursor backward.
+
+        Raises:
+            AudioQaError: If `target_time` is bool, non-finite, or `< 0.0`.
+        """
+        try:
+            target = _require_finite_float(target_time, "target_time", allow_zero=True)
+        except ValueError as err:
+            raise AudioQaError(str(err)) from err
+        # Clamp already-elapsed target timestamps to a 0.0s wait without rewinding cursor.
+        if target <= self._cursor:
+            return 0.0
+        # Advance cursor monotonically forward and compute exact wait duration.
+        delta = round(target - self._cursor, 6)
+        self._cursor = target
+        return delta
+
+    def remaining(self) -> float:
+        """Return remaining non-negative narration duration after the current cursor.
+
+        Returns:
+            `max(0.0, total_duration - cursor)` in seconds.
+        """
+        return round(max(0.0, self.total_duration - self._cursor), 6)
+
+
+# Fail-closed loader and lookup table for externalized `locales/<bcp47>.json` strings.
+class LocaleStringTable:
+    """Immutable NFC-normalized string table preventing hardcoded scene prose."""
+
+    def __init__(self, locale: str, strings: Mapping[str, str]) -> None:
+        """Validate BCP-47 `locale` and normalize all string keys and values to NFC.
+
+        Args:
+            locale: BCP-47 locale tag associated with the table.
+            strings: Mapping from localization key to localized display string.
+
+        Raises:
+            LocaleError: If `locale` fails BCP-47 validation.
+            StudioError: If any key is blank or collides after normalization.
+        """
+        # Validate canonical BCP-47 tag and normalize all keys/values to NFC.
+        self._locale = validate_bcp47_locale(locale)
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_val in strings.items():
+            key = normalize_unicode_nfc(raw_key).strip()
+            if not key:
+                raise StudioError("LocaleStringTable keys must not be blank.")
+            if key in cleaned:
+                raise StudioError(f"Duplicate key in LocaleStringTable: {key!r}")
+            cleaned[key] = normalize_unicode_nfc(raw_val)
+        self._strings = cleaned
+
+    @property
+    def locale(self) -> str:
+        """Return canonicalized BCP-47 locale tag for this table.
+
+        Returns:
+            Canonical BCP-47 locale string.
+        """
+        return self._locale
+
+    @classmethod
+    def from_json_file(cls, path: Path | str, *, locale: str | None = None) -> LocaleStringTable:
+        """Load a `LocaleStringTable` from a JSON bundle on disk.
+
+        Args:
+            path: Path to `locales/<bcp47>.json` containing either
+                `{"locale": "...", "strings": {...}}` or a flat `{key: value}` map.
+            locale: Optional BCP-47 locale override when loading flat JSON maps.
+
+        Returns:
+            Validated `LocaleStringTable` instance.
+
+        Raises:
+            RenderError: If the file cannot be read or contains invalid JSON structure.
+            LocaleError: If the resolved locale fails BCP-47 validation.
+            StudioError: If keys are invalid or duplicate.
+        """
+        # Support both structured {"locale": ..., "strings": {...}} and flat JSON maps.
+        file_path = Path(path)
+        try:
+            raw_data = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as err:
+            raise RenderError(f"Failed to load locale JSON {file_path}: {err}") from err
+        if not isinstance(raw_data, dict):
+            raise RenderError(f"Locale JSON {file_path} must be a JSON object.")
+
+        # Support both structured `{"locale": ..., "strings": {...}}` and flat string maps.
+        if "strings" in raw_data and isinstance(raw_data["strings"], dict):
+            raw_strings = raw_data["strings"]
+            resolved_locale = locale or (
+                str(raw_data["locale"]) if isinstance(raw_data.get("locale"), str) else ""
+            )
+        else:
+            raw_strings = raw_data
+            resolved_locale = locale or file_path.stem
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_strings.items()):
+            raise RenderError(f"Locale JSON {file_path} strings must map str -> str.")
+        return cls(resolved_locale, raw_strings)
+
+    def get(self, key: str) -> str:
+        """Look up a localized string by key, failing closed on missing or blank keys.
+
+        Args:
+            key: Localization key referenced by a `SceneBeatSpec`.
+
+        Returns:
+            NFC-normalized localized string for `key`.
+
+        Raises:
+            StudioError: If `key` is blank or absent from `self`.
+        """
+        # Fail closed when any required scene key is absent from the JSON bundle.
+        cleaned_key = normalize_unicode_nfc(key).strip()
+        if not cleaned_key or cleaned_key not in self._strings:
+            raise StudioError(
+                f"Missing localization key {key!r} in LocaleStringTable({self._locale!r})."
+            )
+        return self._strings[cleaned_key]
+
+
+# Wrap localized NFC prose cleanly across both LTR and RTL scripts.
+def wrap_localized_text(
+    text: str,
+    max_chars: int,
+    *,
+    direction: Literal["LTR", "RTL"] = "LTR",
+) -> str:
+    """Wrap NFC-normalized localized prose cleanly within `max_chars` per line.
+
+    Preserves Latin diacritics (`é`, `è`, `ç`, `œ`) and RTL scripts (`ar-MA`,
+    `he`, etc.) in logical word order without reversing glyphs or ASCII-stripping.
+
+    Args:
+        text: Source localized text to wrap.
+        max_chars: Positive maximum character width per line.
+        direction: Script directionality (`"LTR"` or `"RTL"`).
+
+    Returns:
+        Newline-joined wrapped string in logical Unicode NFC form.
+
+    Raises:
+        ValueError: If `max_chars <= 0` or `direction` is neither `"LTR"` nor `"RTL"`.
+    """
+    # Validate positive line width and directionality before NFC normalization.
+    limit = _require_positive_int(max_chars, "max_chars")
+    if direction not in {"LTR", "RTL"}:
+        raise ValueError(f"direction must be 'LTR' or 'RTL', got {direction!r}.")
+    normalized = normalize_unicode_nfc(text)
+    if not normalized.strip():
+        return ""
+
+    wrapped_paragraphs: list[str] = []
+    # Preserve explicit paragraph line breaks while wrapping overlong lines word-by-word.
+    for paragraph in normalized.splitlines():
+        words = paragraph.split()
+        if not words:
+            wrapped_paragraphs.append("")
+            continue
+        current = words[0]
+        for word in words[1:]:
+            if len(current) + 1 + len(word) <= limit:
+                current = f"{current} {word}"
+            else:
+                wrapped_paragraphs.append(current)
+                current = word
+        wrapped_paragraphs.append(current)
+    return "\n".join(wrapped_paragraphs)
+
+
+# Format millisecond-accurate SRT cue timestamps (`HH:MM:SS,mmm`).
+def _format_srt_timestamp(seconds: float) -> str:
+    """Format a non-negative timestamp in seconds as `HH:MM:SS,mmm` for `.srt` cues.
+
+    Args:
+        seconds: Non-negative timestamp in seconds.
+
+    Returns:
+        Deterministic SRT timestamp string with millisecond precision.
+    """
+    # Convert fractional seconds to rounded integer milliseconds cleanly.
+    total_ms = max(0, round(seconds * 1000.0))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1_000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+# Emit deterministic UTF-8 `.srt` subtitle cues from an AlignmentTrack.
+def srt_from_alignment(alignment: AlignmentTrack, *, words_per_cue: int = 7) -> str:
+    """Emit deterministic UTF-8 `.srt` subtitles from an `AlignmentTrack`.
+
+    Args:
+        alignment: Monotonic word-level `AlignmentTrack`.
+        words_per_cue: Maximum spoken words grouped into each subtitle cue (`>= 1`).
+
+    Returns:
+        UTF-8 `.srt` subtitle payload (or empty string if `alignment.words` is empty).
+
+    Raises:
+        ValueError: If `words_per_cue` is bool, non-int, or `< 1`.
+    """
+    # Emit empty SRT payload cleanly when alignment contains zero words.
+    chunk_size = _require_positive_int(words_per_cue, "words_per_cue")
+    if not alignment.words:
+        return ""
+    blocks: list[str] = []
+    # Group contiguous aligned words into bounded subtitle cues with exact SRT timestamps.
+    for cue_idx, start_idx in enumerate(range(0, len(alignment.words), chunk_size), start=1):
+        chunk = alignment.words[start_idx : start_idx + chunk_size]
+        start_ts = _format_srt_timestamp(chunk[0].start)
+        end_ts = _format_srt_timestamp(max(chunk[-1].end, chunk[0].start))
+        caption_line = " ".join(normalize_unicode_nfc(item.word) for item in chunk)
+        blocks.append(f"{cue_idx}\n{start_ts} --> {end_ts}\n{caption_line}")
+    return "\n\n".join(blocks) + "\n"
+
+
+# Explicit alphabetically sorted exports required by Ruff RUF022.
+__all__ = [
+    "BeatClock",
+    "CanvasLayout",
+    "LocaleStringTable",
+    "srt_from_alignment",
+    "wrap_localized_text",
+]

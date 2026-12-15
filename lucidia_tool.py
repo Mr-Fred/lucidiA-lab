@@ -1,7 +1,8 @@
-"""Thin Context A composition root wiring adapters into application pipelines.
+"""Thin Context A & Studio composition root wiring adapters into pipelines.
 
-This is the only module that instantiates concrete adapters; all orchestration
-logic lives in `src/application/` behind `src/ports/` protocols.
+This is the only module that instantiates concrete adapters; Context A orchestration
+lives in `src/application/`, and Context B (`src.studio.graph` + `studio_cli_runner`)
+is imported lazily inside Studio handlers so Context A stays free of `google-adk`.
 """
 
 from __future__ import annotations
@@ -38,7 +39,6 @@ from src.ports.llm_port import BatchTriageLlmPort
 logger = logging.getLogger("lucidia_tool")
 _DEFAULT_DB = "data/lucidia.db"
 
-
 # Per-command flags as data: (flag, argparse kwargs); every command also gets --db.
 _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
     "discover": [("--sources", {"default": ""})],
@@ -64,27 +64,56 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--terms", {"default": ""}),
     ],
     "budget": [("--billing-month", {"default": None})],
+    "studio-draft": [
+        ("--style", {"default": "MANIM_TECHNICAL"}),
+        ("--profile", {"default": "hybrid_ultra_v1"}),
+        ("--reviews-dir", {"default": "data/reviews"}),
+        ("--checkpoint-out", {"default": "data/studio/checkpoint.json"}),
+        ("--billing-month", {"default": None}),
+        ("--allow-soft-override", {"action": "store_true"}),
+        ("--dry-run-studio", {"action": "store_true"}),
+    ],
+    "studio-render": [
+        ("--brief-json", {"required": True}),
+        ("--approve-gate2", {"action": "store_true"}),
+        ("--profile", {"default": "hybrid_ultra_v1"}),
+        ("--draft-audio", {"action": "store_true"}),
+        ("--output-dir", {"default": "data/studio/renders"}),
+        ("--reviews-dir", {"default": "data/reviews"}),
+        ("--billing-month", {"default": None}),
+        ("--allow-soft-override", {"action": "store_true"}),
+        ("--dry-run-studio", {"action": "store_true"}),
+    ],
+}
+# Canonical positional argument names keyed by CLI subcommand.
+_POSITIONALS: dict[str, str] = {
+    "approve": "item_id",
+    "studio-draft": "brief_json",
+    "studio-render": "checkpoint_json",
 }
 
 
+# Build the top-level argparse subcommand tree for Context A and Studio commands.
 def build_parser() -> argparse.ArgumentParser:
-    """Build the argparse tree for `discover`, `triage`, `digest`, `approve`, `budget`.
+    """Build the argparse tree for Context A and Studio CLI subcommands.
 
     Returns:
         Configured `ArgumentParser` with one required subcommand.
     """
-    p = argparse.ArgumentParser(prog="lucidia_tool", description="Lucidia Lab Context A CLI")
+    p = argparse.ArgumentParser(prog="lucidia_tool", description="Lucidia Lab CLI")
     sub = p.add_subparsers(dest="command", required=True)
+    # Register --db, optional positional argument, and command-specific flags uniformly.
     for name, flags in _FLAGS.items():
         sp = sub.add_parser(name)
         sp.add_argument("--db", default=_DEFAULT_DB)
-        if name == "approve":
-            sp.add_argument("item_id")
+        if pos := _POSITIONALS.get(name):
+            sp.add_argument(pos)
         for flag, kwargs in flags:
             sp.add_argument(flag, **kwargs)
     return p
 
 
+# Parse comma-separated CLI flags into clean non-empty string tokens.
 def _csv(raw: str) -> list[str]:
     """Split a comma-separated CLI value into stripped non-empty tokens.
 
@@ -97,6 +126,7 @@ def _csv(raw: str) -> list[str]:
     return [t.strip() for t in raw.split(",") if t.strip()]
 
 
+# Execute one Context A discovery run across allowlisted Tier 1-3 adapters.
 async def _discover(args: argparse.Namespace, repo: SqliteRepository) -> None:
     """Run one discovery pass with HTTP/robots/browser resources scoped to the call.
 
@@ -110,7 +140,6 @@ async def _discover(args: argparse.Namespace, repo: SqliteRepository) -> None:
     robots = CachedRobotsGuard(allowed_hosts=hosts)
     # Async context manager guarantees the pooled httpx client is closed on any error.
     async with HttpBatchClient(allowed_hosts=hosts) as http:
-        # Tier 3 renders lazily; browsers launch and close inside each fetch call.
         browser = PlaywrightBrowserAdapter(hosts)
         pipe = DiscoveryPipeline(
             registry=reg,
@@ -123,6 +152,7 @@ async def _discover(args: argparse.Namespace, repo: SqliteRepository) -> None:
         print(await pipe.run(source_ids=_csv(args.sources) or None))
 
 
+# Execute Stage-0/1 editorial triage across dry-run, Ollama, or Gemini.
 async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
     """Run Stage-0/1 triage across dry-run, local Ollama, or paid Gemini backends.
 
@@ -147,18 +177,13 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
 
         billing_month_fn = _fixed_billing_month
 
+    # Route triage backend by --dry-run-llm, --llm-backend=ollama, or paid Gemini.
     if args.dry_run_llm:
-        # Dry-run keeps highest precedence, avoiding paid spend and network calls.
-        llm = FakeBatchTriageLlm()
-        guard = None
-        model = "dry-run-fake-llm"
-        record_fallback = False
+        llm, guard, model, rec_fb = FakeBatchTriageLlm(), None, "dry-run-fake-llm", False
     elif args.llm_backend == "ollama":
-        # Loopback Ollama runs locally at USD 0.00 without paid budget caps.
         model = (args.model or DEFAULT_OLLAMA_MODEL).strip()
-        transport = OllamaJsonTransport(base_url=args.ollama_url)
         llm = GeminiBatchTriageAdapter(
-            transport=transport,
+            transport=OllamaJsonTransport(base_url=args.ollama_url),
             storage=repo,
             budget_guard=None,
             model_name=model,
@@ -166,10 +191,8 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
             provider_name="ollama",
             zero_cost_local=True,
         )
-        guard = None
-        record_fallback = False
+        guard, rec_fb = None, False
     else:
-        # Paid Gemini backend enforces MonthlyBudgetGuard soft/hard spend caps.
         model = (args.model or DEFAULT_GEMINI_MODEL).strip()
         guard = MonthlyBudgetGuard(repo)
         llm = GeminiBatchTriageAdapter(
@@ -181,13 +204,9 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
             zero_cost_local=False,
             allow_soft_override=bool(args.allow_soft_override),
         )
-        record_fallback = True
+        rec_fb = True
     pipe = CurationPipeline(
-        storage=repo,
-        llm=llm,
-        budget_guard=guard,
-        model_name=model,
-        record_fallback_cost=record_fallback,
+        storage=repo, llm=llm, budget_guard=guard, model_name=model, record_fallback_cost=rec_fb
     )
     print(
         await pipe.run_triage(
@@ -200,6 +219,7 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
     )
 
 
+# Dispatch parsed CLI subcommand using the caller-owned SQLite repository.
 async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
     """Route one parsed subcommand to its handler using the shared repository.
 
@@ -207,22 +227,27 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
         args: Parsed CLI namespace identifying the active subcommand and flags.
         repo: Active `SqliteRepository` owned by `run_async_cli()`.
     """
-    # Dispatch read/write subcommands cleanly while keeping repo lifetime in caller.
+    # Dispatch Context A and lazy Studio subcommands cleanly while keeping repo in caller.
     if args.command == "discover":
         await _discover(args, repo)
     elif args.command == "triage":
         await _triage(args, repo)
+    elif args.command in {"studio-draft", "studio-render"}:
+        # Import Studio CLI runner lazily so Context A stays free of Studio/ADK deps.
+        from src.adapters.studio_cli_runner import run_studio_draft, run_studio_render
+
+        if args.command == "studio-draft":
+            await run_studio_draft(args, repo)
+        else:
+            await run_studio_render(args, repo)
     elif args.command == "budget":
-        # Budget is a read-only ledger lookup and never touches the network.
         month = args.billing_month or time.strftime("%Y-%m")
         print(f"{month}: USD {repo.get_monthly_spend_usd(month):.4f}")
     else:
-        # Digest/approve never call the LLM, so a fake satisfies the port.
         pipe = CurationPipeline(storage=repo, llm=FakeBatchTriageLlm())
         if args.command == "digest":
             print(pipe.export_gate1_digest(Path(args.out), limit=args.limit))
             return
-        # Normalize format casing/whitespace before resolving the strict VideoFormat enum.
         brief, path = pipe.approve_and_export_brief(
             args.item_id,
             Path(args.briefs_dir),
@@ -249,7 +274,7 @@ async def run_async_cli(argv: Sequence[str] | None = None) -> int:
         with SqliteRepository(args.db) as repo:
             await _dispatch(args, repo)
     except (LucidiaError, ValueError, KeyError) as err:
-        # Fail closed with a clear message (e.g. missing GEMINI_API_KEY) and no traceback.
+        # Fail closed with a clear message and no traceback.
         logger.error("lucidia_tool %s failed: %s", args.command, err)
         return 1
     return 0

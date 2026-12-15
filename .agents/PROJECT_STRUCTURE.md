@@ -4,7 +4,7 @@ On-demand architecture and directory map (not loaded into `always_on` context). 
 
 ## Current Repository State
 
-Phase 1 (PRs #1–#3 + loopback `OllamaJsonTransport`) and Phase 2 PR #6a (`feat/phase2-studio-core`) establish Context A curation and pure Studio domain contracts (`src/curation/`, `src/ports/`, `src/adapters/`, `src/application/`, `src/studio/`, `lucidia_tool.py`, `.github/workflows/ci.yml`, `pyproject.toml`). Phase 2 PR #6b (`feat/phase2-adk-graph`) adds `StudioBudgetGuardPort` (`src/ports/studio_port.py`), pure ADK-free graph state (`src/studio/graph_state.py`), Plane 2 ADK 2.0 graph orchestration (`src/studio/graph.py`), and hermetic graph tests (`src/studio/test_studio_graph.py`), while Plane 3 optional AGY SDK plug-ins and concrete Studio media adapters are deferred to PR #6c+.
+Phase 1 (PRs #1–#3 + loopback `OllamaJsonTransport`) and Phase 2 PRs #6a (`feat/phase2-studio-core`), #6b (`feat/phase2-adk-graph`), and #7a (`feat/phase2-manim-adapters`) establish Context A curation, pure Studio contracts (`src/studio/`), Plane 2 ADK 2.0 graph orchestration (`src/studio/graph.py`), clean-room Manim helper kit (`lucidia_manim_kit/`), concrete Studio LLM/Vision/TTS/ASR/Renderer adapters (`src/adapters/`), and thin `studio-draft` / `studio-render` CLI handlers (`lucidia_tool.py`).
 
 ## Bounded Contexts & Data Flow
 
@@ -17,9 +17,9 @@ Phase 1 (PRs #1–#3 + loopback `OllamaJsonTransport`) and Phase 2 PR #6a (`feat
    - Stage-0 deterministic pre-filter (`< 2ms`, `0` tokens) -> Stage-1 batched Gemini Flash triage (`5–10` items/RPC, 5-axis `AudienceProfile` rubric) -> **HITL Gate 1** (approve format + `target_locales`).
 2. **Handoff Contract — `SynthesisBrief` v1:** Immutable, language-neutral JSON (`brief_id`, `schema_version`, `source_locale`, `target_locales`, `audience_profile_id`, `primary_url`, `clustered_source_urls`, `cc_by_attribution_lines`, `merged_source_markdown`, `target_format`, `learner_angles_by_locale`, `preserved_tech_terms`, `brief_sha256`).
 3. **Context B — Multi-Lingual Clean-Room Studio (Phase 2, Python — 3-Plane Architecture):**
-   - **Plane 1 — Context A Plain Python + Pure Core / Ports / Adapters (`src/curation/`, pure `src/studio/` incl. `graph_state.py`, `src/ports/`, `src/adapters/`, `src/application/`):** Pure domain contracts (`VisualStyle`, `AspectProfile`, `AlignmentTrack.at_word()`, `ModelRoutingProfile` + Attempt-3 escalation, `LocalizedScriptPack` with `X1000X` masking + **HITL Gate 2**, AST/JS static guards, Unicode `NFC` Audio QA, `evaluate_gate_a`, plus `StudioRunStatus`, `LocaleSceneResult`, `StudioGraphCheckpoint`, `StudioRunResult`, `order_locales_french_first`, `write_gate2_review_sheet`), 7 `@runtime_checkable` Protocols in `src/ports/studio_port.py` (including `StudioBudgetGuardPort` and 4-param Zero-History `VisionCriticPort`), stateful fakes (`fake_studio_ports.py`), and `MonthlyBudgetGuard`. Zero `google.adk` imports in Plane 1.
-   - **Plane 2 — ADK 2.0 Graph (`src/studio/graph.py`, PR #6b):** Sole module importing `google.adk` (`P2-G1` quarantine), implementing `StudioGraphOrchestrator` and `build_studio_workflow()` across Stage A (blueprint, localization, atomic Gate 2 pause/resume), Stage B (audio-first TTS + ASR QA), and Stage C (6-node bounded repair loop, French-first master reuse, Gate A, Zero-History Gate B, and per-role `StudioBudgetGuardPort` checks) with zero `src.adapters.*` imports or hardcoded model literals.
-   - **Plane 3 — Optional AGY SDK Plug-In (PR #6c+):** Optional external AGY SDK plug-in endpoints and concrete Studio media adapters (`TtsPort`, `faster-whisper`, `lucidia_manim_kit`, FFmpeg `shell=False`) isolated behind Plane 1 Ports.
+   - **Plane 1 — Context A Plain Python & Pure Core / Ports / Adapters (`src/curation/`, pure `src/studio/` incl. `graph_state.py`, `src/ports/`, `src/adapters/`, `src/application/`):** Pure domain contracts (`VisualStyle`, `AspectProfile`, `AlignmentTrack.at_word()`, `ModelRoutingProfile` + Attempt-3 escalation, `LocalizedScriptPack` with `X1000X` masking + **HITL Gate 2**, AST/JS static guards, Unicode `NFC` Audio QA, `evaluate_gate_a`, plus `StudioRunStatus`, `LocaleSceneResult`, `StudioGraphCheckpoint`, `StudioRunResult`, `order_locales_french_first`, `write_gate2_review_sheet`), 7 `@runtime_checkable` Protocols in `src/ports/studio_port.py` (including `StudioBudgetGuardPort` and 4-param Zero-History `VisionCriticPort`), stateful fakes (`fake_studio_ports.py`), and `MonthlyBudgetGuard`. Zero `google.adk` imports in Plane 1.
+   - **Plane 2 — ADK 2.0 Graph (`src/studio/graph.py`, PR #6b + PR #7a polish):** Sole module importing `google.adk` (`P2-G1` quarantine), implementing `StudioGraphOrchestrator` and `build_studio_workflow()` across Stage A (blueprint, localization, atomic Gate 2 pause/resume), Stage B (audio-first TTS + ASR QA), and Stage C (6-node bounded repair loop with Attempt-3 escalation on both `compile_tries` and `visual_tries`, French-first master reuse, Gate A, Zero-History Gate B, and per-role `StudioBudgetGuardPort` checks) with zero `src.adapters.*` imports or hardcoded model literals.
+   - **Plane 3 — Concrete Studio Adapters & Clean-Room `lucidia_manim_kit/` (PR #7a):** Dynamic Gemini/loopback-Ollama LLM + Zero-History Vision critic (`studio_json_transport.py`, `studio_llm_adapter.py`), Piper `shell=False`/Gemini TTS + local `faster-whisper` ASR (`studio_audio_adapter.py`), scrubbed `shell=False`/`<= 60s` Manim + FFmpeg (`tpad`, `.srt`, `tile=2x2`) renderer (`manim_renderer_adapter.py`), pure/lazy Manim CE v0.20+ kit (`lucidia_manim_kit/`), and lazy `studio-draft` / `studio-render` CLI handlers (`lucidia_tool.py` + `studio_cli_runner.py`).
 
 ## Target Directory Layout
 
@@ -27,32 +27,24 @@ Phase 1 (PRs #1–#3 + loopback `OllamaJsonTransport`) and Phase 2 PR #6a (`feat
 lucidiA-lab/
 ├── AGENTS.md                              # Always-on thin harness guide
 ├── .agents/                               # Harness config, PROJECT_RULES.md, on-demand docs
-├── .github/workflows/ci.yml               # [PR #1] pytest + ruff + mypy + domain purity check
+├── .github/workflows/ci.yml               # [PR #1+#7a] pytest + ruff + mypy + security grep (incl. lucidia_manim_kit)
 ├── docs/
-│   ├── ARCHITECTURE.md                    # Locked v1 architecture & Phase 1 engineering spec
-│   ├── designs/                           # Tier 2/3 design specs (`0001`–`0005`, hb design-lint)
+│   ├── ARCHITECTURE.md                    # Locked v1 architecture & Phase 1/2 engineering spec
+│   ├── designs/                           # Tier 2/3 design specs (`0001`–`0006`, hb design-lint)
 │   ├── plans/                             # Compiled execution plans & scorecards (hb plan)
 │   └── adr/                               # Architecture Decision Records
-├── pyproject.toml                         # [PR #1] Packaging, dependencies, ruff/mypy/pytest config
-├── lucidia_tool.py                        # [PR #3] Thin CLI (discover, triage, digest, approve, export-brief, budget)
-├── data/                                  # Git-ignored runtime artifacts (lucidia.db, digests/, briefs/, reviews/, locales/)
+├── pyproject.toml                         # [PR #1+#7a] Packaging, optional `studio` & `media` extras, ruff/mypy/pytest config
+├── lucidia_tool.py                        # [PR #3+#7a] Thin CLI (discover, triage, digest, approve, budget, studio-draft, studio-render)
+├── data/                                  # Git-ignored runtime artifacts (lucidia.db, digests/, briefs/, reviews/, studio/)
+├── lucidia_manim_kit/                     # [PR #7a] Clean-room Manim CE v0.20+ layout, BeatClock, LocaleStringTable, SRT & lazy builders
+│   ├── __init__.py                        # Sorted explicit exports (__all__)
+│   ├── layout.py                          # Pure Python CanvasLayout (16:9/9:16), BeatClock, LocaleStringTable, wrap_localized_text, srt_from_alignment
+│   ├── components.py                      # Lazy Manim CE builders: safe_text, code_card, architecture_dag, dim_and_reveal_tex, attribution_footer
+│   └── test_manim_kit.py                  # Hermetic tests for layout, clock, NFC/RTL wrapping, SRT, and lazy manim builders
 └── src/
     ├── curation/                          # [PR #1] 100% pure functional core (deps = []; ZERO I/O)
-    │   ├── exceptions.py                  # LucidiaError hierarchy
-    │   ├── content_models.py              # ContentState, VideoFormat, SourceTier, SourceSpec, ContentItem, ContentRevision, BudgetUsageEntry
-    │   ├── lifecycle_fsm.py               # 16-state lifecycle FSM validator
-    │   ├── url_policy.py                  # HTTPS allowlist, canonical URL normalizer, SSRF & prefix guards
-    │   ├── locale_policy.py               # AudienceProfile, LocaleFontProfile, BCP-47 & LTR/RTL resolver
-    │   ├── content_normalizer.py          # NormalizedDocument, HTML->MD (NFC), IPI fence, SHA-256, delta_ratio, SimHash
-    │   ├── triage_scoring.py              # Stage0Decision, TriageScores, LlmTriageItem, TriageEvaluation, 5-axis rubric
-    │   ├── synthesis_brief.py             # SynthesisBrief v1 JSON contract & HITL Gate 1 Markdown digest
-    │   └── test_curation.py               # Co-located hermetic unit tests + AST purity gate
-    ├── ports/                             # Pure typing.Protocol Hexagonal boundaries
-    │   ├── storage_port.py
-    │   ├── fetcher_port.py
-    │   ├── llm_port.py
-    │   └── studio_port.py                 # [PR #6a/b] 7 Studio protocols (incl. StudioBudgetGuardPort) + Tts/Transcription/Render DTOs
-    ├── adapters/                          # [PR #2+] Imperative shell (Network, Browser, SQLite WAL, LLM, Fakes)
+    ├── ports/                             # Pure typing.Protocol Hexagonal boundaries (incl. studio_port.py)
+    ├── adapters/                          # [PR #2+#7a] Imperative shell (Network, Browser, SQLite WAL, LLM, Studio Media, Fakes)
     │   ├── source_registry.py
     │   ├── budget_guard.py                # MonthlyBudgetGuard ($25 soft / $30 hard cap)
     │   ├── http_batch_client.py           # Pooled httpx.AsyncClient + Semaphore(4) + HostRateLimiter + SSRF hook
@@ -64,43 +56,28 @@ lucidiA-lab/
     │   ├── sqlite_repository.py           # SQLite WAL + O(1) executemany commits
     │   ├── gemini_triage_adapter.py       # Batched Gemini Flash (5-10 items/RPC) + IPI fence
     │   ├── ollama_transport.py            # Loopback-only Ollama /api/chat JSON transport
-    │   ├── test_adapters.py               # Co-located hermetic adapter tests
+    │   ├── studio_json_transport.py       # [PR #7a] Dynamic Gemini (AFC disabled) & loopback Ollama JSON/multimodal transport
+    │   ├── studio_llm_adapter.py          # [PR #7a] ScriptSynthesisPort, SceneCoderPort, Zero-History VisionCriticPort
+    │   ├── studio_audio_adapter.py        # [PR #7a] PiperTtsAdapter, StudioTtsAdapter, LocalFasterWhisperAdapter, phonetic glossary
+    │   ├── studio_cli_runner.py           # [PR #7a] Lazy Studio CLI draft/render handlers (keeps lucidia_tool.py <= 350 LOC)
+    │   ├── ffmpeg_frame_telemetry.py      # [PR #7a] Aspect-aware 9:16/16:9 flags and raw FFmpeg luma/hash Gate A parser
+    │   ├── manim_renderer_adapter.py      # [PR #7a] Sandboxed Manim + FFmpeg (tpad, .srt, 2x2 contact sheet) with scrubbed env
+    │   ├── test_adapters.py               # Co-located hermetic Context A adapter tests
+    │   ├── test_studio_adapters.py        # [PR #7a] Hermetic Studio adapter, P2-EC-12, and CLI E2E tests
     │   └── fakes/
     │       ├── fake_ports.py              # Stateful Context A fakes recording batch/db/llm call metrics
     │       └── fake_studio_ports.py       # [PR #6a] Stateful fakes for all 6 studio_port protocols
     ├── application/                       # [PR #3] Use-case orchestrators injecting Ports
-    │   ├── _protocols.py
-    │   ├── discovery_pipeline.py
-    │   ├── curation_pipeline.py
-    │   └── test_pipelines.py              # Full hermetic suite (< 2s, 0 real sockets)
     └── studio/                            # [PR #6a/b] Pure Studio Core + ADK-free graph_state + quarantined Plane 2 graph.py
-        ├── __init__.py                    # Sorted explicit exports (__all__, 42 symbols)
-        ├── exceptions.py                  # StudioError(LucidiaError) hierarchy
-        ├── models.py                      # VisualStyle, AspectProfile, AlignmentTrack, SceneBlueprint, VisualCritiqueVerdict, SceneArtifact
-        ├── model_routing.py               # NodeRole, ModelTier, ModelRoutingProfile (Attempt-3 escalation, 3 presets)
-        ├── locale_pack.py                 # PhoneticEntry, LocalizedScriptPack, X1000X masking, Gate 2 Markdown
-        ├── static_guard.py                # Manim AST allowlist & JS/TS security guards
-        ├── audio_qa.py                    # Unicode NFC L/M/N tokenizer & score_transcript_alignment
-        ├── pixel_qa.py                    # BoundingBox, FrameTelemetry, GateAReport, evaluate_gate_a
-        ├── graph_state.py                 # [PR #6b] Pure ADK-free StudioRunStatus, checkpoints, French-first order, atomic Gate 2 sheet
-        ├── graph.py                       # [PR #6b] Sole ADK 2.0 quarantined module (StudioGraphOrchestrator, build_studio_workflow)
-        ├── test_studio_core.py            # Co-located hermetic Studio tests (P2-EC-01..06, P2-EC-13, P2-G1 AST purity, fake compliance)
-        └── test_studio_graph.py           # [PR #6b] Hermetic ADK 2.0 graph tests (P2-EC-07..11, P2-EC-13, P2-G1 quarantine)
-                                           # Note: Plane 3 optional AGY SDK & concrete Studio media adapters deferred to PR #6c+
 ```
 
 ## SQLite WAL Schema (`src/adapters/sqlite_repository.py`)
 
 7 normalized tables: `SOURCES`, `CONTENT_ITEMS`, `CONTENT_REVISIONS`, `TRIAGE_EVALUATIONS`, `HITL_DECISIONS`, `SYNTHESIS_BRIEFS`, and `API_BUDGET_LEDGER`.
 
-## Phase 1 Atomic PR Roadmap (`<= 400` Logical Lines Diff / PR)
+## Phase 1 & Phase 2 Roadmap
 
-- **PR #1 — Scaffold, CI & Pure Hexagonal Curation Core (`src/curation/`, `src/ports/`):** Covers `EC-01`, `EC-03`, `EC-11`, `EC-12`, `EC-15`, `EC-16`.
-- **PR #2 — Imperative Shell Adapters & Stateful Fakes (`src/adapters/`):** Covers `EC-02`, `EC-04`, `EC-05`, `EC-06`, `EC-09`.
-- **PR #3 — Application Pipelines, CLI & Live 6-Source Dry-Run (`src/application/`, `lucidia_tool.py`):** Covers `EC-07`, `EC-08`, `EC-10`, `EC-13`, `EC-14`.
-
-## Phase 2 Roadmap
-
-- **PR #6a (`feat/phase2-studio-core`) — Pure Studio Core, Routing, Ports & Fakes (`src/studio/`, `src/ports/studio_port.py`, `src/adapters/fakes/fake_studio_ports.py`):** Covers `P2-EC-01`–`P2-EC-06` and `P2-EC-13` (`P2-EC-07`–`P2-EC-12` deferred to PR #6b+); `src/curation/`, `pyproject.toml`, and `src/studio/graph.py` remain untouched/absent.
-- **PR #6b (`feat/phase2-adk-graph`) — ADK 2.0 Graph Macro-Orchestrator, Pure Graph State & Budget Guard Port (`src/studio/graph_state.py`, `src/studio/graph.py`, `src/ports/studio_port.py`, `src/studio/test_studio_graph.py`):** Covers `P2-EC-07`–`P2-EC-11`, `P2-EC-13`, and `P2-G1` ADK 2.0 quarantine (`P2-EC-12` remains reserved for PR #6c+); `src/curation/`, `src/adapters/gemini_triage_adapter.py`, and `src/adapters/ollama_transport.py` remain untouched.
-- **PR #6c+ — Optional AGY SDK Plug-In & Concrete Studio Media Adapters:** Adds Plane 3 optional AGY SDK plug-in, `lucidia_manim_kit`, TTS/`faster-whisper`/FFmpeg (`shell=False`) adapters, and `P2-EC-12`.
+- **PR #1–#3 (Phase 1):** Pure curation core, Context A adapters/fakes, application pipelines, and CLI.
+- **PR #6a (`feat/phase2-studio-core`):** Pure Studio Core, routing, `src/ports/studio_port.py`, and stateful fakes (`P2-EC-01`–`P2-EC-06`, `P2-EC-13`).
+- **PR #6b (`feat/phase2-adk-graph`):** ADK 2.0 Graph Macro-Orchestrator, pure graph state, and `StudioBudgetGuardPort` (`P2-EC-07`–`P2-EC-11`, `P2-G1`).
+- **PR #7a (`feat/phase2-manim-adapters`):** Clean-room `lucidia_manim_kit/`, concrete Studio LLM/Vision/TTS/ASR/Renderer adapters, `studio-draft`/`studio-render` CLI commands, and `P2-EC-12`.

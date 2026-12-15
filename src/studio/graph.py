@@ -394,8 +394,10 @@ class StudioGraphOrchestrator:
             s: Shared mutable run state.
         """
         ckpt, a = _require(s.checkpoint, "checkpoint"), _require(s.active, "active")
-        # Escalate initial scene coding at attempt >= 3 via ModelRoutingProfile.resolve.
-        ep = self._ep(NodeRole.SCENE_CODER_INITIAL, s, min(3, a.compile_tries + 1))
+        # Escalate initial scene coding at attempt >= 3 across compile or visual retries.
+        ep = self._ep(
+            NodeRole.SCENE_CODER_INITIAL, s, min(3, max(a.compile_tries, a.visual_tries) + 1)
+        )
         a.render_result = None
         try:
             a.current_source = await self._coder_port.generate_scene_code(

@@ -18,6 +18,11 @@ dependencies = [
 
 [project.optional-dependencies]
 studio = ["google-adk>=2.0,<3.0"]
+media = [
+    "manim>=0.20,<1.0",
+    "faster-whisper>=1.1,<2.0",
+    "piper-tts>=1.2,<2.0",
+]
 dev = [
     "google-adk>=2.0,<3.0",
     "mypy>=1.10",
@@ -26,11 +31,11 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["src*"]
+include = ["src*", "lucidia_manim_kit*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-testpaths = ["src"]
+testpaths = ["src", "lucidia_manim_kit"]
 python_files = ["test_*.py"]
 addopts = "-q"
 
