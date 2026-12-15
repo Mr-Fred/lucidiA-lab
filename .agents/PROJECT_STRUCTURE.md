@@ -41,6 +41,8 @@ lucidiA-lab/
 │   ├── layout.py                          # Pure Python CanvasLayout (16:9/9:16), BeatClock, LocaleStringTable, wrap_localized_text, srt_from_alignment
 │   ├── components.py                      # Lazy Manim CE builders: safe_text, code_card, architecture_dag, dim_and_reveal_tex, attribution_footer
 │   └── test_manim_kit.py                  # Hermetic tests for layout, clock, NFC/RTL wrapping, SRT, and lazy manim builders
+├── notebooks/
+│   └── colab_gpu_studio_runbook.ipynb     # [PR #10] Zero-cost (`USD 0.00`) Colab GPU Studio runbook & fail-closed preflight gate
 └── src/
     ├── curation/                          # [PR #1] 100% pure functional core (deps = []; ZERO I/O)
     ├── ports/                             # Pure typing.Protocol Hexagonal boundaries (incl. studio_port.py)
@@ -64,6 +66,7 @@ lucidiA-lab/
     │   ├── manim_renderer_adapter.py      # [PR #7a] Sandboxed Manim + FFmpeg (tpad, .srt, 2x2 contact sheet) with scrubbed env
     │   ├── test_adapters.py               # Co-located hermetic Context A adapter tests
     │   ├── test_studio_adapters.py        # [PR #7a] Hermetic Studio adapter, P2-EC-12, and CLI E2E tests
+    │   ├── test_colab_notebook.py         # [PR #10] CI drift-guard for Colab notebook nbformat, AST, CLI flags, SQL schema & Cell 5 gate
     │   └── fakes/
     │       ├── fake_ports.py              # Stateful Context A fakes recording batch/db/llm call metrics
     │       └── fake_studio_ports.py       # [PR #6a] Stateful fakes for all 6 studio_port protocols

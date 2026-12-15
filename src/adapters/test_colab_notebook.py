@@ -1,0 +1,267 @@
+"""Hermetic CI drift-guard tests for `notebooks/colab_gpu_studio_runbook.ipynb`.
+
+Validates nbformat 4.x structure, Python 3.12 AST syntax, security invariants
+(zero `shell=True`, zero secrets, zero `google.adk` AST imports, SQLite WAL
+locality), exact CLI flags against `lucidia_tool.build_parser()`, SQLite schema
+identifiers against `SCHEMA_SQL`, and mandatory Cell 5 preflight gate checks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import lucidia_tool
+from src.adapters.sqlite_schema import SCHEMA_SQL
+from src.curation.content_models import ContentState, VideoFormat
+
+_NOTEBOOK_PATH = (
+    Path(__file__).resolve().parents[2] / "notebooks" / "colab_gpu_studio_runbook.ipynb"
+)
+# Subcommands invoked by the notebook that must match `lucidia_tool.build_parser()`.
+_EXPECTED_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"discover", "triage", "approve", "studio-draft", "studio-render"}
+)
+# Secret literal prefixes forbidden inside tracked notebook source cells.
+_SECRET_LITERAL_RE = re.compile(
+    r"(AIza[0-9A-Za-z_-]{10,}|ghp_[0-9A-Za-z]{10,}|github_pat_|sk-[A-Za-z0-9]{16,})"
+)
+
+
+# Load and parse the Colab notebook JSON from disk once per helper call.
+def _load_notebook() -> dict[str, Any]:
+    """Load the tracked Colab runbook notebook JSON payload.
+
+    Returns:
+        Parsed notebook mapping.
+    """
+    return dict(json.loads(_NOTEBOOK_PATH.read_text(encoding="utf-8")))
+
+
+# Extract normalized source text strings for all code cells in notebook order.
+def _code_cell_sources(notebook: MappingLike) -> list[str]:
+    """Return joined source strings for every code cell in `notebook`.
+
+    Args:
+        notebook: Parsed `.ipynb` JSON mapping.
+
+    Returns:
+        Ordered list of Python code cell strings.
+    """
+    cells: list[dict[str, Any]] = notebook["cells"]
+    return ["".join(cell["source"]) for cell in cells if cell.get("cell_type") == "code"]
+
+
+type MappingLike = dict[str, Any]
+
+
+# Extract valid `--long-flag` names accepted by each `lucidia_tool.py` subparser.
+def _subparser_option_strings(parser: argparse.ArgumentParser) -> dict[str, set[str]]:
+    """Collect allowed CLI option flags keyed by subcommand name.
+
+    Args:
+        parser: Root parser built by `lucidia_tool.build_parser()`.
+
+    Returns:
+        Mapping from subcommand name to accepted `--flag` option strings.
+    """
+    flags_by_cmd: dict[str, set[str]] = {}
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for cmd_name, subparser in action.choices.items():
+                flags_by_cmd[cmd_name] = {
+                    opt
+                    for sub_act in subparser._actions
+                    for opt in sub_act.option_strings
+                    if opt.startswith("--")
+                }
+    return flags_by_cmd
+
+
+# Extract static `lucidia_tool.py` CLI invocations from Python AST list literals.
+def _extract_lucidia_cli_calls(trees: list[ast.AST]) -> list[tuple[str, list[str]]]:
+    """Extract `(subcommand, flags)` pairs from static `lucidia_tool.py` argv lists.
+
+    Args:
+        trees: Parsed Python ASTs from every notebook code cell.
+
+    Returns:
+        List of `(subcommand, long_flags)` tuples found in `ast.List` nodes.
+    """
+    calls: list[tuple[str, list[str]]] = []
+    for tree in trees:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.List):
+                continue
+            # Flatten string constants cleanly in element order for CLI inspection.
+            str_elems = [
+                elt.value
+                for elt in node.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+            if "lucidia_tool.py" not in str_elems:
+                continue
+            tool_idx = str_elems.index("lucidia_tool.py")
+            rest = str_elems[tool_idx + 1 :]
+            if not rest:
+                continue
+            subcommand = rest[0]
+            flags = [tok for tok in rest[1:] if tok.startswith("--")]
+            calls.append((subcommand, flags))
+    return calls
+
+
+# Extract SQLite table and column names declared in `SCHEMA_SQL` via SQL tokens.
+def _schema_identifiers(schema_sql: str) -> set[str]:
+    """Collect declared table and column identifiers from `SCHEMA_SQL`.
+
+    Args:
+        schema_sql: Canonical SQLite DDL string from `src.adapters.sqlite_schema`.
+
+    Returns:
+        Lowercased set of SQL identifiers present in the DDL schema.
+    """
+    return {tok.lower() for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", schema_sql)}
+
+
+# Validate nbformat structure, AST syntax, and security/quarantine guardrails.
+def test_colab_notebook_nbformat_ast_and_security_invariants() -> None:
+    """Verify nbformat 4.x structure, valid Python 3.12 AST, and security invariants.
+
+    Asserts clean GPU metadata, >= 11 code cells, zero `shell=True`, zero hardcoded
+    credentials, zero `google.adk` / mutating `src.curation` imports, and zero direct
+    `/content/drive` SQLite `--db` paths.
+    """
+    notebook = _load_notebook()
+    assert notebook["nbformat"] == 4
+    assert int(notebook["nbformat_minor"]) >= 5
+    metadata = notebook["metadata"]
+    assert metadata.get("accelerator") == "GPU"
+    assert metadata["kernelspec"]["name"] == "python3"
+
+    code_cells = _code_cell_sources(notebook)
+    assert len(code_cells) >= 11
+
+    for idx, src in enumerate(code_cells, start=1):
+        # Ensure pure Python cells (no IPython `!` shell bangs or `%` line magics).
+        for line in src.splitlines():
+            stripped = line.lstrip()
+            assert not stripped.startswith(("!", "%")), f"Cell {idx} uses shell/magic: {stripped}"
+
+        assert not _SECRET_LITERAL_RE.search(src), f"Cell {idx} contains potential secret literal"
+        tree = ast.parse(src, filename=f"colab_cell_{idx}.py")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "shell":
+                        assert isinstance(kw.value, ast.Constant) and kw.value.value is False, (
+                            f"Cell {idx} sets shell!=False"
+                        )
+            # Enforce ADK and Context-A quarantine via AST imports cleanly.
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("google." + "adk"), (
+                        f"Cell {idx} directly imports ADK: {alias.name}"
+                    )
+                    assert not alias.name.startswith("src.curation"), (
+                        f"Cell {idx} directly imports src.curation: {alias.name}"
+                    )
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("google." + "adk"), (
+                    f"Cell {idx} imports from ADK: {node.module}"
+                )
+                assert not node.module.startswith("src.curation"), (
+                    f"Cell {idx} imports from src.curation: {node.module}"
+                )
+
+        # Ensure SQLite WAL DB flags never point directly at Google Drive FUSE mounts.
+        if "--db" in src:
+            assert "/content/drive" not in src or "DB_PATH" in src, (
+                f"Cell {idx} may pass Google Drive path to --db"
+            )
+            assert 'DB_PATH = DATA_DIR / "lucidia.db"' in code_cells[0]
+
+
+# Validate every CLI subcommand and flag used in notebook cells against `lucidia_tool`.
+def test_colab_notebook_cli_flags_match_lucidia_tool_parser() -> None:
+    """Assert every `lucidia_tool.py` subcommand and `--flag` exists on `build_parser()`.
+
+    Prevents CLI drift when `lucidia_tool.py` flags or subcommands evolve.
+    """
+    notebook = _load_notebook()
+    code_cells = _code_cell_sources(notebook)
+    trees: list[ast.AST] = [ast.parse(src) for src in code_cells]
+    cli_calls = _extract_lucidia_cli_calls(trees)
+    assert cli_calls, "Expected lucidia_tool.py CLI invocations inside Colab notebook."
+
+    allowed_by_cmd = _subparser_option_strings(lucidia_tool.build_parser())
+    seen_commands: set[str] = set()
+    for subcommand, flags in cli_calls:
+        assert subcommand in allowed_by_cmd, f"Unknown lucidia_tool subcommand: {subcommand!r}"
+        seen_commands.add(subcommand)
+        allowed = allowed_by_cmd[subcommand]
+        for flag in flags:
+            assert flag in allowed, (
+                f"Flag {flag!r} not valid for {subcommand!r}; allowed={sorted(allowed)}"
+            )
+
+    assert _EXPECTED_SUBCOMMANDS.issubset(seen_commands), (
+        f"Missing expected CLI subcommands: {sorted(_EXPECTED_SUBCOMMANDS - seen_commands)}"
+    )
+
+
+# Validate SQLite identifiers, format enums, and Cell 5 fail-closed preflight gate checks.
+def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
+    """Verify SQLite table/column names, enums, and Cell 5 preflight verification gate.
+
+    Ensures notebook SQL queries stay synced with `SCHEMA_SQL` and that Cell 5 validates
+    required binaries, Noto Sans font, models, and `--dry-run-studio` CLI roundtrip.
+    """
+    notebook = _load_notebook()
+    code_cells = _code_cell_sources(notebook)
+    full_source = "\n".join(code_cells)
+    schema_ids = _schema_identifiers(SCHEMA_SQL)
+
+    required_sql_ids = (
+        "CONTENT_ITEMS",
+        "API_BUDGET_LEDGER",
+        "lifecycle_state",
+        "item_id",
+        "title",
+        "updated_at",
+        "provider",
+        "estimated_usd",
+        "input_tokens",
+        "output_tokens",
+        "tts_chars",
+    )
+    for ident in required_sql_ids:
+        assert ident in full_source, f"Expected SQL identifier {ident!r} referenced in notebook"
+        assert ident.lower() in schema_ids, f"Identifier {ident!r} missing from SCHEMA_SQL"
+
+    # Check exact Context A state and video format literals referenced in Cell 6.
+    assert ContentState.TRIAGED_CANDIDATE.value in full_source
+    assert VideoFormat.DUAL_FUNNEL.value in full_source
+
+    # Cell 5 (index 4 among code cells) is the mandatory fail-closed preflight gate.
+    gate_cell = code_cells[4]
+    required_gate_tokens = (
+        "ffmpeg",
+        "ffprobe",
+        "manim",
+        "piper",
+        "latex",
+        "dvisvgm",
+        "Noto Sans",
+        "gemma4:26b",
+        "gemma4:31b",
+        "--dry-run-studio",
+        "raise RuntimeError",
+    )
+    for token in required_gate_tokens:
+        assert token in gate_cell, f"Cell 5 preflight gate missing required check: {token!r}"
