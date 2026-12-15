@@ -327,3 +327,15 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     brief_cell = code_cells[5]
     assert 'rglob("brief-item-22a8a23a1477a196.json")' in brief_cell
     assert "sys.path.insert" not in brief_cell, "Cell 6 must verify briefs via VENV_PY subprocess"
+
+    # Cell 2 (index 1) supports Python 3.13 venv packages and interrupted dpkg recovery.
+    setup_cell = code_cells[1]
+    assert "--configure" in setup_cell
+    assert "-venv" in setup_cell
+
+    # Cell 4 (index 3) configures 16k context and automatic low-VRAM T4 fallback aliases.
+    ollama_cell = code_cells[3]
+    assert "OLLAMA_CONTEXT_LENGTH" in ollama_cell
+    assert "vram_mib < 20000" in ollama_cell
+    assert "gemma4:e4b" in ollama_cell
+    assert "num_ctx" in ollama_cell
