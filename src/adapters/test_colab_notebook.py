@@ -59,6 +59,56 @@ def _code_cell_sources(notebook: MappingLike) -> list[str]:
 type MappingLike = dict[str, Any]
 
 
+# Extract Markdown source text strings for all Markdown cells in notebook order.
+def _markdown_cell_sources(notebook: MappingLike) -> list[str]:
+    """Return joined source strings for every Markdown cell in `notebook`.
+
+    Args:
+        notebook: Parsed `.ipynb` JSON mapping.
+
+    Returns:
+        Ordered list of Markdown cell strings.
+    """
+    cells: list[dict[str, Any]] = notebook["cells"]
+    return ["".join(cell["source"]) for cell in cells if cell.get("cell_type") == "markdown"]
+
+
+# Resolve static string constants and `+` string concatenations inside AST calls.
+def _eval_str_expr(expr: ast.expr) -> str | None:
+    """Evaluate a pure string constant or `+` concatenation AST expression.
+
+    Args:
+        expr: AST expression node passed to a dynamic import call.
+
+    Returns:
+        Evaluated Python `str` if statically resolvable, else `None`.
+    """
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left, right = _eval_str_expr(expr.left), _eval_str_expr(expr.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+# Return the callee name when an `ast.Call` invokes dynamic module loading.
+def _dynamic_import_callee(func: ast.expr) -> str | None:
+    """Identify dynamic import call targets (`import_module`, `__import__`).
+
+    Args:
+        func: Function expression node from an `ast.Call`.
+
+    Returns:
+        Normalized callee name if this is a dynamic import call, else `None`.
+    """
+    if isinstance(func, ast.Name) and func.id in {"import_module", "__import__"}:
+        return func.id
+    if isinstance(func, ast.Attribute) and func.attr in {"import_module", "__import__"}:
+        return func.attr
+    return None
+
+
 # Extract valid `--long-flag` names accepted by each `lucidia_tool.py` subparser.
 def _subparser_option_strings(parser: argparse.ArgumentParser) -> dict[str, set[str]]:
     """Collect allowed CLI option flags keyed by subcommand name.
@@ -144,8 +194,12 @@ def test_colab_notebook_nbformat_ast_and_security_invariants() -> None:
     assert metadata["kernelspec"]["name"] == "python3"
 
     code_cells = _code_cell_sources(notebook)
-    assert len(code_cells) >= 11
+    assert len(code_cells) == 11
+    md_text = "\n".join(_markdown_cell_sources(notebook))
+    for num in range(1, 12):
+        assert f"## Cell {num} —" in md_text, f"Missing Markdown section header for Cell {num}"
 
+    forbidden_prefixes = ("src.curation", "google." + "adk")
     for idx, src in enumerate(code_cells, start=1):
         # Ensure pure Python cells (no IPython `!` shell bangs or `%` line magics).
         for line in src.splitlines():
@@ -162,21 +216,22 @@ def test_colab_notebook_nbformat_ast_and_security_invariants() -> None:
                         assert isinstance(kw.value, ast.Constant) and kw.value.value is False, (
                             f"Cell {idx} sets shell!=False"
                         )
+                # Reject dynamic host-kernel imports of ADK or Context-A curation modules.
+                if _dynamic_import_callee(node.func) is not None and node.args:
+                    mod_arg = _eval_str_expr(node.args[0])
+                    if mod_arg is not None:
+                        assert not mod_arg.startswith(forbidden_prefixes), (
+                            f"Cell {idx} dynamically imports forbidden module: {mod_arg}"
+                        )
             # Enforce ADK and Context-A quarantine via AST imports cleanly.
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert not alias.name.startswith("google." + "adk"), (
-                        f"Cell {idx} directly imports ADK: {alias.name}"
-                    )
-                    assert not alias.name.startswith("src.curation"), (
-                        f"Cell {idx} directly imports src.curation: {alias.name}"
+                    assert not alias.name.startswith(forbidden_prefixes), (
+                        f"Cell {idx} directly imports forbidden module: {alias.name}"
                     )
             if isinstance(node, ast.ImportFrom) and node.module:
-                assert not node.module.startswith("google." + "adk"), (
-                    f"Cell {idx} imports from ADK: {node.module}"
-                )
-                assert not node.module.startswith("src.curation"), (
-                    f"Cell {idx} imports from src.curation: {node.module}"
+                assert not node.module.startswith(forbidden_prefixes), (
+                    f"Cell {idx} imports from forbidden module: {node.module}"
                 )
 
         # Ensure SQLite WAL DB flags never point directly at Google Drive FUSE mounts.
@@ -250,6 +305,8 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
 
     # Cell 5 (index 4 among code cells) is the mandatory fail-closed preflight gate.
     gate_cell = code_cells[4]
+    assert "timeout=240" in gate_cell, "Cell 5 _ollama_chat warmup must allow >= 240s on L4"
+    assert "sys.path.insert" not in gate_cell, "Cell 5 must verify briefs via VENV_PY subprocess"
     required_gate_tokens = (
         "ffmpeg",
         "ffprobe",
@@ -265,3 +322,8 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     )
     for token in required_gate_tokens:
         assert token in gate_cell, f"Cell 5 preflight gate missing required check: {token!r}"
+
+    # Cell 6 (index 5 among code cells) handles nested Drive lookup + .venv brief verification.
+    brief_cell = code_cells[5]
+    assert 'rglob("brief-item-22a8a23a1477a196.json")' in brief_cell
+    assert "sys.path.insert" not in brief_cell, "Cell 6 must verify briefs via VENV_PY subprocess"
