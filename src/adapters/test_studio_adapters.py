@@ -893,3 +893,105 @@ def test_studio_audio_adapter_phonetic_glossary_tts_and_whisper(tmp_path: Path) 
     assert asr_res.locale == "fr-FR"
     assert asr_res.transcript == "Lé cache accélère"
     assert asr_res.alignment.at_word("accélère") == 1.4
+
+
+# Verify end-to-end studio-draft and studio-render CLI dry-run + lazy ADK import.
+def test_cli_studio_draft_and_render_dry_run_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify `studio-draft`, tampered-brief rejection, `studio-render`, and lazy graph import.
+
+    Args:
+        tmp_path: Pytest temporary directory for DB, brief, checkpoint, and reviews.
+        capsys: Pytest stdout/stderr capture fixture.
+    """
+    import lucidia_tool
+
+    # Confirm lucidia_tool.py and studio_cli_runner avoid top-level graph/adk imports.
+    for cli_file in (Path("lucidia_tool.py"), Path("src/adapters/studio_cli_runner.py")):
+        cli_tree = ast.parse(cli_file.read_text(encoding="utf-8"))
+        for stmt in cli_tree.body:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    assert alias.name != "src.studio.graph" and not alias.name.startswith(
+                        ("src.studio.graph.", "google.adk")
+                    )
+            elif isinstance(stmt, ast.ImportFrom):
+                mod = stmt.module or ""
+                assert mod != "src.studio.graph" and not mod.startswith(
+                    ("src.studio.graph.", "google.adk")
+                )
+
+    db_path = tmp_path / "studio_cli.db"
+    reviews_dir = tmp_path / "reviews"
+    renders_dir = tmp_path / "renders"
+    ckpt_path = tmp_path / "studio" / "checkpoint.json"
+    brief_path = tmp_path / "brief.json"
+    brief = _make_brief()
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+
+    # Tampered brief fails SHA-256 verification cleanly with exit code 1.
+    bad_brief_path = tmp_path / "bad_brief.json"
+    bad_brief_path.write_text(
+        brief.model_copy(update={"brief_sha256": "0" * 64}).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    bad_rc = lucidia_tool.main(
+        [
+            "studio-draft",
+            str(bad_brief_path),
+            "--db",
+            str(db_path),
+            "--reviews-dir",
+            str(reviews_dir),
+            "--checkpoint-out",
+            str(ckpt_path),
+            "--dry-run-studio",
+        ]
+    )
+    assert bad_rc == 1
+    assert not ckpt_path.exists()
+
+    # Valid studio-draft exports Gate 2 review sheets and persists checkpoint.json.
+    draft_rc = lucidia_tool.main(
+        [
+            "studio-draft",
+            str(brief_path),
+            "--db",
+            str(db_path),
+            "--reviews-dir",
+            str(reviews_dir),
+            "--checkpoint-out",
+            str(ckpt_path),
+            "--dry-run-studio",
+        ]
+    )
+    assert draft_rc == 0
+    draft_out = capsys.readouterr().out
+    assert "AWAITING_HITL_GATE2" in draft_out
+    assert ckpt_path.is_file()
+    review_files = list(reviews_dir.glob("*_review.md"))
+    assert len(review_files) == 2
+
+    # Approved studio-render completes end-to-end with COMPLETED output and artifact paths.
+    render_rc = lucidia_tool.main(
+        [
+            "studio-render",
+            str(ckpt_path),
+            "--brief-json",
+            str(brief_path),
+            "--db",
+            str(db_path),
+            "--reviews-dir",
+            str(reviews_dir),
+            "--output-dir",
+            str(renders_dir),
+            "--approve-gate2",
+            "--dry-run-studio",
+        ]
+    )
+    assert render_rc == 0
+    render_out = capsys.readouterr().out
+    assert "COMPLETED" in render_out
+    assert "APPROVED" in render_out
+    assert "fr-FR" in render_out and "en-US" in render_out
