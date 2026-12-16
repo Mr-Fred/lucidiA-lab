@@ -24,7 +24,7 @@ _NOTEBOOK_PATH = (
 )
 # Subcommands invoked by the notebook that must match `lucidia_tool.build_parser()`.
 _EXPECTED_SUBCOMMANDS: frozenset[str] = frozenset(
-    {"discover", "triage", "approve", "studio-draft", "studio-render", "studio-smoke"}
+    {"discover", "triage", "approve", "studio-draft", "studio-resume", "studio-smoke"}
 )
 # Secret literal prefixes forbidden inside tracked notebook source cells.
 _SECRET_LITERAL_RE = re.compile(
@@ -240,6 +240,13 @@ def test_colab_notebook_nbformat_ast_and_security_invariants() -> None:
                 f"Cell {idx} may pass Google Drive path to --db"
             )
             assert 'DB_PATH = DATA_DIR / "lucidia.db"' in code_cells[0]
+        if "--session-db" in src:
+            assert "/content/drive" not in src or "ADK_SESSION_DB" in src, (
+                f"Cell {idx} may pass Google Drive path to --session-db"
+            )
+            assert 'ADK_SESSION_DB = DATA_DIR / "adk_sessions.db"' in code_cells[0]
+        for legacy in ("studio-render", "--checkpoint-out", "CHECKPOINT_PATH"):
+            assert legacy not in src, f"Cell {idx} still references legacy {legacy!r}"
 
 
 # Validate every CLI subcommand and flag used in notebook cells against `lucidia_tool`.
@@ -318,6 +325,7 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         "gemma4:26b",
         "gemma4:31b",
         "--dry-run-studio",
+        "studio-resume",
         "studio-smoke",
         "STUDIO_SMOKE_OK",
         "raise RuntimeError",
@@ -344,6 +352,10 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     assert "vram_mib < 20000" in ollama_cell
     assert "gemma4:e4b" in ollama_cell
     assert "num_ctx" in ollama_cell
+
+    # Cell 11 (index 10) performs WAL-safe .backup() on both lucidia.db and ADK_SESSION_DB.
+    backup_cell = code_cells[10]
+    assert "ADK_SESSION_DB" in backup_cell and ".backup(" in backup_cell
 
     # Cell 10 (index 9) passes video path positionally so IPython.display.Video avoids TypeError.
     playback_cell = code_cells[9]
