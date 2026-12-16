@@ -24,7 +24,7 @@ _NOTEBOOK_PATH = (
 )
 # Subcommands invoked by the notebook that must match `lucidia_tool.build_parser()`.
 _EXPECTED_SUBCOMMANDS: frozenset[str] = frozenset(
-    {"discover", "triage", "approve", "studio-draft", "studio-render"}
+    {"discover", "triage", "approve", "studio-draft", "studio-render", "studio-smoke"}
 )
 # Secret literal prefixes forbidden inside tracked notebook source cells.
 _SECRET_LITERAL_RE = re.compile(
@@ -318,10 +318,15 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         "gemma4:26b",
         "gemma4:31b",
         "--dry-run-studio",
+        "studio-smoke",
+        "STUDIO_SMOKE_OK",
         "raise RuntimeError",
     )
     for token in required_gate_tokens:
         assert token in gate_cell, f"Cell 5 preflight gate missing required check: {token!r}"
+    # Verify Cell 1 & Cell 2 support pre-PR fork/branch checkout while preserving .venv.
+    assert all(tok in code_cells[0] for tok in ("REPO_URL", "GIT_REF", "LIVE_PREFLIGHT_SMOKE"))
+    assert "FETCH_HEAD" in code_cells[1] and ".venv" in code_cells[1]
 
     # Cell 6 (index 5 among code cells) handles nested Drive lookup + .venv brief verification.
     brief_cell = code_cells[5]

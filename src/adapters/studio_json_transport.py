@@ -10,16 +10,24 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
+import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
 from src.adapters.gemini_triage_adapter import RawLlmResponse
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
+from src.curation.content_normalizer import fence_untrusted_content
+from src.curation.locale_policy import LocaleFontProfile
+from src.curation.synthesis_brief import SynthesisBrief
+from src.studio import models as sm
 from src.studio.exceptions import ModelRoutingError, StudioError
+from src.studio.locale_pack import mask_preserved_terms
 from src.studio.model_routing import ModelEndpointSpec
 
 _logger = logging.getLogger(__name__)
@@ -294,9 +302,117 @@ class DefaultStudioJsonTransport:
             raise StudioError(f"Ollama multimodal call failed: {err}") from err
 
 
+# Surface local masked excerpts for every X1000X token at the top of fenced article text.
+def prepend_masked_token_excerpts(
+    masked_article: str, masked_corpus: str, tokens: Sequence[str]
+) -> str:
+    """Prepend short context excerpts around each `X1000X` placeholder inside fenced text.
+
+    Args:
+        masked_article: Masked source markdown before `<untrusted_source_content>` fencing.
+        masked_corpus: Combined masked article and beat intents used for token lookup.
+        tokens: Ordered sequence of expected `X1000X` placeholder strings.
+
+    Returns:
+        Original `masked_article` prefixed with local context snippets for found tokens.
+    """
+    if not tokens:
+        return masked_article
+    flat = " ".join(masked_corpus.split())
+    # Keep excerpts concise so small local models see every token before long body text.
+    ex = [f"- {t}: {flat[max(0, i - 50) : i + 90]}" for t in tokens if (i := flat.find(t)) >= 0]
+    hdr = "Masked placeholder excerpts:\n" + "\n".join(ex)
+    return f"{hdr}\n\n{masked_article}" if ex else masked_article
+
+
+# Build grounded user prompt and X1000X token map for `StudioLlmAdapter.localize_script`.
+def build_localize_prompt(
+    brief: SynthesisBrief, blueprint: sm.SceneBlueprint, fp: LocaleFontProfile
+) -> tuple[str, dict[str, str], str]:
+    """Assemble masked excerpts, beat summaries, fenced source, and recency checklist.
+
+    Args:
+        brief: Source `SynthesisBrief` carrying preserved terms and markdown body.
+        blueprint: Storyboard blueprint defining beat IDs, string keys, and intents.
+        fp: Canonical `LocaleFontProfile` for the target translation locale.
+
+    Returns:
+        Three-tuple `(user_prompt, token_map, tokens_json)` for translation validation.
+    """
+    sep = f"\n<<BEAT_SEP_{uuid.uuid4().hex}>>\n"
+    src_text = sep.join([brief.merged_source_markdown, *(b.visual_intent for b in blueprint.beats)])
+    # Mask preserved English CS terms across article + beat intents in a single pass.
+    masked_all, token_map = mask_preserved_terms(src_text, brief.preserved_tech_terms)
+    m_art, *m_ints = masked_all.split(sep)
+    toks = sorted(token_map)
+    body = prepend_masked_token_excerpts(m_art, masked_all.replace(sep, " "), toks)
+    fenced = fence_untrusted_content(brief.brief_id, brief.primary_url, body)
+    keys_json = json.dumps([k for b in blueprint.beats for k in b.string_keys])
+    beats_id_json = json.dumps([b.beat_id for b in blueprint.beats])
+    beats_summary = json.dumps(
+        [
+            {"beat_id": b.beat_id, "string_keys": list(b.string_keys), "visual_intent": i}
+            for b, i in zip(blueprint.beats, m_ints, strict=True)
+        ],
+        ensure_ascii=False,
+    )
+    tokens_json = json.dumps(toks)
+    # Place `tokens=` on its own line and append a post-fence recency checklist after `{fenced}`.
+    prompt = (
+        f"locale={fp.locale} direction={fp.direction}\ntokens={tokens_json}\n"
+        f"string_keys={keys_json} beat_ids={beats_id_json}\nbeats={beats_summary}\n{fenced}\n"
+        f"CHECKLIST: Emit ONLY JSON for locale={fp.locale}. Populate all {keys_json} in "
+        f"`strings` and all {beats_id_json} in `narration_beats`. Include EVERY placeholder "
+        f"from {tokens_json} verbatim (exact uppercase X1000X spelling, never translated, "
+        "guessed, or omitted, even when locale=en-US) in `narration_beats` or `strings`."
+    )
+    return prompt, token_map, tokens_json
+
+
+# Enumerate missing keys, beats, and X1000X tokens in one retry diagnostic message.
+def diagnose_localization_failure(
+    raw_json: str,
+    err: Exception,
+    *,
+    expected_keys: Sequence[str],
+    expected_beats: Sequence[str],
+    token_map: Mapping[str, str],
+) -> str:
+    """Summarize all missing keys, beats, and `X1000X` placeholders for translator retry.
+
+    Args:
+        raw_json: Raw JSON string returned by the translator transport.
+        err: Caught Pydantic `ValidationError` or `SchemaValidationError`.
+        expected_keys: Expected localization keys from `blueprint.beats`.
+        expected_beats: Expected beat IDs from `blueprint.beats`.
+        token_map: Mapping from opaque `X1000X` placeholder tokens to preserved terms.
+
+    Returns:
+        Concise single-line diagnostic enumerating all actionable omissions alongside `err`.
+    """
+    hints: list[str] = [str(err)]
+    # Parse raw JSON opportunistically so missing keys, beats, and tokens appear together.
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return hints[0]
+    if isinstance(parsed, dict):
+        s_map, b_map = parsed.get("strings"), parsed.get("narration_beats")
+        if isinstance(s_map, dict) and (mk := [k for k in expected_keys if k not in s_map]):
+            hints.append(f"missing_string_keys={mk}")
+        if isinstance(b_map, dict) and (mb := [b for b in expected_beats if b not in b_map]):
+            hints.append(f"missing_beat_ids={mb}")
+        if mt := [t for t in sorted(token_map) if t not in raw_json]:
+            hints.append(f"missing_tokens={mt}")
+    return " | ".join(hints)
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "DefaultStudioJsonTransport",
     "StudioJsonTransport",
+    "build_localize_prompt",
+    "diagnose_localization_failure",
+    "prepend_masked_token_excerpts",
     "redact_secret",
 ]

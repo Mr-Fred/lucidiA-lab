@@ -29,6 +29,7 @@ from src.adapters.ffmpeg_frame_telemetry import (
     analyze_raw_luma_frames,
     build_fallback_frame_telemetry,
     resolve_manim_aspect_args,
+    summarize_manim_stderr,
 )
 from src.curation.locale_policy import validate_bcp47_locale
 from src.ports.studio_port import RenderResult
@@ -391,9 +392,8 @@ class ManimRendererAdapter:
             timeout_seconds=self._timeout_seconds,
         )
         if manim_res.returncode != 0:
-            raise RenderError(
-                f"Manim render failed (rc={manim_res.returncode}): {manim_res.stderr}"
-            )
+            detail = summarize_manim_stderr(manim_res.stderr or manim_res.stdout)
+            raise RenderError(f"Manim render failed (rc={manim_res.returncode}): {detail}")
         # Locate rendered MP4 deterministically whether real Manim or fake runner ran.
         found_mp4 = sorted(media_dir.rglob("*.mp4")) if media_dir.exists() else []
         raw_mp4 = (

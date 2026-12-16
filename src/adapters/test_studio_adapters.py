@@ -705,6 +705,7 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         )
     )
     assert "<untrusted_source_content " in str(gemini_calls[-1]["contents"])
+    assert "preserved_tech_terms=" in str(gemini_calls[-1]["contents"])
     assert gemini_calls[-1]["config"].kwargs["automatic_function_calling"].disable is True
 
     pack = asyncio.run(
@@ -738,6 +739,9 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
     sc_usr = json.loads(ollama_requests[-1]["messages"][1]["content"])
     toks = (
         "Allowed imports ONLY: manim, lucidia_manim_kit, math, numpy, typing, __future__",
+        "RoundedRectangle",
+        "self.mobject",
+        "self.rectangle",
         "load_scene_workspace",
         "safe_text",
         "code_card",
@@ -745,10 +749,12 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         "dim_and_reveal_tex",
         "attribution_footer",
         "Group(",
+        "clock.spend",
         "clock.remaining()",
     )
     assert all(tok in sc_sys for tok in toks)
     assert sc_usr["beats"][0]["beat_id"] == "beat-1"
+    assert "code_snippet" in sc_usr["beats"][0] and "math_tex" in sc_usr["beats"][0]
     assert sc_usr["attribution_footer"] == pack.cc_by_attribution_footer
 
     # Verify Zero-History 4-arg Gate B critique sends base64 PNG without scene code.
@@ -1289,9 +1295,42 @@ def test_studio_llm_adapter_localize_grounding_and_bounded_schema_retry() -> Non
     assert "beat-1" in beats_prefix and "hook.title" in beats_prefix
     assert "X1000X" in beats_prefix and "X1001X" in beats_prefix
 
-    # Confirm attempt 2 appends RETRY feedback naming the missing X1000X token.
+    # Confirm attempt 2 appends RETRY feedback naming the missing X1000X token and previous_json.
     _, prompt2 = loc_transport.calls[1]
     assert "RETRY:" in prompt2 and "X1000X" in prompt2
+    assert "previous_json=" in prompt2 and "le cache" in prompt2
+
+    # Verify long en-US brief with beat intents lacking terms still grounds excerpts + checklist.
+    long_md = ("Filler architecture text. " * 220) + "\nKV-Cache and WebGPU accelerate inference."
+    long_brief = brief.model_copy(
+        update={"merged_source_markdown": long_md, "target_locales": ("en-US",)}
+    )
+    plain_bp = bp.model_copy(
+        update={
+            "beats": (
+                SceneBeatSpec(
+                    beat_id="beat-1",
+                    string_keys=("hook.title",),
+                    visual_intent="High-level system architecture overview.",
+                ),
+            )
+        }
+    )
+    en_t = _SequenceTransport([missing_x1000x, valid_loc])
+    en_pack = asyncio.run(
+        StudioLlmAdapter(transport=en_t).localize_script(
+            long_brief, plain_bp, resolve_locale_font_profile("en-US"), ep
+        )
+    )
+    assert en_pack.narration_beats["beat-1"] == "KV-Cache accélère WebGPU."
+    _, en_p1 = en_t.calls[0]
+    f_start = en_p1.index("<untrusted_source_content")
+    f_end = en_p1.index("</untrusted_source_content>")
+    assert "Masked placeholder excerpts:" in en_p1[f_start:f_end]
+    assert "- X1000X:" in en_p1[f_start:f_end] and "- X1001X:" in en_p1[f_start:f_end]
+    checklist = en_p1[f_end:]
+    assert "CHECKLIST:" in checklist and '["X1000X", "X1001X"]' in checklist
+    assert "even when locale=en-US" in checklist
 
     # 2. Fail closed with SchemaValidationError when both localization attempts omit X1000X.
     fail_loc_storage = FakeStorage()
@@ -1408,3 +1447,157 @@ def test_stage_c_failure_logging_and_cli_rescue_diagnostics(
     # Confirm compile/Gate A warning log and compile_tries=3 + reasons tail in CLI output.
     assert "Stage C compile/Gate A failed for fr-FR (compile=1, visual=0): c1" in caplog.text
     assert "compile_tries=3" in out2 and "reasons=['c1', 'c2', 'c3']" in out2
+
+
+# Verify Rich traceback compaction and fail-closed studio-smoke CLI orchestration.
+def test_summarize_manim_stderr_and_studio_smoke_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify Rich Manim stderr compaction and `studio-smoke` pass/fail-closed behavior.
+
+    Args:
+        tmp_path: Pytest temporary directory for SQLite smoke database files.
+        monkeypatch: Pytest monkeypatch fixture for forcing SceneCoder rescue failure.
+        capsys: Pytest stdout/stderr capture fixture for CLI output verification.
+    """
+    import lucidia_tool
+    from src.adapters.fakes.fake_studio_ports import FakeSceneCoderPort
+    from src.adapters.ffmpeg_frame_telemetry import summarize_manim_stderr
+
+    rich_err = (
+        "╭────────────────── Traceback (most recent call last) ──────────────────╮\n"
+        "│ /venv/lib/python3.13/site-packages/manim/scene/scene.py:320 in render │\n"
+        "│ /tmp/renders/sim_eval_001/en-US/scene.py:69 in _create_chat_interface │\n"
+        "│ ❱  69 │   │   chat_box = self.mobject.create_box(width=3, height=2)   │\n"
+        "╰───────────────────────────────────────────────────────────────────────╯\n"
+        "AttributeError: 'SimEvalScene' object has no attribute 'mobject'\n"
+    )
+    compact = summarize_manim_stderr(rich_err, max_chars=240)
+    assert len(compact) <= 240 and "╭" not in compact and "site-packages/manim" not in compact
+    assert "scene.py:69" in compact and "AttributeError: 'SimEvalScene'" in compact
+    assert summarize_manim_stderr("boom") == "boom"
+
+    ok_cmd = ["studio-smoke", "--db", str(tmp_path / "ok.db"), "--dry-run-studio"]
+    assert asyncio.run(lucidia_tool.run_async_cli(ok_cmd)) == 0
+    assert "STUDIO_SMOKE_OK COMPLETED locales=['en-US']" in capsys.readouterr().out
+
+    errs = [StudioError("e1"), StudioError("e2"), StudioError("e3")]
+    monkeypatch.setattr(
+        "src.adapters.studio_cli_runner.FakeSceneCoderPort",
+        lambda: FakeSceneCoderPort(outcomes=errs),
+    )
+    assert asyncio.run(lucidia_tool.run_async_cli(ok_cmd)) == 1
+    assert "rescue locale=en-US compile_tries=3" in capsys.readouterr().out
+
+
+# Verify pre-Manim scene lint retries, localize failure diagnostics, and fail-closed caps.
+def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
+    """Verify `max_coder_lint_attempts`, `diagnose_localization_failure`, and lint retries."""
+    from src.adapters.gemini_triage_adapter import RawLlmResponse
+    from src.adapters.studio_json_transport import diagnose_localization_failure
+
+    # Reject boolean and non-positive max_coder_lint_attempts at construction.
+    for bad_lint in (0, -1, True):
+        with pytest.raises(StudioError):
+            StudioLlmAdapter(max_coder_lint_attempts=bad_lint)
+
+    # Verify diagnose_localization_failure enumerates missing keys, beats, and X1000X tokens.
+    diag = diagnose_localization_failure(
+        json.dumps({"strings": {}, "narration_beats": {}, "title": "t", "description": "d"}),
+        SchemaValidationError("missing tokens"),
+        expected_keys=("hook.title",),
+        expected_beats=("beat-1",),
+        token_map={"X1000X": "KV-Cache", "X1001X": "WebGPU"},
+    )
+    assert "missing_string_keys=['hook.title']" in diag
+    assert "missing_beat_ids=['beat-1']" in diag
+    assert "missing_tokens=['X1000X', 'X1001X']" in diag
+
+    class _LintTransport:
+        """Fake transport returning queued SceneCoder JSON payloads and capturing prompts."""
+
+        def __init__(self, sources: Sequence[str]) -> None:
+            """Store queued scene source strings returned on successive `generate()` calls.
+
+            Args:
+                sources: Ordered Python scene code payloads for successive attempts.
+            """
+            self._sources = list(sources)
+            self.prompts: list[str] = []
+
+        async def generate(
+            self,
+            *,
+            endpoint: Any,
+            system_instruction: str,
+            user_prompt: str,
+            image_png_bytes: bytes | None = None,
+        ) -> RawLlmResponse:
+            """Record `user_prompt` and return the next queued `source_code` JSON response.
+
+            Args:
+                endpoint: Target `ModelEndpointSpec` (unused).
+                system_instruction: System prompt instruction (unused).
+                user_prompt: JSON prompt string sent by `generate_scene_code`.
+                image_png_bytes: Optional PNG bytes (unused).
+
+            Returns:
+                `RawLlmResponse` carrying the queued scene source payload.
+            """
+            del endpoint, system_instruction, image_png_bytes
+            self.prompts.append(user_prompt)
+            return RawLlmResponse(
+                json_text=json.dumps({"source_code": self._sources[len(self.prompts) - 1]}),
+                input_tokens=100,
+                output_tokens=40,
+            )
+
+    # Attempt 1 triggers AST/signature/self.* lint defects; attempt 2 recovers cleanly.
+    bad_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import safe_text\n"
+        "typing = typing\n"
+        "__future__ = __future__\n\n"
+        "class BrokenScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.rectangle(width=3, color=BLUE)\n"
+        "        self.add(safe_text('x', bogus=1))\n"
+    )
+    bp = _make_blueprint()
+    pack = _make_pack("fr-FR")
+    align = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="KV-Cache", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+
+    # Verify attempt 2 recovers and records 2 budget ledger rows with numbered prior source.
+    ok_storage = FakeStorage()
+    ok_transport = _LintTransport([bad_scene, _CLEAN_MANIM_CODE])
+    ok_adapter = StudioLlmAdapter(
+        transport=ok_transport, storage=ok_storage, billing_month_fn=lambda: "2026-12"
+    )
+    recovered = asyncio.run(ok_adapter.generate_scene_code(bp, pack, align, ep))
+    assert "class KvCacheScene" in recovered
+    assert len(ok_transport.prompts) == 2
+    assert len(ok_storage.budget_entries) == 2
+    p2 = json.loads(ok_transport.prompts[1])
+    fb = "\n".join(p2["repair_feedback"])
+    assert "[PREFLIGHT_LINT_FAILED]" in fb
+    for tok in ("'typing'", "'__future__'", "self.rectangle", "'BLUE'", "safe_text"):
+        assert tok in fb
+    assert "1: from __future__ import annotations" in p2["numbered_prior_source"]
+    assert p2["prior_source"] == bad_scene
+
+    # Fail closed with StaticGuardError when all bounded lint attempts fail.
+    fail_storage = FakeStorage()
+    fail_transport = _LintTransport([bad_scene, bad_scene])
+    fail_adapter = StudioLlmAdapter(
+        transport=fail_transport, storage=fail_storage, billing_month_fn=lambda: "2026-12"
+    )
+    with pytest.raises(StaticGuardError, match="pre-flight lint failed"):
+        asyncio.run(fail_adapter.generate_scene_code(bp, pack, align, ep))
+    assert len(fail_transport.prompts) == 2
+    assert len(fail_storage.budget_entries) == 2

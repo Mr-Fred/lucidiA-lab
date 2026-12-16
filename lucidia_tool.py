@@ -84,6 +84,14 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--allow-soft-override", {"action": "store_true"}),
         ("--dry-run-studio", {"action": "store_true"}),
     ],
+    "studio-smoke": [
+        ("--profile", {"default": "local_ollama_gpu_v1"}),
+        ("--locales", {"default": "en-US"}),
+        ("--style", {"default": "MANIM_TECHNICAL"}),
+        ("--billing-month", {"default": None}),
+        ("--allow-soft-override", {"action": "store_true"}),
+        ("--dry-run-studio", {"action": "store_true"}),
+    ],
 }
 # Canonical positional argument names keyed by CLI subcommand.
 _POSITIONALS: dict[str, str] = {
@@ -232,14 +240,20 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
         await _discover(args, repo)
     elif args.command == "triage":
         await _triage(args, repo)
-    elif args.command in {"studio-draft", "studio-render"}:
+    elif args.command in {"studio-draft", "studio-render", "studio-smoke"}:
         # Import Studio CLI runner lazily so Context A stays free of Studio/ADK deps.
-        from src.adapters.studio_cli_runner import run_studio_draft, run_studio_render
+        from src.adapters.studio_cli_runner import (
+            run_studio_draft,
+            run_studio_render,
+            run_studio_smoke,
+        )
 
         if args.command == "studio-draft":
             await run_studio_draft(args, repo)
-        else:
+        elif args.command == "studio-render":
             await run_studio_render(args, repo)
+        else:
+            await run_studio_smoke(args, repo)
     elif args.command == "budget":
         month = args.billing_month or time.strftime("%Y-%m")
         print(f"{month}: USD {repo.get_monthly_spend_usd(month):.4f}")

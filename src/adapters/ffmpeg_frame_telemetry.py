@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
@@ -16,6 +17,9 @@ from src.studio.pixel_qa import BoundingBox, FrameTelemetry
 
 # Foreground pixel count / total pixels <= 0.1% is classified as a blank frame.
 _BLANK_PIXEL_RATIO = 0.001
+# Match ANSI CSI escape codes and standard Python exception headers for stderr compaction.
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ERROR_LINE_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SyntaxError)\b.*:")
 
 
 # Map AspectProfile + quality mode to Manim CLI resolution flags and FFmpeg dimensions.
@@ -158,9 +162,67 @@ def build_fallback_frame_telemetry(
     )
 
 
+# Strip Rich box-drawing traceback noise while preserving scene.py lines and the final error.
+def summarize_manim_stderr(stderr: str, *, max_chars: int = 500) -> str:
+    """Compact Rich/Python Manim tracebacks so LLM `repair_feedback` stays concise.
+
+    Args:
+        stderr: Raw captured `stderr` (or `stdout`) from a failed Manim invocation.
+        max_chars: Maximum character length of the returned diagnostic string.
+
+    Returns:
+        Compact single-line diagnostic retaining `scene.py` frames and final exception.
+    """
+    cleaned_raw = _ANSI_ESCAPE_RE.sub("", stderr or "").strip()
+    if not cleaned_raw:
+        return "Manim exited non-zero with empty stderr."
+    kept: list[str] = []
+    in_scene_frame = False
+    after_box = False
+    need_std_src = False
+    # Filter Rich Unicode borders (`╭╮╰╯│`) and `site-packages/manim` stack frames.
+    for raw_line in cleaned_raw.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("╭", "╰")) or set(stripped) <= {"─", "╭", "╮", "╰", "╯", " "}:
+            after_box = after_box or stripped.startswith("╰")
+            in_scene_frame = False
+            need_std_src = False
+            continue
+        inner = stripped[1:] if stripped.startswith("│") else stripped
+        inner = inner[:-1] if inner.endswith("│") else inner
+        line = " ".join(inner.replace("│", " ").split())
+        if not line:
+            continue
+        if ".py:" in line or line.startswith('File "'):
+            in_scene_frame = "scene.py" in line
+            need_std_src = in_scene_frame and line.startswith('File "')
+            if in_scene_frame:
+                kept.append(line)
+            continue
+        if after_box or _ERROR_LINE_RE.match(line):
+            kept.append(line)
+            in_scene_frame = False
+            need_std_src = False
+        elif in_scene_frame and (line.startswith("❱") or need_std_src):
+            kept.append(line)
+            need_std_src = False
+
+    # Fall back to collapsed stderr if no Python/Rich traceback pattern matched.
+    summary = " | ".join(dict.fromkeys(kept)) if kept else " ".join(cleaned_raw.split())
+    if len(summary) <= max_chars:
+        return summary
+    if max_chars <= 3:
+        return summary[-max_chars:]
+    # Preserve the trailing `ExceptionType: message` when truncation is needed.
+    return f"...{summary[-(max_chars - 3) :]}"
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "analyze_raw_luma_frames",
     "build_fallback_frame_telemetry",
     "resolve_manim_aspect_args",
+    "summarize_manim_stderr",
 ]
