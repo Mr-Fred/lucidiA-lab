@@ -76,6 +76,10 @@ def _adapt_function_tool(spec: ToolSpec, tracker: _RunTracker) -> FunctionTool:
                 tracker.escalated_reason = str(result.get("reason") or "")
         return result
 
+    # Override lambda/wrapped metadata so ADK advertises ToolSpec's canonical name and doc.
+    _adk_tool.__name__ = spec.name
+    _adk_tool.__qualname__ = spec.name
+    _adk_tool.__doc__ = spec.description
     return FunctionTool(_adk_tool)
 
 
@@ -215,6 +219,9 @@ class GoogleAdkBackend:
                     f"single_pass_json agent {bundle.config.name!r} output must be a JSON object."
                 )
             structured_output = parsed
+        if tracker.terminal_hit:
+            # Expose validated terminal tool output directly in structured_output.
+            structured_output = dict(tracker.terminal_payload)
 
         return AgentExecutionResult(
             final_text=final_text,

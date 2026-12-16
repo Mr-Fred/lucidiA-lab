@@ -136,8 +136,6 @@ async def call_gemini_chat(
     Raises:
         StudioError: If API key is absent, SDK is unavailable, or RPC fails.
     """
-    from src.adapters.agent_runtime.transport import ChatResponse, ToolCallRequest
-
     # Resolve API key lazily so offline/Ollama paths do not require Gemini credentials.
     env_key = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
     key = (api_key or "").strip() or env_key.strip()
@@ -189,9 +187,41 @@ async def call_gemini_chat(
         # Always close async SDK HTTP resources cleanly.
         await client.aio.aclose()
 
-    # Extract candidate text and tool calls without invoking resp.text warning paths.
+    return _parse_gemini_response(resp)
+
+
+# Parse raw Gemini SDK response into ChatResponse, failing closed on empty candidates.
+def _parse_gemini_response(resp: Any) -> ChatResponse:
+    """Normalize a raw Gemini SDK response into a `ChatResponse`.
+
+    Args:
+        resp: Raw response object returned by `client.aio.models.generate_content`.
+
+    Returns:
+        Normalized `ChatResponse` with fail-closed `StopReason` when candidates are empty.
+    """
+    from src.adapters.agent_runtime.transport import ChatResponse, StopReason, ToolCallRequest
+
     candidates = getattr(resp, "candidates", None) or []
     first = candidates[0] if candidates else None
+    usage = getattr(resp, "usage_metadata", None)
+    in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+    out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+    if first is None:
+        # Never treat empty candidates as END_TURN; inspect prompt_feedback instead.
+        feedback = getattr(resp, "prompt_feedback", None)
+        block_raw = str(getattr(feedback, "block_reason", "") or "")
+        suffix = block_raw.upper().rsplit(".", 1)[-1]
+        stop_reason = StopReason.SAFETY if suffix in _SAFETY_REASONS else StopReason.UNKNOWN
+        return ChatResponse(
+            text="",
+            tool_calls=(),
+            stop_reason=stop_reason,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            raw_stop_reason=block_raw or "empty_candidates",
+        )
+
     raw_reason = str(getattr(first, "finish_reason", "") or "")
     cand_parts = getattr(getattr(first, "content", None), "parts", None) or []
     texts = [str(p.text) for p in cand_parts if getattr(p, "text", None)]
@@ -206,13 +236,12 @@ async def call_gemini_chat(
                     arguments=dict(getattr(fc, "args", None) or {}),
                 )
             )
-    usage = getattr(resp, "usage_metadata", None)
     return ChatResponse(
         text="".join(texts),
         tool_calls=tuple(calls),
         stop_reason=_normalize_finish_reason(raw_reason, bool(calls)),
-        input_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
-        output_tokens=int(getattr(usage, "candidates_token_count", 0) or 0),
+        input_tokens=in_tok,
+        output_tokens=out_tok,
         raw_stop_reason=raw_reason,
     )
 

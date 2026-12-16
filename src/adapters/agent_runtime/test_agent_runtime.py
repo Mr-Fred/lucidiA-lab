@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import json
 import socket
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -519,6 +521,9 @@ def test_adk_multi_tool_single_turn_and_stop_reason_contracts(tmp_path: Path) ->
     # Confirm request_clarification stops loop immediately with clarification_questions.
     assert res_clar.stop_reason == "terminal_tool"
     assert res_clar.clarification_questions == ("What GPU?",)
+    assert res_clar.structured_output is not None
+    assert res_clar.structured_output["terminal"] == "clarification"
+    assert res_clar.structured_output["questions"] == ["What GPU?"]
     assert res_clar.llm_turns == 1
 
     esc_transport = _ScriptedTransport(
@@ -547,6 +552,9 @@ def test_adk_multi_tool_single_turn_and_stop_reason_contracts(tmp_path: Path) ->
     # Confirm escalate_to_human stops loop immediately with escalated_reason.
     assert res_esc.stop_reason == "terminal_tool"
     assert res_esc.escalated_reason == "Lint stuck"
+    assert res_esc.structured_output is not None
+    assert res_esc.structured_output["terminal"] == "escalation"
+    assert res_esc.structured_output["reason"] == "Lint stuck"
 
 
 # 5. SkillToolset progressive disclosure test.
@@ -611,39 +619,45 @@ def test_per_turn_budget_ledger_and_mid_loop_guard_trip(tmp_path: Path) -> None:
         ),
     ]
 
-    # Local Ollama endpoint writes 3 rows with USD 0.0.
+    # Local Ollama endpoint writes 3 rows with USD 0.0 and advertises ToolSpec metadata.
     ollama_storage = FakeStorage()
+    local_tr = _ScriptedTransport(three_turns)
     local_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(
         NodeRole.SCENE_CODER_INITIAL
     )
-    asyncio.run(
+    res_local = asyncio.run(
         run_agent_bundle(
             bundle=bundle,
             request=AgentRequest(user_prompt="3 turns", local_tools=(ping_spec,)),
             endpoint=local_ep,
-            transport=_ScriptedTransport(three_turns),
+            transport=local_tr,
             storage=ollama_storage,
             billing_month="2026-12",
         )
     )
-    # Confirm all 3 turns recorded with USD 0.0 for local Ollama.
+    # Confirm all 3 turns recorded with USD 0.0 for local Ollama and lambda ping tool ran twice.
+    assert res_local.tool_calls_count == 2
+    assert any((d.name, d.description) == ("ping", "Ping") for d in local_tr.calls[0]["tools"])
     assert len(ollama_storage.budget_entries) == 3
     assert all(e.estimated_usd == 0.0 for e in ollama_storage.budget_entries)
 
     # Paid Gemini endpoint writes 3 rows with computed USD > 0.
     gemini_storage = FakeStorage()
+    paid_tr = _ScriptedTransport(three_turns)
     paid_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
-    asyncio.run(
+    res_paid = asyncio.run(
         run_agent_bundle(
             bundle=bundle,
             request=AgentRequest(user_prompt="3 turns", local_tools=(ping_spec,)),
             endpoint=paid_ep,
-            transport=_ScriptedTransport(three_turns),
+            transport=paid_tr,
             storage=gemini_storage,
             billing_month="2026-12",
         )
     )
-    # Confirm all 3 turns recorded with computed USD > 0 for paid Gemini.
+    # Confirm all 3 turns recorded with computed USD > 0 for paid Gemini and ping ran twice.
+    assert res_paid.tool_calls_count == 2
+    assert any((d.name, d.description) == ("ping", "Ping") for d in paid_tr.calls[0]["tools"])
     assert len(gemini_storage.budget_entries) == 3
     assert all(e.estimated_usd > 0.0 for e in gemini_storage.budget_entries)
 
@@ -739,10 +753,15 @@ def test_ollama_format_json_gating_zero_history_and_quarantine(tmp_path: Path) -
             transport=http_tr,
         )
     )
-    # Confirm single-pass Zero-History output parses into structured_output.
+    # Confirm single-pass Zero-History output parses into structured_output and sends image bytes.
     assert vc_res.structured_output == {"verdict": "APPROVE"}
     assert seen_payloads[0].get("format") == "json"
     assert "tools" not in seen_payloads[0]
+    expected_b64 = base64.b64encode(b"pngbytes").decode("ascii")
+    user_msgs = [m for m in seen_payloads[0]["messages"] if m["role"] == "user"]
+    assert any(
+        "critique" in m.get("content", "") and m.get("images") == [expected_b64] for m in user_msgs
+    )
 
     # Tool-calling request omits format="json" and parses parallel tool calls.
     tool_resp = asyncio.run(
@@ -796,3 +815,54 @@ def test_ollama_format_json_gating_zero_history_and_quarantine(tmp_path: Path) -
             if path.suffix in {".py", ".md"} and path.is_file():
                 assert forbidden_mixin not in path.read_text(encoding="utf-8"), f"Found in {path}"
     assert forbidden_mixin not in (_REPO_ROOT / "lucidia_tool.py").read_text(encoding="utf-8")
+
+
+# 8. Empty Gemini candidates fail-closed mapping and backend enforcement.
+def test_gemini_empty_candidates_fail_closed(tmp_path: Path) -> None:
+    """Confirm empty Gemini candidates fail closed as SAFETY or UNKNOWN, never END_TURN."""
+    from src.adapters.agent_runtime._gemini_chat import _parse_gemini_response
+
+    # Empty candidates with SAFETY block_reason must map to StopReason.SAFETY.
+    safety_resp = SimpleNamespace(
+        candidates=[],
+        prompt_feedback=SimpleNamespace(block_reason="SAFETY"),
+        usage_metadata=SimpleNamespace(prompt_token_count=12, candidates_token_count=0),
+    )
+    parsed_safety = _parse_gemini_response(safety_resp)
+    assert parsed_safety.stop_reason is StopReason.SAFETY
+    assert parsed_safety.raw_stop_reason == "SAFETY"
+
+    # Prefixed enum strings like BlockedReason.PROHIBITED_CONTENT must also map to SAFETY.
+    prefixed_resp = SimpleNamespace(
+        candidates=[],
+        prompt_feedback=SimpleNamespace(block_reason="BlockedReason.PROHIBITED_CONTENT"),
+        usage_metadata=None,
+    )
+    assert _parse_gemini_response(prefixed_resp).stop_reason is StopReason.SAFETY
+
+    # Empty candidates with no prompt_feedback must map to StopReason.UNKNOWN.
+    blank_resp = SimpleNamespace(candidates=[], prompt_feedback=None, usage_metadata=None)
+    parsed_blank = _parse_gemini_response(blank_resp)
+    assert parsed_blank.stop_reason is StopReason.UNKNOWN
+    assert parsed_blank.raw_stop_reason == "empty_candidates"
+
+    # Both fail closed with StudioError when surfaced through GoogleAdkBackend.
+    d = _write_bundle(
+        tmp_path / "gemini_guard",
+        config_toml=(
+            'name = "g"\nrole = "r"\nexecution_pattern = "tool_loop"\n'
+            'max_llm_calls = 2\ninclude_contents = "default"\n'
+        ),
+    )
+    bundle = load_agent_bundle(d)
+    ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    for blocked in (parsed_safety, parsed_blank):
+        with pytest.raises(StudioError, match="fail-closed"):
+            asyncio.run(
+                run_agent_bundle(
+                    bundle=bundle,
+                    request=AgentRequest(user_prompt="hi"),
+                    endpoint=ep,
+                    transport=_ScriptedTransport([blocked]),
+                )
+            )

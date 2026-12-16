@@ -164,7 +164,19 @@ class StudioAdkBaseLlm(BaseLlm):
     async def generate_content_async(
         self, llm_request: LlmRequest, stream: bool = False
     ) -> AsyncGenerator[LlmResponse, None]:
-        """Translate ADK `LlmRequest` to `StudioChatTransport` and map `StopReason`."""
+        """Translate ADK `LlmRequest` to `StudioChatTransport` and map `StopReason`.
+
+        Args:
+            llm_request: ADK request carrying system instruction, contents, and tools.
+            stream: Ignored flag retained to satisfy the `BaseLlm` abstract signature.
+
+        Yields:
+            Single `LlmResponse` reflecting text, parallel tool calls, or retryable errors.
+
+        Raises:
+            StudioError: On non-retryable fail-closed stops (`MAX_TOKENS`, `SAFETY`,
+                `RECITATION`, or `UNKNOWN`).
+        """
         # Convert ADK request payload, increment turn count, and invoke shared transport.
         del stream
         messages = _convert_contents(llm_request)
