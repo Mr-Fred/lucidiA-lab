@@ -40,6 +40,7 @@ from src.adapters.studio_audio_adapter import (
     StudioTtsAdapter,
     apply_phonetic_glossary,
 )
+from src.adapters.studio_json_transport import DefaultStudioJsonTransport
 from src.adapters.studio_llm_adapter import StudioLlmAdapter
 from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.exceptions import SchemaValidationError, UrlPolicyError
@@ -486,6 +487,71 @@ def test_p2_ec12_sandboxed_manim_and_piper_scrubbed_env_shell_false_timeout(
         assert "GITHUB_TOKEN" not in env
 
 
+# Verify moderate Manim overshoot is time-fitted via setpts while extreme overshoot fails Gate A.
+def test_manim_renderer_time_fits_moderate_overshoot_and_rejects_extreme(tmp_path: Path) -> None:
+    """Verify moderate video overshoot uses `setpts` while `> 2x` overshoot stays unscaled.
+
+    Args:
+        tmp_path: Pytest temporary workspace directory.
+    """
+    probed_dur = "9.00\n"
+    mux_cmds: list[list[str]] = []
+
+    class _OvershootRunner:
+        """Fake SubprocessRunner returning configurable ffprobe durations and logging mux args."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Record ffmpeg mux commands and return mocked ffprobe durations."""
+            del cwd, env, timeout_seconds, input_text
+            cmd = list(argv)
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, probed_dur, "")
+            if cmd[0] == "ffmpeg" and "-c:v" in cmd:
+                mux_cmds.append(cmd)
+            return SubprocessResult(0, "", "")
+
+    renderer = ManimRendererAdapter(
+        runner=_OvershootRunner(),
+        default_output_dir=str(tmp_path / "renders"),
+        timeout_seconds=30.0,
+    )
+    bp = _make_blueprint()
+    pack = _make_pack("fr-FR")
+    alignment = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="Bonjour", start=0.0, end=6.0),),
+        total_duration_seconds=6.0,
+    )
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(_make_wav_bytes(6.0))
+
+    # 1. Moderate overshoot (9.0s <= 2.0 * 6.0s) scales PTS cleanly to 6.0s without tpad.
+    mod_res = asyncio.run(
+        renderer.render_scene(_CLEAN_MANIM_CODE, bp, pack, alignment, str(audio_file))
+    )
+    assert any("setpts=0.666667*PTS" in arg for arg in mux_cmds[0])
+    assert not any("tpad=" in arg for arg in mux_cmds[0])
+    assert mod_res.scene_duration_seconds == 6.0
+
+    # 2. Extreme overshoot (15.0s > 2.0 * 6.0s) leaves raw duration unscaled so Gate A catches it.
+    mux_cmds.clear()
+    probed_dur = "15.00\n"
+    ext_res = asyncio.run(
+        renderer.render_scene(_CLEAN_MANIM_CODE, bp, pack, alignment, str(audio_file))
+    )
+    assert not any("setpts=" in arg for arg in mux_cmds[0])
+    assert not any("tpad=" in arg for arg in mux_cmds[0])
+    assert ext_res.scene_duration_seconds == 15.0
+
+
 # Verify Gemini AFC/redaction, Ollama multimodal Vision, X1000X checks, and ledger.
 def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -751,6 +817,7 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         "Group(",
         "clock.spend",
         "clock.remaining()",
+        "NEVER stretch FadeIn",
     )
     assert all(tok in sc_sys for tok in toks)
     assert sc_usr["beats"][0]["beat_id"] == "beat-1"
@@ -770,6 +837,7 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         )
     )
     assert verdict.verdict == "APPROVE"
+    assert "4 chronological snapshots" in ollama_requests[-1]["messages"][0]["content"]
     assert ollama_requests[-1]["messages"][1]["images"] == [
         base64.b64encode(png_bytes).decode("ascii")
     ]
@@ -1477,6 +1545,18 @@ def test_summarize_manim_stderr_and_studio_smoke_cli(
     assert "scene.py:69" in compact and "AttributeError: 'SimEvalScene'" in compact
     assert summarize_manim_stderr("boom") == "boom"
 
+    wrapped_rich_err = (
+        "╭────────────────── Traceback (most recent call last) ──────────────────╮\n"
+        "│ /tmp/lucidia_studio_smoke_ab12cd34/renders/smoke-01-scene/en-US/sc   │\n"
+        "│ ene.py:24 in construct                                                │\n"
+        "│ ❱  24 │   │   self.play()                                             │\n"
+        "╰───────────────────────────────────────────────────────────────────────╯\n"
+        "ValueError: Called Scene.play with no animations\n"
+    )
+    unwrapped = summarize_manim_stderr(wrapped_rich_err, max_chars=500)
+    assert "scene.py:24" in unwrapped and "self.play()" in unwrapped
+    assert "ValueError: Called Scene.play with no animations" in unwrapped
+
     ok_cmd = ["studio-smoke", "--db", str(tmp_path / "ok.db"), "--dry-run-studio"]
     assert asyncio.run(lucidia_tool.run_async_cli(ok_cmd)) == 0
     assert "STUDIO_SMOKE_OK COMPLETED locales=['en-US']" in capsys.readouterr().out
@@ -1562,6 +1642,7 @@ def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
         "class BrokenScene(Scene):\n"
         "    def construct(self) -> None:\n"
         "        self.rectangle(width=3, color=BLUE)\n"
+        "        self.play(run_time=0.5)\n"
         "        self.add(safe_text('x', bogus=1))\n"
     )
     bp = _make_blueprint()
@@ -1586,7 +1667,14 @@ def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
     p2 = json.loads(ok_transport.prompts[1])
     fb = "\n".join(p2["repair_feedback"])
     assert "[PREFLIGHT_LINT_FAILED]" in fb
-    for tok in ("'typing'", "'__future__'", "self.rectangle", "'BLUE'", "safe_text"):
+    for tok in (
+        "'typing'",
+        "'__future__'",
+        "self.rectangle",
+        "requires >=1 Animation",
+        "'BLUE'",
+        "safe_text",
+    ):
         assert tok in fb
     assert "1: from __future__ import annotations" in p2["numbered_prior_source"]
     assert p2["prior_source"] == bad_scene
@@ -1601,3 +1689,145 @@ def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
         asyncio.run(fail_adapter.generate_scene_code(bp, pack, align, ep))
     assert len(fail_transport.prompts) == 2
     assert len(fail_storage.budget_entries) == 2
+
+
+# Verify Ollama `/api/chat` think=false + num_predict cap, fallback, timeouts, and 180s routing.
+def test_studio_ollama_transport_disables_think_caps_tokens_and_formats_empty_timeout() -> None:
+    """Verify Ollama payload options, 400 think fallback, ReadTimeout formatting, and 180s specs."""
+    local = get_model_routing_profile("local_ollama_gpu_v1")
+    ep_26b = local.resolve(NodeRole.SCENE_CODER_INITIAL)
+    ep_31b = local.resolve(NodeRole.SCENE_CODER_ESCALATION)
+    assert ep_26b.timeout_seconds == 180.0
+    assert ep_31b.timeout_seconds == 180.0
+
+    # 1. Both text and multimodal calls send think=False, endpoint temperature, and num_predict.
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        """Record `/api/chat` request JSON and return a valid Ollama message envelope.
+
+        Args:
+            request: Outgoing loopback HTTP request.
+
+        Returns:
+            Mock HTTP 200 response with valid JSON content.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": '{"ok": true}'},
+                "prompt_eval_count": 25,
+                "eval_count": 10,
+            },
+        )
+
+    transport = DefaultStudioJsonTransport(ollama_http_transport=httpx.MockTransport(_ok_handler))
+    text_resp = asyncio.run(
+        transport.generate(
+            endpoint=ep_26b, system_instruction="sys", user_prompt="usr", image_png_bytes=None
+        )
+    )
+    img_resp = asyncio.run(
+        transport.generate(
+            endpoint=ep_31b,
+            system_instruction="sys",
+            user_prompt="vision",
+            image_png_bytes=_make_png_bytes(),
+        )
+    )
+    assert text_resp.json_text == '{"ok": true}'
+    assert img_resp.json_text == '{"ok": true}'
+    assert len(captured_payloads) == 2
+    for ep, req_body in zip((ep_26b, ep_31b), captured_payloads, strict=True):
+        assert req_body["think"] is False
+        assert req_body["format"] == "json"
+        assert req_body["stream"] is False
+        assert req_body["options"] == {"temperature": ep.temperature, "num_predict": 4096}
+    assert "images" not in captured_payloads[0]["messages"][1]
+    assert captured_payloads[1]["messages"][1]["images"] == [
+        base64.b64encode(_make_png_bytes()).decode("ascii")
+    ]
+
+    # 2. HTTP 400 rejecting `think` automatically retries once without `think` and succeeds.
+    fallback_payloads: list[dict[str, Any]] = []
+
+    def _no_think_handler(request: httpx.Request) -> httpx.Response:
+        """Reject requests containing `think` with HTTP 400, then accept the fallback retry.
+
+        Args:
+            request: Outgoing loopback HTTP request.
+
+        Returns:
+            HTTP 400 when `think` is set, else HTTP 200.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        fallback_payloads.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": "model does not support thinking"})
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": '{"recovered": true}'},
+                "prompt_eval_count": 15,
+                "eval_count": 5,
+            },
+        )
+
+    fb_transport = DefaultStudioJsonTransport(
+        ollama_http_transport=httpx.MockTransport(_no_think_handler)
+    )
+    fb_resp = asyncio.run(
+        fb_transport.generate(endpoint=ep_26b, system_instruction="sys", user_prompt="usr")
+    )
+    assert fb_resp.json_text == '{"recovered": true}'
+    assert len(fallback_payloads) == 2
+    assert "think" in fallback_payloads[0] and "think" not in fallback_payloads[1]
+
+    # 3. Empty `httpx.ReadTimeout("")` surfaces ReadTimeout + 180s rather than blank trailing `: `.
+    def _timeout_handler(request: httpx.Request) -> httpx.Response:
+        """Simulate `httpx.ReadTimeout` with an empty message string.
+
+        Args:
+            request: Intercepted `httpx.Request`.
+
+        Raises:
+            httpx.ReadTimeout: Always raised with empty detail string.
+        """
+        raise httpx.ReadTimeout("", request=request)
+
+    to_transport = DefaultStudioJsonTransport(
+        ollama_http_transport=httpx.MockTransport(_timeout_handler)
+    )
+    with pytest.raises(StudioError, match=r"gemma4:26b: ReadTimeout after 180s$") as to_exc:
+        asyncio.run(
+            to_transport.generate(endpoint=ep_26b, system_instruction="sys", user_prompt="usr")
+        )
+    assert not str(to_exc.value).endswith(": ")
+
+    # 4. Non-400 HTTP 500 surfaces HTTP status code and server response snippet cleanly.
+    def _err_500_handler(request: httpx.Request) -> httpx.Response:
+        """Simulate an Ollama HTTP 500 internal error response.
+
+        Args:
+            request: Intercepted `httpx.Request`.
+
+        Returns:
+            HTTP 500 error payload.
+        """
+        del request
+        return httpx.Response(500, text='{"error":"llama runner terminated"}')
+
+    err_transport = DefaultStudioJsonTransport(
+        ollama_http_transport=httpx.MockTransport(_err_500_handler)
+    )
+    with pytest.raises(StudioError, match=r"gemma4:31b: HTTP 500: .*llama runner terminated"):
+        asyncio.run(
+            err_transport.generate(
+                endpoint=ep_31b,
+                system_instruction="sys",
+                user_prompt="vision",
+                image_png_bytes=_make_png_bytes(),
+            )
+        )

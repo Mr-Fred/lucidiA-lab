@@ -11,13 +11,16 @@ def test_scene_linter_passes_valid_and_catches_multi_error_scene() -> None:
     """Confirm `lint_scene_candidate` accepts clean kit scenes and flags all defects."""
     # Exercise a complete Manim kit workspace scene with approved locale string keys.
     good = (
-        "from __future__ import annotations\nfrom manim import Scene, FadeIn, Group\n"
+        "from __future__ import annotations\n"
+        "from manim import Create, Scene, FadeIn, Group, Rectangle\n"
         "from lucidia_manim_kit import load_scene_workspace, safe_text, attribution_footer\n"
         "class Demo(Scene):\n    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        self.add(attribution_footer('CC', layout=lyt, font_profile=fnt))\n"
         "        lbl = safe_text(s.get('hook.title'), layout=lyt, font_profile=fnt)\n"
-        "        self.play(FadeIn(Group(lbl)))\n"
+        "        self.play(Create(Rectangle()), run_time=0.5)\n"
+        "        self.play(FadeIn(Group(lbl)), run_time=0.5)\n"
+        "        if self.mobjects: self.play(*[FadeIn(m) for m in self.mobjects])\n"
         "        if clk.remaining() > 0.05: self.wait(clk.remaining())\n"
     )
     keys = ("hook.title",)
@@ -25,17 +28,29 @@ def test_scene_linter_passes_valid_and_catches_multi_error_scene() -> None:
 
     # Inject bare echo lines, self.rectangle, BLUE, bad safe_text kwarg, raw Text, and bad key.
     bad = (
-        "from manim import Scene, Text\n"
-        "from lucidia_manim_kit import load_scene_workspace, safe_text\n"
+        "from manim import Create, Group, Scene, Text, FadeOut, Write\n"
+        "from lucidia_manim_kit import architecture_dag, load_scene_workspace, safe_text\n"
         "typing = typing\n__future__ = __future__\nclass Bad(Scene):\n"
         "    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        self.rectangle(width=3, color=BLUE)\n"
         "        safe_text(s.get('bad.key'), bogus=1)\n        self.add(Text('raw'))\n"
+        "        g = Group()\n"
+        "        dag = architecture_dag([('a', 'A')], [], layout=lyt, font_profile=fnt)\n"
+        "        self.play(Create(Group()))\n"
+        "        self.play(Create(g))\n        self.play(Write(dag))\n"
+        "        self.play()\n        self.play(run_time=0.5)\n"
+        "        self.play(..., run_time=0.5)\n        self.play(*[])\n"
+        "        self.play(*[FadeOut(m) for m in self.mobjects])\n"
+        "        self.wait(0)\n"
     )
     rep = lint_scene_candidate(bad, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=keys)
     j = "\n".join(rep.issues)
     assert not rep.passed and "Undefined name 'typing'" in j and "Undefined name '__future__'" in j
     assert "self.rectangle" in j and "Undefined name 'BLUE'" in j and "bad.key" in j
     assert "Invalid call to safe_text" in j and "Forbidden raw Text" in j
+    assert j.count("only works on VMobjects") == 3
+    assert "requires >=1 Animation" in j and "not literals/Ellipsis" in j
+    assert "self.play(*[])" in j and "Unguarded self.play(*[...self.mobjects])" in j
+    assert "requires duration > 0" in j
     assert "[PREFLIGHT_LINT_FAILED]" in rep.format_feedback(bad)

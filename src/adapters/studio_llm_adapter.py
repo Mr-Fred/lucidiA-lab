@@ -409,12 +409,22 @@ class StudioLlmAdapter:
             'strings.get("<key>"), layout=layout, font_profile=font), code_card(code, '
             "layout=layout, font_profile=font), architecture_dag(nodes, edges, layout=layout, "
             "font_profile=font), dim_and_reveal_tex(tex_lines, active_index=0, layout=layout); "
-            "use Group(...) (never VGroup). Pace across clock.total_duration with "
-            "rt = clock.spend(clock.cursor + dt); self.play(..., run_time=max(0.2, rt)), add "
-            "subtle motion before waiting so no consecutive frames freeze, and end with "
-            "if clock.remaining() > 0.05: self.wait(clock.remaining()). Never hardcode prose "
-            "outside strings.get(...), locale, aspect, and attribution_footer. "
-            'Return ONLY JSON: {"source_code": "<python>"}.'
+            "use Group(...) (never VGroup). Create and Write ONLY work on single VMobjects "
+            "(Rectangle, RoundedRectangle, Arrow, Line, safe_text), NEVER on Group, code_card, "
+            "architecture_dag, or dim_and_reveal_tex (always use FadeIn/FadeOut for those). "
+            "Pace evenly across clock.total_duration with step = clock.total_duration / max(1, "
+            "len(beats)): enter each beat snappily with FadeIn(group, run_time=min(0.5, max(0.2, "
+            "clock.spend(clock.cursor + min(0.5, step * 0.25))))) so text reaches 100% full "
+            "opacity immediately (NEVER stretch FadeIn across several seconds), then spend the "
+            "rest of the beat slot with full-opacity motion like group.animate.shift(UP * 0.06) "
+            "or group.animate.scale(1.03) over max(0.2, clock.spend(clock.cursor + step * 0.75)) "
+            "(EVERY self.play MUST pass >=1 Animation; NEVER self.play(), self.play(run_time=...), "
+            "or unguarded self.play(*anims)). Keep any self.wait(...) <= 0.3s, and if "
+            "clock.remaining() > 0.05 finish with a gentle full-opacity .animate motion spanning "
+            "clock.remaining() rather than a long trailing self.wait or slow FadeOut so all 4 "
+            "sampled frames stay crisp and never freeze. Never hardcode prose outside "
+            "strings.get(...), locale, aspect, and attribution_footer. Return ONLY JSON: "
+            '{"source_code": "<python>"}.'
         )
         # Include beats (with code_snippet & math_tex), footer, prior_source, and repair_feedback.
         keys = tuple(script_pack.strings.keys())
@@ -485,12 +495,15 @@ class StudioLlmAdapter:
         # Validate local PNG magic bytes and 5 MB size cap before calling Vision RPC.
         png_bytes = _read_validated_png(contact_sheet_path)
         sys_inst = (
-            "You are Lucidia Lab's independent Gate B visual critic. Evaluate the 2x2 contact "
-            "sheet strictly for clipping, text overlap, RTL/diacritic legibility, and footer "
+            "You are Lucidia Lab's independent Gate B visual critic. The 2x2 contact sheet shows "
+            "4 chronological snapshots of a technical animation (top-left is the opening beat; "
+            "bottom-right is near the end). Evaluate strictly for border clipping, text overlap, "
+            "RTL/diacritic legibility, readable contrast on visible elements, and footer "
             'attribution. Return ONLY JSON: {"verdict":"APPROVE"|"REVISE",'
             '"issues":[str],"suggested_fixes":[str],"confidence":float}.'
         )
         # Forward only storyboard intent and font profile; never send scene source or retries.
+        b_meta = [{"beat_id": b.beat_id, "visual_intent": b.visual_intent} for b in blueprint.beats]
         prompt = json.dumps(
             {
                 "scene_id": blueprint.scene_id,
@@ -498,10 +511,7 @@ class StudioLlmAdapter:
                 "locale": font_profile.locale,
                 "direction": font_profile.direction,
                 "font_family": font_profile.font_family,
-                "beats": [
-                    {"beat_id": b.beat_id, "visual_intent": b.visual_intent}
-                    for b in blueprint.beats
-                ],
+                "beats": b_meta,
             },
             ensure_ascii=False,
         )

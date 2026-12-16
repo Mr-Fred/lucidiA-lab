@@ -20,6 +20,7 @@ _BLANK_PIXEL_RATIO = 0.001
 # Match ANSI CSI escape codes and standard Python exception headers for stderr compaction.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _ERROR_LINE_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SyntaxError)\b.*:")
+_RICH_CODE_LINE_RE = re.compile(r"^(?:❱|\d+\s)")
 
 
 # Map AspectProfile + quality mode to Manim CLI resolution flags and FFmpeg dimensions.
@@ -176,38 +177,52 @@ def summarize_manim_stderr(stderr: str, *, max_chars: int = 500) -> str:
     cleaned_raw = _ANSI_ESCAPE_RE.sub("", stderr or "").strip()
     if not cleaned_raw:
         return "Manim exited non-zero with empty stderr."
-    kept: list[str] = []
-    in_scene_frame = False
+    entries: list[tuple[bool, str]] = []
     after_box = False
-    need_std_src = False
-    # Filter Rich Unicode borders (`╭╮╰╯│`) and `site-packages/manim` stack frames.
+    # Pass 1 strips Rich Unicode borders (`╭╮╰╯│`) and inner gutters before path unwrapping.
     for raw_line in cleaned_raw.splitlines():
         stripped = raw_line.strip()
         if not stripped:
             continue
         if stripped.startswith(("╭", "╰")) or set(stripped) <= {"─", "╭", "╮", "╰", "╯", " "}:
             after_box = after_box or stripped.startswith("╰")
-            in_scene_frame = False
-            need_std_src = False
             continue
         inner = stripped[1:] if stripped.startswith("│") else stripped
         inner = inner[:-1] if inner.endswith("│") else inner
         line = " ".join(inner.replace("│", " ").split())
-        if not line:
-            continue
+        if line:
+            entries.append((after_box, line))
+
+    kept: list[str] = []
+    in_scene_frame = False
+    need_std_src = False
+    idx = 0
+    # Pass 2 unwraps Rich-wrapped file paths before retaining `scene.py` frames and errors.
+    while idx < len(entries):
+        is_after_box, line = entries[idx]
+        if not is_after_box and line.startswith("/") and ".py:" not in line:
+            while (
+                idx + 1 < len(entries)
+                and not entries[idx + 1][0]
+                and ".py:" not in line
+                and not _RICH_CODE_LINE_RE.match(entries[idx + 1][1])
+                and not _ERROR_LINE_RE.match(entries[idx + 1][1])
+            ):
+                idx += 1
+                line = f"{line}{entries[idx][1]}"
         if ".py:" in line or line.startswith('File "'):
             in_scene_frame = "scene.py" in line
             need_std_src = in_scene_frame and line.startswith('File "')
             if in_scene_frame:
                 kept.append(line)
-            continue
-        if after_box or _ERROR_LINE_RE.match(line):
+        elif is_after_box or _ERROR_LINE_RE.match(line):
             kept.append(line)
             in_scene_frame = False
             need_std_src = False
         elif in_scene_frame and (line.startswith("❱") or need_std_src):
             kept.append(line)
             need_std_src = False
+        idx += 1
 
     # Fall back to collapsed stderr if no Python/Rich traceback pattern matched.
     summary = " | ".join(dict.fromkeys(kept)) if kept else " ".join(cleaned_raw.split())

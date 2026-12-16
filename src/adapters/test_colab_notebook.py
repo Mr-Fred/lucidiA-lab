@@ -344,3 +344,8 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     assert "vram_mib < 20000" in ollama_cell
     assert "gemma4:e4b" in ollama_cell
     assert "num_ctx" in ollama_cell
+
+    # Cell 10 (index 9) passes video path positionally so IPython.display.Video avoids TypeError.
+    playback_cell = code_cells[9]
+    assert "Video(str(video), embed=True)" in playback_cell
+    assert "Video(filename=" not in playback_cell
