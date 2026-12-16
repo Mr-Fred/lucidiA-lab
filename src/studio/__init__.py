@@ -30,9 +30,9 @@ from src.studio.exceptions import (
 # Re-export pure ADK-free graph state models and Gate 2 helpers.
 from src.studio.graph_state import (
     LocaleSceneResult,
-    StudioGraphCheckpoint,
-    StudioRunResult,
-    StudioRunStatus,
+    PendingHitlInterrupt,
+    StudioGraphResult,
+    StudioGraphStatus,
     order_locales_french_first,
     write_gate2_review_sheet,
 )
@@ -126,6 +126,7 @@ __all__ = [
     "ModelRoutingProfile",
     "ModelTier",
     "NodeRole",
+    "PendingHitlInterrupt",
     "PhoneticEntry",
     "PixelQaError",
     "RenderError",
@@ -134,10 +135,9 @@ __all__ = [
     "SceneBlueprint",
     "StaticGuardError",
     "StudioError",
-    "StudioGraphCheckpoint",
     "StudioGraphOrchestrator",
-    "StudioRunResult",
-    "StudioRunStatus",
+    "StudioGraphResult",
+    "StudioGraphStatus",
     "VisualCritiqueVerdict",
     "VisualStyle",
     "WordTiming",
