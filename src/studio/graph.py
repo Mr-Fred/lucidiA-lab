@@ -23,9 +23,8 @@ from google.adk.workflow import START, Edge, Node, Workflow
 
 from src.curation import content_models, locale_policy, synthesis_brief
 from src.ports import studio_port
-from src.studio import audio_qa, locale_pack, models, pixel_qa, static_guard
+from src.studio import audio_qa, exceptions, locale_pack, models, pixel_qa, static_guard
 from src.studio import graph_state as gs
-from src.studio.exceptions import PixelQaError, RenderError, StaticGuardError, StudioError
 from src.studio.model_routing import ModelEndpointSpec, ModelRoutingProfile, NodeRole
 
 logger = logging.getLogger(__name__)
@@ -48,7 +47,7 @@ def _require[T](value: T | None, label: str) -> T:
         StudioError: If `value` is `None`.
     """
     if value is None:
-        raise StudioError(f"Graph run state is missing {label}.")
+        raise exceptions.StudioError(f"Graph run state is missing {label}.")
     return value
 
 
@@ -236,7 +235,7 @@ class StudioGraphOrchestrator:
                 if isinstance(event.output, gs.StudioRunResult):
                     emitted = event.output
         if (result := emitted or s.final_result) is None:
-            raise StudioError("Studio workflow completed without emitting a result.")
+            raise exceptions.StudioError("Studio workflow completed without emitting a result.")
         return result
 
     def _ep(self, role: NodeRole, s: _GraphRunState, attempt: int = 1) -> ModelEndpointSpec:
@@ -275,7 +274,7 @@ class StudioGraphOrchestrator:
         if ckpt is not None:
             # Fail closed if caller tries to resume with another brief's checkpoint.
             if ckpt.brief_id != brief.brief_id:
-                raise StudioError(f"Checkpoint {ckpt.brief_id!r} != {brief.brief_id!r}.")
+                raise exceptions.StudioError(f"Checkpoint {ckpt.brief_id!r} != {brief.brief_id!r}.")
             if s.gate2_approved and not ckpt.gate2_approved:
                 ckpt = ckpt.model_copy(update={"gate2_approved": True})
         else:
@@ -316,9 +315,8 @@ class StudioGraphOrchestrator:
         score, out = audio_qa.score_transcript_alignment, s.output_dir
         for loc, pack in ckpt.locale_packs.items():
             nb = pack.narration_beats
-            expected = " ".join(
-                nb[b.beat_id] for b in ckpt.blueprint.beats if b.beat_id in nb
-            ) or " ".join(nb.values())
+            expected = " ".join(nb[b.beat_id] for b in ckpt.blueprint.beats if b.beat_id in nb)
+            expected = expected or " ".join(nb.values())
             buf, reasons = _ActiveLocaleState(pack), list[str]()
             # Retry TTS + local ASR alignment up to 3 attempts per locale before rescue.
             for attempt in range(1, 4):
@@ -333,7 +331,7 @@ class StudioGraphOrchestrator:
                         s.stage_c_queue.append(buf)
                         break
                     reasons.extend(metrics.reasons)
-                except StudioError as err:
+                except exceptions.StudioError as err:
                     # BudgetExceededError is not a StudioError subclass and propagates immediately.
                     logger.warning("Stage B attempt %d failed for %s: %s", attempt, loc, err)
                     reasons.append(str(err))
@@ -370,21 +368,23 @@ class StudioGraphOrchestrator:
         """
         a = _require(s.active, "active")
         a.repair_feedback.extend(errs)
-        # Master-template rejection on a secondary locale triggers a fresh 3-try override.
-        if a.reused_master_code:
-            a.reused_master_code = False
-            ctx.route = "retry_coder"
-            return
-        if v:
-            a.visual_tries += 1
-        else:
-            a.compile_tries += 1
-        # Bound both compile/Gate A retries and Gate B visual retries to <= 3 attempts.
-        if (a.visual_tries if v else a.compile_tries) < 3:
-            ctx.route = "retry_coder"
-            return
-        s.locale_results[a.pack.locale] = a.to_result("HITL_GATE2_RESCUE")
-        ctx.route = "next_locale"
+        reused = a.reused_master_code
+        a.reused_master_code = False
+        a.visual_tries += int(not reused and v)
+        a.compile_tries += int(not reused and not v)
+        logger.warning(
+            "Stage C %s failed for %s (compile=%d, visual=%d): %s",
+            "Gate B" if v else "compile/Gate A",
+            a.pack.locale,
+            a.compile_tries,
+            a.visual_tries,
+            " | ".join(errs),
+        )
+        # Master-template rejection or retries < 3 route back to SceneCoder.
+        done = not reused and (a.visual_tries if v else a.compile_tries) >= 3
+        ctx.route = "next_locale" if done else "retry_coder"
+        if done:
+            s.locale_results[a.pack.locale] = a.to_result("HITL_GATE2_RESCUE")
 
     async def _exec_scene_coder(self, ctx: Context, s: _GraphRunState) -> None:
         """Invoke `SceneCoderPort` with Attempt-3 escalation (`P2-EC-13`) and retry cap.
@@ -395,9 +395,8 @@ class StudioGraphOrchestrator:
         """
         ckpt, a = _require(s.checkpoint, "checkpoint"), _require(s.active, "active")
         # Escalate initial scene coding at attempt >= 3 across compile or visual retries.
-        ep = self._ep(
-            NodeRole.SCENE_CODER_INITIAL, s, min(3, max(a.compile_tries, a.visual_tries) + 1)
-        )
+        tries = min(3, max(a.compile_tries, a.visual_tries) + 1)
+        ep = self._ep(NodeRole.SCENE_CODER_INITIAL, s, tries)
         a.render_result = None
         try:
             a.current_source = await self._coder_port.generate_scene_code(
@@ -409,7 +408,7 @@ class StudioGraphOrchestrator:
                 repair_feedback=tuple(a.repair_feedback),
             )
             a.reused_master_code, ctx.route = False, "static_guard"
-        except StudioError as err:
+        except exceptions.StudioError as err:
             # BudgetExceededError is never caught and propagates out of the workflow.
             self._fail(ctx, s, (str(err),))
 
@@ -424,7 +423,7 @@ class StudioGraphOrchestrator:
         try:
             static_guard.validate_scene_source(a.current_source or "", ckpt.blueprint.visual_style)
             ctx.route = "render"
-        except StaticGuardError as err:
+        except exceptions.StaticGuardError as err:
             # Static failures route back to SceneCoder or rescue without invoking Renderer/Vision.
             self._fail(ctx, s, (str(err),))
 
@@ -447,7 +446,7 @@ class StudioGraphOrchestrator:
                 output_dir=s.output_dir,
             )
             ctx.route = "gate_a"
-        except RenderError as err:
+        except exceptions.RenderError as err:
             # Render failures route back to SceneCoder or rescue without invoking Vision.
             self._fail(ctx, s, (str(err),))
 
@@ -471,7 +470,7 @@ class StudioGraphOrchestrator:
             else:
                 # Gate A violations never reach Vision RPC; secondary locales trigger overrides.
                 self._fail(ctx, s, r.violations)
-        except PixelQaError as err:
+        except exceptions.PixelQaError as err:
             # Pixel QA failures count toward compile/render retries rather than Vision retries.
             self._fail(ctx, s, (str(err),))
 
@@ -494,7 +493,7 @@ class StudioGraphOrchestrator:
             try:
                 # Strict 4-argument Zero-History call isolates critic from scene code and errors.
                 v = await self._vision_port.critique_contact_sheet(cs, ckpt.blueprint, fp, ep)
-            except StudioError as err:
+            except exceptions.StudioError as err:
                 # Vision RPC failures count against Gate B visual_tries up to 3 attempts.
                 self._fail(ctx, s, (str(err),), True)
                 return

@@ -14,6 +14,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import socket
 import sys
 import types
@@ -732,6 +733,23 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         )
     )
     assert "class KvCacheScene" in code
+    # Verify SceneCoder system_instruction workspace skeleton and user_prompt beats/footer.
+    sc_sys = ollama_requests[-1]["messages"][0]["content"]
+    sc_usr = json.loads(ollama_requests[-1]["messages"][1]["content"])
+    toks = (
+        "Allowed imports ONLY: manim, lucidia_manim_kit, math, numpy, typing, __future__",
+        "load_scene_workspace",
+        "safe_text",
+        "code_card",
+        "architecture_dag",
+        "dim_and_reveal_tex",
+        "attribution_footer",
+        "Group(",
+        "clock.remaining()",
+    )
+    assert all(tok in sc_sys for tok in toks)
+    assert sc_usr["beats"][0]["beat_id"] == "beat-1"
+    assert sc_usr["attribution_footer"] == pack.cc_by_attribution_footer
 
     # Verify Zero-History 4-arg Gate B critique sends base64 PNG without scene code.
     sheet_path = tmp_path / "sheet.png"
@@ -1336,3 +1354,57 @@ def test_studio_llm_adapter_localize_grounding_and_bounded_schema_retry() -> Non
         )
     assert len(fail_bp_transport.calls) == 2
     assert len(fail_bp_storage.budget_entries) == 2
+
+
+# Verify Stage C failure logging in graph.py and CLI rescue diagnostics in studio_cli_runner.
+def test_stage_c_failure_logging_and_cli_rescue_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `Stage C` warning logs and `run_studio_render` rescue stdout diagnostics.
+
+    Args:
+        tmp_path: Pytest temporary directory for briefs, checkpoints, and reviews.
+        monkeypatch: Pytest monkeypatch fixture for CLI dry-run fakes.
+        caplog: Pytest log capture fixture for `src.studio.graph` warnings.
+        capsys: Pytest stdout/stderr capture fixture for CLI output.
+    """
+    import lucidia_tool
+    from src.adapters.fakes.fake_studio_ports import FakeSceneCoderPort, FakeVisionCriticPort
+    from src.studio import VisualCritiqueVerdict as Vcv
+
+    # Export a two-locale Gate 2 checkpoint cleanly before testing Stage C rescue runs.
+    b_p, c_p = tmp_path / "b.json", tmp_path / "c.json"
+    d_p, r_p = tmp_path / "d.db", tmp_path / "r"
+    b_p.write_text(_make_brief().model_dump_json(), encoding="utf-8")
+    common = ["--db", str(d_p), "--reviews-dir", str(r_p), "--dry-run-studio"]
+    draft_cmd = ["studio-draft", str(b_p), "--checkpoint-out", str(c_p), *common]
+    assert lucidia_tool.main(draft_cmd) == 0
+    capsys.readouterr()
+    # Force Gate B rescue on en-US after fr-FR master approval and verify logs + CLI stdout.
+    caplog.set_level(logging.WARNING, logger="src.studio.graph")
+    ok = Vcv(verdict="APPROVE", issues=(), suggested_fixes=(), confidence=0.95)
+    p = [(("m",), ("a",)), (("r1",), ("f1",)), (("r2",), ("f2",)), (("r3a", "r3b"), ("f3c",))]
+    vs = [ok, *(Vcv(verdict="REVISE", issues=i, suggested_fixes=f, confidence=0.8) for i, f in p)]
+    cli = "src.adapters.studio_cli_runner"
+    monkeypatch.setattr(f"{cli}.FakeVisionCriticPort", lambda: FakeVisionCriticPort(outcomes=vs))
+    render_cmd = ["studio-render", str(c_p), "--brief-json", str(b_p), "--approve-gate2", *common]
+    assert lucidia_tool.main(render_cmd) == 0
+    out = capsys.readouterr().out
+    # Confirm reused-master failure (visual=0), retry exhaustion (visual=3), and stdout tail.
+    assert "Stage C Gate B failed for en-US (compile=0, visual=0): m" in caplog.text
+    assert "Stage C Gate B failed for en-US (compile=0, visual=3): r3a" in caplog.text
+    assert "HITL_GATE2_RESCUE locales=" in out and "compile_tries=0" in out
+    assert "visual_tries=3" in out and "reasons=['r3a', 'r3b', 'f3c']" in out
+    # Also verify compile/Gate A failure logging and compile_tries rescue output.
+    caplog.clear()
+    monkeypatch.setattr(f"{cli}.FakeVisionCriticPort", FakeVisionCriticPort)
+    errs = [StudioError("c1"), StudioError("c2"), StudioError("c3")]
+    monkeypatch.setattr(f"{cli}.FakeSceneCoderPort", lambda: FakeSceneCoderPort(outcomes=errs))
+    assert lucidia_tool.main(render_cmd) == 0
+    out2 = capsys.readouterr().out
+    # Confirm compile/Gate A warning log and compile_tries=3 + reasons tail in CLI output.
+    assert "Stage C compile/Gate A failed for fr-FR (compile=1, visual=0): c1" in caplog.text
+    assert "compile_tries=3" in out2 and "reasons=['c1', 'c2', 'c3']" in out2

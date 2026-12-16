@@ -25,13 +25,16 @@ from lucidia_manim_kit import (
     attribution_footer,
     code_card,
     dim_and_reveal_tex,
+    load_scene_workspace,
     safe_text,
     srt_from_alignment,
     wrap_localized_text,
 )
+from src.curation.exceptions import LocaleError
 from src.curation.locale_policy import resolve_locale_font_profile
 from src.studio.exceptions import AudioQaError, RenderError, StudioError
 from src.studio.models import AlignmentTrack, AspectProfile, WordTiming
+from src.studio.static_guard import validate_manim_source
 
 _KIT_DIR = Path(__file__).resolve().parent
 
@@ -295,3 +298,65 @@ def test_components_lazy_manim_builders_and_safe_zone_fitting(
 
     footer = attribution_footer("Source (CC-BY-4.0)", layout=layout, font_profile=fr_profile)
     assert footer.pos[1] - footer.height / 2.0 >= layout.y_min_safe - 1e-6
+
+
+# Verify BeatClock.from_json_file, load_scene_workspace, and fail-closed rejections.
+def test_beat_clock_from_json_and_load_scene_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `BeatClock.from_json_file` and `load_scene_workspace` contracts."""
+    fr, en = tmp_path / "fr", tmp_path / "en"
+    for root, loc, title in ((fr, "fr-FR", "Cache KV rapide"), (en, "en-US", "Fast KV Cache")):
+        (root / "locales").mkdir(parents=True)
+        (root / "alignment.json").write_text(_make_alignment(loc).model_dump_json())
+        (root / "locales" / f"{loc}.json").write_text(
+            json.dumps({"locale": loc, "strings": {"hook.title": title}})
+        )
+    # Valid, default cwd, missing, and corrupt alignment.json checks.
+    assert BeatClock.from_json_file(fr / "alignment.json").locale == "fr-FR"
+    monkeypatch.chdir(fr)
+    assert BeatClock.from_json_file().total_duration == 5.0
+    (tmp_path / "bad.json").write_text("{bad")
+    for bad_path in (tmp_path / "missing.json", tmp_path / "bad.json"):
+        with pytest.raises(AudioQaError):
+            BeatClock.from_json_file(bad_path)
+    # Explicit fr-FR + aspect aliases and locale=None master reuse on en-US.
+    land, port = AspectProfile.LANDSCAPE_16X9, AspectProfile.PORTRAIT_9X16
+    l1, c1, s1, f1 = load_scene_workspace(locale="fr-fr", aspect="LANDSCAPE_16X9", work_dir=fr)
+    assert l1.aspect_profile == land and c1.locale == "fr-FR" and f1.font_family == "Noto Sans"
+    assert s1.get("hook.title") == "Cache KV rapide"
+    assert load_scene_workspace(aspect="9:16", work_dir=fr)[0].aspect_profile == port
+    monkeypatch.chdir(en)
+    l2, c2, s2, f2 = load_scene_workspace(aspect=" 16:9 ")
+    assert l2.aspect_profile == land and c2.locale == s2.locale == f2.locale == "en-US"
+    assert s2.get("hook.title") == "Fast KV Cache"
+    assert load_scene_workspace(aspect="PORTRAIT_9X16", work_dir=en)[0].aspect_profile == port
+    # Fail-closed rejections: traversal locale, invalid aspect, missing bundle/alignment.
+    with pytest.raises(LocaleError):
+        load_scene_workspace(locale="../etc", work_dir=fr)
+    for bad_kw in ({"locale": "fr-FR", "aspect": "SQUARE"}, {"locale": "es-ES"}):
+        with pytest.raises(RenderError):
+            load_scene_workspace(work_dir=fr, **bad_kw)
+    with pytest.raises(AudioQaError):
+        load_scene_workspace(aspect="16:9", work_dir=tmp_path)
+
+
+# Verify a realistic Manim Scene script using lucidia_manim_kit passes static_guard.
+def test_realistic_manim_scene_passes_static_guard() -> None:
+    """Verify realistic Manim `Scene` source using `lucidia_manim_kit` passes AST guard."""
+    validate_manim_source(
+        "from manim import DOWN, FadeIn, Group, Scene\n"
+        "from lucidia_manim_kit import (architecture_dag, attribution_footer, code_card,\n"
+        "    dim_and_reveal_tex, load_scene_workspace, safe_text)\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        ly, ck, st, fp = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        t = safe_text(st.get('hook.title'), layout=ly, font_profile=fp)\n"
+        "        c = code_card('x = 1', layout=ly, font_profile=fp)\n"
+        "        d = architecture_dag([('a', st.get('k'))], [], layout=ly, font_profile=fp)\n"
+        "        e = dim_and_reveal_tex(['a^2'], active_index=0, layout=ly)\n"
+        "        f = attribution_footer('CC-BY-4.0', layout=ly, font_profile=fp)\n"
+        "        self.play(FadeIn(Group(t, c, d, e).arrange(DOWN)), FadeIn(f))\n"
+        "        self.wait(ck.spend(ck.at('cache')))\n"
+        "        if ck.remaining() > 0.05: self.wait(ck.remaining())\n"
+    )

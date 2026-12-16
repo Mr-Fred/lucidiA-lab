@@ -20,6 +20,7 @@ from lucidia_manim_kit.layout import (
     BeatClock,
     CanvasLayout,
     LocaleStringTable,
+    load_scene_workspace,
     srt_from_alignment,
     wrap_localized_text,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "attribution_footer",
     "code_card",
     "dim_and_reveal_tex",
+    "load_scene_workspace",
     "safe_text",
     "srt_from_alignment",
     "wrap_localized_text",
