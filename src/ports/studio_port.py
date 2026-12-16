@@ -101,6 +101,8 @@ class ScriptSynthesisPort(Protocol):
         visual_style: VisualStyle,
         aspect_profile: AspectProfile,
         endpoint: ModelEndpointSpec,
+        *,
+        human_notes: Sequence[str] = (),
     ) -> SceneBlueprint:
         """Synthesize a language-neutral `SceneBlueprint` from a curated brief.
 
@@ -109,6 +111,7 @@ class ScriptSynthesisPort(Protocol):
             visual_style: Clean-room visual rendering backend for the scene.
             aspect_profile: Target aspect ratio profile (`16:9` or `9:16`).
             endpoint: Resolved `ModelEndpointSpec` for `BLUEPRINT_ARCHITECT`.
+            human_notes: Optional reviewer guidance from prior HITL clarification/Gate 2.
 
         Returns:
             Validated immutable `SceneBlueprint`.
@@ -121,6 +124,8 @@ class ScriptSynthesisPort(Protocol):
         blueprint: SceneBlueprint,
         font_profile: LocaleFontProfile,
         endpoint: ModelEndpointSpec,
+        *,
+        human_notes: Sequence[str] = (),
     ) -> LocalizedScriptPack:
         """Localize storyboard keys and narration beats for a single target locale.
 
@@ -129,6 +134,7 @@ class ScriptSynthesisPort(Protocol):
             blueprint: Language-neutral `SceneBlueprint` defining beat and string keys.
             font_profile: Canonical `LocaleFontProfile` dictating direction and fonts.
             endpoint: Resolved `ModelEndpointSpec` for `LOCALE_TRANSLATOR`.
+            human_notes: Optional reviewer guidance from prior HITL clarification/Gate 2.
 
         Returns:
             Typography-validated `LocalizedScriptPack` for `font_profile.locale`.

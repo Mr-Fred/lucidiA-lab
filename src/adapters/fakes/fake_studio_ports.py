@@ -130,6 +130,7 @@ class ScriptSynthesisCall:
     aspect_profile: AspectProfile
     endpoint: ModelEndpointSpec
     blueprint_scene_id: str | None = None
+    human_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -240,6 +241,8 @@ class FakeScriptSynthesisPort:
         visual_style: VisualStyle,
         aspect_profile: AspectProfile,
         endpoint: ModelEndpointSpec,
+        *,
+        human_notes: Sequence[str] = (),
     ) -> SceneBlueprint:
         """Record call metadata and return a scripted or default `SceneBlueprint`.
 
@@ -248,12 +251,19 @@ class FakeScriptSynthesisPort:
             visual_style: Target rendering style.
             aspect_profile: Target aspect ratio profile.
             endpoint: Endpoint specification for `BLUEPRINT_ARCHITECT`.
+            human_notes: Optional HITL reviewer notes forwarded to synthesis.
 
         Returns:
             Scripted or deterministic default `SceneBlueprint`.
         """
         rec = ScriptSynthesisCall(
-            "blueprint", brief.brief_id, None, visual_style, aspect_profile, endpoint
+            "blueprint",
+            brief.brief_id,
+            None,
+            visual_style,
+            aspect_profile,
+            endpoint,
+            human_notes=tuple(human_notes),
         )
         # Log attempt before popping so scripted failures remain observable in telemetry.
         self.calls.append(rec)
@@ -277,6 +287,8 @@ class FakeScriptSynthesisPort:
         blueprint: SceneBlueprint,
         font_profile: LocaleFontProfile,
         endpoint: ModelEndpointSpec,
+        *,
+        human_notes: Sequence[str] = (),
     ) -> LocalizedScriptPack:
         """Record call metadata and build a policy-aligned `LocalizedScriptPack`.
 
@@ -285,6 +297,7 @@ class FakeScriptSynthesisPort:
             blueprint: Storyboard blueprint defining beat and string keys.
             font_profile: Expected `LocaleFontProfile` for the target locale.
             endpoint: Endpoint specification for `LOCALE_TRANSLATOR`.
+            human_notes: Optional HITL reviewer notes forwarded to localization.
 
         Returns:
             Scripted or policy-aligned `LocalizedScriptPack`.
@@ -297,6 +310,7 @@ class FakeScriptSynthesisPort:
             blueprint.aspect_profile,
             endpoint,
             blueprint.scene_id,
+            tuple(human_notes),
         )
         # Track both unified calls and locale-specific calls for fan-out assertions.
         self.calls.append(rec)

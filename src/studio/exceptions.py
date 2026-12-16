@@ -7,6 +7,8 @@ explicit exception chaining without bare catches.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from src.curation.exceptions import LucidiaError
 
 
@@ -40,9 +42,43 @@ class RenderError(StudioError):
     """Raised when scene compilation or media rendering fails."""
 
 
+# Micro-agent clarification request surfaced cleanly to ADK Workflow hitl_clarify.
+class ClarificationRequestedError(StudioError):
+    """Raised when a Stage A agent requests clarification before proceeding."""
+
+    def __init__(self, questions: Sequence[str], blocking_reason: str = "") -> None:
+        """Initialize clarification request metadata.
+
+        Args:
+            questions: Human clarification questions returned by the agent.
+            blocking_reason: Summary describing why synthesis cannot continue safely.
+        """
+        self.questions = tuple(str(q) for q in questions)
+        self.blocking_reason = blocking_reason
+        super().__init__(blocking_reason or "Clarification requested: " + "; ".join(self.questions))
+
+
+# Micro-agent voluntary escalation routed immediately to ADK Workflow hitl_rescue.
+class HumanEscalationError(StudioError):
+    """Raised when an agent voluntarily escalates an unrecoverable failure to a human."""
+
+    def __init__(self, reason: str, attempted_fixes: Sequence[str] = ()) -> None:
+        """Initialize human escalation diagnostics.
+
+        Args:
+            reason: Concise explanation of the blocking failure.
+            attempted_fixes: Diagnostic summary of approaches already tried by the agent.
+        """
+        self.reason = reason
+        self.attempted_fixes = tuple(str(f) for f in attempted_fixes)
+        super().__init__(f"Human escalation requested: {reason}")
+
+
 # Explicit sorted exports required by Ruff RUF022.
 __all__ = [
     "AudioQaError",
+    "ClarificationRequestedError",
+    "HumanEscalationError",
     "ModelRoutingError",
     "PixelQaError",
     "RenderError",

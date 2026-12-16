@@ -27,13 +27,9 @@ from src.curation.exceptions import SchemaValidationError
 from src.curation.locale_policy import LocaleFontProfile, resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief
 from src.ports.storage_port import StoragePort
+from src.studio import locale_pack as lp
 from src.studio import models as sm
 from src.studio.exceptions import PixelQaError, StaticGuardError, StudioError
-from src.studio.locale_pack import (
-    LocalizedScriptPack,
-    PhoneticEntry,
-    restore_preserved_terms,
-)
 from src.studio.model_routing import ModelEndpointSpec
 from src.studio.scene_linter import lint_scene_candidate
 
@@ -60,7 +56,7 @@ class _LocalizedTranslationPayload(BaseModel):
     model_config = _STRICT_CONFIG
     strings: dict[str, str]
     narration_beats: dict[str, str]
-    phonetic_glossary: tuple[PhoneticEntry, ...] = ()
+    phonetic_glossary: tuple[lp.PhoneticEntry, ...] = ()
     title: str = Field(min_length=1)
     description: str = Field(min_length=1)
     hashtags: tuple[str, ...] = ()
@@ -184,14 +180,14 @@ class StudioLlmAdapter:
         )
         self._storage.record_budget_usage(
             BudgetUsageEntry(
-                entry_id=f"studio-{uuid.uuid4().hex}",
-                billing_month=self._billing_month_fn(),
-                provider=ep.provider,
-                operation=operation,
-                estimated_usd=usd,
-                recorded_at=now_iso,
-                input_tokens=raw.input_tokens,
-                output_tokens=raw.output_tokens,
+                f"studio-{uuid.uuid4().hex}",
+                self._billing_month_fn(),
+                ep.provider,
+                operation,
+                usd,
+                now_iso,
+                raw.input_tokens,
+                raw.output_tokens,
             )
         )
 
@@ -201,6 +197,8 @@ class StudioLlmAdapter:
         visual_style: sm.VisualStyle,
         aspect_profile: sm.AspectProfile,
         endpoint: ModelEndpointSpec,
+        *,
+        human_notes: Sequence[str] = (),
     ) -> sm.SceneBlueprint:
         """Synthesize a language-neutral `SceneBlueprint` from fenced brief markdown.
 
@@ -209,6 +207,7 @@ class StudioLlmAdapter:
             visual_style: Target clean-room visual engine.
             aspect_profile: Target aspect ratio profile (`16:9` or `9:16`).
             endpoint: Resolved `ModelEndpointSpec` for `BLUEPRINT_ARCHITECT`.
+            human_notes: Optional HITL reviewer notes (wired fully in Layer 3 cutover).
 
         Returns:
             Strictly validated immutable `SceneBlueprint`.
@@ -217,6 +216,7 @@ class StudioLlmAdapter:
             SchemaValidationError: If the LLM emits invalid or extra JSON fields.
             StudioError: If the underlying transport fails.
         """
+        del human_notes
         # Fence untrusted source markdown before prompt assembly to block IPI attacks.
         fenced = fence_untrusted_content(
             brief.brief_id, brief.primary_url, brief.merged_source_markdown
@@ -266,7 +266,9 @@ class StudioLlmAdapter:
         blueprint: sm.SceneBlueprint,
         font_profile: LocaleFontProfile,
         endpoint: ModelEndpointSpec,
-    ) -> LocalizedScriptPack:
+        *,
+        human_notes: Sequence[str] = (),
+    ) -> lp.LocalizedScriptPack:
         """Localize storyboard strings and narration beats with fail-closed `X1000X` masking.
 
         Args:
@@ -274,6 +276,7 @@ class StudioLlmAdapter:
             blueprint: Storyboard blueprint defining beat and string keys.
             font_profile: Target `LocaleFontProfile`.
             endpoint: Resolved `ModelEndpointSpec` for `LOCALE_TRANSLATOR`.
+            human_notes: Optional HITL reviewer notes (wired fully in Layer 3 cutover).
 
         Returns:
             Validated `LocalizedScriptPack` aligned with `font_profile`.
@@ -282,6 +285,7 @@ class StudioLlmAdapter:
             SchemaValidationError: If JSON fails `extra="forbid"` or `X1000X` tokens drift.
             StudioError: If the underlying transport fails.
         """
+        del human_notes
         # Resolve canonical font profile and build grounded user prompt + X1000X token map.
         fp = resolve_locale_font_profile(font_profile.locale)
         prompt, token_map, tokens_json = sjt.build_localize_prompt(brief, blueprint, fp)
@@ -309,7 +313,7 @@ class StudioLlmAdapter:
                 NFC-normalized string with preserved technical terms restored.
             """
             sub_map = {tok: term for tok, term in token_map.items() if tok in text}
-            return normalize_unicode_nfc(restore_preserved_terms(text, sub_map))
+            return normalize_unicode_nfc(lp.restore_preserved_terms(text, sub_map))
 
         active_prompt = prompt
         # Retry bounded schema or placeholder failures once with deterministic feedback.
@@ -325,9 +329,9 @@ class StudioLlmAdapter:
                 joined = "\n".join(
                     [*vals, *payload.strings.values(), *payload.narration_beats.values()]
                 )
-                restore_preserved_terms(joined, token_map)
+                lp.restore_preserved_terms(joined, token_map)
                 # Bind canonical font profile and mandatory CC-BY-4.0 attribution footer.
-                return LocalizedScriptPack(
+                return lp.LocalizedScriptPack(
                     brief_id=brief.brief_id,
                     locale=fp.locale,
                     script_direction=fp.direction,
@@ -367,7 +371,7 @@ class StudioLlmAdapter:
     async def generate_scene_code(
         self,
         blueprint: sm.SceneBlueprint,
-        script_pack: LocalizedScriptPack,
+        script_pack: lp.LocalizedScriptPack,
         alignment: sm.AlignmentTrack,
         endpoint: ModelEndpointSpec,
         *,
@@ -504,17 +508,15 @@ class StudioLlmAdapter:
         )
         # Forward only storyboard intent and font profile; never send scene source or retries.
         b_meta = [{"beat_id": b.beat_id, "visual_intent": b.visual_intent} for b in blueprint.beats]
-        prompt = json.dumps(
-            {
-                "scene_id": blueprint.scene_id,
-                "aspect_profile": blueprint.aspect_profile.value,
-                "locale": font_profile.locale,
-                "direction": font_profile.direction,
-                "font_family": font_profile.font_family,
-                "beats": b_meta,
-            },
-            ensure_ascii=False,
-        )
+        meta = {
+            "scene_id": blueprint.scene_id,
+            "aspect_profile": blueprint.aspect_profile.value,
+            "locale": font_profile.locale,
+            "direction": font_profile.direction,
+            "font_family": font_profile.font_family,
+            "beats": b_meta,
+        }
+        prompt = json.dumps(meta, ensure_ascii=False)
         raw = await self._transport.generate(
             endpoint=endpoint,
             system_instruction=sys_inst,

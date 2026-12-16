@@ -68,6 +68,7 @@ from src.studio import (
     get_model_routing_profile,
     write_gate2_review_sheet,
 )
+from src.studio.exceptions import ClarificationRequestedError, HumanEscalationError
 from src.studio.graph_state import (
     ClarificationResponse,
     Gate2Decision,
@@ -77,6 +78,7 @@ from src.studio.graph_state import (
     hitl_kind_for_interrupt,
     load_run_state,
 )
+from src.studio.models import SceneBlueprint
 
 # Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
 _ORIG_SOCKET = socket.socket
@@ -303,6 +305,7 @@ def _make_orchestrator(
     *,
     profile_id: str = "hybrid_ultra_v1",
     routing_override: ModelRoutingProfile | None = None,
+    blueprint_outcomes: Sequence[SceneBlueprint | Exception] | None = None,
     locale_pack_outcomes: Sequence[LocalizedScriptPack | Exception] | None = None,
     asr_outcomes_override: Sequence[AudioTranscriptionResult | Exception] | None = None,
     coder_outcomes: Sequence[str | Exception] | None = None,
@@ -323,7 +326,9 @@ def _make_orchestrator(
         )
         for loc in ordered_locales
     ]
-    script = FakeScriptSynthesisPort(locale_pack_outcomes=locale_pack_outcomes)
+    script = FakeScriptSynthesisPort(
+        blueprint_outcomes=blueprint_outcomes, locale_pack_outcomes=locale_pack_outcomes
+    )
     tts = FakeTtsPort()
     asr = FakeAudioTranscriptionPort(outcomes=asr_outcomes)
     coder = FakeSceneCoderPort(outcomes=coder_outcomes)
@@ -1029,3 +1034,73 @@ def test_graph_state_contracts_and_json_roundtrip() -> None:
     reloaded = load_run_state(json.loads(json.dumps(state.model_dump(mode="json"))))
     assert reloaded.session_id == "s-json"
     assert verify_brief_integrity(reloaded.brief)
+
+
+# Dynamic agent clarification, incomplete-draft skip guard, and voluntary escalation routing.
+def test_dynamic_clarification_skip_incomplete_redraft_and_voluntary_escalation(
+    tmp_path: Path,
+) -> None:
+    """Verify clarification redrafts, skip without blueprint, and voluntary escalation."""
+    brief = _make_brief(("fr-FR",))
+
+    # 1. Architect requests clarification -> human answers -> redraft receives human_notes.
+    b_clar = _make_orchestrator(
+        ("fr-FR",),
+        blueprint_outcomes=[ClarificationRequestedError(["Which GPU?"], "need hw")],
+    )
+    p1 = asyncio.run(b_clar.orchestrator.start(brief=brief, reviews_dir=tmp_path / "clar_ans"))
+    assert p1.status is StudioGraphStatus.AWAITING_HITL_CLARIFICATION
+    assert p1.pending_interrupt is not None
+    assert p1.pending_interrupt.payload["unclear_items"] == ["Which GPU?"]
+    assert len(b_clar.script.blueprint_calls) == 1
+
+    p2 = asyncio.run(
+        b_clar.orchestrator.resume(
+            session_id=p1.session_id,
+            interrupt_id=p1.pending_interrupt.interrupt_id,
+            response={"answer": "RTX 4090", "skip_unclear_items": False},
+        )
+    )
+    assert p2.status is StudioGraphStatus.AWAITING_HITL_GATE2
+    assert len(b_clar.script.blueprint_calls) == 2
+    assert any("RTX 4090" in note for note in b_clar.script.blueprint_calls[1].human_notes)
+
+    # 2. skip_unclear_items=True when blueprint is None must still redraft under fresh revision.
+    b_skip = _make_orchestrator(
+        ("fr-FR",),
+        blueprint_outcomes=[ClarificationRequestedError(["Which GPU?"], "need hw")],
+    )
+    p_skip1 = asyncio.run(
+        b_skip.orchestrator.start(brief=brief, reviews_dir=tmp_path / "clar_skip")
+    )
+    assert p_skip1.pending_interrupt is not None
+    p_skip2 = asyncio.run(
+        b_skip.orchestrator.resume(
+            session_id=p_skip1.session_id,
+            interrupt_id=p_skip1.pending_interrupt.interrupt_id,
+            response={"answer": "", "skip_unclear_items": True},
+        )
+    )
+    assert p_skip2.status is StudioGraphStatus.AWAITING_HITL_GATE2
+    assert p_skip2.revision >= 2
+    assert len(b_skip.script.blueprint_calls) == 2
+    assert b_skip.tts.call_count == 0
+
+    # 3. Voluntary HumanEscalationError in SceneCoder routes straight to rescue on attempt 1.
+    b_esc = _make_orchestrator(
+        ("fr-FR",),
+        coder_outcomes=[HumanEscalationError("stuck", ["fix1"])],
+    )
+    p_g2 = asyncio.run(b_esc.orchestrator.start(brief=brief, reviews_dir=tmp_path / "esc"))
+    assert p_g2.pending_interrupt is not None
+    p_rescue = asyncio.run(
+        b_esc.orchestrator.resume(
+            session_id=p_g2.session_id,
+            interrupt_id=p_g2.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "human_notes": ""},
+        )
+    )
+    assert p_rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert p_rescue.pending_interrupt is not None
+    assert b_esc.coder.call_count == 1
+    assert p_rescue.pending_interrupt.payload["compile_tries"] == 1
