@@ -409,14 +409,18 @@ class StudioLlmAdapter:
             'strings.get("<key>"), layout=layout, font_profile=font), code_card(code, '
             "layout=layout, font_profile=font), architecture_dag(nodes, edges, layout=layout, "
             "font_profile=font), dim_and_reveal_tex(tex_lines, active_index=0, layout=layout); "
-            "use Group(...) (never VGroup). Pace across clock.total_duration with "
-            "rt = clock.spend(clock.cursor + dt); self.play(FadeIn(group), run_time=max(0.2, rt)) "
-            "(EVERY self.play MUST pass >=1 Animation like FadeIn/FadeOut/Create/Write; NEVER "
-            "self.play(), self.play(run_time=...), or unguarded self.play(*anims); use "
-            "self.wait(dt) for pauses), add "
-            "subtle motion before waiting so no consecutive frames freeze, and end with "
-            "if clock.remaining() > 0.05: self.wait(clock.remaining()). Never hardcode prose "
-            "outside strings.get(...), locale, aspect, and attribution_footer. "
+            "use Group(...) (never VGroup). Create and Write ONLY work on single VMobjects "
+            "(Rectangle, RoundedRectangle, Arrow, Line, safe_text), NEVER on Group, code_card, "
+            "architecture_dag, or dim_and_reveal_tex (always use FadeIn/FadeOut for those). "
+            "Pace evenly across clock.total_duration with step = clock.total_duration / max(1, "
+            "len(beats)): for each beat allocate rt = clock.spend(clock.cursor + step * 0.85) "
+            "with self.play(FadeIn(group), run_time=max(0.2, rt)) or subtle .animate.shift / "
+            "scale (EVERY self.play MUST pass >=1 Animation; NEVER self.play(), "
+            "self.play(run_time=...), or unguarded self.play(*anims)), keep any self.wait(...) "
+            "<= 0.3s, and if clock.remaining() > 0.05 finish with a gentle .animate pulse or "
+            "FadeOut(..., run_time=clock.remaining()) rather than a long trailing self.wait so "
+            "consecutive sampled frames never freeze. Never hardcode prose outside "
+            "strings.get(...), locale, aspect, and attribution_footer. "
             'Return ONLY JSON: {"source_code": "<python>"}.'
         )
         # Include beats (with code_snippet & math_tex), footer, prior_source, and repair_feedback.

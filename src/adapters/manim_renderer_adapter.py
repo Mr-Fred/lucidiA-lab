@@ -427,15 +427,21 @@ class ManimRendererAdapter:
         if not math.isfinite(video_dur) or video_dur <= 0.0:
             raise RenderError(f"ffprobe duration must be finite and > 0.0, got {video_dur!r}.")
 
-        # 3. Mux video + narration audio + .srt captions, applying tpad clone if audio overflows.
+        # 3. Mux video + narration audio + .srt captions, padding or fitting moderate overshoot.
         final_mp4 = work_dir / f"{blueprint.scene_id}_{locale}.mp4"
         mux_cmd: list[str] = [self._ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", audio_path.strip()]
         if srt_text.strip():
             mux_cmd.extend(["-i", str(srt_path)])
-        # Extend final frame via tpad clone whenever localized audio exceeds video duration.
-        pad_delta = round(float(alignment.total_duration_seconds) - video_dur, 6)
+        target_dur = float(alignment.total_duration_seconds)
+        pad_delta = round(target_dur - video_dur, 6)
+        fitted_overshoot = False
+        # Extend final frame via tpad clone if audio overflows; setpts-fit moderate video overshoot.
         if pad_delta > 1e-6:
             mux_cmd.extend(["-vf", f"tpad=stop_mode=clone:stop_duration={pad_delta:.6f}"])
+        elif pad_delta < -1e-6 and video_dur <= target_dur * 2.0:
+            pts_factor = round(target_dur / video_dur, 6)
+            mux_cmd.extend(["-vf", f"setpts={pts_factor:.6f}*PTS"])
+            fitted_overshoot = True
         mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac"])
         if srt_text.strip():
             mux_cmd.extend(["-c:s", "mov_text"])
@@ -447,7 +453,7 @@ class ManimRendererAdapter:
             raise RenderError(f"ffmpeg mux failed (rc={mux_res.returncode}): {mux_res.stderr}")
 
         # 4. Generate 2x2 contact sheet PNG + downsampled grayscale frames for Gate A.
-        effective_dur = round(max(video_dur, float(alignment.total_duration_seconds)), 6)
+        effective_dur = round(target_dur if fitted_overshoot else max(video_dur, target_dur), 6)
         sample_fps = round(4.0 / effective_dur, 6)
         sheet_png = work_dir / f"{blueprint.scene_id}_{locale}_sheet.png"
         telemetry_gray = work_dir / "telemetry.gray"

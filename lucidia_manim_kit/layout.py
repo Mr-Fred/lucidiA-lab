@@ -310,14 +310,15 @@ class BeatClock:
         return self._alignment.at_word(word, occurrence=occurrence)
 
     def spend(self, target_time: float) -> float:
-        """Advance the monotonic cursor toward `target_time` and return non-negative wait delta.
+        """Advance the monotonic cursor toward `target_time` clamped to `total_duration`.
 
         Args:
-            target_time: Target timeline timestamp in seconds (`>= 0.0`).
+            target_time: Target timeline timestamp in seconds (`>= 0.0`), clamped at
+                `self.total_duration` so scene timelines do not overshoot narration.
 
         Returns:
-            Non-negative delta `max(0.0, target_time - previous_cursor)` safe to pass
-            to `Scene.wait(delta)`. Never moves the cursor backward.
+            Non-negative delta `max(0.0, min(target_time, total_duration) - previous_cursor)`
+            safe to pass to `Scene.wait(delta)`. Never moves the cursor backward.
 
         Raises:
             AudioQaError: If `target_time` is bool, non-finite, or `< 0.0`.
@@ -326,12 +327,14 @@ class BeatClock:
             target = _require_finite_float(target_time, "target_time", allow_zero=True)
         except ValueError as err:
             raise AudioQaError(str(err)) from err
+        # Clamp target to total_duration so scene timelines never overshoot narration audio.
+        clamped = min(target, self.total_duration)
         # Clamp already-elapsed target timestamps to a 0.0s wait without rewinding cursor.
-        if target <= self._cursor:
+        if clamped <= self._cursor:
             return 0.0
         # Advance cursor monotonically forward and compute exact wait duration.
-        delta = round(target - self._cursor, 6)
-        self._cursor = target
+        delta = round(clamped - self._cursor, 6)
+        self._cursor = clamped
         return delta
 
     def remaining(self) -> float:

@@ -112,6 +112,12 @@ def test_beat_clock_monotonic_non_negative_spend_and_remaining() -> None:
     assert clock.spend(t_req) == pytest.approx(1.6, abs=1e-6)
     assert clock.remaining() == pytest.approx(2.6, abs=1e-6)
 
+    # Clamping past total_duration spends only remaining time and caps cursor at total_duration.
+    assert clock.spend(99.0) == pytest.approx(2.6, abs=1e-6)
+    assert clock.cursor == 5.0
+    assert clock.remaining() == 0.0
+    assert clock.spend(100.0) == 0.0
+
     # Reject negative wait targets fail-closed with AudioQaError.
     with pytest.raises(AudioQaError):
         clock.spend(-0.1)

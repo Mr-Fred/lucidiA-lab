@@ -904,6 +904,9 @@ def test_p2_ec06_gate_a_pixel_qa_and_critique_verdict() -> None:
     assert bad_report.overlapping_frames == (2,)
     assert bad_report.max_observed_iou > 0.15
     assert bad_report.duration_drift_seconds == 1.0
+    joined_violations = "\n".join(bad_report.violations)
+    assert "scene=6.00s is too long vs audio=5.00s" in joined_violations
+    assert "avoid long self.wait pauses" in joined_violations
 
     # Invalid kwargs raise PixelQaError; invalid BoundingBox or verdict raises ValidationError.
     with pytest.raises(PixelQaError):

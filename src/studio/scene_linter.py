@@ -41,6 +41,7 @@ _KIT_CALLS: dict[str, object] = {
         "attribution_footer wrap_localized_text srt_from_alignment"
     )
 }
+_GROUP_BUILDERS: frozenset[str] = _ws("Group code_card architecture_dag dim_and_reveal_tex")
 
 
 # Frozen lint report with line-numbered repair formatting for SceneCoder retries.
@@ -139,6 +140,7 @@ class _SceneAstChecker:
         self.table_vars: set[str] = {"strings"}
         self.deferred: list[_FnTask] = []
         self._cls_attrs: set[str] = set()
+        self.group_vars: set[str] = set()
 
     def check_module(self, tree: ast.Module) -> None:
         """Run Pass 1 (module scope) and Pass 2 (callable bodies) on `tree`.
@@ -174,14 +176,25 @@ class _SceneAstChecker:
                         elts = t.elts if isinstance(t, ast.Tuple) else ()
                         if len(elts) >= 3 and isinstance(elts[2], ast.Name):
                             self.table_vars.add(elts[2].id)
+                is_grp = self._is_group_expr(s.value)
                 for t in s.targets:
                     if isinstance(t, ast.Subscript):
                         self._expr(t.value, scope)
                         self._expr(t.slice, scope)
+                    if isinstance(t, ast.Name):
+                        if is_grp:
+                            self.group_vars.add(t.id)
+                        else:
+                            self.group_vars.discard(t.id)
                     _bind_target(t, scope)
             elif isinstance(s, ast.AnnAssign):
                 if s.value is not None:
                     self._expr(s.value, scope)
+                    if isinstance(s.target, ast.Name):
+                        if self._is_group_expr(s.value):
+                            self.group_vars.add(s.target.id)
+                        else:
+                            self.group_vars.discard(s.target.id)
                 if not self.future_ann:
                     self._expr(s.annotation, scope)
                 _bind_target(s.target, scope)
@@ -275,17 +288,25 @@ class _SceneAstChecker:
         for m in methods:
             self.deferred.append((m, scope, is_scene, cls_attrs))
 
+    def _is_group_expr(self, node: ast.AST) -> bool:
+        """Return True when `node` constructs or references a non-VMobject Group container."""
+        if isinstance(node, ast.Name):
+            return node.id in self.group_vars
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            return self.kit_aliases.get(node.func.id, node.func.id) in _GROUP_BUILDERS
+        return False
+
     def _check_fn(self, fn: _FnNode, base: set[str], in_sc: bool, attrs: set[str]) -> None:
         """Verify default args and sequential body scope for a single function/method."""
-        prev = (self._in_scene, self._cls_attrs)
-        self._in_scene, self._cls_attrs = in_sc, attrs
+        prev = (self._in_scene, self._cls_attrs, self.group_vars)
+        self._in_scene, self._cls_attrs, self.group_vars = in_sc, attrs, set()
         try:
             for d in (*fn.args.defaults, *(x for x in fn.args.kw_defaults if x is not None)):
                 self._expr(d, base)
             # Seed local scope with enclosing scope plus all declared parameter names.
             self._stmts(fn.body, set(base) | _arg_names(fn.args), defer=False)
         finally:
-            self._in_scene, self._cls_attrs = prev
+            self._in_scene, self._cls_attrs, self.group_vars = prev
 
     def _expr(self, expr: ast.AST, scope: set[str]) -> None:
         """Verify identifiers, `self.*` attributes, calls, lambdas, and comprehensions."""
@@ -345,6 +366,17 @@ class _SceneAstChecker:
             # Forbid mixing unscaled raw `Text(...)` into `load_scene_workspace` scenes.
             if fn_node.id == "Text" and "load_scene_workspace" in self.kit_aliases.values():
                 self._err(call.lineno, "Forbidden raw Text(...) with load_scene_workspace.")
+            # Forbid Create/Write on non-VMobject Group and kit container outputs.
+            if (
+                fn_node.id in {"Create", "Write"}
+                and call.args
+                and self._is_group_expr(call.args[0])
+            ):
+                self._err(
+                    call.lineno,
+                    f"{fn_node.id}(...) only works on VMobjects, not Group/kit containers; "
+                    "use FadeIn(...) instead.",
+                )
         elif isinstance(fn_node, ast.Attribute):
             # Reject empty/literal Scene.play calls, unguarded *mobjects, and wait(<=0).
             s_attr = _self_attr(fn_node, ast.Load) if self._in_scene else None

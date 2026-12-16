@@ -487,6 +487,71 @@ def test_p2_ec12_sandboxed_manim_and_piper_scrubbed_env_shell_false_timeout(
         assert "GITHUB_TOKEN" not in env
 
 
+# Verify moderate Manim overshoot is time-fitted via setpts while extreme overshoot fails Gate A.
+def test_manim_renderer_time_fits_moderate_overshoot_and_rejects_extreme(tmp_path: Path) -> None:
+    """Verify moderate video overshoot uses `setpts` while `> 2x` overshoot stays unscaled.
+
+    Args:
+        tmp_path: Pytest temporary workspace directory.
+    """
+    probed_dur = "9.00\n"
+    mux_cmds: list[list[str]] = []
+
+    class _OvershootRunner:
+        """Fake SubprocessRunner returning configurable ffprobe durations and logging mux args."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Record ffmpeg mux commands and return mocked ffprobe durations."""
+            del cwd, env, timeout_seconds, input_text
+            cmd = list(argv)
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, probed_dur, "")
+            if cmd[0] == "ffmpeg" and "-c:v" in cmd:
+                mux_cmds.append(cmd)
+            return SubprocessResult(0, "", "")
+
+    renderer = ManimRendererAdapter(
+        runner=_OvershootRunner(),
+        default_output_dir=str(tmp_path / "renders"),
+        timeout_seconds=30.0,
+    )
+    bp = _make_blueprint()
+    pack = _make_pack("fr-FR")
+    alignment = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="Bonjour", start=0.0, end=6.0),),
+        total_duration_seconds=6.0,
+    )
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(_make_wav_bytes(6.0))
+
+    # 1. Moderate overshoot (9.0s <= 2.0 * 6.0s) scales PTS cleanly to 6.0s without tpad.
+    mod_res = asyncio.run(
+        renderer.render_scene(_CLEAN_MANIM_CODE, bp, pack, alignment, str(audio_file))
+    )
+    assert any("setpts=0.666667*PTS" in arg for arg in mux_cmds[0])
+    assert not any("tpad=" in arg for arg in mux_cmds[0])
+    assert mod_res.scene_duration_seconds == 6.0
+
+    # 2. Extreme overshoot (15.0s > 2.0 * 6.0s) leaves raw duration unscaled so Gate A catches it.
+    mux_cmds.clear()
+    probed_dur = "15.00\n"
+    ext_res = asyncio.run(
+        renderer.render_scene(_CLEAN_MANIM_CODE, bp, pack, alignment, str(audio_file))
+    )
+    assert not any("setpts=" in arg for arg in mux_cmds[0])
+    assert not any("tpad=" in arg for arg in mux_cmds[0])
+    assert ext_res.scene_duration_seconds == 15.0
+
+
 # Verify Gemini AFC/redaction, Ollama multimodal Vision, X1000X checks, and ledger.
 def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

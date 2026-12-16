@@ -202,7 +202,11 @@ def evaluate_gate_a(
     drift = round(abs(scene_dur - align_dur), 6)
     violations: list[str] = []
     if drift > max_drift:
-        violations.append(f"Duration drift {drift:.4f}s exceeds maximum {max_drift:.4f}s.")
+        direction = "too long" if scene_dur > align_dur else "too short"
+        violations.append(
+            f"Duration drift {drift:.4f}s exceeds maximum {max_drift:.4f}s "
+            f"(scene={scene_dur:.2f}s is {direction} vs audio={align_dur:.2f}s)."
+        )
 
     if not frames:
         violations.append("No frames sampled for Gate A evaluation.")
@@ -262,7 +266,10 @@ def evaluate_gate_a(
     if blank:
         violations.append(f"Blank frames detected: {blank}.")
     if frozen:
-        violations.append(f"Frozen consecutive frames detected: {frozen}.")
+        violations.append(
+            f"Frozen consecutive frames detected: {frozen} "
+            "(animate continuously across the full duration; avoid long self.wait pauses)."
+        )
     if overlapping:
         violations.append(f"Bounding-box overlap (IoU > {max_iou:.2f}) on frames: {overlapping}.")
 
