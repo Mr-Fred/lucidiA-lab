@@ -203,13 +203,15 @@ def _build_studio_orchestrator(
             allow_soft_override=bool(args.allow_soft_override),
             session_service=session_service,
         )
-    # Wire concrete Phase 2 adapters and MonthlyBudgetGuard for live Studio execution.
-    attempts = 3 if routing.profile_id == "local_ollama_gpu_v1" else 2
+    # Wire concrete Phase 2 adapters, active framework backend, and MonthlyBudgetGuard.
+    budget_guard = MonthlyBudgetGuard(repo)
+    allow_soft = bool(args.allow_soft_override)
     llm_adapter = StudioLlmAdapter(
         storage=repo,
+        budget_guard=budget_guard,
         billing_month_fn=month_fn,
-        max_schema_attempts=attempts,
-        max_coder_lint_attempts=attempts,
+        allow_soft_override=allow_soft,
+        framework_name=getattr(args, "agent_framework", None) or "google_adk",
     )
     return StudioGraphOrchestrator(
         routing=routing,
@@ -221,9 +223,9 @@ def _build_studio_orchestrator(
         coder_port=llm_adapter,
         renderer_port=ManimRendererAdapter(),
         vision_port=llm_adapter,
-        budget_guard=MonthlyBudgetGuard(repo),
+        budget_guard=budget_guard,
         billing_month_fn=month_fn,
-        allow_soft_override=bool(args.allow_soft_override),
+        allow_soft_override=allow_soft,
         session_service=session_service,
     )
 

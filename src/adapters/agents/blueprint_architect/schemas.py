@@ -1,0 +1,92 @@
+"""Strict Pydantic v2 schemas and grounded prompt builder for Blueprint Architect."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.curation.content_normalizer import fence_untrusted_content
+from src.curation.synthesis_brief import SynthesisBrief
+from src.studio import models as sm
+
+# Strict Pydantic v2 config preventing unexpected keys or NaN/Inf floats.
+_STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+
+# Strict structured submission envelope validated inside submit_blueprint.
+class BlueprintSubmission(BaseModel):
+    """Strict submission schema emitted by the `blueprint_architect` agent."""
+
+    model_config = _STRICT_CONFIG
+
+    scene_id: str = Field(min_length=1)
+    target_duration_seconds: float = Field(gt=0.0)
+    beats: tuple[sm.SceneBeatSpec, ...] = Field(min_length=1)
+
+
+# Construct IPI-fenced user prompt incorporating optional HITL human_notes.
+def build_blueprint_prompt(
+    brief: SynthesisBrief,
+    visual_style: sm.VisualStyle,
+    aspect_profile: sm.AspectProfile,
+    human_notes: Sequence[str] = (),
+) -> str:
+    """Build the grounded user prompt for `blueprint_architect`.
+
+    Args:
+        brief: Immutable `SynthesisBrief` carrying source markdown and terms.
+        visual_style: Target clean-room visual engine.
+        aspect_profile: Target aspect ratio profile (`16:9` or `9:16`).
+        human_notes: Optional reviewer feedback from prior clarification or Gate 2.
+
+    Returns:
+        Grounded prompt string with XML-fenced source content and preserved terms.
+    """
+    # Fence untrusted source markdown before prompt assembly to block IPI attacks.
+    fenced = fence_untrusted_content(
+        brief.brief_id, brief.primary_url, brief.merged_source_markdown
+    )
+    terms_json = json.dumps(list(brief.preserved_tech_terms), ensure_ascii=False)
+    lines = [
+        f"brief_id={brief.brief_id} style={visual_style.value} aspect={aspect_profile.value}",
+        f"locales={','.join(brief.target_locales)} preserved_tech_terms={terms_json}",
+    ]
+    cleaned_notes = [n.strip() for n in human_notes if n.strip()]
+    if cleaned_notes:
+        notes_json = json.dumps(cleaned_notes, ensure_ascii=False)
+        lines.append(f"human_notes={notes_json}")
+    lines.append(fenced)
+    return "\n".join(lines)
+
+
+# Materialize validated domain SceneBlueprint from tool submission payload.
+def materialize_blueprint(
+    submission: BlueprintSubmission,
+    brief: SynthesisBrief,
+    visual_style: sm.VisualStyle,
+    aspect_profile: sm.AspectProfile,
+) -> sm.SceneBlueprint:
+    """Convert validated `BlueprintSubmission` fields into an immutable `SceneBlueprint`.
+
+    Args:
+        submission: Validated `BlueprintSubmission` model.
+        brief: Source `SynthesisBrief` providing `brief_id`.
+        visual_style: Target clean-room visual engine.
+        aspect_profile: Target aspect ratio profile.
+
+    Returns:
+        Validated immutable `SceneBlueprint` domain object.
+    """
+    return sm.SceneBlueprint(
+        brief_id=brief.brief_id,
+        scene_id=submission.scene_id,
+        visual_style=visual_style,
+        aspect_profile=aspect_profile,
+        beats=submission.beats,
+        target_duration_seconds=float(submission.target_duration_seconds),
+    )
+
+
+__all__ = ["BlueprintSubmission", "build_blueprint_prompt", "materialize_blueprint"]

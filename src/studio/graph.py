@@ -124,7 +124,11 @@ async def _stage_a_router(run: gs.StudioRunState) -> str:
 
 
 async def _clarify_router(run: gs.StudioRunState) -> str:
-    """Route clarification outcome to Gate 2 when skipped, else back to Stage A redraft."""
+    """Route skipped clarifications to Gate 2 when complete, else force redraft."""
+    # Skipping without a complete draft must redraft under a fresh revision (new interrupt ids).
+    if run.skip_unclear and (run.blueprint is None or not run.locale_packs):
+        run.revision += 1
+        return "redraft"
     return "gate2" if run.skip_unclear else "redraft"
 
 

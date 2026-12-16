@@ -108,24 +108,37 @@ class StudioStageSteps:
         Args:
             run: Mutable session-persisted `StudioRunState`.
         """
-        # Synthesize language-neutral storyboard blueprint once per revision.
-        bp_ep = self._ep(NodeRole.BLUEPRINT_ARCHITECT, run)
-        bp = await self._script_port.synthesize_blueprint(
-            run.brief, run.visual_style, run.aspect_profile, bp_ep
-        )
+        # Synthesize storyboard blueprint and localized packs, surfacing agent clarifications.
+        notes = tuple(run.human_notes)
         ordered = gs.order_locales_french_first(run.brief.target_locales)
         packs: dict[str, locale_pack.LocalizedScriptPack] = {}
+        try:
+            bp = await self._script_port.synthesize_blueprint(
+                run.brief,
+                run.visual_style,
+                run.aspect_profile,
+                self._ep(NodeRole.BLUEPRINT_ARCHITECT, run),
+                human_notes=notes,
+            )
+            for loc in ordered:
+                ep = self._ep(NodeRole.LOCALE_TRANSLATOR, run)
+                fp = locale_policy.resolve_locale_font_profile(loc)
+                packs[loc] = await self._script_port.localize_script(
+                    run.brief, bp, fp, ep, human_notes=notes
+                )
+        except (exceptions.ClarificationRequestedError, exceptions.HumanEscalationError) as err:
+            # Surface incomplete Stage A draft so hitl_clarify pauses before Gate 2.
+            asks = err.questions if isinstance(err, exceptions.ClarificationRequestedError) else ()
+            run.blueprint, run.locale_packs, run.gate2_decision = None, {}, None
+            run.unclear_items = list(asks) or [str(err)]
+            return
+        # Persist Gate 2 review sheets atomically in French-first order once Stage A succeeds.
         paths: dict[str, str] = {}
         notes_md = gs.render_review_notes(run.revision, run.human_notes)
         reviews_dir = Path(run.reviews_dir)
-        # Localize and atomically persist Gate 2 review sheets in French-first order.
-        for loc in ordered:
-            ep = self._ep(NodeRole.LOCALE_TRANSLATOR, run)
-            fp = locale_policy.resolve_locale_font_profile(loc)
-            packs[loc] = pack = await self._script_port.localize_script(run.brief, bp, fp, ep)
+        for loc, pack in packs.items():
             md = locale_pack.render_hitl_gate2_review_markdown(pack, bp) + notes_md
-            out = gs.write_gate2_review_sheet(reviews_dir, run.brief.brief_id, loc, md)
-            paths[loc] = str(out)
+            paths[loc] = str(gs.write_gate2_review_sheet(reviews_dir, run.brief.brief_id, loc, md))
         # Clear stale Gate 2 decision and flag any missing localized beats or keys.
         run.blueprint, run.locale_packs, run.review_paths = bp, packs, paths
         run.gate2_decision = None
@@ -254,6 +267,11 @@ class StudioStageSteps:
             )
             active.reused_master_code = False
             return "static_guard"
+        except exceptions.HumanEscalationError as err:
+            # Model escalated voluntarily; skip remaining retries and route straight to hitl_rescue.
+            self.record_failure(run, (str(err), *err.attempted_fixes))
+            active.exhausted = True
+            return "failed"
         except exceptions.StudioError as err:
             # BudgetExceededError is not a StudioError subclass and propagates immediately.
             self.record_failure(run, (str(err),))
@@ -385,26 +403,18 @@ class StudioStageSteps:
         Returns:
             Tuple of `(interrupt_id, message, json_safe_payload)`.
         """
-        bid, rev = run.brief.brief_id, run.revision
+        bid, rev, paths = run.brief.brief_id, run.revision, dict(run.review_paths)
         if kind == "clarification":
             return (
                 f"clarify:{bid}:r{rev}",
                 f"Stage A found {len(run.unclear_items)} unclear item(s) for {bid}.",
-                {
-                    "unclear_items": list(run.unclear_items),
-                    "review_paths": dict(run.review_paths),
-                    "revision": rev,
-                },
+                {"unclear_items": list(run.unclear_items), "review_paths": paths, "revision": rev},
             )
         if kind == "gate2":
             return (
                 f"gate2:{bid}:r{rev}",
                 f"Review Gate 2 sheets for {bid} (revision r{rev}).",
-                {
-                    "review_paths": dict(run.review_paths),
-                    "revision": rev,
-                    "human_notes": list(run.human_notes),
-                },
+                {"review_paths": paths, "revision": rev, "human_notes": list(run.human_notes)},
             )
         # Deterministic rescue target selection across Stage B audio vs Stage C scene failures.
         phase: Literal["audio", "scene"]
@@ -504,15 +514,9 @@ class StudioStageSteps:
         Args:
             run: Mutable session-persisted `StudioRunState`.
         """
-        if run.final_status is not None:
-            status = run.final_status
-        else:
-            aborted = any(r.status == "ABORTED_AT_RESCUE" for r in run.locale_results.values())
-            status = (
-                gs.StudioGraphStatus.ABORTED_AT_RESCUE
-                if aborted
-                else gs.StudioGraphStatus.COMPLETED
-            )
+        aborted = any(r.status == "ABORTED_AT_RESCUE" for r in run.locale_results.values())
+        st_cls = gs.StudioGraphStatus
+        status = run.final_status or (st_cls.ABORTED_AT_RESCUE if aborted else st_cls.COMPLETED)
         run.result = self.build_result(run, status, None)
 
     async def route_rescue(self, run: gs.StudioRunState) -> str:

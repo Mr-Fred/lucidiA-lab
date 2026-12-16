@@ -1,0 +1,8 @@
+name = "blueprint_architect"
+role = "BLUEPRINT_ARCHITECT"
+execution_pattern = "tool_loop"
+max_llm_calls = 6
+include_contents = "default"
+shared_tools = ["request_clarification"]
+local_tools = ["submit_blueprint"]
+skills_subdir = "skills"
