@@ -8,6 +8,8 @@ so Context A commands remain free of `google-adk`.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import tempfile
 from collections.abc import Callable
@@ -30,6 +32,7 @@ from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
 from src.adapters.studio_llm_adapter import StudioLlmAdapter
 from src.curation.exceptions import LucidiaError, SchemaValidationError
+from src.curation.locale_policy import resolve_target_locales
 from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
 from src.ports.studio_port import AudioTranscriptionResult
 from src.studio.exceptions import StudioError
@@ -152,7 +155,11 @@ def _seed_dry_run_asr(ckpt: StudioGraphCheckpoint | None) -> FakeAudioTranscript
 
 # Lazily import ADK 2.0 orchestrator and wire dry-run or live Studio adapters.
 def _build_studio_orchestrator(
-    args: argparse.Namespace, repo: SqliteRepository, *, ckpt: StudioGraphCheckpoint | None = None
+    args: argparse.Namespace,
+    repo: SqliteRepository,
+    *,
+    ckpt: StudioGraphCheckpoint | None = None,
+    audio_dir: str = "data/studio/audio",
 ) -> Any:
     """Lazily import `StudioGraphOrchestrator` and wire dry-run or concrete Studio ports.
 
@@ -160,6 +167,7 @@ def _build_studio_orchestrator(
         args: Parsed CLI namespace supplying routing, dry-run, and budget flags.
         repo: Active `SqliteRepository` backing budget ledger reads and writes.
         ckpt: Optional `StudioGraphCheckpoint` used to seed dry-run ASR alignments.
+        audio_dir: Default directory for synthesized TTS audio outputs.
 
     Returns:
         Configured `StudioGraphOrchestrator` instance.
@@ -191,11 +199,19 @@ def _build_studio_orchestrator(
             allow_soft_override=bool(args.allow_soft_override),
         )
     # Wire concrete Phase 2 adapters and MonthlyBudgetGuard for live Studio execution.
-    llm_adapter = StudioLlmAdapter(storage=repo, billing_month_fn=month_fn)
+    attempts = 3 if routing.profile_id == "local_ollama_gpu_v1" else 2
+    llm_adapter = StudioLlmAdapter(
+        storage=repo,
+        billing_month_fn=month_fn,
+        max_schema_attempts=attempts,
+        max_coder_lint_attempts=attempts,
+    )
     return StudioGraphOrchestrator(
         routing=routing,
         script_port=llm_adapter,
-        tts_port=StudioTtsAdapter(storage=repo, billing_month_fn=month_fn),
+        tts_port=StudioTtsAdapter(
+            storage=repo, billing_month_fn=month_fn, default_output_dir=audio_dir
+        ),
         transcription_port=LocalFasterWhisperAdapter(),
         coder_port=llm_adapter,
         renderer_port=ManimRendererAdapter(),
@@ -283,5 +299,73 @@ async def run_studio_render(args: argparse.Namespace, repo: SqliteRepository) ->
             )
 
 
+# Execute a self-contained Stage A+B+C live verification brief in an isolated temp workspace.
+async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> None:
+    """Run an end-to-end Stage A+B+C verification brief for pre-PR gating.
+
+    Args:
+        args: Parsed CLI namespace for `studio-smoke`.
+        repo: Active `SqliteRepository` owned by `run_async_cli()`.
+
+    Raises:
+        StudioError: If any locale is non-approved or rendered artifacts are missing.
+    """
+    raw_locs = [tok.strip() for tok in str(args.locales).split(",") if tok.strip()]
+    canonical_locs = [p.locale for p in resolve_target_locales(raw_locs or ["en-US"])]
+    style = VisualStyle[args.style.strip().upper()]
+    raw_brief: dict[str, Any] = {
+        "brief_id": "brief-studio-smoke",
+        "schema_version": "1.0",
+        "source_locale": "en-US",
+        "target_locales": canonical_locs,
+        "audience_profile_id": "francophone_africa_v1",
+        "primary_url": "https://developers.googleblog.com/en/smoke",
+        "clustered_source_urls": [],
+        "cc_by_attribution_lines": ["Source: Google Developers Blog (CC-BY-4.0)"],
+        "merged_source_markdown": "# Ollama\n\nOllama serves local inference with KV-Cache.",
+        "target_format": "DUAL_FUNNEL",
+        "learner_angles_by_locale": {loc: "Explain Ollama loopback." for loc in canonical_locs},
+        "preserved_tech_terms": ["Ollama", "KV-Cache"],
+    }
+    canon = json.dumps(raw_brief, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    raw_brief["brief_sha256"] = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    # Keep temporary smoke brief, checkpoint, WAV audio, and Manim MP4s off repo workspace.
+    with tempfile.TemporaryDirectory(prefix="lucidia_studio_smoke_") as tmp_str:
+        tmp = Path(tmp_str)
+        brief = SynthesisBrief.model_validate(raw_brief)
+        audio_dir = str(tmp / "audio")
+        kw = dict(brief=brief, reviews_dir=tmp / "reviews", billing_month=args.billing_month)
+        draft = await _build_studio_orchestrator(args, repo, audio_dir=audio_dir).run(
+            **kw, visual_style=style, gate2_approved=False
+        )
+        ckpt = StudioGraphCheckpoint.model_validate_json(draft.checkpoint.model_dump_json())
+        render = await _build_studio_orchestrator(args, repo, ckpt=ckpt, audio_dir=audio_dir).run(
+            **kw,
+            visual_style=ckpt.visual_style,
+            aspect_profile=ckpt.aspect_profile,
+            gate2_approved=True,
+            checkpoint=ckpt,
+            output_dir=str(tmp / "renders"),
+        )
+        bad_locs: list[str] = []
+        for loc, res in render.locale_results.items():
+            if res.status != "APPROVED":
+                bad_locs.append(loc)
+                print(
+                    f"rescue locale={loc} compile_tries={res.compile_tries} "
+                    f"visual_tries={res.visual_tries} reasons={list(res.rescue_reasons[-3:])}"
+                )
+        if render.status.value != "COMPLETED" or bad_locs:
+            raise StudioError(f"studio-smoke failed ({render.status.value}): {bad_locs}")
+        # Require non-empty MP4 and Gate B contact sheet PNG on live (non-dry-run) checks.
+        if not args.dry_run_studio:
+            for loc, res in render.locale_results.items():
+                a = res.artifact
+                ps = (Path(a.final_mp4_path), Path(a.contact_sheet_path)) if a else ()
+                if not ps or any(not p.is_file() or p.stat().st_size <= 0 for p in ps):
+                    raise StudioError(f"studio-smoke missing rendered artifact for {loc}.")
+        print(f"STUDIO_SMOKE_OK {render.status.value} locales={sorted(render.locale_results)}")
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = ["run_studio_draft", "run_studio_render"]
+__all__ = ["run_studio_draft", "run_studio_render", "run_studio_smoke"]
