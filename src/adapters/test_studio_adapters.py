@@ -991,16 +991,18 @@ def test_studio_audio_adapter_phonetic_glossary_tts_and_whisper(tmp_path: Path) 
     assert asr_res.alignment.at_word("accélère") == 1.4
 
 
-# Verify end-to-end studio-draft and studio-render CLI dry-run + lazy ADK import.
-def test_cli_studio_draft_and_render_dry_run_end_to_end(
+# Verify end-to-end studio-draft and studio-resume CLI dry-run + lazy ADK import.
+def test_cli_studio_draft_and_resume_dry_run_end_to_end(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify `studio-draft`, tampered-brief rejection, `studio-render`, and lazy graph import.
+    """Verify `studio-draft`, tampered/drive rejection, `studio-resume`, and lazy graph import.
 
     Args:
-        tmp_path: Pytest temporary directory for DB, brief, checkpoint, and reviews.
+        tmp_path: Pytest temporary directory for DB, brief, ADK session DB, and reviews.
         capsys: Pytest stdout/stderr capture fixture.
     """
+    import json
+
     import lucidia_tool
 
     # Confirm lucidia_tool.py and studio_cli_runner avoid top-level graph/adk imports.
@@ -1019,9 +1021,9 @@ def test_cli_studio_draft_and_render_dry_run_end_to_end(
                 )
 
     db_path = tmp_path / "studio_cli.db"
+    session_db = tmp_path / "adk.db"
     reviews_dir = tmp_path / "reviews"
     renders_dir = tmp_path / "renders"
-    ckpt_path = tmp_path / "studio" / "checkpoint.json"
     brief_path = tmp_path / "brief.json"
     brief = _make_brief()
     brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
@@ -1038,59 +1040,120 @@ def test_cli_studio_draft_and_render_dry_run_end_to_end(
             str(bad_brief_path),
             "--db",
             str(db_path),
+            "--session-db",
+            str(session_db),
             "--reviews-dir",
             str(reviews_dir),
-            "--checkpoint-out",
-            str(ckpt_path),
             "--dry-run-studio",
         ]
     )
     assert bad_rc == 1
-    assert not ckpt_path.exists()
+    assert not session_db.exists()
 
-    # Valid studio-draft exports Gate 2 review sheets and persists checkpoint.json.
-    draft_rc = lucidia_tool.main(
+    # /content/drive ADK session DB paths fail closed with exit code 1.
+    drive_rc = lucidia_tool.main(
         [
             "studio-draft",
             str(brief_path),
             "--db",
             str(db_path),
+            "--session-db",
+            "/content/drive/MyDrive/adk.db",
             "--reviews-dir",
             str(reviews_dir),
-            "--checkpoint-out",
-            str(ckpt_path),
             "--dry-run-studio",
         ]
     )
-    assert draft_rc == 0
-    draft_out = capsys.readouterr().out
-    assert "AWAITING_HITL_GATE2" in draft_out
-    assert ckpt_path.is_file()
-    review_files = list(reviews_dir.glob("*_review.md"))
-    assert len(review_files) == 2
+    assert drive_rc == 1
 
-    # Approved studio-render completes end-to-end with COMPLETED output and artifact paths.
-    render_rc = lucidia_tool.main(
+    # Valid studio-draft exports Gate 2 review sheets and pauses ADK SqliteSessionService.
+    draft_cmd = [
+        "studio-draft",
+        str(brief_path),
+        "--db",
+        str(db_path),
+        "--session-db",
+        str(session_db),
+        "--reviews-dir",
+        str(reviews_dir),
+        "--output-dir",
+        str(renders_dir),
+        "--dry-run-studio",
+    ]
+    assert lucidia_tool.main(draft_cmd) == 0
+    draft_info = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert draft_info["status"] == "AWAITING_HITL_GATE2"
+    assert draft_info["kind"] == "gate2"
+    assert session_db.is_file()
+    assert len(list(reviews_dir.glob("*_review.md"))) == 2
+
+    # Wrong --interrupt-id fails closed with exit code 1.
+    wrong_rc = lucidia_tool.main(
         [
-            "studio-render",
-            str(ckpt_path),
-            "--brief-json",
-            str(brief_path),
+            "studio-resume",
             "--db",
             str(db_path),
-            "--reviews-dir",
-            str(reviews_dir),
-            "--output-dir",
-            str(renders_dir),
-            "--approve-gate2",
+            "--session-db",
+            str(session_db),
+            "--session-id",
+            draft_info["session_id"],
+            "--interrupt-id",
+            "gate2:wrong:r1",
+            "--decision",
+            "approve",
             "--dry-run-studio",
         ]
     )
-    assert render_rc == 0
-    render_out = capsys.readouterr().out
-    assert "COMPLETED" in render_out
-    assert "APPROVED" in render_out
-    assert "fr-FR" in render_out and "en-US" in render_out
+    assert wrong_rc == 1
+
+    # Approve session 1 via studio-resume -> COMPLETED with fr-FR and en-US approved.
+    approve_rc = lucidia_tool.main(
+        [
+            "studio-resume",
+            "--db",
+            str(db_path),
+            "--session-db",
+            str(session_db),
+            "--session-id",
+            draft_info["session_id"],
+            "--interrupt-id",
+            draft_info["interrupt_id"],
+            "--decision",
+            "approve",
+            "--dry-run-studio",
+        ]
+    )
+    assert approve_rc == 0
+    res_ok = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert res_ok["status"] == "COMPLETED"
+    assert res_ok["locales"]["fr-FR"]["status"] == "APPROVED"
+    assert res_ok["locales"]["en-US"]["status"] == "APPROVED"
+
+    # Draft a second session and reject at Gate 2 -> REJECTED_AT_GATE2.
+    assert lucidia_tool.main(draft_cmd) == 0
+    draft2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    reject_rc = lucidia_tool.main(
+        [
+            "studio-resume",
+            "--db",
+            str(db_path),
+            "--session-db",
+            str(session_db),
+            "--session-id",
+            draft2["session_id"],
+            "--interrupt-id",
+            draft2["interrupt_id"],
+            "--decision",
+            "reject",
+            "--notes",
+            "Not ready",
+            "--dry-run-studio",
+        ]
+    )
+    assert reject_rc == 0
+    res_rej = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert res_rej["status"] == "REJECTED_AT_GATE2"
+    assert res_rej["locales"] == {}
 
 
 # Verify 4 live-render hardening items (9:16 resolution, luma Gate A, Piper locales, ADK guard).
@@ -1250,6 +1313,10 @@ def test_live_render_polish_portrait_9x16_real_luma_telemetry_piper_locales_and_
             str(brief_path),
             "--db",
             str(tmp_path / "no_adk.db"),
+            "--session-db",
+            str(tmp_path / "no_adk_adk.db"),
+            "--reviews-dir",
+            str(tmp_path / "no_adk_reviews"),
             "--dry-run-studio",
         ]
     )
@@ -1463,56 +1530,100 @@ def test_studio_llm_adapter_localize_grounding_and_bounded_schema_retry() -> Non
     assert len(fail_bp_storage.budget_entries) == 2
 
 
-# Verify Stage C failure logging in graph.py and CLI rescue diagnostics in studio_cli_runner.
+# Verify Stage C failure logging in graph_steps.py and CLI rescue diagnostics.
 def test_stage_c_failure_logging_and_cli_rescue_diagnostics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify `Stage C` warning logs and `run_studio_render` rescue stdout diagnostics.
+    """Verify `Stage C` warning logs and `run_studio_resume` rescue stdout diagnostics.
 
     Args:
-        tmp_path: Pytest temporary directory for briefs, checkpoints, and reviews.
+        tmp_path: Pytest temporary directory for briefs, ADK session DB, and reviews.
         monkeypatch: Pytest monkeypatch fixture for CLI dry-run fakes.
-        caplog: Pytest log capture fixture for `src.studio.graph` warnings.
-        capsys: Pytest stdout/stderr capture fixture for CLI output.
+        caplog: Pytest log capture fixture for `src.studio.graph_steps` warnings.
+        capsys: Pytest stdout/stderr capture fixture for CLI output verification.
     """
+    import json
+
     import lucidia_tool
     from src.adapters.fakes.fake_studio_ports import FakeSceneCoderPort, FakeVisionCriticPort
     from src.studio import VisualCritiqueVerdict as Vcv
 
-    # Export a two-locale Gate 2 checkpoint cleanly before testing Stage C rescue runs.
-    b_p, c_p = tmp_path / "b.json", tmp_path / "c.json"
+    # Draft two Gate 2 sessions cleanly before testing Gate B and compile rescue diagnostics.
+    b_p, s_p = tmp_path / "b.json", tmp_path / "adk.db"
     d_p, r_p = tmp_path / "d.db", tmp_path / "r"
     b_p.write_text(_make_brief().model_dump_json(), encoding="utf-8")
-    common = ["--db", str(d_p), "--reviews-dir", str(r_p), "--dry-run-studio"]
-    draft_cmd = ["studio-draft", str(b_p), "--checkpoint-out", str(c_p), *common]
+    common = ["--db", str(d_p), "--session-db", str(s_p), "--dry-run-studio"]
+    draft_cmd = ["studio-draft", str(b_p), "--reviews-dir", str(r_p), *common]
     assert lucidia_tool.main(draft_cmd) == 0
-    capsys.readouterr()
-    # Force Gate B rescue on en-US after fr-FR master approval and verify logs + CLI stdout.
-    caplog.set_level(logging.WARNING, logger="src.studio.graph")
+    draft1 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert lucidia_tool.main(draft_cmd) == 0
+    draft2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    # 1. Force Gate B rescue on en-US after fr-FR master approval and verify logs + stdout.
+    caplog.set_level(logging.WARNING, logger="src.studio.graph_steps")
     ok = Vcv(verdict="APPROVE", issues=(), suggested_fixes=(), confidence=0.95)
     p = [(("m",), ("a",)), (("r1",), ("f1",)), (("r2",), ("f2",)), (("r3a", "r3b"), ("f3c",))]
     vs = [ok, *(Vcv(verdict="REVISE", issues=i, suggested_fixes=f, confidence=0.8) for i, f in p)]
     cli = "src.adapters.studio_cli_runner"
     monkeypatch.setattr(f"{cli}.FakeVisionCriticPort", lambda: FakeVisionCriticPort(outcomes=vs))
-    render_cmd = ["studio-render", str(c_p), "--brief-json", str(b_p), "--approve-gate2", *common]
-    assert lucidia_tool.main(render_cmd) == 0
-    out = capsys.readouterr().out
-    # Confirm reused-master failure (visual=0), retry exhaustion (visual=3), and stdout tail.
+    res1_cmd = [
+        "studio-resume",
+        "--session-id",
+        draft1["session_id"],
+        "--interrupt-id",
+        draft1["interrupt_id"],
+        "--decision",
+        "approve",
+        *common,
+    ]
+    assert lucidia_tool.main(res1_cmd) == 0
+    out1 = capsys.readouterr().out
     assert "Stage C Gate B failed for en-US (compile=0, visual=0): m" in caplog.text
     assert "Stage C Gate B failed for en-US (compile=0, visual=3): r3a" in caplog.text
-    assert "HITL_GATE2_RESCUE locales=" in out and "compile_tries=0" in out
-    assert "visual_tries=3" in out and "reasons=['r3a', 'r3b', 'f3c']" in out
-    # Also verify compile/Gate A failure logging and compile_tries rescue output.
+    assert "rescue locale=en-US compile_tries=0 visual_tries=3" in out1
+    assert "reasons=['r3a', 'r3b', 'f3c']" in out1
+    payload1 = json.loads(out1.strip().splitlines()[-1])
+    assert payload1["status"] == "AWAITING_HITL_RESCUE"
+
+    # Resume with abort -> ABORTED_AT_RESCUE.
+    assert (
+        lucidia_tool.main(
+            [
+                "studio-resume",
+                "--session-id",
+                draft1["session_id"],
+                "--interrupt-id",
+                payload1["pending_interrupt"]["interrupt_id"],
+                "--decision",
+                "abort",
+                *common,
+            ]
+        )
+        == 0
+    )
+    abort_out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert abort_out["status"] == "ABORTED_AT_RESCUE"
+
+    # 2. Verify compile/Gate A failure logging and compile_tries=3 rescue diagnostics.
     caplog.clear()
     monkeypatch.setattr(f"{cli}.FakeVisionCriticPort", FakeVisionCriticPort)
     errs = [StudioError("c1"), StudioError("c2"), StudioError("c3")]
     monkeypatch.setattr(f"{cli}.FakeSceneCoderPort", lambda: FakeSceneCoderPort(outcomes=errs))
-    assert lucidia_tool.main(render_cmd) == 0
+    res2_cmd = [
+        "studio-resume",
+        "--session-id",
+        draft2["session_id"],
+        "--interrupt-id",
+        draft2["interrupt_id"],
+        "--decision",
+        "approve",
+        *common,
+    ]
+    assert lucidia_tool.main(res2_cmd) == 0
     out2 = capsys.readouterr().out
-    # Confirm compile/Gate A warning log and compile_tries=3 + reasons tail in CLI output.
     assert "Stage C compile/Gate A failed for fr-FR (compile=1, visual=0): c1" in caplog.text
     assert "compile_tries=3" in out2 and "reasons=['c1', 'c2', 'c3']" in out2
 
