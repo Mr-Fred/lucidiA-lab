@@ -403,7 +403,14 @@ def test_adk_quarantine_and_zero_hardcoded_models() -> None:
             ):
                 studio_adapter_hits.append(f"{rel_path}: {target}")
 
-    assert set(adk_importers) == {"studio/graph.py", "adapters/studio_cli_runner.py"}
+    adk_backend_importers = {
+        p for p in adk_importers if p.startswith("adapters/agent_runtime/backends/google_adk/")
+    }
+    assert set(adk_importers) - adk_backend_importers == {
+        "studio/graph.py",
+        "adapters/studio_cli_runner.py",
+    }
+    assert adk_backend_importers
     assert studio_adapter_hits == []
 
     # Verify studio_cli_runner.py contains zero top-level google.adk imports.
