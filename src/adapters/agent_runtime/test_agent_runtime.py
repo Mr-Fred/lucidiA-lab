@@ -1,0 +1,798 @@
+"""Hermetic tests for Layer 1 agent runtime foundation (`src.adapters.agent_runtime`).
+
+Runs completely offline (`< 3s`, zero real sockets, zero skips) covering:
+1. Bundle/config fail-closed validation and Zero-History isolation invariants.
+2. Declarative shared tools, `allowed_agents` policy, and Graceful Tool Failure JSON.
+3. Pluggable backend registry switching (`FakeFrameworkBackend` vs `google_adk`).
+4. Multi-tool single-turn threading and strict `StopReason` contract in ADK `2.16.1`.
+5. `SkillToolset` progressive disclosure via `load_skills_from_dir`.
+6. Per-turn `StudioBudgetLedgerPlugin` ledger writes and mid-loop cap trip.
+7. Ollama `format="json"` gating, loopback SSRF check, and AST/grep quarantine.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import socket
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from src.adapters.agent_runtime import (
+    AgentBundle,
+    AgentConfig,
+    AgentExecutionResult,
+    AgentRequest,
+    ChatMessage,
+    ChatResponse,
+    DefaultStudioChatTransport,
+    FrameworkBackendRegistry,
+    StopReason,
+    ToolCallRequest,
+    ToolDeclaration,
+    ToolSpec,
+    build_default_shared_tool_registry,
+    graceful_tool_error,
+    load_agent_bundle,
+    run_agent_bundle,
+    wrap_graceful_tool,
+)
+from src.adapters.budget_guard import MonthlyBudgetGuard
+from src.adapters.fakes.fake_ports import FakeStorage
+from src.curation.content_models import BudgetUsageEntry
+from src.curation.exceptions import BudgetExceededError, UrlPolicyError
+from src.ports.storage_port import StoragePort
+from src.ports.studio_port import StudioBudgetGuardPort
+from src.studio.exceptions import StudioError
+from src.studio.model_routing import ModelEndpointSpec, NodeRole, get_model_routing_profile
+
+# Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
+_ORIG_SOCKET = socket.socket
+_ORIG_SOCKETPAIR = socket.socketpair
+_ORIG_CONNECT = socket.socket.connect
+
+_RUNTIME_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _RUNTIME_DIR.parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block real network sockets while allowing `asyncio` event-loop self-pipes."""
+    in_self_pipe = False
+
+    def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
+        """Allow only local self-pipe socketpairs created by `asyncio` event loops."""
+        nonlocal in_self_pipe
+        af_unix: int | None = getattr(socket, "AF_UNIX", None)
+        # Allow Windows loopback self-pipes or POSIX AF_UNIX self-pipes only.
+        if sys.platform == "win32":
+            allowed: set[int] = {socket.AF_INET, socket.AF_INET6}
+            if af_unix is not None:
+                allowed.add(af_unix)
+            if args and args[0] not in allowed:
+                raise AssertionError("Non-loopback socketpair is forbidden in hermetic tests.")
+        elif args and args[0] != af_unix:
+            raise AssertionError("Non-UNIX socketpair is forbidden in hermetic tests.")
+        in_self_pipe = True
+        try:
+            return _ORIG_SOCKETPAIR(*args, **kwargs)
+        finally:
+            in_self_pipe = False
+
+    class _GuardedSocket(_ORIG_SOCKET):
+        """Socket subclass blocking direct construction outside event-loop `socketpair`."""
+
+        def __new__(
+            cls,
+            family: int = socket.AF_INET,
+            type_: int = socket.SOCK_STREAM,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> _GuardedSocket:
+            # Reject direct AF_INET sockets outside the self-pipe guard.
+            if (
+                sys.platform == "win32"
+                and in_self_pipe
+                and family in {socket.AF_INET, socket.AF_INET6}
+            ):
+                return super().__new__(cls)
+            if (
+                sys.platform != "win32"
+                and in_self_pipe
+                and family == getattr(socket, "AF_UNIX", None)
+                and fileno is not None
+            ):
+                return super().__new__(cls)
+            raise AssertionError("Real network sockets are forbidden in hermetic tests.")
+
+    def _guarded_connect(self: socket.socket, address: Any) -> None:
+        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup."""
+        # Only permit connect() during Windows asyncio self-pipe setup.
+        if (
+            sys.platform == "win32"
+            and in_self_pipe
+            and isinstance(address, tuple)
+            and len(address) >= 2
+            and address[0] in {"127.0.0.1", "::1"}
+        ):
+            _ORIG_CONNECT(self, address)
+            return
+        raise AssertionError("Real network sockets are forbidden in hermetic tests.")
+
+    def _forbid_net(*args: Any, **kwargs: Any) -> Any:
+        """Reject DNS lookups and TCP connection helpers in hermetic tests."""
+        raise AssertionError("Real DNS or network connections are forbidden in hermetic tests.")
+
+    # Patch stdlib socket construction, connect, and DNS helpers for the test session.
+    monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
+    monkeypatch.setattr(_ORIG_SOCKET, "connect", _guarded_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", _forbid_net)
+    monkeypatch.setattr(socket, "create_connection", _forbid_net)
+
+
+def _write_bundle(
+    base_dir: Path,
+    *,
+    config_toml: str,
+    prompt_md: str = "You are a helpful Studio agent.",
+    skill_name: str | None = None,
+) -> Path:
+    """Create a declarative agent bundle directory inside `tmp_path`."""
+    # Write valid config.toml and prompt.md, plus optional kebab-case SKILL.md.
+    base_dir.mkdir(parents=True, exist_ok=True)
+    (base_dir / "config.toml").write_text(config_toml, encoding="utf-8")
+    (base_dir / "prompt.md").write_text(prompt_md, encoding="utf-8")
+    if skill_name is not None:
+        sdir = base_dir / "skills" / skill_name
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {skill_name}\ndescription: Demo skill for tests.\n---\n\n# Demo\nSteps.\n",
+            encoding="utf-8",
+        )
+    return base_dir
+
+
+class _ScriptedTransport:
+    """Fake multi-turn `StudioChatTransport` recording all messages and tool declarations."""
+
+    def __init__(self, responses: Sequence[ChatResponse]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        *,
+        endpoint: ModelEndpointSpec,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[ToolDeclaration] = (),
+        json_mode: bool = False,
+    ) -> ChatResponse:
+        """Record request details and pop the next scripted `ChatResponse`."""
+        # Capture endpoint, ordered messages, tool declarations, and json_mode per turn.
+        idx = len(self.calls)
+        self.calls.append(
+            {
+                "endpoint": endpoint,
+                "messages": list(messages),
+                "tools": list(tools),
+                "json_mode": json_mode,
+            }
+        )
+        return self._responses[idx]
+
+
+# 1. Bundle & config fail-closed validation tests.
+def test_bundle_loading_and_fail_closed_invariants(tmp_path: Path) -> None:
+    """Verify valid bundle loading and fail-closed rejection of invalid/unsafe configs."""
+    valid_dir = _write_bundle(
+        tmp_path / "valid_agent",
+        config_toml=(
+            'name = "valid_agent"\n'
+            'role = "scene_coder"\n'
+            'execution_pattern = "tool_loop"\n'
+            "max_llm_calls = 6\n"
+            'include_contents = "default"\n'
+            'shared_tools = ["escalate_to_human"]\n'
+            'skills_subdir = "skills"\n'
+        ),
+        skill_name="demo-skill",
+    )
+    # Verify valid declarative bundle resolves skills_dir inside agent_dir.
+    bundle = load_agent_bundle(valid_dir)
+    assert bundle.config.name == "valid_agent"
+    assert bundle.skills_dir == (valid_dir / "skills").resolve()
+
+    # Unknown TOML key, blank prompt.md, missing skills dir, and Zero-History checks fail closed.
+    unknown_key = _write_bundle(
+        tmp_path / "unknown_key",
+        config_toml=(
+            'name = "a"\nrole = "r"\nexecution_pattern = "tool_loop"\n'
+            'max_llm_calls = 2\ninclude_contents = "default"\nextra_field = true\n'
+        ),
+    )
+    with pytest.raises(StudioError, match="Invalid agent config"):
+        load_agent_bundle(unknown_key)
+
+    blank_prompt = _write_bundle(
+        tmp_path / "blank_prompt",
+        config_toml=(
+            'name = "a"\nrole = "r"\nexecution_pattern = "tool_loop"\n'
+            'max_llm_calls = 2\ninclude_contents = "default"\n'
+        ),
+        prompt_md="   \n",
+    )
+    with pytest.raises(StudioError, match="must not be blank"):
+        load_agent_bundle(blank_prompt)
+
+    missing_skills = _write_bundle(
+        tmp_path / "missing_skills",
+        config_toml=(
+            'name = "a"\nrole = "r"\nexecution_pattern = "tool_loop"\n'
+            'max_llm_calls = 2\ninclude_contents = "default"\nskills_subdir = "skills"\n'
+        ),
+    )
+    with pytest.raises(StudioError, match="skills_subdir"):
+        load_agent_bundle(missing_skills)
+
+    # Zero-History / single_pass_json must forbid tools and skills at config validation time.
+    with pytest.raises(ValueError, match="forbid tools and skills"):
+        AgentConfig(
+            name="vc",
+            role="vision_critic",
+            execution_pattern="single_pass_json",
+            max_llm_calls=1,
+            include_contents="none",
+            shared_tools=("escalate_to_human",),
+        )
+    with pytest.raises(ValueError, match="forbid tools and skills"):
+        AgentConfig(
+            name="vc2",
+            role="vision_critic",
+            execution_pattern="tool_loop",
+            max_llm_calls=2,
+            include_contents="none",
+            skills_subdir="skills",
+        )
+
+
+# 2. Seamless shared tools, access policies, and Graceful Tool Failure JSON tests.
+def test_shared_tool_registry_policy_and_graceful_errors(tmp_path: Path) -> None:
+    """Verify two distinct bundles share tools cleanly, policy blocks, and graceful JSON."""
+    dir_a = _write_bundle(
+        tmp_path / "agent_a",
+        config_toml=(
+            'name = "agent_a"\nrole = "r1"\nexecution_pattern = "tool_loop"\n'
+            'max_llm_calls = 4\ninclude_contents = "default"\n'
+            'shared_tools = ["escalate_to_human", "request_clarification"]\n'
+        ),
+    )
+    dir_b = _write_bundle(
+        tmp_path / "agent_b",
+        config_toml=(
+            'name = "agent_b"\nrole = "r2"\nexecution_pattern = "tool_loop"\n'
+            'max_llm_calls = 4\ninclude_contents = "default"\n'
+            'shared_tools = ["escalate_to_human", "request_clarification"]\n'
+        ),
+    )
+    # Both independent bundles resolve the exact same shared tool specs.
+    b_a, b_b = load_agent_bundle(dir_a), load_agent_bundle(dir_b)
+    reg = build_default_shared_tool_registry()
+    assert reg.resolve(b_a.config.shared_tools, agent_name="agent_a") == reg.resolve(
+        b_b.config.shared_tools, agent_name="agent_b"
+    )
+
+    # Enforce duplicate registration, unknown tool, and allowed_agents restriction.
+    restricted = ToolSpec(
+        name="secret_tool",
+        description="Restricted to agent_a only.",
+        handler=lambda: {"ok": True},
+        allowed_agents=frozenset({"agent_a"}),
+    )
+    reg.register(restricted)
+    assert reg.resolve(("secret_tool",), agent_name="agent_a") == (restricted,)
+    with pytest.raises(StudioError, match="not permitted"):
+        reg.resolve(("secret_tool",), agent_name="agent_b")
+    with pytest.raises(StudioError, match="Duplicate tool"):
+        reg.register(restricted)
+    with pytest.raises(StudioError, match="Unknown shared tool"):
+        reg.resolve(("missing_tool",), agent_name="agent_a")
+
+    # Verify wrap_graceful_tool converts declared domain exceptions into failure JSON.
+    def _validate_value(x: int) -> dict[str, Any]:
+        """Validate positive integer input."""
+        if x <= 0:
+            raise ValueError("x must be positive")
+        return {"ok": True, "x": x}
+
+    wrapped = wrap_graceful_tool(_validate_value)
+    assert wrapped(0) == graceful_tool_error("ValueError", ["x must be positive"])
+    assert wrapped(5) == {"ok": True, "x": 5}
+
+
+# 3. Pluggable framework backend switching test.
+def test_framework_backend_switching_without_bundle_changes(tmp_path: Path) -> None:
+    """Verify `FrameworkBackendRegistry` switches backends via arg or `config.toml` override."""
+    seen: list[tuple[str, tuple[str, ...]]] = []
+
+    class _FakeBackend:
+        async def execute(
+            self,
+            *,
+            bundle: AgentBundle,
+            request: AgentRequest,
+            resolved_tools: tuple[ToolSpec, ...],
+            endpoint: ModelEndpointSpec,
+            transport: Any = None,
+            storage: StoragePort | None = None,
+            budget_guard: StudioBudgetGuardPort | None = None,
+            billing_month: str = "",
+            allow_soft_override: bool = False,
+        ) -> AgentExecutionResult:
+            del request, endpoint, transport, storage, budget_guard, billing_month
+            del allow_soft_override
+            seen.append((bundle.config.name, tuple(t.name for t in resolved_tools)))
+            return AgentExecutionResult(final_text="from_fake_fw", llm_turns=1)
+
+    # Register pluggable fake backend under both explicit name and default slot.
+    backends = FrameworkBackendRegistry()
+    backends.register("fake_fw", _FakeBackend)
+    backends.register("google_adk", _FakeBackend)
+
+    bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "fw_agent",
+            config_toml=(
+                'name = "fw_agent"\nrole = "r"\nexecution_pattern = "tool_loop"\n'
+                'max_llm_calls = 3\ninclude_contents = "default"\n'
+                'shared_tools = ["escalate_to_human"]\n'
+            ),
+        )
+    )
+    # Verify runtime framework_name override selects fake_fw cleanly.
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    res1 = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="go"),
+            endpoint=ep,
+            backend_registry=backends,
+            framework_name="fake_fw",
+        )
+    )
+    assert res1.final_text == "from_fake_fw"
+
+    # Also test config.toml framework_override selection cleanly.
+    override_bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "fw_override",
+            config_toml=(
+                'name = "fw_override"\nrole = "r"\nexecution_pattern = "tool_loop"\n'
+                'max_llm_calls = 3\ninclude_contents = "default"\n'
+                'framework_override = "fake_fw"\n'
+            ),
+        )
+    )
+    res2 = asyncio.run(
+        run_agent_bundle(
+            bundle=override_bundle,
+            request=AgentRequest(user_prompt="go"),
+            endpoint=ep,
+            backend_registry=backends,
+        )
+    )
+    assert res2.final_text == "from_fake_fw"
+    assert seen == [("fw_agent", ("escalate_to_human",)), ("fw_override", ())]
+
+
+# 4. ADK multi-tool single-turn threading, stop_reason contract, and terminal tools.
+def test_adk_multi_tool_single_turn_and_stop_reason_contracts(tmp_path: Path) -> None:
+    """Verify parallel tools thread in 1 turn, malformed retries, fail-closed, and terminal."""
+    bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "tool_agent",
+            config_toml=(
+                'name = "tool_agent"\nrole = "coder"\nexecution_pattern = "tool_loop"\n'
+                'max_llm_calls = 6\ninclude_contents = "default"\n'
+                'shared_tools = ["request_clarification", "escalate_to_human"]\n'
+                'local_tools = ["tool_alpha", "tool_beta"]\n'
+            ),
+        )
+    )
+    called: list[tuple[str, Any]] = []
+
+    def tool_alpha(x: int) -> dict[str, Any]:
+        """Run alpha check."""
+        called.append(("alpha", x))
+        return {"ok": True, "alpha": x}
+
+    def tool_beta(label: str) -> dict[str, Any]:
+        """Run beta check."""
+        called.append(("beta", label))
+        return {"ok": True, "beta": label}
+
+    local_specs = (
+        ToolSpec(name="tool_alpha", description="Alpha tool", handler=tool_alpha),
+        ToolSpec(name="tool_beta", description="Beta tool", handler=tool_beta),
+    )
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+
+    # Turn 1 requests 2 parallel tools -> ADK executes both and threads 2 tool msgs in turn 2.
+    transport = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(call_id="c1", name="tool_alpha", arguments={"x": 7}),
+                    ToolCallRequest(call_id="c2", name="tool_beta", arguments={"label": "ok"}),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+                input_tokens=10,
+                output_tokens=5,
+            ),
+            ChatResponse(
+                text="all good",
+                stop_reason=StopReason.END_TURN,
+                input_tokens=20,
+                output_tokens=4,
+            ),
+        ]
+    )
+    res = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="check both", local_tools=local_specs),
+            endpoint=ep,
+            transport=transport,
+        )
+    )
+    # Confirm both tools ran and ADK threaded two tool messages in a single turn.
+    assert res.final_text == "all good"
+    assert res.tool_calls_count == 2 and res.llm_turns == 2
+    assert called == [("alpha", 7), ("beta", "ok")]
+    turn2_roles = [m.role for m in transport.calls[1]["messages"]]
+    assert turn2_roles == ["system", "user", "assistant", "tool", "tool"]
+
+    # MALFORMED_TOOL_CALL triggers bounded ReflectAndRetryModelPlugin retry and recovers.
+    mal_transport = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="", stop_reason=StopReason.MALFORMED_TOOL_CALL, raw_stop_reason="bad"
+            ),
+            ChatResponse(text="recovered", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    res_mal = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="retry", local_tools=local_specs),
+            endpoint=ep,
+            transport=mal_transport,
+        )
+    )
+    # Confirm bounded ReflectAndRetryModelPlugin retry recovers on turn 2.
+    assert res_mal.final_text == "recovered" and res_mal.llm_turns == 2
+
+    # MAX_TOKENS, SAFETY, and UNKNOWN fail closed with StudioError.
+    for bad_reason in (StopReason.MAX_TOKENS, StopReason.SAFETY, StopReason.UNKNOWN):
+        bad_transport = _ScriptedTransport([ChatResponse(text="cut", stop_reason=bad_reason)])
+        with pytest.raises(StudioError, match="fail-closed"):
+            asyncio.run(
+                run_agent_bundle(
+                    bundle=bundle,
+                    request=AgentRequest(user_prompt="fail", local_tools=local_specs),
+                    endpoint=ep,
+                    transport=bad_transport,
+                )
+            )
+
+    # Terminal shared tools populate clarification_questions / escalated_reason and stop cleanly.
+    clar_transport = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="q1",
+                        name="request_clarification",
+                        arguments={"questions": ["What GPU?"], "blocking_reason": "Need spec"},
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            )
+        ]
+    )
+    res_clar = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="clarify", local_tools=local_specs),
+            endpoint=ep,
+            transport=clar_transport,
+        )
+    )
+    # Confirm request_clarification stops loop immediately with clarification_questions.
+    assert res_clar.stop_reason == "terminal_tool"
+    assert res_clar.clarification_questions == ("What GPU?",)
+    assert res_clar.llm_turns == 1
+
+    esc_transport = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="e1",
+                        name="escalate_to_human",
+                        arguments={"reason": "Lint stuck", "attempted_fixes": ["fix1"]},
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            )
+        ]
+    )
+    res_esc = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="escalate", local_tools=local_specs),
+            endpoint=ep,
+            transport=esc_transport,
+        )
+    )
+    # Confirm escalate_to_human stops loop immediately with escalated_reason.
+    assert res_esc.stop_reason == "terminal_tool"
+    assert res_esc.escalated_reason == "Lint stuck"
+
+
+# 5. SkillToolset progressive disclosure test.
+def test_skill_toolset_progressive_disclosure_loaded_in_adk(tmp_path: Path) -> None:
+    """Verify `SkillToolset` loads `skills/demo-skill/SKILL.md` and exposes `load_skill`."""
+    bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "skill_agent",
+            config_toml=(
+                'name = "skill_agent"\nrole = "coder"\nexecution_pattern = "tool_loop"\n'
+                'max_llm_calls = 3\ninclude_contents = "default"\nskills_subdir = "skills"\n'
+            ),
+            skill_name="demo-skill",
+        )
+    )
+    transport = _ScriptedTransport([ChatResponse(text="done", stop_reason=StopReason.END_TURN)])
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    res = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="use skill"),
+            endpoint=ep,
+            transport=transport,
+        )
+    )
+    assert res.final_text == "done"
+    # Verify SkillToolset exposes list_skills, load_skill, and load_skill_resource.
+    decl_names = {d.name for d in transport.calls[0]["tools"]}
+    assert {"list_skills", "load_skill", "load_skill_resource"}.issubset(decl_names)
+
+
+# 6. Per-turn StudioBudgetLedgerPlugin accounting and mid-loop guard enforcement.
+def test_per_turn_budget_ledger_and_mid_loop_guard_trip(tmp_path: Path) -> None:
+    """Verify 3-turn ledger rows ($0 Ollama vs paid Gemini) and mid-loop guard trip."""
+    bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "ledger_agent",
+            config_toml=(
+                'name = "ledger_agent"\nrole = "coder"\nexecution_pattern = "tool_loop"\n'
+                'max_llm_calls = 5\ninclude_contents = "default"\nlocal_tools = ["ping"]\n'
+            ),
+        )
+    )
+    ping_spec = ToolSpec(name="ping", description="Ping", handler=lambda v: {"ok": True, "v": v})
+    three_turns = [
+        ChatResponse(
+            text="",
+            tool_calls=(ToolCallRequest("t1", "ping", {"v": 1}),),
+            stop_reason=StopReason.TOOL_USE,
+            input_tokens=100,
+            output_tokens=20,
+        ),
+        ChatResponse(
+            text="",
+            tool_calls=(ToolCallRequest("t2", "ping", {"v": 2}),),
+            stop_reason=StopReason.TOOL_USE,
+            input_tokens=120,
+            output_tokens=30,
+        ),
+        ChatResponse(
+            text="done", stop_reason=StopReason.END_TURN, input_tokens=140, output_tokens=40
+        ),
+    ]
+
+    # Local Ollama endpoint writes 3 rows with USD 0.0.
+    ollama_storage = FakeStorage()
+    local_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(
+        NodeRole.SCENE_CODER_INITIAL
+    )
+    asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="3 turns", local_tools=(ping_spec,)),
+            endpoint=local_ep,
+            transport=_ScriptedTransport(three_turns),
+            storage=ollama_storage,
+            billing_month="2026-12",
+        )
+    )
+    # Confirm all 3 turns recorded with USD 0.0 for local Ollama.
+    assert len(ollama_storage.budget_entries) == 3
+    assert all(e.estimated_usd == 0.0 for e in ollama_storage.budget_entries)
+
+    # Paid Gemini endpoint writes 3 rows with computed USD > 0.
+    gemini_storage = FakeStorage()
+    paid_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="3 turns", local_tools=(ping_spec,)),
+            endpoint=paid_ep,
+            transport=_ScriptedTransport(three_turns),
+            storage=gemini_storage,
+            billing_month="2026-12",
+        )
+    )
+    # Confirm all 3 turns recorded with computed USD > 0 for paid Gemini.
+    assert len(gemini_storage.budget_entries) == 3
+    assert all(e.estimated_usd > 0.0 for e in gemini_storage.budget_entries)
+
+    # Mid-loop MonthlyBudgetGuard trips before turn 2 when turn 1 pushes spend over $25 soft stop.
+    trip_storage = FakeStorage()
+    trip_storage.record_budget_usage(
+        BudgetUsageEntry("seed", "2026-12", "gemini", "triage", 24.997, "2026-12-01T00:00:00Z")
+    )
+    trip_transport = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(ToolCallRequest("t1", "ping", {"v": 1}),),
+                stop_reason=StopReason.TOOL_USE,
+                input_tokens=10_000,
+                output_tokens=1_000,
+            ),
+            ChatResponse(text="unreachable", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    with pytest.raises(BudgetExceededError):
+        asyncio.run(
+            run_agent_bundle(
+                bundle=bundle,
+                request=AgentRequest(user_prompt="trip mid-loop", local_tools=(ping_spec,)),
+                endpoint=paid_ep,
+                transport=trip_transport,
+                storage=trip_storage,
+                budget_guard=MonthlyBudgetGuard(trip_storage),
+                billing_month="2026-12",
+            )
+        )
+    # Confirm mid-loop BudgetExceededError tripped after turn 1 without running turn 2.
+    assert len(trip_transport.calls) == 1
+
+
+# 7. Ollama format="json" gating, loopback SSRF check, and AST/grep quarantine tests.
+def test_ollama_format_json_gating_zero_history_and_quarantine(tmp_path: Path) -> None:
+    """Verify Ollama format='json' gating, SSRF loopback rejection, and ADK quarantine."""
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if body.get("tools"):
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "fn_a", "arguments": {"n": 1}}},
+                            {"function": {"name": "fn_b", "arguments": {"s": "ok"}}},
+                        ],
+                    },
+                    "done_reason": "stop",
+                    "prompt_eval_count": 12,
+                    "eval_count": 6,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": '{"verdict":"APPROVE"}'},
+                "done_reason": "stop",
+                "prompt_eval_count": 8,
+                "eval_count": 4,
+            },
+        )
+
+    http_tr = DefaultStudioChatTransport(ollama_http_transport=httpx.MockTransport(_handler))
+    local_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(
+        NodeRole.SCENE_CODER_INITIAL
+    )
+
+    # Single-pass Zero-History bundle emits format="json" and tools=[] via GoogleAdkBackend.
+    vc_bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "vc_agent",
+            config_toml=(
+                'name = "vc_agent"\nrole = "vision_critic"\n'
+                'execution_pattern = "single_pass_json"\n'
+                'max_llm_calls = 1\ninclude_contents = "none"\n'
+            ),
+        )
+    )
+    vc_res = asyncio.run(
+        run_agent_bundle(
+            bundle=vc_bundle,
+            request=AgentRequest(user_prompt="critique", image_png_bytes=b"pngbytes"),
+            endpoint=local_ep,
+            transport=http_tr,
+        )
+    )
+    # Confirm single-pass Zero-History output parses into structured_output.
+    assert vc_res.structured_output == {"verdict": "APPROVE"}
+    assert seen_payloads[0].get("format") == "json"
+    assert "tools" not in seen_payloads[0]
+
+    # Tool-calling request omits format="json" and parses parallel tool calls.
+    tool_resp = asyncio.run(
+        http_tr.chat(
+            endpoint=local_ep,
+            messages=[ChatMessage(role="user", content="call tools")],
+            tools=[
+                ToolDeclaration(name="fn_a", description="A", parameters={"type": "object"}),
+                ToolDeclaration(name="fn_b", description="B", parameters={"type": "object"}),
+            ],
+            json_mode=True,
+        )
+    )
+    assert "format" not in seen_payloads[1]
+    assert "tools" in seen_payloads[1]
+    assert tool_resp.stop_reason is StopReason.TOOL_USE and len(tool_resp.tool_calls) == 2
+
+    # Non-loopback Ollama URL fails closed with UrlPolicyError.
+    remote_ep = local_ep.model_copy(update={"base_url": "https://evil.example.com"})
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(
+            http_tr.chat(endpoint=remote_ep, messages=[ChatMessage(role="user", content="hi")])
+        )
+
+    # AST quarantine: zero google.adk imports outside backends/google_adk/ in agent_runtime/.
+    for py_file in sorted(_RUNTIME_DIR.rglob("*.py")):
+        if py_file.name.startswith("test_"):
+            continue
+        rel = py_file.relative_to(_RUNTIME_DIR).as_posix()
+        in_adk_pkg = rel.startswith("backends/google_adk/")
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod:
+                    names.append(mod)
+                names.extend(f"{mod}.{a.name}" if mod else a.name for a in node.names)
+            for name in names:
+                if not in_adk_pkg:
+                    assert not (name == "google.adk" or name.startswith("google.adk.")), (
+                        f"ADK import leaked outside backends/google_adk/: {rel} -> {name}"
+                    )
+
+    # Ensure zero Gemma3 function-calling mixin references exist anywhere in tracked sources/docs.
+    forbidden_mixin = "Gemma" + "FunctionCallingMixin"
+    for root in (_REPO_ROOT / "src", _REPO_ROOT / "docs", _REPO_ROOT / "lucidia_manim_kit"):
+        for path in sorted(root.rglob("*")):
+            if path.suffix in {".py", ".md"} and path.is_file():
+                assert forbidden_mixin not in path.read_text(encoding="utf-8"), f"Found in {path}"
+    assert forbidden_mixin not in (_REPO_ROOT / "lucidia_tool.py").read_text(encoding="utf-8")
