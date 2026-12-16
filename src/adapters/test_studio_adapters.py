@@ -817,6 +817,7 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         "Group(",
         "clock.spend",
         "clock.remaining()",
+        "NEVER stretch FadeIn",
     )
     assert all(tok in sc_sys for tok in toks)
     assert sc_usr["beats"][0]["beat_id"] == "beat-1"
@@ -836,6 +837,7 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         )
     )
     assert verdict.verdict == "APPROVE"
+    assert "4 chronological snapshots" in ollama_requests[-1]["messages"][0]["content"]
     assert ollama_requests[-1]["messages"][1]["images"] == [
         base64.b64encode(png_bytes).decode("ascii")
     ]
