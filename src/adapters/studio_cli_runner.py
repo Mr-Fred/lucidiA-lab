@@ -274,6 +274,13 @@ async def run_studio_render(args: argparse.Namespace, repo: SqliteRepository) ->
         for loc, res in result.locale_results.items()
     }
     print(f"{result.status.value} locales={summary}")
+    # Print Stage C retry counts and tail rescue reasons for non-approved locales.
+    for loc, res in result.locale_results.items():
+        if res.status != "APPROVED":
+            print(
+                f"rescue locale={loc} compile_tries={res.compile_tries} "
+                f"visual_tries={res.visual_tries} reasons={list(res.rescue_reasons[-3:])}"
+            )
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.

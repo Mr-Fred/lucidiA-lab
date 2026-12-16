@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import Literal
 
 from src.curation.content_normalizer import normalize_unicode_nfc
-from src.curation.locale_policy import validate_bcp47_locale
+from src.curation.locale_policy import (
+    LocaleFontProfile,
+    resolve_locale_font_profile,
+    validate_bcp47_locale,
+)
 from src.studio.exceptions import AudioQaError, RenderError, StudioError
 from src.studio.models import AlignmentTrack, AspectProfile
 
@@ -249,6 +253,37 @@ class BeatClock:
             Current clock cursor position in seconds.
         """
         return self._cursor
+
+    @property
+    def locale(self) -> str:
+        """Return canonical BCP-47 locale tag of the underlying alignment track.
+
+        Returns:
+            Canonical BCP-47 locale string.
+        """
+        return self._alignment.locale
+
+    @classmethod
+    def from_json_file(cls, path: Path | str = "alignment.json") -> BeatClock:
+        """Load and validate a `BeatClock` from a word-level alignment JSON file.
+
+        Args:
+            path: Filesystem path to `alignment.json` (default `"alignment.json"`).
+
+        Returns:
+            Validated `BeatClock` initialized at `0.0` seconds.
+
+        Raises:
+            AudioQaError: If the file cannot be read or fails `AlignmentTrack` validation.
+        """
+        # Read alignment JSON as UTF-8 and validate strictly via AlignmentTrack.
+        file_path = Path(path)
+        try:
+            raw_json = file_path.read_text(encoding="utf-8")
+            alignment = AlignmentTrack.model_validate_json(raw_json)
+        except (OSError, ValueError) as err:
+            raise AudioQaError(f"Failed to load alignment JSON {file_path}: {err}") from err
+        return cls(alignment)
 
     @property
     def total_duration(self) -> float:
@@ -500,11 +535,74 @@ def srt_from_alignment(alignment: AlignmentTrack, *, words_per_cue: int = 7) -> 
     return "\n\n".join(blocks) + "\n"
 
 
+# Sandbox-safe workspace loader bundling layout, clock, strings, and typography.
+def load_scene_workspace(
+    locale: str | None = None,
+    aspect: str = "LANDSCAPE_16X9",
+    *,
+    work_dir: Path | str | None = None,
+) -> tuple[CanvasLayout, BeatClock, LocaleStringTable, LocaleFontProfile]:
+    """Load `CanvasLayout`, `BeatClock`, `LocaleStringTable`, and `LocaleFontProfile`.
+
+    Designed for sandboxed Manim scenes that must avoid `os`/`pathlib` imports.
+    When `locale` is `None`, auto-discovers the active canonical locale from
+    `alignment.json` so master scene scripts reuse cleanly across locales.
+
+    Args:
+        locale: Optional explicit BCP-47 locale override (validated upfront).
+        aspect: Target aspect (`"LANDSCAPE_16X9"`, `"PORTRAIT_9X16"`, `"16:9"`, `"9:16"`).
+        work_dir: Optional workspace directory containing `alignment.json` and
+            `locales/<bcp47>.json` (defaults to current working directory).
+
+    Returns:
+        Tuple `(layout, clock, strings, font_profile)` ready for scene builders.
+
+    Raises:
+        LocaleError: If `locale` or `alignment.json` locale fails BCP-47 validation.
+        AudioQaError: If `alignment.json` is missing or fails validation.
+        RenderError: If workspace paths escape `work_dir`, `aspect` is unsupported,
+            or `locales/<bcp47>.json` cannot be loaded.
+        StudioError: If localized string keys are invalid or duplicate.
+    """
+    base = Path(work_dir).resolve() if work_dir is not None else Path.cwd().resolve()
+    # Validate explicit locale upfront so traversal tags fail before filesystem reads.
+    explicit_locale = validate_bcp47_locale(locale) if locale is not None else None
+
+    # Enforce workspace containment on alignment.json before loading BeatClock.
+    align_path = (base / "alignment.json").resolve()
+    if not align_path.is_relative_to(base):
+        raise RenderError(f"Alignment path escapes workspace: {align_path}")
+    clock = BeatClock.from_json_file(align_path)
+
+    # Resolve canonical locale from explicit override or alignment track for master reuse.
+    canonical = (
+        explicit_locale if explicit_locale is not None else validate_bcp47_locale(clock.locale)
+    )
+    locales_path = (base / "locales" / f"{canonical}.json").resolve()
+    if not locales_path.is_relative_to(base):
+        raise RenderError(f"Locale bundle path escapes workspace: {locales_path}")
+    strings = LocaleStringTable.from_json_file(locales_path, locale=canonical)
+
+    # Normalize aspect aliases ("16:9", "9:16") and map to AspectProfile fail-closed.
+    aspect_aliases = {"16:9": "LANDSCAPE_16X9", "9:16": "PORTRAIT_9X16"}
+    cleaned_aspect = aspect.strip().upper()
+    cleaned_aspect = aspect_aliases.get(cleaned_aspect, cleaned_aspect)
+    try:
+        aspect_enum = AspectProfile[cleaned_aspect]
+    except KeyError as err:
+        raise RenderError(f"Unsupported scene aspect: {aspect!r}") from err
+
+    layout = CanvasLayout.for_aspect(aspect_enum)
+    font_profile = resolve_locale_font_profile(canonical)
+    return (layout, clock, strings, font_profile)
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "BeatClock",
     "CanvasLayout",
     "LocaleStringTable",
+    "load_scene_workspace",
     "srt_from_alignment",
     "wrap_localized_text",
 ]

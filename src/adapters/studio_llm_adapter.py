@@ -26,6 +26,7 @@ from src.curation.exceptions import SchemaValidationError
 from src.curation.locale_policy import LocaleFontProfile, resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief
 from src.ports.storage_port import StoragePort
+from src.studio import models as sm
 from src.studio.exceptions import PixelQaError, StudioError
 from src.studio.locale_pack import (
     LocalizedScriptPack,
@@ -34,14 +35,6 @@ from src.studio.locale_pack import (
     restore_preserved_terms,
 )
 from src.studio.model_routing import ModelEndpointSpec
-from src.studio.models import (
-    AlignmentTrack,
-    AspectProfile,
-    SceneBeatSpec,
-    SceneBlueprint,
-    VisualCritiqueVerdict,
-    VisualStyle,
-)
 
 # Shared strict Pydantic v2 config preventing unexpected keys or NaN/Inf floats.
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -56,7 +49,7 @@ class _BlueprintPayload(BaseModel):
 
     model_config = _STRICT_CONFIG
     scene_id: str = Field(min_length=1)
-    beats: tuple[SceneBeatSpec, ...] = Field(min_length=1)
+    beats: tuple[sm.SceneBeatSpec, ...] = Field(min_length=1)
     target_duration_seconds: float = Field(gt=0.0)
 
 
@@ -199,10 +192,10 @@ class StudioLlmAdapter:
     async def synthesize_blueprint(
         self,
         brief: SynthesisBrief,
-        visual_style: VisualStyle,
-        aspect_profile: AspectProfile,
+        visual_style: sm.VisualStyle,
+        aspect_profile: sm.AspectProfile,
         endpoint: ModelEndpointSpec,
-    ) -> SceneBlueprint:
+    ) -> sm.SceneBlueprint:
         """Synthesize a language-neutral `SceneBlueprint` from fenced brief markdown.
 
         Args:
@@ -242,7 +235,7 @@ class StudioLlmAdapter:
             # Validate strict payload schema before constructing SceneBlueprint.
             try:
                 payload = _BlueprintPayload.model_validate_json(raw.json_text)
-                return SceneBlueprint(
+                return sm.SceneBlueprint(
                     brief_id=brief.brief_id,
                     scene_id=payload.scene_id,
                     visual_style=visual_style,
@@ -262,7 +255,7 @@ class StudioLlmAdapter:
     async def localize_script(
         self,
         brief: SynthesisBrief,
-        blueprint: SceneBlueprint,
+        blueprint: sm.SceneBlueprint,
         font_profile: LocaleFontProfile,
         endpoint: ModelEndpointSpec,
     ) -> LocalizedScriptPack:
@@ -348,14 +341,9 @@ class StudioLlmAdapter:
             # Parse strict payload schema before checking X1000X placeholders.
             try:
                 payload = _LocalizedTranslationPayload.model_validate_json(raw.json_text)
+                vals = [payload.title, payload.description, *payload.hashtags]
                 joined = "\n".join(
-                    [
-                        payload.title,
-                        payload.description,
-                        *payload.strings.values(),
-                        *payload.narration_beats.values(),
-                        *payload.hashtags,
-                    ]
+                    [*vals, *payload.strings.values(), *payload.narration_beats.values()]
                 )
                 restore_preserved_terms(joined, token_map)
                 # Bind canonical font profile and mandatory CC-BY-4.0 attribution footer.
@@ -392,9 +380,9 @@ class StudioLlmAdapter:
 
     async def generate_scene_code(
         self,
-        blueprint: SceneBlueprint,
+        blueprint: sm.SceneBlueprint,
         script_pack: LocalizedScriptPack,
-        alignment: AlignmentTrack,
+        alignment: sm.AlignmentTrack,
         endpoint: ModelEndpointSpec,
         *,
         prior_source: str | None = None,
@@ -418,12 +406,25 @@ class StudioLlmAdapter:
             StudioError: If the underlying transport fails.
         """
         sys_inst = (
-            "Generate a clean-room Manim CE v0.20+ Scene using lucidia_manim_kit "
-            "(CanvasLayout, BeatClock, LocaleStringTable) with ZERO hardcoded natural-language "
-            "prose and NO forbidden imports (os, sys, subprocess, open). "
+            "Generate a clean-room Manim CE v0.20+ Scene. Allowed imports ONLY: manim, "
+            "lucidia_manim_kit, math, numpy, typing, __future__ (NEVER import os, sys, json, "
+            "pathlib, src; NEVER use open, eval, exec, compile, getattr, input, io, types, "
+            "load, save). Skeleton: from manim import Scene, FadeIn, FadeOut, Write, Group, "
+            "UP, DOWN, LEFT, RIGHT; from lucidia_manim_kit import load_scene_workspace, "
+            "safe_text, code_card, architecture_dag, dim_and_reveal_tex, attribution_footer. "
+            "In construct(self): layout, clock, strings, font = load_scene_workspace("
+            'aspect="<aspect>") (prefer aspect so master code reuses across locales); fetch '
+            'all labels via strings.get("<key>"); call keyword-only safe_text('
+            'strings.get("<key>"), layout=layout, font_profile=font), code_card(code, '
+            "layout=layout, font_profile=font), architecture_dag(nodes, edges, layout=layout, "
+            "font_profile=font), dim_and_reveal_tex(tex_lines, active_index=0, layout=layout), "
+            "and attribution_footer(footer, layout=layout, font_profile=font); use Group(...) "
+            "(never VGroup for mixed mobjects); keep animations concise (< 60s render); end "
+            "with if clock.remaining() > 0.05: self.wait(clock.remaining()). Never hardcode "
+            "prose outside strings.get(...), locale, aspect, and attribution_footer. "
             'Return ONLY JSON: {"source_code": "<python>"}.'
         )
-        # Include prior_source and repair_feedback only for SceneCoder (never Gate B critic).
+        # Include beats, attribution_footer, prior_source, and repair_feedback for SceneCoder.
         prompt = json.dumps(
             {
                 "scene_id": blueprint.scene_id,
@@ -431,6 +432,15 @@ class StudioLlmAdapter:
                 "locale": script_pack.locale,
                 "string_keys": sorted(script_pack.strings.keys()),
                 "duration_seconds": alignment.total_duration_seconds,
+                "beats": [
+                    {
+                        "beat_id": b.beat_id,
+                        "string_keys": list(b.string_keys),
+                        "visual_intent": b.visual_intent,
+                    }
+                    for b in blueprint.beats
+                ],
+                "attribution_footer": script_pack.cc_by_attribution_footer,
                 "prior_source": prior_source,
                 "repair_feedback": list(repair_feedback),
             },
@@ -451,10 +461,10 @@ class StudioLlmAdapter:
     async def critique_contact_sheet(
         self,
         contact_sheet_path: str,
-        blueprint: SceneBlueprint,
+        blueprint: sm.SceneBlueprint,
         font_profile: LocaleFontProfile,
         endpoint: ModelEndpointSpec,
-    ) -> VisualCritiqueVerdict:
+    ) -> sm.VisualCritiqueVerdict:
         """Audit a 2x2 contact sheet PNG independently of coder source or chat history.
 
         Args:
@@ -503,14 +513,10 @@ class StudioLlmAdapter:
         self._record_usage(endpoint, "vision_critic_gate_b", raw)
         # Parse Gate B verdict strictly via VisualCritiqueVerdict(extra="forbid").
         try:
-            return VisualCritiqueVerdict.model_validate_json(raw.json_text)
+            return sm.VisualCritiqueVerdict.model_validate_json(raw.json_text)
         except ValidationError as err:
             raise SchemaValidationError(f"Invalid VisualCritiqueVerdict JSON: {err}") from err
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = [
-    "DefaultStudioJsonTransport",
-    "StudioJsonTransport",
-    "StudioLlmAdapter",
-]
+__all__ = ["DefaultStudioJsonTransport", "StudioJsonTransport", "StudioLlmAdapter"]
