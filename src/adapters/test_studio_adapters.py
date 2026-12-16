@@ -40,6 +40,7 @@ from src.adapters.studio_audio_adapter import (
     StudioTtsAdapter,
     apply_phonetic_glossary,
 )
+from src.adapters.studio_json_transport import DefaultStudioJsonTransport
 from src.adapters.studio_llm_adapter import StudioLlmAdapter
 from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.exceptions import SchemaValidationError, UrlPolicyError
@@ -1621,3 +1622,145 @@ def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
         asyncio.run(fail_adapter.generate_scene_code(bp, pack, align, ep))
     assert len(fail_transport.prompts) == 2
     assert len(fail_storage.budget_entries) == 2
+
+
+# Verify Ollama `/api/chat` think=false + num_predict cap, fallback, timeouts, and 180s routing.
+def test_studio_ollama_transport_disables_think_caps_tokens_and_formats_empty_timeout() -> None:
+    """Verify Ollama payload options, 400 think fallback, ReadTimeout formatting, and 180s specs."""
+    local = get_model_routing_profile("local_ollama_gpu_v1")
+    ep_26b = local.resolve(NodeRole.SCENE_CODER_INITIAL)
+    ep_31b = local.resolve(NodeRole.SCENE_CODER_ESCALATION)
+    assert ep_26b.timeout_seconds == 180.0
+    assert ep_31b.timeout_seconds == 180.0
+
+    # 1. Both text and multimodal calls send think=False, endpoint temperature, and num_predict.
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        """Record `/api/chat` request JSON and return a valid Ollama message envelope.
+
+        Args:
+            request: Outgoing loopback HTTP request.
+
+        Returns:
+            Mock HTTP 200 response with valid JSON content.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": '{"ok": true}'},
+                "prompt_eval_count": 25,
+                "eval_count": 10,
+            },
+        )
+
+    transport = DefaultStudioJsonTransport(ollama_http_transport=httpx.MockTransport(_ok_handler))
+    text_resp = asyncio.run(
+        transport.generate(
+            endpoint=ep_26b, system_instruction="sys", user_prompt="usr", image_png_bytes=None
+        )
+    )
+    img_resp = asyncio.run(
+        transport.generate(
+            endpoint=ep_31b,
+            system_instruction="sys",
+            user_prompt="vision",
+            image_png_bytes=_make_png_bytes(),
+        )
+    )
+    assert text_resp.json_text == '{"ok": true}'
+    assert img_resp.json_text == '{"ok": true}'
+    assert len(captured_payloads) == 2
+    for ep, req_body in zip((ep_26b, ep_31b), captured_payloads, strict=True):
+        assert req_body["think"] is False
+        assert req_body["format"] == "json"
+        assert req_body["stream"] is False
+        assert req_body["options"] == {"temperature": ep.temperature, "num_predict": 4096}
+    assert "images" not in captured_payloads[0]["messages"][1]
+    assert captured_payloads[1]["messages"][1]["images"] == [
+        base64.b64encode(_make_png_bytes()).decode("ascii")
+    ]
+
+    # 2. HTTP 400 rejecting `think` automatically retries once without `think` and succeeds.
+    fallback_payloads: list[dict[str, Any]] = []
+
+    def _no_think_handler(request: httpx.Request) -> httpx.Response:
+        """Reject requests containing `think` with HTTP 400, then accept the fallback retry.
+
+        Args:
+            request: Outgoing loopback HTTP request.
+
+        Returns:
+            HTTP 400 when `think` is set, else HTTP 200.
+        """
+        body = json.loads(request.content.decode("utf-8"))
+        fallback_payloads.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": "model does not support thinking"})
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": '{"recovered": true}'},
+                "prompt_eval_count": 15,
+                "eval_count": 5,
+            },
+        )
+
+    fb_transport = DefaultStudioJsonTransport(
+        ollama_http_transport=httpx.MockTransport(_no_think_handler)
+    )
+    fb_resp = asyncio.run(
+        fb_transport.generate(endpoint=ep_26b, system_instruction="sys", user_prompt="usr")
+    )
+    assert fb_resp.json_text == '{"recovered": true}'
+    assert len(fallback_payloads) == 2
+    assert "think" in fallback_payloads[0] and "think" not in fallback_payloads[1]
+
+    # 3. Empty `httpx.ReadTimeout("")` surfaces ReadTimeout + 180s rather than blank trailing `: `.
+    def _timeout_handler(request: httpx.Request) -> httpx.Response:
+        """Simulate `httpx.ReadTimeout` with an empty message string.
+
+        Args:
+            request: Intercepted `httpx.Request`.
+
+        Raises:
+            httpx.ReadTimeout: Always raised with empty detail string.
+        """
+        raise httpx.ReadTimeout("", request=request)
+
+    to_transport = DefaultStudioJsonTransport(
+        ollama_http_transport=httpx.MockTransport(_timeout_handler)
+    )
+    with pytest.raises(StudioError, match=r"gemma4:26b: ReadTimeout after 180s$") as to_exc:
+        asyncio.run(
+            to_transport.generate(endpoint=ep_26b, system_instruction="sys", user_prompt="usr")
+        )
+    assert not str(to_exc.value).endswith(": ")
+
+    # 4. Non-400 HTTP 500 surfaces HTTP status code and server response snippet cleanly.
+    def _err_500_handler(request: httpx.Request) -> httpx.Response:
+        """Simulate an Ollama HTTP 500 internal error response.
+
+        Args:
+            request: Intercepted `httpx.Request`.
+
+        Returns:
+            HTTP 500 error payload.
+        """
+        del request
+        return httpx.Response(500, text='{"error":"llama runner terminated"}')
+
+    err_transport = DefaultStudioJsonTransport(
+        ollama_http_transport=httpx.MockTransport(_err_500_handler)
+    )
+    with pytest.raises(StudioError, match=r"gemma4:31b: HTTP 500: .*llama runner terminated"):
+        asyncio.run(
+            err_transport.generate(
+                endpoint=ep_31b,
+                system_instruction="sys",
+                user_prompt="vision",
+                image_png_bytes=_make_png_bytes(),
+            )
+        )

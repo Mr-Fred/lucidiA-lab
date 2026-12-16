@@ -206,6 +206,7 @@ def _ep(
     *,
     zero_cost_local: bool,
     base_url: str | None = None,
+    timeout_seconds: float = 120.0,
 ) -> ModelEndpointSpec:
     """Build a `ModelEndpointSpec` concisely for built-in routing tables.
 
@@ -215,6 +216,7 @@ def _ep(
         tier: Cost and capability tier.
         zero_cost_local: Whether execution is local with zero API cost.
         base_url: Optional local transport base URL.
+        timeout_seconds: Per-RPC timeout limit in seconds.
 
     Returns:
         Validated `ModelEndpointSpec` instance.
@@ -225,6 +227,7 @@ def _ep(
         tier=tier,
         zero_cost_local=zero_cost_local,
         base_url=base_url,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -277,6 +280,7 @@ _OLLAMA_26B = _ep(
     ModelTier.FRONTIER_FLASH,
     zero_cost_local=True,
     base_url=_DEFAULT_OLLAMA_BASE_URL,
+    timeout_seconds=180.0,
 )
 _OLLAMA_31B = _ep(
     "ollama",
@@ -284,6 +288,7 @@ _OLLAMA_31B = _ep(
     ModelTier.HEAVY_REASONING_VISION,
     zero_cost_local=True,
     base_url=_DEFAULT_OLLAMA_BASE_URL,
+    timeout_seconds=180.0,
 )
 
 # Built-in 10-role routing profiles aligned with Phase 2 PR #6a specification.

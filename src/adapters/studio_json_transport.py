@@ -33,6 +33,8 @@ from src.studio.model_routing import ModelEndpointSpec
 _logger = logging.getLogger(__name__)
 # Pattern scrubbing `?key=...` and `api_key=...` query parameters from error strings.
 _KEY_QUERY_RE = re.compile(r'(?i)(api[_-]?key|key)=([^\s&"\']+)')
+# Cap local Ollama token generation so runaway JSON loops do not hit read timeouts.
+_DEFAULT_OLLAMA_NUM_PREDICT: int = 4096
 
 
 # Injectable async transport seam isolating Gemini SDK and Ollama HTTP calls.
@@ -105,6 +107,30 @@ def _parse_ollama_payload(data: Any) -> RawLlmResponse:
     if in_tok < 0 or out_tok < 0:
         raise ValueError("Ollama token counters must be non-negative.")
     return RawLlmResponse(json_text=content, input_tokens=in_tok, output_tokens=out_tok)
+
+
+# Format Ollama HTTP, timeout, and payload errors without leaving blank trailing colons.
+def _format_ollama_error(err: Exception, *, timeout_seconds: float) -> str:
+    """Format an Ollama transport or envelope exception with explicit error type details.
+
+    Args:
+        err: Caught transport, HTTP status, or JSON parsing exception.
+        timeout_seconds: Configured request timeout in seconds for timeout diagnostics.
+
+    Returns:
+        Non-empty diagnostic summary naming the exception type and status/timeout context.
+    """
+    detail = str(err).strip()
+    if isinstance(err, httpx.TimeoutException):
+        base = f"{type(err).__name__} after {timeout_seconds:.0f}s"
+        return f"{base}: {detail}" if detail else base
+    if isinstance(err, httpx.HTTPStatusError):
+        body = err.response.text.strip()[:240]
+        status_note = f"HTTP {err.response.status_code}"
+        if body:
+            return f"{status_note}: {body}"
+        return f"{status_note}: {detail}" if detail else status_note
+    return f"{type(err).__name__}: {detail}" if detail else type(err).__name__
 
 
 # Production transport routing dynamically between Gemini SDK and loopback Ollama.
@@ -260,46 +286,55 @@ class DefaultStudioJsonTransport:
             UrlPolicyError: If `endpoint.base_url` violates loopback-only policy.
             StudioError: If the Ollama HTTP call or JSON envelope fails.
         """
-        base_url = endpoint.base_url or DEFAULT_OLLAMA_BASE_URL
+        base_url = (endpoint.base_url or DEFAULT_OLLAMA_BASE_URL).strip()
         # Reuse OllamaJsonTransport loopback URL validation so non-loopback raises UrlPolicyError.
-        text_transport = OllamaJsonTransport(
+        OllamaJsonTransport(
             base_url=base_url,
             timeout_seconds=endpoint.timeout_seconds,
             transport=self._ollama_http_transport,
         )
-        if image_png_bytes is None:
-            try:
-                return await text_transport.generate_json(
-                    model_name=endpoint.model_name,
-                    system_instruction=system_instruction,
-                    user_prompt=user_prompt,
-                )
-            except Exception as err:
-                raise StudioError(f"Ollama Studio call failed: {err}") from err
+        user_msg: dict[str, object] = {"role": "user", "content": user_prompt}
+        if image_png_bytes is not None:
+            user_msg["images"] = [base64.b64encode(image_png_bytes).decode("ascii")]
 
-        # Send multimodal PNG as base64 in Ollama `/api/chat` with redirects disabled.
-        b64_png = base64.b64encode(image_png_bytes).decode("ascii")
+        # Disable Ollama thinking mode and bound num_predict so Stage C JSON does not stall.
         payload: dict[str, object] = {
             "model": endpoint.model_name,
-            "messages": [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": user_prompt, "images": [b64_png]},
-            ],
+            "messages": [{"role": "system", "content": system_instruction}, user_msg],
             "format": "json",
             "stream": False,
-            "options": {"temperature": endpoint.temperature},
+            "think": False,
+            "options": {
+                "temperature": endpoint.temperature,
+                "num_predict": _DEFAULT_OLLAMA_NUM_PREDICT,
+            },
         }
+        chat_url = f"{base_url.rstrip('/')}/api/chat"
         try:
             async with httpx.AsyncClient(
                 transport=self._ollama_http_transport,
                 timeout=endpoint.timeout_seconds,
                 follow_redirects=False,
             ) as client:
-                resp = await client.post(f"{base_url.rstrip('/')}/api/chat", json=payload)
+                resp = await client.post(chat_url, json=payload)
+                # Fall back once without `think` for non-thinking Ollama models rejecting HTTP 400.
+                if resp.status_code == 400 and "think" in resp.text.lower():
+                    _logger.info(
+                        "Ollama model %s rejected think=false; retrying without think flag.",
+                        endpoint.model_name,
+                    )
+                    fallback = {k: v for k, v in payload.items() if k != "think"}
+                    resp = await client.post(chat_url, json=fallback)
                 resp.raise_for_status()
                 return _parse_ollama_payload(resp.json())
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as err:
-            raise StudioError(f"Ollama multimodal call failed: {err}") from err
+            detail = _format_ollama_error(err, timeout_seconds=endpoint.timeout_seconds)
+            prefix = (
+                "Ollama multimodal call failed"
+                if image_png_bytes is not None
+                else "Ollama Studio call failed"
+            )
+            raise StudioError(f"{prefix} for {endpoint.model_name}: {detail}") from err
 
 
 # Surface local masked excerpts for every X1000X token at the top of fenced article text.
