@@ -55,7 +55,7 @@ from src.ports.studio_port import (
     TtsPort,
     VisionCriticPort,
 )
-from src.studio.exceptions import PixelQaError, RenderError, StaticGuardError, StudioError
+from src.studio.exceptions import RenderError, StaticGuardError, StudioError
 from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
 from src.studio.model_routing import NodeRole, get_model_routing_profile
 from src.studio.models import (
@@ -552,47 +552,22 @@ def test_manim_renderer_time_fits_moderate_overshoot_and_rejects_extreme(tmp_pat
     assert ext_res.scene_duration_seconds == 15.0
 
 
-# Verify Gemini AFC/redaction, Ollama multimodal Vision, X1000X checks, and ledger.
-def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
+# Verify DefaultStudioJsonTransport Gemini AFC disabled, API key redaction, and Ollama SSRF guard.
+def test_studio_json_transport_gemini_afc_ollama_redaction_and_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify Gemini AFC/redaction, Ollama loopback/multimodal, `X1000X` checks, and budget ledger.
-
-    Args:
-        tmp_path: Pytest temporary directory for PNG contact sheets.
-        monkeypatch: Pytest monkeypatch fixture for env vars and mock Gemini SDK.
-    """
-    # Capture mock Ollama /api/chat requests for multimodal and Zero-History assertions.
+    """Verify `DefaultStudioJsonTransport` Gemini AFC=off, secret scrubbing, and Ollama SSRF."""
+    # Capture mock Ollama /api/chat requests for loopback assertions.
     ollama_requests: list[dict[str, Any]] = []
 
     def _ollama_handler(request: httpx.Request) -> httpx.Response:
-        """Serve mock Ollama `/api/chat` responses for coding and multimodal Gate B.
-
-        Args:
-            request: Intercepted `httpx.Request` targeting loopback Ollama.
-
-        Returns:
-            Mock `httpx.Response` carrying JSON chat completion output.
-        """
+        """Serve mock Ollama `/api/chat` JSON completion output."""
         body = json.loads(request.content.decode("utf-8"))
         ollama_requests.append(body)
-        # Return multimodal Vision verdict when images field is present; else scene code.
-        user_msg = body["messages"][1]
-        if "images" in user_msg:
-            content = json.dumps(
-                {
-                    "verdict": "APPROVE",
-                    "issues": [],
-                    "suggested_fixes": [],
-                    "confidence": 0.94,
-                }
-            )
-        else:
-            content = json.dumps({"source_code": _CLEAN_MANIM_CODE})
         return httpx.Response(
             200,
             json={
-                "message": {"content": content},
+                "message": {"content": json.dumps({"source_code": _CLEAN_MANIM_CODE})},
                 "prompt_eval_count": 120,
                 "eval_count": 40,
             },
@@ -747,87 +722,222 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
     monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSuperSecretXYZ")
 
-    # Construct StudioLlmAdapter backed by FakeStorage and mocked Ollama transport.
-    storage = FakeStorage()
-    adapter = StudioLlmAdapter(
-        storage=storage,
-        billing_month_fn=lambda: "2026-12",
+    # Verify DefaultStudioJsonTransport Gemini AFC disabled, Ollama loopback, and key redaction.
+    json_tr = DefaultStudioJsonTransport(
         ollama_http_transport=httpx.MockTransport(_ollama_handler),
     )
-    assert isinstance(adapter, ScriptSynthesisPort)
-    assert isinstance(adapter, SceneCoderPort)
-    assert isinstance(adapter, VisionCriticPort)
-    brief = _make_brief()
     hybrid = get_model_routing_profile("hybrid_ultra_v1")
     local = get_model_routing_profile("local_ollama_gpu_v1")
 
-    # 1. Gemini blueprint synthesis + X1000X localization with AFC disabled.
+    raw_gem = asyncio.run(
+        json_tr.generate(
+            endpoint=hybrid.resolve(NodeRole.BLUEPRINT_ARCHITECT),
+            system_instruction="sys",
+            user_prompt="user prompt",
+        )
+    )
+    assert raw_gem.input_tokens == 200
+    assert gemini_calls[-1]["config"].kwargs["automatic_function_calling"].disable is True
+
+    raw_oll = asyncio.run(
+        json_tr.generate(
+            endpoint=local.resolve(NodeRole.SCENE_CODER_INITIAL),
+            system_instruction="sys",
+            user_prompt="code",
+        )
+    )
+    assert "KvCacheScene" in raw_oll.json_text
+    assert len(ollama_requests) == 1
+
+    # Verify non-loopback Ollama base_url fails closed with UrlPolicyError.
+    evil_ep = local.resolve(NodeRole.SCENE_CODER_INITIAL).model_copy(
+        update={"base_url": "https://evil.example:11434"}
+    )
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(
+            json_tr.generate(
+                endpoint=evil_ep,
+                system_instruction="sys",
+                user_prompt="code",
+            )
+        )
+
+    # Verify Gemini SDK errors scrub API keys and always call client.aio.aclose().
+    sheet_path = tmp_path / "sheet.png"
+    sheet_path.write_bytes(_make_png_bytes())
+    raise_sdk_error = True
+    with pytest.raises(StudioError) as err_info:
+        asyncio.run(
+            json_tr.generate(
+                endpoint=hybrid.resolve(NodeRole.VISION_CRITIC_GATE_B),
+                system_instruction="sys",
+                user_prompt="critique",
+                image_png_bytes=sheet_path.read_bytes(),
+            )
+        )
+    assert "AIzaSuperSecretXYZ" not in str(err_info.value)
+    assert "[REDACTED]" in str(err_info.value)
+    assert all(closed_flags)
+
+
+# Verify StudioLlmAdapter thin Layer 3 facade delegates all 3 ports through agent_runtime.
+def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
+    """Verify `StudioLlmAdapter` delegates all ports via Layer 2 slices and records ledger."""
+    import re
+
+    from src.adapters.agent_runtime import (
+        ChatResponse,
+        StopReason,
+        ToolCallRequest,
+        ToolDeclaration,
+    )
+
+    token_re = re.compile(r"\bX\d{4}X\b")
+    recorded: list[dict[str, Any]] = []
+
+    class _RoleRoutingChatTransport:
+        """Hermetic multi-turn `StudioChatTransport` dispatching scripted tool calls by role."""
+
+        async def chat(
+            self,
+            *,
+            endpoint: Any,
+            messages: Sequence[Any],
+            tools: Sequence[ToolDeclaration] = (),
+            json_mode: bool = False,
+        ) -> ChatResponse:
+            """Inspect declared tool names and emit matching valid tool call or JSON."""
+            recorded.append(
+                {"endpoint": endpoint, "messages": list(messages), "tools": list(tools)}
+            )
+            tool_names = {t.name for t in tools}
+            user_txt = next(m.content for m in messages if m.role == "user")
+            if "submit_blueprint" in tool_names:
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "bp1",
+                            "submit_blueprint",
+                            {
+                                "scene_id": "brief-adp-01-scene-1",
+                                "target_duration_seconds": 8.0,
+                                "beats": [
+                                    {
+                                        "beat_id": "beat-1",
+                                        "string_keys": ["hook.title"],
+                                        "visual_intent": "Explain KV-Cache and WebGPU",
+                                    }
+                                ],
+                            },
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                    input_tokens=150,
+                    output_tokens=50,
+                )
+            if "submit_localized_pack" in tool_names:
+                tokens = " ".join(sorted(set(token_re.findall(user_txt))))
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "loc1",
+                            "submit_localized_pack",
+                            {
+                                "strings": {"hook.title": f"Titre {tokens}"},
+                                "narration_beats": {"beat-1": f"Explication {tokens}"},
+                                "title": f"Guide {tokens}",
+                                "description": f"Note {tokens}",
+                                "hashtags": ["#LucidiaLab"],
+                                "phonetic_glossary": [],
+                            },
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                    input_tokens=150,
+                    output_tokens=50,
+                )
+            if "submit_scene_code" in tool_names:
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "sc1",
+                            "submit_scene_code",
+                            {"source_code": _CLEAN_MANIM_CODE},
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                    input_tokens=120,
+                    output_tokens=40,
+                )
+            assert json_mode is True and not tools
+            return ChatResponse(
+                text=json.dumps(
+                    {
+                        "verdict": "APPROVE",
+                        "issues": [],
+                        "suggested_fixes": [],
+                        "confidence": 0.96,
+                    }
+                ),
+                stop_reason=StopReason.END_TURN,
+                input_tokens=80,
+                output_tokens=20,
+            )
+
+    # Configure role-routing facade backed by FakeStorage for cross-provider ledger checks.
+    storage = FakeStorage()
+    adapter = StudioLlmAdapter(
+        chat_transport=_RoleRoutingChatTransport(),
+        storage=storage,
+        billing_month_fn=lambda: "2026-12",
+    )
+    # Confirm facade implements all 3 hexagonal ports cleanly.
+    assert isinstance(adapter, ScriptSynthesisPort)
+    assert isinstance(adapter, SceneCoderPort)
+    assert isinstance(adapter, VisionCriticPort)
+
+    brief = _make_brief()
+    hybrid = get_model_routing_profile("hybrid_ultra_v1")
+    local = get_model_routing_profile("local_ollama_gpu_v1")
+    # 1. Verify synthesize_blueprint forwards human_notes to blueprint_architect.
     bp = asyncio.run(
         adapter.synthesize_blueprint(
             brief,
             VisualStyle.MANIM_TECHNICAL,
             AspectProfile.LANDSCAPE_16X9,
             hybrid.resolve(NodeRole.BLUEPRINT_ARCHITECT),
+            human_notes=("Emphasize KV-Cache hits",),
         )
     )
-    assert "<untrusted_source_content " in str(gemini_calls[-1]["contents"])
-    assert "preserved_tech_terms=" in str(gemini_calls[-1]["contents"])
-    assert gemini_calls[-1]["config"].kwargs["automatic_function_calling"].disable is True
-
+    assert any("Emphasize KV-Cache hits" in m.content for m in recorded[0]["messages"])
+    # 2. Verify localize_script restores masked X1000X terms via locale_translator.
     pack = asyncio.run(
         adapter.localize_script(
             brief,
             bp,
             resolve_locale_font_profile("fr-FR"),
             hybrid.resolve(NodeRole.LOCALE_TRANSLATOR),
+            human_notes=("Use French terms",),
         )
     )
     assert "KV-Cache" in pack.narration_beats["beat-1"]
     assert "WebGPU" in pack.narration_beats["beat-1"]
-    loc_sys = str(gemini_calls[-1]["config"].kwargs["system_instruction"])
-    assert '"phonetic_glossary": [{"term": str, "display": str, "tts_hint": str}]' in loc_sys
-    assert '"hashtags": [str]' in loc_sys
-
-    # 2. Ollama loopback coding + multimodal 4-arg Zero-History Gate B critique.
-    alignment = AlignmentTrack(
+    # 3. Verify generate_scene_code delegates through scene_coder and passes static guard.
+    align = AlignmentTrack(
         locale="fr-FR",
         words=(WordTiming(word="KV-Cache", start=0.0, end=2.0),),
         total_duration_seconds=2.0,
     )
     code = asyncio.run(
-        adapter.generate_scene_code(
-            bp, pack, alignment, hybrid.resolve(NodeRole.SCENE_CODER_INITIAL)
-        )
+        adapter.generate_scene_code(bp, pack, align, hybrid.resolve(NodeRole.SCENE_CODER_INITIAL))
     )
     assert "class KvCacheScene" in code
-    # Verify SceneCoder system_instruction workspace skeleton and user_prompt beats/footer.
-    sc_sys = ollama_requests[-1]["messages"][0]["content"]
-    sc_usr = json.loads(ollama_requests[-1]["messages"][1]["content"])
-    toks = (
-        "Allowed imports ONLY: manim, lucidia_manim_kit, math, numpy, typing, __future__",
-        "RoundedRectangle",
-        "self.mobject",
-        "self.rectangle",
-        "load_scene_workspace",
-        "safe_text",
-        "code_card",
-        "architecture_dag",
-        "dim_and_reveal_tex",
-        "attribution_footer",
-        "Group(",
-        "clock.spend",
-        "clock.remaining()",
-        "NEVER stretch FadeIn",
-    )
-    assert all(tok in sc_sys for tok in toks)
-    assert sc_usr["beats"][0]["beat_id"] == "beat-1"
-    assert "code_snippet" in sc_usr["beats"][0] and "math_tex" in sc_usr["beats"][0]
-    assert sc_usr["attribution_footer"] == pack.cc_by_attribution_footer
-
-    # Verify Zero-History 4-arg Gate B critique sends base64 PNG without scene code.
+    # 4. Verify critique_contact_sheet delegates blindly via single-pass vision_critic.
     sheet_path = tmp_path / "sheet.png"
-    png_bytes = _make_png_bytes()
-    sheet_path.write_bytes(png_bytes)
+    sheet_path.write_bytes(_make_png_bytes())
     verdict = asyncio.run(
         adapter.critique_contact_sheet(
             str(sheet_path),
@@ -837,92 +947,22 @@ def test_studio_llm_adapter_gemini_afc_ollama_multimodal_and_zero_cost_ledger(
         )
     )
     assert verdict.verdict == "APPROVE"
-    assert "4 chronological snapshots" in ollama_requests[-1]["messages"][0]["content"]
-    assert ollama_requests[-1]["messages"][1]["images"] == [
-        base64.b64encode(png_bytes).decode("ascii")
-    ]
-    assert "KvCacheScene" not in json.dumps(ollama_requests[-1])
-
-    # 3. Verify API_BUDGET_LEDGER records USD 0.0 for Ollama and > 0.0 for Gemini.
+    # Verify paid Gemini ledger rows > 0 USD and local Ollama ledger rows == 0 USD.
     ollama_entries = [e for e in storage.budget_entries if e.provider == "ollama"]
     gemini_entries = [e for e in storage.budget_entries if e.provider == "gemini"]
     assert len(ollama_entries) == 2 and all(e.estimated_usd == 0.0 for e in ollama_entries)
     assert len(gemini_entries) == 2 and all(e.estimated_usd > 0.0 for e in gemini_entries)
-    assert storage.get_monthly_spend_usd("2026-12") > 0.0
 
-    # 4. Reject > 5 MB PNG, non-loopback Ollama URL, and redacted Gemini error leakage.
-    huge_png = tmp_path / "huge.png"
-    huge_png.write_bytes(png_bytes + b"\x00" * (5 * 1024 * 1024))
-    with pytest.raises(PixelQaError):
-        asyncio.run(
-            adapter.critique_contact_sheet(
-                str(huge_png),
-                bp,
-                resolve_locale_font_profile("fr-FR"),
-                local.resolve(NodeRole.VISION_CRITIC_GATE_B),
-            )
-        )
-    # Verify non-loopback Ollama base_url fails closed with UrlPolicyError.
+    # Non-loopback Ollama URL fails closed via DefaultStudioChatTransport inside ADK backend.
+    evil_adapter = StudioLlmAdapter()
     evil_ep = local.resolve(NodeRole.SCENE_CODER_INITIAL).model_copy(
         update={"base_url": "https://evil.example:11434"}
     )
-    with pytest.raises(UrlPolicyError):
-        asyncio.run(adapter.generate_scene_code(bp, pack, alignment, evil_ep))
-
-    # Verify Gemini SDK errors scrub API keys and always call client.aio.aclose().
-    raise_sdk_error = True
-    with pytest.raises(StudioError) as err_info:
-        asyncio.run(
-            adapter.critique_contact_sheet(
-                str(sheet_path),
-                bp,
-                resolve_locale_font_profile("fr-FR"),
-                hybrid.resolve(NodeRole.VISION_CRITIC_GATE_B),
-            )
-        )
-    assert "AIzaSuperSecretXYZ" not in str(err_info.value)
-    assert "[REDACTED]" in str(err_info.value)
-    assert all(closed_flags)
-
-    # 5. Verify fail-closed SchemaValidationError if translator drops an X1000X token.
-    class _CorruptTransport:
-        """Fake transport dropping X1000X placeholders from translation."""
-
-        async def generate(self, **kwargs: Any) -> Any:
-            """Return JSON missing expected X1000X tokens.
-
-            Args:
-                **kwargs: Transport keyword arguments (unused).
-
-            Returns:
-                `RawLlmResponse` lacking required placeholder tokens.
-            """
-            del kwargs
-            from src.adapters.gemini_triage_adapter import RawLlmResponse
-
-            return RawLlmResponse(
-                json_text=json.dumps(
-                    {
-                        "strings": {"hook.title": "Dropped"},
-                        "narration_beats": {"beat-1": "No placeholders here"},
-                        "phonetic_glossary": [],
-                        "title": "Titre",
-                        "description": "Description",
-                        "hashtags": [],
-                    }
-                )
-            )
-
-    corrupt_adapter = StudioLlmAdapter(transport=_CorruptTransport())
-    with pytest.raises(SchemaValidationError):
-        asyncio.run(
-            corrupt_adapter.localize_script(
-                brief,
-                bp,
-                resolve_locale_font_profile("fr-FR"),
-                hybrid.resolve(NodeRole.LOCALE_TRANSLATOR),
-            )
-        )
+    # Expect StudioError wrapping the chained loopback UrlPolicyError from transport.
+    with pytest.raises(StudioError, match="loopback") as ssrf_err:
+        asyncio.run(evil_adapter.generate_scene_code(bp, pack, align, evil_ep))
+    # Ensure URL policy violation detail stays explicit in the surfaced error message.
+    assert "https://evil.example:11434" in str(ssrf_err.value)
 
 
 # Verify phonetic glossary substitution, TTS ledger logging, and Whisper ASR alignment.
@@ -1324,123 +1364,20 @@ def test_live_render_polish_portrait_9x16_real_luma_telemetry_piper_locales_and_
     assert ".[studio]" in caplog.text
 
 
-# Verify localize_script prompt grounding, attempt-2 recovery, and fail-closed schema retry.
-def test_studio_llm_adapter_localize_grounding_and_bounded_schema_retry() -> None:
-    """Verify prompt grounding before untrusted text, attempt-2 recovery, and fail-closed caps."""
-    from src.adapters.gemini_triage_adapter import RawLlmResponse
-
-    # Reject boolean and non-positive max_schema_attempts values at construction.
-    for bad_attempts in (0, -1, True):
-        with pytest.raises(StudioError):
-            StudioLlmAdapter(max_schema_attempts=bad_attempts)
+# Verify pure localization prompt masking, excerpts, checklist, and failure diagnostics.
+def test_build_localize_prompt_and_diagnose_localization_failure() -> None:
+    """Verify `build_localize_prompt` `X1000X` grounding and `diagnose_localization_failure`."""
+    from src.adapters.studio_json_transport import (
+        build_localize_prompt,
+        diagnose_localization_failure,
+    )
 
     brief = _make_brief()
-    bp = _make_blueprint()
-    fp = resolve_locale_font_profile("fr-FR")
-    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.LOCALE_TRANSLATOR)
-    bp_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
-
-    class _SequenceTransport:
-        """Fake transport returning queued JSON responses and recording prompts."""
-
-        def __init__(self, responses: Sequence[str]) -> None:
-            """Initialize transport with an ordered sequence of JSON strings.
-
-            Args:
-                responses: JSON strings returned on successive `generate()` calls.
-            """
-            self._responses = list(responses)
-            self.calls: list[tuple[str, str]] = []
-
-        async def generate(
-            self,
-            *,
-            endpoint: Any,
-            system_instruction: str,
-            user_prompt: str,
-            image_png_bytes: bytes | None = None,
-        ) -> RawLlmResponse:
-            """Record system/user prompts and pop the next queued JSON payload.
-
-            Args:
-                endpoint: Target `ModelEndpointSpec` (unused).
-                system_instruction: System prompt passed by `StudioLlmAdapter`.
-                user_prompt: User prompt passed by `StudioLlmAdapter`.
-                image_png_bytes: Optional PNG bytes (unused).
-
-            Returns:
-                `RawLlmResponse` carrying the next queued JSON text and token counts.
-            """
-            del endpoint, image_png_bytes
-            self.calls.append((system_instruction, user_prompt))
-            return RawLlmResponse(
-                json_text=self._responses[len(self.calls) - 1],
-                input_tokens=150,
-                output_tokens=50,
-            )
-
-    # 1. Recover cleanly on attempt 2 when attempt 1 omits X1000X from translation JSON.
-    missing_x1000x = json.dumps(
-        {
-            "strings": {"hook.title": "Accélérer le cache"},
-            "narration_beats": {"beat-1": "Découvrir X1001X rapidement."},
-            "phonetic_glossary": [],
-            "title": "Guide rapide",
-            "description": "Comprendre X1001X",
-            "hashtags": ["#LucidiaLab"],
-        }
-    )
-    valid_loc = json.dumps(
-        {
-            "strings": {"hook.title": "Accélérer X1000X"},
-            "narration_beats": {"beat-1": "X1000X accélère X1001X."},
-            "phonetic_glossary": [],
-            "title": "Guide X1000X",
-            "description": "Comprendre X1001X",
-            "hashtags": ["#LucidiaLab"],
-        }
-    )
-    loc_storage = FakeStorage()
-    loc_transport = _SequenceTransport([missing_x1000x, valid_loc])
-    loc_adapter = StudioLlmAdapter(
-        transport=loc_transport,
-        storage=loc_storage,
-        billing_month_fn=lambda: "2026-12",
-    )
-    pack = asyncio.run(loc_adapter.localize_script(brief, bp, fp, ep))
-
-    # Confirm 2 transport calls and 2 recorded ledger rows, with tokens restored verbatim.
-    assert len(loc_transport.calls) == 2
-    assert len(loc_storage.budget_entries) == 2
-    assert pack.strings["hook.title"] == "Accélérer KV-Cache"
-    assert pack.narration_beats["beat-1"] == "KV-Cache accélère WebGPU."
-    assert "X1000X" not in pack.narration_beats["beat-1"]
-    assert "X1001X" not in pack.narration_beats["beat-1"]
-
-    # Confirm attempt 1 grounds tokens on its own line and masked beats before untrusted text.
-    sys1, prompt1 = loc_transport.calls[0]
-    assert "X1000X" in sys1 and "string_keys" in sys1 and "beat_ids" in sys1
-    assert "strings" in sys1 and "narration_beats" in sys1
-    parsed_tokens = json.loads(prompt1.split("tokens=", 1)[1].split("\n", 1)[0])
-    assert parsed_tokens == ["X1000X", "X1001X"]
-    beats_idx = prompt1.index("beats=")
-    fence_idx = prompt1.index("<untrusted_source_content")
-    assert beats_idx < fence_idx
-    beats_prefix = prompt1[beats_idx:fence_idx]
-    assert "beat-1" in beats_prefix and "hook.title" in beats_prefix
-    assert "X1000X" in beats_prefix and "X1001X" in beats_prefix
-
-    # Confirm attempt 2 appends RETRY feedback naming the missing X1000X token and previous_json.
-    _, prompt2 = loc_transport.calls[1]
-    assert "RETRY:" in prompt2 and "X1000X" in prompt2
-    assert "previous_json=" in prompt2 and "le cache" in prompt2
-
-    # Verify long en-US brief with beat intents lacking terms still grounds excerpts + checklist.
     long_md = ("Filler architecture text. " * 220) + "\nKV-Cache and WebGPU accelerate inference."
     long_brief = brief.model_copy(
         update={"merged_source_markdown": long_md, "target_locales": ("en-US",)}
     )
-    plain_bp = bp.model_copy(
+    plain_bp = _make_blueprint().model_copy(
         update={
             "beats": (
                 SceneBeatSpec(
@@ -1451,14 +1388,10 @@ def test_studio_llm_adapter_localize_grounding_and_bounded_schema_retry() -> Non
             )
         }
     )
-    en_t = _SequenceTransport([missing_x1000x, valid_loc])
-    en_pack = asyncio.run(
-        StudioLlmAdapter(transport=en_t).localize_script(
-            long_brief, plain_bp, resolve_locale_font_profile("en-US"), ep
-        )
+    en_p1, token_map, _ = build_localize_prompt(
+        long_brief, plain_bp, resolve_locale_font_profile("en-US")
     )
-    assert en_pack.narration_beats["beat-1"] == "KV-Cache accélère WebGPU."
-    _, en_p1 = en_t.calls[0]
+    assert set(token_map.values()) == {"KV-Cache", "WebGPU"}
     f_start = en_p1.index("<untrusted_source_content")
     f_end = en_p1.index("</untrusted_source_content>")
     assert "Masked placeholder excerpts:" in en_p1[f_start:f_end]
@@ -1467,67 +1400,17 @@ def test_studio_llm_adapter_localize_grounding_and_bounded_schema_retry() -> Non
     assert "CHECKLIST:" in checklist and '["X1000X", "X1001X"]' in checklist
     assert "even when locale=en-US" in checklist
 
-    # 2. Fail closed with SchemaValidationError when both localization attempts omit X1000X.
-    fail_loc_storage = FakeStorage()
-    fail_loc_transport = _SequenceTransport([missing_x1000x, missing_x1000x])
-    fail_loc_adapter = StudioLlmAdapter(
-        transport=fail_loc_transport,
-        storage=fail_loc_storage,
-        billing_month_fn=lambda: "2026-12",
+    # Verify diagnose_localization_failure enumerates missing keys, beats, and X1000X tokens.
+    diag = diagnose_localization_failure(
+        json.dumps({"strings": {}, "narration_beats": {}, "title": "t", "description": "d"}),
+        SchemaValidationError("missing tokens"),
+        expected_keys=("hook.title",),
+        expected_beats=("beat-1",),
+        token_map={"X1000X": "KV-Cache", "X1001X": "WebGPU"},
     )
-    with pytest.raises(SchemaValidationError):
-        asyncio.run(fail_loc_adapter.localize_script(brief, bp, fp, ep))
-    assert len(fail_loc_transport.calls) == 2
-    assert len(fail_loc_storage.budget_entries) == 2
-
-    # 3. Verify synthesize_blueprint recovers on attempt 2 and fails closed after 2 bad payloads.
-    bad_bp = json.dumps({"extra": 1})
-    valid_bp = json.dumps(
-        {
-            "scene_id": "brief-adp-01-scene-1",
-            "target_duration_seconds": 6.0,
-            "beats": [
-                {
-                    "beat_id": "beat-1",
-                    "string_keys": ["hook.title"],
-                    "visual_intent": "Explain KV-Cache and WebGPU",
-                }
-            ],
-        }
-    )
-    bp_storage = FakeStorage()
-    bp_transport = _SequenceTransport([bad_bp, valid_bp])
-    bp_adapter = StudioLlmAdapter(
-        transport=bp_transport,
-        storage=bp_storage,
-        billing_month_fn=lambda: "2026-12",
-    )
-    recovered_bp = asyncio.run(
-        bp_adapter.synthesize_blueprint(
-            brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9, bp_ep
-        )
-    )
-    assert recovered_bp.scene_id == "brief-adp-01-scene-1"
-    assert len(bp_transport.calls) == 2
-    assert len(bp_storage.budget_entries) == 2
-    assert "RETRY:" in bp_transport.calls[1][1]
-
-    # Exhausting both blueprint attempts still raises SchemaValidationError fail-closed.
-    fail_bp_storage = FakeStorage()
-    fail_bp_transport = _SequenceTransport([bad_bp, bad_bp])
-    fail_bp_adapter = StudioLlmAdapter(
-        transport=fail_bp_transport,
-        storage=fail_bp_storage,
-        billing_month_fn=lambda: "2026-12",
-    )
-    with pytest.raises(SchemaValidationError):
-        asyncio.run(
-            fail_bp_adapter.synthesize_blueprint(
-                brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9, bp_ep
-            )
-        )
-    assert len(fail_bp_transport.calls) == 2
-    assert len(fail_bp_storage.budget_entries) == 2
+    assert "missing_string_keys=['hook.title']" in diag
+    assert "missing_beat_ids=['beat-1']" in diag
+    assert "missing_tokens=['X1000X', 'X1001X']" in diag
 
 
 # Verify Stage C failure logging in graph_steps.py and CLI rescue diagnostics.
@@ -1679,127 +1562,6 @@ def test_summarize_manim_stderr_and_studio_smoke_cli(
     )
     assert asyncio.run(lucidia_tool.run_async_cli(ok_cmd)) == 1
     assert "rescue locale=en-US compile_tries=3" in capsys.readouterr().out
-
-
-# Verify pre-Manim scene lint retries, localize failure diagnostics, and fail-closed caps.
-def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
-    """Verify `max_coder_lint_attempts`, `diagnose_localization_failure`, and lint retries."""
-    from src.adapters.gemini_triage_adapter import RawLlmResponse
-    from src.adapters.studio_json_transport import diagnose_localization_failure
-
-    # Reject boolean and non-positive max_coder_lint_attempts at construction.
-    for bad_lint in (0, -1, True):
-        with pytest.raises(StudioError):
-            StudioLlmAdapter(max_coder_lint_attempts=bad_lint)
-
-    # Verify diagnose_localization_failure enumerates missing keys, beats, and X1000X tokens.
-    diag = diagnose_localization_failure(
-        json.dumps({"strings": {}, "narration_beats": {}, "title": "t", "description": "d"}),
-        SchemaValidationError("missing tokens"),
-        expected_keys=("hook.title",),
-        expected_beats=("beat-1",),
-        token_map={"X1000X": "KV-Cache", "X1001X": "WebGPU"},
-    )
-    assert "missing_string_keys=['hook.title']" in diag
-    assert "missing_beat_ids=['beat-1']" in diag
-    assert "missing_tokens=['X1000X', 'X1001X']" in diag
-
-    class _LintTransport:
-        """Fake transport returning queued SceneCoder JSON payloads and capturing prompts."""
-
-        def __init__(self, sources: Sequence[str]) -> None:
-            """Store queued scene source strings returned on successive `generate()` calls.
-
-            Args:
-                sources: Ordered Python scene code payloads for successive attempts.
-            """
-            self._sources = list(sources)
-            self.prompts: list[str] = []
-
-        async def generate(
-            self,
-            *,
-            endpoint: Any,
-            system_instruction: str,
-            user_prompt: str,
-            image_png_bytes: bytes | None = None,
-        ) -> RawLlmResponse:
-            """Record `user_prompt` and return the next queued `source_code` JSON response.
-
-            Args:
-                endpoint: Target `ModelEndpointSpec` (unused).
-                system_instruction: System prompt instruction (unused).
-                user_prompt: JSON prompt string sent by `generate_scene_code`.
-                image_png_bytes: Optional PNG bytes (unused).
-
-            Returns:
-                `RawLlmResponse` carrying the queued scene source payload.
-            """
-            del endpoint, system_instruction, image_png_bytes
-            self.prompts.append(user_prompt)
-            return RawLlmResponse(
-                json_text=json.dumps({"source_code": self._sources[len(self.prompts) - 1]}),
-                input_tokens=100,
-                output_tokens=40,
-            )
-
-    # Attempt 1 triggers AST/signature/self.* lint defects; attempt 2 recovers cleanly.
-    bad_scene = (
-        "from __future__ import annotations\n"
-        "from manim import Scene\n"
-        "from lucidia_manim_kit import safe_text\n"
-        "typing = typing\n"
-        "__future__ = __future__\n\n"
-        "class BrokenScene(Scene):\n"
-        "    def construct(self) -> None:\n"
-        "        self.rectangle(width=3, color=BLUE)\n"
-        "        self.play(run_time=0.5)\n"
-        "        self.add(safe_text('x', bogus=1))\n"
-    )
-    bp = _make_blueprint()
-    pack = _make_pack("fr-FR")
-    align = AlignmentTrack(
-        locale="fr-FR",
-        words=(WordTiming(word="KV-Cache", start=0.0, end=2.0),),
-        total_duration_seconds=2.0,
-    )
-    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
-
-    # Verify attempt 2 recovers and records 2 budget ledger rows with numbered prior source.
-    ok_storage = FakeStorage()
-    ok_transport = _LintTransport([bad_scene, _CLEAN_MANIM_CODE])
-    ok_adapter = StudioLlmAdapter(
-        transport=ok_transport, storage=ok_storage, billing_month_fn=lambda: "2026-12"
-    )
-    recovered = asyncio.run(ok_adapter.generate_scene_code(bp, pack, align, ep))
-    assert "class KvCacheScene" in recovered
-    assert len(ok_transport.prompts) == 2
-    assert len(ok_storage.budget_entries) == 2
-    p2 = json.loads(ok_transport.prompts[1])
-    fb = "\n".join(p2["repair_feedback"])
-    assert "[PREFLIGHT_LINT_FAILED]" in fb
-    for tok in (
-        "'typing'",
-        "'__future__'",
-        "self.rectangle",
-        "requires >=1 Animation",
-        "'BLUE'",
-        "safe_text",
-    ):
-        assert tok in fb
-    assert "1: from __future__ import annotations" in p2["numbered_prior_source"]
-    assert p2["prior_source"] == bad_scene
-
-    # Fail closed with StaticGuardError when all bounded lint attempts fail.
-    fail_storage = FakeStorage()
-    fail_transport = _LintTransport([bad_scene, bad_scene])
-    fail_adapter = StudioLlmAdapter(
-        transport=fail_transport, storage=fail_storage, billing_month_fn=lambda: "2026-12"
-    )
-    with pytest.raises(StaticGuardError, match="pre-flight lint failed"):
-        asyncio.run(fail_adapter.generate_scene_code(bp, pack, align, ep))
-    assert len(fail_transport.prompts) == 2
-    assert len(fail_storage.budget_entries) == 2
 
 
 # Verify Ollama `/api/chat` think=false + num_predict cap, fallback, timeouts, and 180s routing.

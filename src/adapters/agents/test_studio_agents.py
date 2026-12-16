@@ -23,9 +23,11 @@ import httpx
 import pytest
 
 from src.adapters.agent_runtime import (
+    AgentExecutionResult,
     ChatMessage,
     ChatResponse,
     DefaultStudioChatTransport,
+    FrameworkBackendRegistry,
     StopReason,
     ToolCallRequest,
     ToolDeclaration,
@@ -36,15 +38,25 @@ from src.adapters.agents.locale_translator import run_locale_translator
 from src.adapters.agents.scene_coder import run_scene_coder
 from src.adapters.agents.vision_critic import run_vision_critic
 from src.adapters.fakes.fake_ports import FakeStorage
+from src.adapters.fakes.fake_studio_ports import (
+    FakeAudioTranscriptionPort,
+    FakeRendererPort,
+    FakeTtsPort,
+    FakeVisionCriticPort,
+)
+from src.adapters.studio_llm_adapter import StudioLlmAdapter
 from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.locale_policy import resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
 from src.curation.triage_scoring import TriageEvaluation, TriageScores
+from src.ports.studio_port import AudioTranscriptionResult
 from src.studio import (
     AlignmentTrack,
     AspectProfile,
     LocalizedScriptPack,
     NodeRole,
+    StudioGraphOrchestrator,
+    StudioGraphStatus,
     VisualStyle,
     WordTiming,
     get_model_routing_profile,
@@ -695,3 +707,203 @@ def test_live_kit_signatures_drift_guard_and_skill_hygiene() -> None:
         desc_m = re.search(r"^description:\s*(.+)$", fm_body, flags=re.MULTILINE)
         assert name_m is not None and name_m.group(1) == skill_md.parent.name
         assert desc_m is not None and desc_m.group(1).strip()
+
+
+# 6. Macro <-> Micro E2E clarification/escalation and pluggable framework switching.
+def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: Path) -> None:
+    """Verify full ADK graph<->agent loops for clarify, rescue, and framework swap."""
+    brief = _make_brief().model_copy(update={"target_locales": ("fr-FR",)})
+    architect_prompts: list[str] = []
+    coder_calls = 0
+
+    class _MacroMicroTransport:
+        """Role-routing scripted transport driving clarify -> redraft -> escalate -> rescue."""
+
+        def __init__(self) -> None:
+            self.bp_attempts = 0
+
+        async def chat(
+            self,
+            *,
+            endpoint: Any,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolDeclaration] = (),
+            json_mode: bool = False,
+        ) -> ChatResponse:
+            """Return clarification on first architect attempt, then blueprint/pack/escalate."""
+            nonlocal coder_calls
+            del endpoint, json_mode
+            # Route each Studio agent invocation dynamically based on declared tool names.
+            names = {t.name for t in tools}
+            user_txt = next(m.content for m in messages if m.role == "user")
+            if "submit_blueprint" in names:
+                # First architect call pauses for human clarification; second drafts scene.
+                architect_prompts.append(user_txt)
+                self.bp_attempts += 1
+                if self.bp_attempts == 1:
+                    return ChatResponse(
+                        text="",
+                        tool_calls=(
+                            ToolCallRequest(
+                                "mc1",
+                                "request_clarification",
+                                {"questions": ["Target GPU VRAM?"], "blocking_reason": "VRAM"},
+                            ),
+                        ),
+                        stop_reason=StopReason.TOOL_USE,
+                    )
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "mc2",
+                            "submit_blueprint",
+                            {
+                                "scene_id": "macro-micro-scene",
+                                "target_duration_seconds": 12.0,
+                                "beats": [
+                                    {
+                                        "beat_id": "beat-1",
+                                        "string_keys": ["beat.1"],
+                                        "visual_intent": "KV-Cache on WebGPU",
+                                    }
+                                ],
+                            },
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                )
+            if "submit_localized_pack" in names:
+                # Dynamically echo X1000X placeholders from the masked prompt.
+                tokens = " ".join(sorted(set(_TOKEN_RE.findall(user_txt))))
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "ml1",
+                            "submit_localized_pack",
+                            {
+                                "strings": {"beat.1": f"Titre {tokens}"},
+                                "narration_beats": {"beat-1": f"KV {tokens}"},
+                                "title": f"Guide {tokens}",
+                                "description": f"Desc {tokens}",
+                                "hashtags": ["#LucidiaLab"],
+                                "phonetic_glossary": [],
+                            },
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                )
+            if "submit_scene_code" in names:
+                # Simulate voluntary mid-flight agent escalation to HITL rescue.
+                coder_calls += 1
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "me1",
+                            "escalate_to_human",
+                            {"reason": "Needs custom shader", "attempted_fixes": ["FadeIn"]},
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                )
+            raise AssertionError(f"Unexpected toolset: {names}")
+
+    # Wire Stage B fake ASR alignment matching translated beat text.
+    transport = _MacroMicroTransport()
+    facade = StudioLlmAdapter(chat_transport=transport)
+    asr = FakeAudioTranscriptionPort(
+        outcomes=[
+            AudioTranscriptionResult(
+                locale="fr-FR",
+                transcript="KV KV-Cache WebGPU",
+                alignment=AlignmentTrack(
+                    locale="fr-FR",
+                    words=(WordTiming(word="KV", start=0.0, end=2.0),),
+                    total_duration_seconds=2.0,
+                ),
+            )
+        ]
+    )
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=facade,
+        tts_port=FakeTtsPort(),
+        transcription_port=asr,
+        coder_port=facade,
+        renderer_port=FakeRendererPort(),
+        vision_port=FakeVisionCriticPort(),
+    )
+
+    # Start -> blueprint_architect calls request_clarification -> AWAITING_HITL_CLARIFICATION.
+    p_clar = asyncio.run(orch.start(brief=brief, reviews_dir=tmp_path / "reviews"))
+    assert p_clar.status is StudioGraphStatus.AWAITING_HITL_CLARIFICATION
+    assert p_clar.pending_interrupt is not None
+    assert p_clar.pending_interrupt.payload["unclear_items"] == ["Target GPU VRAM?"]
+
+    # Resume with answer -> second architect prompt receives human_notes -> AWAITING_HITL_GATE2.
+    p_g2 = asyncio.run(
+        orch.resume(
+            session_id=p_clar.session_id,
+            interrupt_id=p_clar.pending_interrupt.interrupt_id,
+            response={"answer": "Clarify GPU memory budget", "skip_unclear_items": False},
+        )
+    )
+    assert p_g2.status is StudioGraphStatus.AWAITING_HITL_GATE2
+    assert p_g2.pending_interrupt is not None
+    assert len(architect_prompts) == 2
+    assert "Clarify GPU memory budget" in architect_prompts[1]
+
+    # Approve Gate 2 -> scene_coder escalates on attempt 1 -> immediately AWAITING_HITL_RESCUE.
+    p_rescue = asyncio.run(
+        orch.resume(
+            session_id=p_g2.session_id,
+            interrupt_id=p_g2.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "human_notes": ""},
+        )
+    )
+    # Assert retry counters reset without running Attempts 2 or 3 after escalation.
+    assert p_rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert coder_calls == 1
+
+    # Verify pluggable framework switching executes cleanly with zero transport calls.
+    expected_bp = _make_blueprint(brief.brief_id).model_dump(mode="json")
+
+    class _FakeFrameworkBackend:
+        """Minimal alternative backend returning a serialized blueprint submission."""
+
+        async def execute(self, **kwargs: Any) -> AgentExecutionResult:
+            """Return deterministic terminal submission result without calling transport."""
+            del kwargs
+            # Emit terminal submission envelope identical to GoogleAdkBackend output.
+            return AgentExecutionResult(
+                final_text="",
+                structured_output={
+                    "ok": True,
+                    "terminal": "submission",
+                    "blueprint": expected_bp,
+                },
+                stop_reason="terminal_tool",
+            )
+
+    # Register fake backend under custom key and verify StudioLlmAdapter delegates to it.
+    backends = FrameworkBackendRegistry()
+    backends.register("fake_fw", _FakeFrameworkBackend)
+    unused_transport = _ScriptedTransport([])
+    swapped_facade = StudioLlmAdapter(
+        chat_transport=unused_transport,
+        framework_name="fake_fw",
+        backend_registry=backends,
+    )
+    swapped_bp = asyncio.run(
+        swapped_facade.synthesize_blueprint(
+            brief,
+            VisualStyle.MANIM_TECHNICAL,
+            AspectProfile.LANDSCAPE_16X9,
+            get_model_routing_profile("hybrid_ultra_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT),
+        )
+    )
+    # Confirm swapped framework returned validated blueprint while transport stayed untouched.
+    assert swapped_bp.scene_id == "kv-cache-scene"
+    assert not unused_transport.calls

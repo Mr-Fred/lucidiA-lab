@@ -1,0 +1,274 @@
+"""Static AST and runtime anti-pattern boundary suite for Layers 2 & 3 (`test_antipatterns.py`).
+
+Enforces zero cross-agent imports, zero framework/DB leakage in agent slices and
+`StudioLlmAdapter`, zero inline system prompts, zero manual repair loops in the
+facade, mandatory Graceful Tool Failure JSON contracts, and Zero-History Gate B
+plus Gemma 4+ hygiene invariants.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any
+
+from src.adapters.agent_runtime import build_default_shared_tool_registry, load_agent_bundle
+from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+from src.adapters.agents.locale_translator.tools import build_translator_tools
+from src.adapters.agents.scene_coder.tools import build_scene_coder_tools
+from src.curation.content_models import ContentItem, ContentState, VideoFormat
+from src.curation.locale_policy import resolve_locale_font_profile
+from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
+from src.curation.triage_scoring import TriageEvaluation, TriageScores
+from src.studio import AspectProfile, VisualStyle
+from src.studio.models import SceneBeatSpec, SceneBlueprint
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_AGENTS_DIR = _REPO_ROOT / "src" / "adapters" / "agents"
+_FACADE_PATH = _REPO_ROOT / "src" / "adapters" / "studio_llm_adapter.py"
+
+
+# Extract canonical imported module and bare identifier names from a Python source file.
+def _imported_names(path: Path) -> set[str]:
+    """Return every imported module path and alias target declared inside `path`."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod:
+                found.add(mod)
+            for alias in node.names:
+                found.add(f"{mod}.{alias.name}" if mod else alias.name)
+                found.add(alias.name)
+    return found
+
+
+def _collect_docstring_constants(tree: ast.AST) -> set[int]:
+    """Return `id()` of every docstring `ast.Constant` node across modules/classes/functions."""
+    doc_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            doc_ids.add(id(node.body[0].value))
+    return doc_ids
+
+
+def _agent_dirs() -> list[Path]:
+    """Return all Layer 2 specialist agent slice directories containing `config.toml`."""
+    return sorted(p.parent for p in _AGENTS_DIR.glob("*/config.toml"))
+
+
+def _make_sample_fixtures() -> tuple[SynthesisBrief, SceneBlueprint]:
+    """Create minimal brief and blueprint fixtures for runtime tool handler tests."""
+    item = ContentItem(
+        item_id="item-ap-1",
+        source_id="src-ap",
+        canonical_url="https://example.org/ap",
+        source_locale="en-US",
+        title="Sample Topic",
+        lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        latest_content_sha256="c" * 64,
+        simhash_64="0" * 16,
+        attribution_text="Sample Org (CC-BY-4.0)",
+        discovered_at="2026-12-14T00:00:00Z",
+        updated_at="2026-12-14T00:00:00Z",
+    )
+    ev = TriageEvaluation(
+        eval_id="eval-ap-1",
+        item_id="item-ap-1",
+        revision_id="rev-ap-1",
+        audience_profile_id="francophone_africa_v1",
+        scores=TriageScores(
+            conceptual_depth=85,
+            visual_explainability=85,
+            learner_relevance=85,
+            language_gap=85,
+            hook_strength=85,
+        ),
+        weighted_score=85.0,
+        recommended_format=VideoFormat.DUAL_FUNNEL,
+        next_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        learner_angles_by_locale={"fr-FR": "Guide KV-Cache"},
+        rationale="Clear visual candidate.",
+        model_name="gemini-3.8-flash",
+        evaluated_at="2026-12-14T00:00:00Z",
+    )
+    brief = build_synthesis_brief(
+        brief_id="brief-ap-1",
+        primary_item=item,
+        evaluation=ev,
+        clustered_items=(),
+        target_locales=("fr-FR",),
+        target_format=VideoFormat.DUAL_FUNNEL,
+        merged_source_markdown="KV-Cache optimization note.",
+        preserved_tech_terms=("KV-Cache",),
+    )
+    bp = SceneBlueprint(
+        brief_id="brief-ap-1",
+        scene_id="ap-scene-1",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="beat-1",
+                string_keys=("beat.1",),
+                visual_intent="Show KV-Cache hit rate",
+            ),
+        ),
+        target_duration_seconds=10.0,
+    )
+    return brief, bp
+
+
+# Test 1: Strict isolation between sibling agent slice packages.
+def test_zero_cross_agent_imports() -> None:
+    """Verify no agent folder under `src/adapters/agents/` imports any sibling slice."""
+    dirs = _agent_dirs()
+    names = [d.name for d in dirs]
+    assert len(names) == 4
+    # Scan every non-test Python file inside each slice against every sibling package name.
+    for slice_dir in dirs:
+        siblings = [n for n in names if n != slice_dir.name]
+        for py_file in sorted(slice_dir.rglob("*.py")):
+            if py_file.name.startswith("test_"):
+                continue
+            imported = _imported_names(py_file)
+            for sib in siblings:
+                prefix = f"src.adapters.agents.{sib}"
+                leaked = [n for n in imported if n == prefix or n.startswith(f"{prefix}.")]
+                assert not leaked, f"{py_file} imports sibling agent {sib}: {leaked}"
+
+
+# Test 2: Zero ADK, google.genai, or SqliteRepository leakage in Layer 2 & Layer 3.
+def test_zero_framework_or_db_leakage_in_layers_2_and_3() -> None:
+    """Verify Layer 2 agent slices and `StudioLlmAdapter` omit ADK, GenAI, and SQLite."""
+    targets = [p for p in _AGENTS_DIR.rglob("*.py") if not p.name.startswith("test_")]
+    targets.append(_FACADE_PATH)
+    for py_file in sorted(targets):
+        imported = _imported_names(py_file)
+        for forbidden in ("google.adk", "google.genai"):
+            assert not any(n == forbidden or n.startswith(f"{forbidden}.") for n in imported), (
+                f"Framework import {forbidden} leaked into {py_file}"
+            )
+        assert "SqliteRepository" not in imported
+        assert not any(n.endswith(".sqlite_repository") for n in imported)
+
+
+# Test 3: Prompts live strictly in prompt.md — zero inline multi-line prompt literals.
+def test_zero_inline_system_prompts_in_agents_and_facade() -> None:
+    """Verify agent entrypoints and `StudioLlmAdapter` carry no inline multi-line prompts."""
+    targets = [*sorted(_AGENTS_DIR.glob("*/agent.py")), _FACADE_PATH]
+    for py_file in targets:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        doc_ids = _collect_docstring_constants(tree)
+        # Reject any non-docstring string >120 chars containing a newline character.
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in doc_ids
+            ):
+                assert not (len(node.value) > 120 and "\n" in node.value), (
+                    f"Inline multi-line prompt literal found in {py_file}: line {node.lineno}"
+                )
+
+
+# Test 4: Zero manual retry loops inside the thin Layer 3 facade.
+def test_zero_manual_repair_loops_in_facade() -> None:
+    """Verify `StudioLlmAdapter` contains zero `for`/`while` retry loops."""
+    tree = ast.parse(_FACADE_PATH.read_text(encoding="utf-8"), filename=str(_FACADE_PATH))
+    cls_nodes = [
+        n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "StudioLlmAdapter"
+    ]
+    assert len(cls_nodes) == 1
+    for node in ast.walk(cls_nodes[0]):
+        assert not isinstance(node, (ast.For, ast.AsyncFor, ast.While)), (
+            f"Manual retry loop found inside StudioLlmAdapter at line {node.lineno}"
+        )
+
+
+# Test 5: Every tool module enforces Graceful Tool Failure JSON contracts at runtime.
+def test_graceful_tool_failure_json_contracts() -> None:
+    """Verify AST usage of graceful wrappers and structured ok=True/False tool outputs."""
+    tool_files = sorted(_AGENTS_DIR.glob("*/tools.py"))
+    assert len(tool_files) == 3
+    for tf in tool_files:
+        text = tf.read_text(encoding="utf-8")
+        assert "wrap_graceful_tool" in text and "graceful_tool_error" in text
+
+    brief, bp = _make_sample_fixtures()
+    fp = resolve_locale_font_profile("fr-FR")
+
+    # Exercise shared HITL control tools for both bad and good inputs.
+    shared = build_default_shared_tool_registry()
+    req_clar, esc_human = shared.resolve(
+        ("request_clarification", "escalate_to_human"), agent_name="locale_translator"
+    )
+    bad_clar = req_clar.handler([], "")
+    assert bad_clar["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_clar)
+    assert req_clar.handler(["Which GPU?"], "Missing HW")["ok"] is True
+    bad_esc = esc_human.handler("", [])
+    assert bad_esc["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_esc)
+    assert esc_human.handler("Blocked", ["step1"])["ok"] is True
+
+    # Exercise blueprint_architect submit_blueprint tool.
+    bp_tool = build_submit_blueprint_tool(
+        brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9
+    )
+    bad_bp = bp_tool.handler("scene-1", -1.0, [])
+    assert bad_bp["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_bp)
+    good_bp = bp_tool.handler(
+        "scene-1",
+        10.0,
+        [{"beat_id": "beat-1", "string_keys": ["beat.1"], "visual_intent": "KV-Cache"}],
+    )
+    assert good_bp["ok"] is True
+
+    # Exercise locale_translator tools.
+    v_loc, s_loc = build_translator_tools(brief, bp, fp, {"X1000X": "KV-Cache"})
+    for fn in (v_loc.handler, s_loc.handler):
+        bad = fn({}, {}, "", "")
+        assert bad["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad)
+        good = fn({"beat.1": "X1000X"}, {"beat-1": "X1000X"}, "Titre", "Desc")
+        assert good["ok"] is True
+
+    # Exercise scene_coder tools with bad and clean Manim code.
+    v_sc, s_sc = build_scene_coder_tools(VisualStyle.MANIM_TECHNICAL, ("beat.1",))
+    clean_src = (
+        "from __future__ import annotations\n"
+        "from manim import Scene, Text\n\n"
+        "class CleanScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(Text('ok'))\n"
+    )
+    for fn in (v_sc.handler, s_sc.handler):
+        bad_sc: dict[str, Any] = fn("import os\n")
+        assert bad_sc["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_sc)
+        assert fn(clean_src)["ok"] is True
+
+
+# Test 6: Zero-History Gate B strictness and zero Gemma 3 mixin regression.
+def test_zero_history_gate_b_and_gemma4_hygiene() -> None:
+    """Verify `vision_critic` Zero-History isolation and absence of Gemma3 mixin hacks."""
+    vc_bundle = load_agent_bundle(_AGENTS_DIR / "vision_critic")
+    assert vc_bundle.config.execution_pattern == "single_pass_json"
+    assert vc_bundle.config.include_contents == "none"
+    assert vc_bundle.config.max_llm_calls == 1
+    assert vc_bundle.config.shared_tools == ()
+    assert vc_bundle.config.local_tools == ()
+    assert vc_bundle.skills_dir is None
+
+    forbidden = "Gemma" + "FunctionCallingMixin"
+    for root in (_REPO_ROOT / "src", _REPO_ROOT / "docs", _REPO_ROOT / "lucidia_manim_kit"):
+        for path in sorted(root.rglob("*")):
+            if path.suffix in {".py", ".md"} and path.is_file():
+                assert forbidden not in path.read_text(encoding="utf-8"), f"Found in {path}"
+    assert forbidden not in (_REPO_ROOT / "lucidia_tool.py").read_text(encoding="utf-8")
