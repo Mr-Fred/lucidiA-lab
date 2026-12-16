@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import re
 import socket
@@ -32,13 +33,22 @@ from src.adapters.agent_runtime import (
 from src.adapters.agents import AgentRunContext
 from src.adapters.agents.blueprint_architect import run_blueprint_architect
 from src.adapters.agents.locale_translator import run_locale_translator
+from src.adapters.agents.scene_coder import run_scene_coder
 from src.adapters.agents.vision_critic import run_vision_critic
 from src.adapters.fakes.fake_ports import FakeStorage
 from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.locale_policy import resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
 from src.curation.triage_scoring import TriageEvaluation, TriageScores
-from src.studio import AspectProfile, NodeRole, VisualStyle, get_model_routing_profile
+from src.studio import (
+    AlignmentTrack,
+    AspectProfile,
+    LocalizedScriptPack,
+    NodeRole,
+    VisualStyle,
+    WordTiming,
+    get_model_routing_profile,
+)
 from src.studio.exceptions import (
     ClarificationRequestedError,
     HumanEscalationError,
@@ -491,3 +501,197 @@ def test_vision_critic_zero_history_multimodal_ledger_and_png_guards(tmp_path: P
                 ctx=AgentRunContext(transport=tr),
             )
         )
+
+
+# 4. Scene Coder: verify_manim_scene repair, blocked invalid submit, and escalation.
+def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
+    """Verify Graceful Tool Failure self-repair, submit gating, and escalate_to_human."""
+    bp = _make_blueprint()
+    fp = resolve_locale_font_profile("fr-FR")
+    pack = LocalizedScriptPack(
+        brief_id=bp.brief_id,
+        locale="fr-FR",
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={"beat.1.title": "Titre KV-Cache"},
+        narration_beats={"beat-1": "Explication KV-Cache"},
+        phonetic_glossary=(),
+        title="Titre FR",
+        description="Description FR",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="Example Org (CC-BY-4.0)",
+    )
+    align = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="KV-Cache", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+
+    broken_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Create, Group, Scene\n"
+        "from lucidia_manim_kit import safe_text\n"
+        "typing = typing\n"
+        "__future__ = __future__\n\n"
+        "class BrokenScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.play(Create(Group()))\n"
+        "        self.rectangle(width=3, color=BLUE)\n"
+        "        self.play(run_time=0.5)\n"
+        "        self.add(safe_text('x', bogus=1))\n"
+    )
+    clean_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Scene, Text\n\n"
+        "class KvCacheScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(Text('KV-Cache'))\n"
+    )
+
+    # Turn 1 calls verify_manim_scene on broken scene -> Turn 2 submits clean_scene.
+    tr_verify = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest("v1", "verify_manim_scene", {"source_code": broken_scene}),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest("s1", "submit_scene_code", {"source_code": clean_scene}),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+        ]
+    )
+    code1 = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            prior_source="old_line()",
+            repair_feedback=("Fix Create(Group)",),
+            ctx=AgentRunContext(transport=tr_verify),
+        )
+    )
+    assert code1 == clean_scene
+    # Confirm numbered_prior_source was included and Turn 2 saw LINT_FAILED feedback.
+    t1_usr = next(m.content for m in tr_verify.calls[0]["messages"] if m.role == "user")
+    assert '"numbered_prior_source": "1: old_line()"' in t1_usr
+    t2_tools = [m.content for m in tr_verify.calls[1]["messages"] if m.role == "tool"]
+    assert any('"ok": false' in m and "LINT_FAILED" in m for m in t2_tools)
+
+    # Calling submit_scene_code directly with broken code returns ok=false without halting loop.
+    tr_submit_bad = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest("sb1", "submit_scene_code", {"source_code": broken_scene}),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest("sb2", "submit_scene_code", {"source_code": clean_scene}),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+        ]
+    )
+    code2 = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            ctx=AgentRunContext(transport=tr_submit_bad),
+        )
+    )
+    assert code2 == clean_scene
+    assert len(tr_submit_bad.calls) == 2
+
+    # Terminal escalate_to_human raises HumanEscalationError immediately.
+    tr_esc = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        "se1",
+                        "escalate_to_human",
+                        {"reason": "Group layout unresolvable", "attempted_fixes": ["FadeIn"]},
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            )
+        ]
+    )
+    with pytest.raises(HumanEscalationError, match="Group layout unresolvable"):
+        asyncio.run(
+            run_scene_coder(
+                blueprint=bp,
+                script_pack=pack,
+                alignment=align,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=tr_esc),
+            )
+        )
+
+
+# 5. Live kit signature drift guard and ADK SKILL.md frontmatter/budget hygiene.
+def test_live_kit_signatures_drift_guard_and_skill_hygiene() -> None:
+    """Verify `live_kit_signatures.md` matches `lucidia_manim_kit.__all__` with zero drift."""
+    import lucidia_manim_kit as kit
+
+    agents_root = Path(__file__).resolve().parent
+    ref_path = (
+        agents_root
+        / "scene_coder"
+        / "skills"
+        / "manim-scene-coder"
+        / "references"
+        / "live_kit_signatures.md"
+    )
+    content = ref_path.read_text(encoding="utf-8")
+    # Parse ### `symbol` headings paired with their single-line ```python signature blocks.
+    blocks = dict(
+        re.findall(
+            r"^### `([^`]+)`\s*\n+[^\n]+\s*\n+```python\n([^\n]+)\n```",
+            content,
+            flags=re.MULTILINE,
+        )
+    )
+    expected_names = set(kit.__all__)
+    assert set(blocks) == expected_names, (
+        f"Drift in documented kit symbols: extra={set(blocks) - expected_names}, "
+        f"missing={expected_names - set(blocks)}"
+    )
+    for name in kit.__all__:
+        sig = inspect.signature(getattr(kit, name))
+        assert blocks[name] == f"{name}{sig}"
+        # Confirm every live parameter identifier is preserved in the documented signature.
+        for param_name in sig.parameters:
+            assert re.search(rf"\b{re.escape(param_name)}\b", blocks[name])
+
+    # Verify every SKILL.md follows ADK 2.16.1 folder==name frontmatter and <900-word budget.
+    skill_files = sorted(agents_root.glob("*/skills/*/SKILL.md"))
+    assert len(skill_files) == 3
+    for skill_md in skill_files:
+        text = skill_md.read_text(encoding="utf-8")
+        assert len(text.split()) < 900
+        fm_match = re.match(r"^---\n(.*?)\n---\n", text, flags=re.DOTALL)
+        assert fm_match is not None, f"Missing YAML frontmatter in {skill_md}"
+        fm_body = fm_match.group(1)
+        name_m = re.search(r"^name:\s*(\S+)\s*$", fm_body, flags=re.MULTILINE)
+        desc_m = re.search(r"^description:\s*(.+)$", fm_body, flags=re.MULTILINE)
+        assert name_m is not None and name_m.group(1) == skill_md.parent.name
+        assert desc_m is not None and desc_m.group(1).strip()
