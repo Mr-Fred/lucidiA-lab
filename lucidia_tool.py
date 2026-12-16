@@ -68,18 +68,27 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--style", {"default": "MANIM_TECHNICAL"}),
         ("--profile", {"default": "hybrid_ultra_v1"}),
         ("--reviews-dir", {"default": "data/reviews"}),
-        ("--checkpoint-out", {"default": "data/studio/checkpoint.json"}),
+        ("--output-dir", {"default": "data/studio/renders"}),
+        ("--session-db", {"default": "data/studio/adk_sessions.db"}),
+        ("--draft-audio", {"action": "store_true"}),
         ("--billing-month", {"default": None}),
         ("--allow-soft-override", {"action": "store_true"}),
         ("--dry-run-studio", {"action": "store_true"}),
     ],
-    "studio-render": [
-        ("--brief-json", {"required": True}),
-        ("--approve-gate2", {"action": "store_true"}),
+    "studio-resume": [
+        ("--session-db", {"default": "data/studio/adk_sessions.db"}),
+        ("--session-id", {"required": True}),
+        ("--interrupt-id", {"required": True}),
+        (
+            "--decision",
+            {
+                "choices": ("approve", "revise", "reject", "retry_with_guidance", "abort"),
+                "default": None,
+            },
+        ),
+        ("--notes", {"default": ""}),
+        ("--skip-unclear", {"action": "store_true"}),
         ("--profile", {"default": "hybrid_ultra_v1"}),
-        ("--draft-audio", {"action": "store_true"}),
-        ("--output-dir", {"default": "data/studio/renders"}),
-        ("--reviews-dir", {"default": "data/reviews"}),
         ("--billing-month", {"default": None}),
         ("--allow-soft-override", {"action": "store_true"}),
         ("--dry-run-studio", {"action": "store_true"}),
@@ -97,7 +106,6 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
 _POSITIONALS: dict[str, str] = {
     "approve": "item_id",
     "studio-draft": "brief_json",
-    "studio-render": "checkpoint_json",
 }
 
 
@@ -240,18 +248,18 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
         await _discover(args, repo)
     elif args.command == "triage":
         await _triage(args, repo)
-    elif args.command in {"studio-draft", "studio-render", "studio-smoke"}:
+    elif args.command in {"studio-draft", "studio-resume", "studio-smoke"}:
         # Import Studio CLI runner lazily so Context A stays free of Studio/ADK deps.
         from src.adapters.studio_cli_runner import (
             run_studio_draft,
-            run_studio_render,
+            run_studio_resume,
             run_studio_smoke,
         )
 
         if args.command == "studio-draft":
             await run_studio_draft(args, repo)
-        elif args.command == "studio-render":
-            await run_studio_render(args, repo)
+        elif args.command == "studio-resume":
+            await run_studio_resume(args, repo)
         else:
             await run_studio_smoke(args, repo)
     elif args.command == "budget":

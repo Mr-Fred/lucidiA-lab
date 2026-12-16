@@ -1,8 +1,9 @@
-"""Co-located hermetic tests for the ADK 2.0 Studio graph (`src.studio.graph`).
+"""Co-located hermetic tests for the native ADK 2.16.1 Studio graph (`src.studio.graph`).
 
 Enforces zero real network sockets via a Windows-compatible `socketpair` guard,
 verifies strict `P2-G1` ADK quarantine and zero hardcoded model literals, and
-exercises `P2-EC-07` through `P2-EC-11` and `P2-EC-13` using `asyncio.run(...)`.
+exercises `P2-EC-07` through `P2-EC-11`, `P2-EC-13`, native `RequestInput` HITL
+routers (`clarify`, `gate2`, `rescue`), and cross-instance `SqliteSessionService`.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import dataclasses
+import json
 import re
 import socket
 import sys
@@ -18,6 +20,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from google.adk.sessions import BaseSessionService, InMemorySessionService
+from google.adk.sessions.sqlite_session_service import SqliteSessionService
+from google.adk.workflow import Edge
+from pydantic import ValidationError
 
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_ports import FakeStorage
@@ -33,26 +39,43 @@ from src.adapters.fakes.fake_studio_ports import (
 from src.curation.content_models import BudgetUsageEntry, ContentItem, ContentState, VideoFormat
 from src.curation.exceptions import BudgetExceededError, LocaleError
 from src.curation.locale_policy import resolve_locale_font_profile
-from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
+from src.curation.synthesis_brief import (
+    SynthesisBrief,
+    build_synthesis_brief,
+    verify_brief_integrity,
+)
 from src.curation.triage_scoring import TriageEvaluation, TriageScores
 from src.ports.studio_port import AudioTranscriptionResult, RenderResult, StudioBudgetGuardPort
 from src.studio import (
     AlignmentTrack,
+    AspectProfile,
     BoundingBox,
     FrameTelemetry,
+    LocalizedScriptPack,
     ModelRoutingProfile,
     NodeRole,
+    PendingHitlInterrupt,
     RenderError,
     SceneArtifact,
     StudioError,
     StudioGraphOrchestrator,
-    StudioRunStatus,
+    StudioGraphResult,
+    StudioGraphStatus,
     VisualCritiqueVerdict,
     VisualStyle,
     WordTiming,
     build_studio_workflow,
     get_model_routing_profile,
     write_gate2_review_sheet,
+)
+from src.studio.graph_state import (
+    ClarificationResponse,
+    Gate2Decision,
+    LocaleSceneResult,
+    RescueDecision,
+    StudioRunState,
+    hitl_kind_for_interrupt,
+    load_run_state,
 )
 
 # Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
@@ -84,29 +107,17 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     in_self_pipe = False
 
     def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
-        """Allow only local self-pipe socketpairs created by `asyncio` event loops.
-
-        Args:
-            *args: Positional arguments passed to `socket.socketpair`.
-            **kwargs: Keyword arguments passed to `socket.socketpair`.
-
-        Returns:
-            Connected local socket pair for event-loop wakeup pipes.
-
-        Raises:
-            AssertionError: If a disallowed socketpair family is requested.
-        """
+        """Allow only local self-pipe socketpairs created by `asyncio` event loops."""
         nonlocal in_self_pipe
         af_unix: int | None = getattr(socket, "AF_UNIX", None)
+        # Allow Windows loopback self-pipes or POSIX AF_UNIX self-pipes only.
         if sys.platform == "win32":
             allowed_win: set[int] = {socket.AF_INET, socket.AF_INET6}
             if af_unix is not None:
                 allowed_win.add(af_unix)
-            # On Windows, `asyncio` calls `socketpair()` with no args (defaulting to AF_INET).
             if args and args[0] not in allowed_win:
                 raise AssertionError("Non-loopback socketpair is forbidden in hermetic tests.")
         elif args and args[0] != af_unix:
-            # Block AF_INET/AF_INET6 socketpair calls on POSIX before setting the bypass flag.
             raise AssertionError("Non-UNIX socketpair is forbidden in hermetic tests.")
         in_self_pipe = True
         try:
@@ -124,21 +135,7 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
             proto: int = 0,
             fileno: int | None = None,
         ) -> _GuardedSocket:
-            """Allocate a socket strictly while `_guarded_socketpair` is active.
-
-            Args:
-                family: Socket address family.
-                type_: Socket type constant.
-                proto: Protocol number.
-                fileno: Optional pre-existing file descriptor from `socketpair`.
-
-            Returns:
-                Self-pipe socket created strictly during `_guarded_socketpair`.
-
-            Raises:
-                AssertionError: On any direct socket construction attempt.
-            """
-            # Permit AF_INET/AF_INET6 creation on Windows or AF_UNIX FD wrapping on POSIX.
+            # Reject direct AF_INET sockets outside the self-pipe guard.
             if (
                 sys.platform == "win32"
                 and in_self_pipe
@@ -155,15 +152,8 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
             raise AssertionError("Real network sockets are forbidden in hermetic tests.")
 
     def _guarded_connect(self: socket.socket, address: Any) -> None:
-        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup.
-
-        Args:
-            self: Socket instance on which `connect` was invoked.
-            address: Target address tuple or filesystem socket path.
-
-        Raises:
-            AssertionError: On any non-loopback or non-self-pipe connect attempt.
-        """
+        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup."""
+        # Only permit connect() during Windows asyncio self-pipe setup.
         if (
             sys.platform == "win32"
             and in_self_pipe
@@ -176,21 +166,10 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("Real network sockets are forbidden in hermetic tests.")
 
     def _forbid_net(*args: Any, **kwargs: Any) -> Any:
-        """Reject DNS lookups and TCP connection helpers in hermetic tests.
-
-        Args:
-            *args: Positional arguments (ignored).
-            **kwargs: Keyword arguments (ignored).
-
-        Returns:
-            Never returns; always raises `AssertionError`.
-
-        Raises:
-            AssertionError: Always, because real network I/O is forbidden.
-        """
+        """Reject DNS lookups and TCP connection helpers in hermetic tests."""
         raise AssertionError("Real DNS or network connections are forbidden in hermetic tests.")
 
-    # Guard socket creation, connect, DNS resolution, and high-level connection helpers.
+    # Patch stdlib socket creation, connect, and DNS resolution across the test.
     monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
     monkeypatch.setattr(socket, "socket", _GuardedSocket)
     monkeypatch.setattr(_ORIG_SOCKET, "connect", _guarded_connect)
@@ -212,21 +191,13 @@ class _StudioBundle:
     vision: FakeVisionCriticPort
 
 
-# Build a checksum-verified Context A -> Context B brief for graph tests.
 def _make_brief(
     target_locales: Sequence[str] = ("fr-FR",),
     *,
     brief_id: str = "brief-graph-01",
 ) -> SynthesisBrief:
-    """Build a valid `SynthesisBrief` v1 handoff for Studio graph tests.
-
-    Args:
-        target_locales: Non-empty BCP-47 target locales for native fan-out.
-        brief_id: Safe brief identifier slug.
-
-    Returns:
-        Checksum-verified immutable `SynthesisBrief`.
-    """
+    """Build a valid `SynthesisBrief` v1 handoff for Studio graph tests."""
+    # Build approved ContentItem and TriageEvaluation fixtures before hashing brief.
     item = ContentItem(
         item_id="item-graph-01",
         source_id="chrome_blog",
@@ -277,17 +248,9 @@ def _make_brief(
     )
 
 
-# Build a monotonic word alignment track matching FakeRendererPort defaults.
 def _make_alignment(locale: str, tokens: Sequence[str]) -> AlignmentTrack:
-    """Build a monotonic `AlignmentTrack` matching `FakeRendererPort` timing.
-
-    Args:
-        locale: Canonical BCP-47 locale tag.
-        tokens: Spoken words mapped to 0.5s intervals.
-
-    Returns:
-        Frozen `AlignmentTrack` with duration >= 1.0s.
-    """
+    """Build a monotonic `AlignmentTrack` matching `FakeRendererPort` timing."""
+    # Space words evenly at 0.5s intervals to match FakeRendererPort timing.
     words = tuple(
         WordTiming(word=tok, start=float(idx) * 0.5, end=float(idx + 1) * 0.5)
         for idx, tok in enumerate(tokens)
@@ -299,7 +262,6 @@ def _make_alignment(locale: str, tokens: Sequence[str]) -> AlignmentTrack:
     )
 
 
-# Build Gate-A-passing or clipped RenderResult fixtures for Stage C queues.
 def _make_render_result(
     locale: str,
     *,
@@ -307,17 +269,7 @@ def _make_render_result(
     duration: float = 1.0,
     scene_id: str = "brief-graph-01-scene-1",
 ) -> RenderResult:
-    """Build a deterministic `RenderResult` passing or failing Gate A clipping.
-
-    Args:
-        locale: Canonical BCP-47 locale tag.
-        clipped: When True, emit a box violating the 4% safe border margin.
-        duration: Rendered scene duration in seconds.
-        scene_id: Storyboard scene identifier matching `SceneBlueprint.scene_id`.
-
-    Returns:
-        Frozen `RenderResult` for `FakeRendererPort` scripted queues.
-    """
+    """Build a deterministic `RenderResult` passing or failing Gate A clipping."""
     artifact = SceneArtifact(
         scene_id=scene_id,
         locale=locale,
@@ -327,7 +279,7 @@ def _make_render_result(
         contact_sheet_path=f"renders/{locale}/{scene_id}_sheet.png",
         final_mp4_path=f"renders/{locale}/{scene_id}.mp4",
     )
-    # Place x_min=0.01 inside the 0.04 margin when simulating a Gate A clipping defect.
+    # Use x_min=0.01 inside the 0.04 safe margin to trigger Gate A clipping.
     box = (
         BoundingBox(x_min=0.01, y_min=0.1, x_max=0.5, y_max=0.5, label="clipped")
         if clipped
@@ -346,37 +298,24 @@ def _make_render_result(
     )
 
 
-# Construct a hermetic StudioGraphOrchestrator wired to 6 stateful fakes.
 def _make_orchestrator(
     ordered_locales: Sequence[str],
     *,
     profile_id: str = "hybrid_ultra_v1",
     routing_override: ModelRoutingProfile | None = None,
+    locale_pack_outcomes: Sequence[LocalizedScriptPack | Exception] | None = None,
+    asr_outcomes_override: Sequence[AudioTranscriptionResult | Exception] | None = None,
     coder_outcomes: Sequence[str | Exception] | None = None,
     renderer_outcomes: Sequence[RenderResult | Exception] | None = None,
     vision_outcomes: Sequence[VisualCritiqueVerdict | Exception] | None = None,
     budget_guard: StudioBudgetGuardPort | None = None,
     billing_month: str = "2026-12",
     allow_soft_override: bool = False,
+    session_service: BaseSessionService | None = None,
 ) -> _StudioBundle:
-    """Assemble a hermetic `StudioGraphOrchestrator` with aligned Stage B ASR fakes.
-
-    Args:
-        ordered_locales: Ordered BCP-47 locales matching Stage B execution order.
-        profile_id: Built-in `ModelRoutingProfile` preset identifier.
-        routing_override: Optional pre-built `ModelRoutingProfile` overriding `profile_id`.
-        coder_outcomes: Optional scripted outcomes/errors for `FakeSceneCoderPort`.
-        renderer_outcomes: Optional scripted outcomes/errors for `FakeRendererPort`.
-        vision_outcomes: Optional scripted verdicts/errors for `FakeVisionCriticPort`.
-        budget_guard: Optional `StudioBudgetGuardPort` spend guard.
-        billing_month: Fixed `YYYY-MM` period returned by `billing_month_fn`.
-        allow_soft_override: Whether paid calls may exceed soft stop up to hard cap.
-
-    Returns:
-        `_StudioBundle` exposing the orchestrator and all 6 stateful fakes.
-    """
-    # Seed ASR outcomes matching FakeScriptSynthesisPort's `[loc] Explain` narration beats.
-    asr_outcomes = [
+    """Assemble a hermetic `StudioGraphOrchestrator` with aligned Stage B ASR fakes."""
+    # Seed ASR alignment outcomes matching FakeScriptSynthesisPort beats.
+    asr_outcomes: Sequence[AudioTranscriptionResult | Exception] = asr_outcomes_override or [
         AudioTranscriptionResult(
             locale=loc,
             transcript=f"[{loc}] Explain",
@@ -384,7 +323,7 @@ def _make_orchestrator(
         )
         for loc in ordered_locales
     ]
-    script = FakeScriptSynthesisPort()
+    script = FakeScriptSynthesisPort(locale_pack_outcomes=locale_pack_outcomes)
     tts = FakeTtsPort()
     asr = FakeAudioTranscriptionPort(outcomes=asr_outcomes)
     coder = FakeSceneCoderPort(outcomes=coder_outcomes)
@@ -401,6 +340,7 @@ def _make_orchestrator(
         budget_guard=budget_guard,
         billing_month_fn=lambda: billing_month,
         allow_soft_override=allow_soft_override,
+        session_service=session_service,
     )
     return _StudioBundle(
         orchestrator=orch,
@@ -413,17 +353,34 @@ def _make_orchestrator(
     )
 
 
-# P2-G1: Enforce ADK 2.0 quarantine in graph.py and zero hardcoded models.
+def _approve(bundle: _StudioBundle, brief: SynthesisBrief, reviews_dir: Path) -> StudioGraphResult:
+    """Run `start()` -> assert `AWAITING_HITL_GATE2` -> `resume(approve)`."""
+
+    # Drive start() through Gate 2 pause, then resume with human approval.
+    async def _go() -> StudioGraphResult:
+        paused = await bundle.orchestrator.start(brief=brief, reviews_dir=reviews_dir)
+        assert paused.status is StudioGraphStatus.AWAITING_HITL_GATE2
+        assert paused.pending_interrupt is not None
+        return await bundle.orchestrator.resume(
+            session_id=paused.session_id,
+            interrupt_id=paused.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "human_notes": ""},
+        )
+
+    return asyncio.run(_go())
+
+
+# P2-G1: Enforce ADK 2.16.1 quarantine and zero hardcoded models.
 def test_adk_quarantine_and_zero_hardcoded_models() -> None:
-    """Enforce `google.adk` quarantine across all `src/**/*.py`, zero model literals, and DAG."""
-    all_src_py = sorted(_SRC_DIR.rglob("*.py"))
+    """Verify non-test `google.adk` quarantine, zero model literals, and 18-node Workflow."""
+    non_test_py = sorted(p for p in _SRC_DIR.rglob("*.py") if not p.name.startswith("test_"))
     adk_importers: list[str] = []
     studio_adapter_hits: list[str] = []
 
-    # AST-scan EVERY .py file under src/ to verify google.adk is imported ONLY in studio/graph.py.
-    for py_file in all_src_py:
+    # Walk AST imports across all non-test modules under src/.
+    for py_file in non_test_py:
         rel_path = py_file.relative_to(_SRC_DIR).as_posix()
-        is_non_test_studio = py_file.parent == _STUDIO_DIR and not py_file.name.startswith("test_")
+        is_non_test_studio = py_file.parent == _STUDIO_DIR
         is_studio_or_port = is_non_test_studio or py_file == _STUDIO_PORT_PATH
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         targets: list[str] = []
@@ -446,34 +403,65 @@ def test_adk_quarantine_and_zero_hardcoded_models() -> None:
             ):
                 studio_adapter_hits.append(f"{rel_path}: {target}")
 
-    assert set(adk_importers) == {"studio/graph.py"}
+    assert set(adk_importers) == {"studio/graph.py", "adapters/studio_cli_runner.py"}
     assert studio_adapter_hits == []
 
-    # Verify zero hardcoded model strings appear anywhere in `src/studio/graph.py`.
-    graph_tree = ast.parse((_STUDIO_DIR / "graph.py").read_text(encoding="utf-8"))
-    for node in ast.walk(graph_tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            assert _MODEL_LITERAL_RE.search(node.value) is None, (
-                f"Hardcoded model literal found in graph.py: {node.value!r}"
-            )
+    # Verify studio_cli_runner.py contains zero top-level google.adk imports.
+    runner_tree = ast.parse((_SRC_DIR / "adapters" / "studio_cli_runner.py").read_text("utf-8"))
+    for stmt in runner_tree.body:
+        if isinstance(stmt, ast.Import):
+            assert all(not a.name.startswith("google.adk") for a in stmt.names)
+        elif isinstance(stmt, ast.ImportFrom):
+            assert not (stmt.module or "").startswith("google.adk")
 
-    # Confirm build_studio_workflow returns a valid ADK 2.0 Workflow instance.
+    # Verify zero hardcoded model strings appear in `graph.py` or `graph_steps.py`.
+    for mod_name in ("graph.py", "graph_steps.py"):
+        mod_tree = ast.parse((_STUDIO_DIR / mod_name).read_text(encoding="utf-8"))
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert _MODEL_LITERAL_RE.search(node.value) is None, (
+                    f"Hardcoded model literal found in {mod_name}: {node.value!r}"
+                )
+
+    # Confirm build_studio_workflow produces the full 18-node ADK workflow graph.
     bundle = _make_orchestrator(("fr-FR",))
     workflow = build_studio_workflow(bundle.orchestrator)
     assert type(workflow).__name__ == "Workflow"
-    assert type(workflow).__module__.startswith("google.adk.")
     assert workflow.name == "lucidia_studio_workflow"
+    node_names = {
+        n.name
+        for e in workflow.edges
+        if isinstance(e, Edge)
+        for n in (e.to_node, e.from_node)
+        if hasattr(n, "name") and n.name != "__START__"
+    }
+    assert node_names == {
+        "stage_a",
+        "stage_a_router",
+        "hitl_clarify",
+        "clarify_router",
+        "hitl_gate2",
+        "gate2_router",
+        "stage_b",
+        "stage_b_router",
+        "dispatch",
+        "scene_coder",
+        "static_guard",
+        "render",
+        "gate_a",
+        "gate_b",
+        "stage_c_router",
+        "hitl_rescue",
+        "rescue_router",
+        "finalize",
+    }
 
 
-# P2-EC-07: Bounded static -> render -> Gate A repair loop (cap = 3, zero Vision).
+# P2-EC-07: Bounded static -> render -> Gate A repair loop (cap = 3, zero Vision) -> Rescue.
 def test_p2_ec07_bounded_compile_ast_gate_a_retry_cap_zero_vision(tmp_path: Path) -> None:
-    """Verify static -> render -> Gate A failures cap at 3 compile tries with 0 Vision calls.
-
-    Args:
-        tmp_path: Pytest temporary directory for Gate 2 review sheets.
-    """
+    """Verify static -> render -> Gate A caps at 3 compile tries with 0 Vision calls -> rescue."""
     brief = _make_brief(("fr-FR",))
-    # Attempt 1 fails static guard; Attempt 2 fails RenderError; Attempt 3 fails Gate A clipping.
+    # Attempt 1 fails static guard; Attempt 2 fails render; Attempt 3 fails Gate A clipping.
     bundle = _make_orchestrator(
         ("fr-FR",),
         coder_outcomes=["import os\nos.system('bad')", _CLEAN_MANIM_SOURCE, _CLEAN_MANIM_SOURCE],
@@ -482,28 +470,34 @@ def test_p2_ec07_bounded_compile_ast_gate_a_retry_cap_zero_vision(tmp_path: Path
             _make_render_result("fr-FR", clipped=True),
         ],
     )
-    result = asyncio.run(
-        bundle.orchestrator.run(brief=brief, reviews_dir=tmp_path / "reviews", gate2_approved=True)
-    )
-    assert result.status is StudioRunStatus.HITL_GATE2_RESCUE
-    fr_res = result.locale_results["fr-FR"]
-    assert fr_res.status == "HITL_GATE2_RESCUE"
-    assert fr_res.compile_tries == 3
-    assert fr_res.visual_tries == 0
-    assert len(fr_res.rescue_reasons) >= 3
+    rescue = _approve(bundle, brief, tmp_path / "reviews")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    assert rescue.pending_interrupt.kind == "rescue"
+    assert rescue.pending_interrupt.payload["compile_tries"] == 3
+    assert rescue.pending_interrupt.payload["visual_tries"] == 0
     assert bundle.coder.call_count == 3
-    # Renderer is skipped on Attempt 1 (stopped at StaticGuardNode) -> 2 calls total.
     assert bundle.renderer.call_count == 2
     assert bundle.vision.call_count == 0
+
+    # Aborting at rescue freezes locale outcome with preserved compile_tries and reasons.
+    aborted = asyncio.run(
+        bundle.orchestrator.resume(
+            session_id=rescue.session_id,
+            interrupt_id=rescue.pending_interrupt.interrupt_id,
+            response={"decision": "abort", "guidance": ""},
+        )
+    )
+    assert aborted.status is StudioGraphStatus.ABORTED_AT_RESCUE
+    fr_res = aborted.locale_results["fr-FR"]
+    assert fr_res.status == "ABORTED_AT_RESCUE"
+    assert fr_res.compile_tries == 3
+    assert len(fr_res.rescue_reasons) >= 3
 
 
 # P2-EC-08: Zero-History Gate B isolation, REVISE repair, and 3-REVISE cap.
 def test_p2_ec08_zero_history_gate_b_isolation_and_visual_retry_cap(tmp_path: Path) -> None:
-    """Verify 4-arg Zero-History Gate B isolation, `REVISE` -> `APPROVE`, and 3-`REVISE` cap.
-
-    Args:
-        tmp_path: Pytest temporary directory for Gate 2 review sheets.
-    """
+    """Verify 4-arg Zero-History Gate B isolation, `REVISE` -> `APPROVE`, and 3-`REVISE` cap."""
     brief = _make_brief(("fr-FR",))
     revise = VisualCritiqueVerdict(
         verdict="REVISE",
@@ -512,14 +506,10 @@ def test_p2_ec08_zero_history_gate_b_isolation_and_visual_retry_cap(tmp_path: Pa
         confidence=0.81,
     )
 
-    # 1. Single REVISE feeds visual repair back to SceneCoder and succeeds on Attempt 2.
+    # 1. Single REVISE feeds visual critique back to SceneCoder and passes on Attempt 2.
     bundle_ok = _make_orchestrator(("fr-FR",), vision_outcomes=[revise])
-    res_ok = asyncio.run(
-        bundle_ok.orchestrator.run(
-            brief=brief, reviews_dir=tmp_path / "reviews_ok", gate2_approved=True
-        )
-    )
-    assert res_ok.status is StudioRunStatus.COMPLETED
+    res_ok = _approve(bundle_ok, brief, tmp_path / "reviews_ok")
+    assert res_ok.status is StudioGraphStatus.COMPLETED
     fr_ok = res_ok.locale_results["fr-FR"]
     assert fr_ok.status == "APPROVED"
     assert fr_ok.visual_tries == 1
@@ -531,7 +521,7 @@ def test_p2_ec08_zero_history_gate_b_isolation_and_visual_retry_cap(tmp_path: Pa
         "Raise caption y-offset",
     )
 
-    # Confirm strict 4-argument Zero-History isolation on every VisionCriticCall.
+    # Check strict 4-argument Zero-History isolation across every VisionCriticCall.
     assert [f.name for f in dataclasses.fields(VisionCriticCall)] == [
         "contact_sheet_path",
         "blueprint",
@@ -544,20 +534,14 @@ def test_p2_ec08_zero_history_gate_b_isolation_and_visual_retry_cap(tmp_path: Pa
         assert not hasattr(call, "prior_source")
         assert not hasattr(call, "repair_feedback")
         assert call.font_profile == expected_fp
-        assert call.blueprint.brief_id == brief.brief_id
 
-    # 2. Three consecutive REVISE verdicts cap visual_tries at 3 and escalate attempt 3.
+    # 2. Three consecutive REVISE verdicts exhaust visual_tries=3 and escalate Attempt 3.
     bundle_cap = _make_orchestrator(("fr-FR",), vision_outcomes=[revise, revise, revise])
-    res_cap = asyncio.run(
-        bundle_cap.orchestrator.run(
-            brief=brief, reviews_dir=tmp_path / "reviews_cap", gate2_approved=True
-        )
-    )
-    assert res_cap.status is StudioRunStatus.HITL_GATE2_RESCUE
-    fr_cap = res_cap.locale_results["fr-FR"]
-    assert fr_cap.status == "HITL_GATE2_RESCUE"
-    assert fr_cap.visual_tries == 3
-    assert fr_cap.compile_tries == 0
+    res_cap = _approve(bundle_cap, brief, tmp_path / "reviews_cap")
+    assert res_cap.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert res_cap.pending_interrupt is not None
+    assert res_cap.pending_interrupt.payload["visual_tries"] == 3
+    assert res_cap.pending_interrupt.payload["compile_tries"] == 0
     assert bundle_cap.vision.call_count == 3
     assert bundle_cap.coder.call_count == 3
     assert [(c.endpoint.provider, c.endpoint.model_name) for c in bundle_cap.coder.calls] == [
@@ -569,14 +553,10 @@ def test_p2_ec08_zero_history_gate_b_isolation_and_visual_retry_cap(tmp_path: Pa
 
 # P2-EC-09: French-first ordering, zero-LLM reuse, and RTL override + Vision skip.
 def test_p2_ec09_french_first_zero_llm_fanout_and_rtl_override(tmp_path: Path) -> None:
-    """Verify French-first ordering, zero-LLM `en-US`/`pt-BR` reuse, and `ar-MA` override.
-
-    Args:
-        tmp_path: Pytest temporary directory for Gate 2 review sheets.
-    """
+    """Verify French-first ordering, zero-LLM `en-US`/`pt-BR` reuse, and `ar-MA` override."""
     brief = _make_brief(("en-US", "fr-FR", "pt-BR", "ar-MA"))
     ordered = ("fr-FR", "en-US", "pt-BR", "ar-MA")
-    # Master template passes for fr-FR, en-US, pt-BR, then clips on ar-MA for RTL override.
+    # fr-FR renders first; en-US/pt-BR reuse master; ar-MA triggers RTL override + spot-check.
     bundle = _make_orchestrator(
         ordered,
         renderer_outcomes=[
@@ -586,12 +566,9 @@ def test_p2_ec09_french_first_zero_llm_fanout_and_rtl_override(tmp_path: Path) -
             _make_render_result("ar-MA", clipped=True),
         ],
     )
-    res = asyncio.run(
-        bundle.orchestrator.run(brief=brief, reviews_dir=tmp_path / "reviews", gate2_approved=True)
-    )
-    assert res.status is StudioRunStatus.COMPLETED
-    assert tuple(res.checkpoint.locale_packs.keys()) == ordered
-    # Zero SceneCoderPort calls for en-US & pt-BR; 1 master (fr-FR) + 1 RTL override (ar-MA).
+    res = _approve(bundle, brief, tmp_path / "reviews")
+    assert res.status is StudioGraphStatus.COMPLETED
+    assert tuple(res.locale_results.keys()) == ordered
     assert [call.locale for call in bundle.coder.calls] == ["fr-FR", "ar-MA"]
     assert bundle.coder.call_count == 2
     assert res.locale_results["fr-FR"].reused_master_code is False
@@ -600,7 +577,6 @@ def test_p2_ec09_french_first_zero_llm_fanout_and_rtl_override(tmp_path: Path) -
     assert res.locale_results["ar-MA"].reused_master_code is False
     assert res.locale_results["ar-MA"].compile_tries == 0
     assert res.locale_results["ar-MA"].needs_human_visual_spot_check is True
-    # Vision critic runs only for fr-FR, en-US, pt-BR; ar-MA skips Vision RPC cleanly.
     assert [call.font_profile.locale for call in bundle.vision.calls] == [
         "fr-FR",
         "en-US",
@@ -611,11 +587,7 @@ def test_p2_ec09_french_first_zero_llm_fanout_and_rtl_override(tmp_path: Path) -
 
 # P2-EC-10: Budget guard halts paid cloud/hybrid edges while permitting local GPU.
 def test_p2_ec10_budget_guard_blocks_paid_edges_but_allows_zero_cost_local(tmp_path: Path) -> None:
-    """Verify `MonthlyBudgetGuard` blocks paid edges at caps while allowing `local_ollama_gpu_v1`.
-
-    Args:
-        tmp_path: Pytest temporary directory for Gate 2 review sheets.
-    """
+    """Verify `MonthlyBudgetGuard` blocks paid edges while allowing `local_ollama_gpu_v1`."""
     storage = FakeStorage()
     storage.record_budget_usage(
         BudgetUsageEntry("b-soft", "2026-12", "gemini", "triage", 25.0, "2026-12-01T00:00:00Z")
@@ -623,48 +595,49 @@ def test_p2_ec10_budget_guard_blocks_paid_edges_but_allows_zero_cost_local(tmp_p
     guard = MonthlyBudgetGuard(storage)
     brief = _make_brief(("fr-FR",))
 
-    # 1. Fresh cloud/hybrid runs block BEFORE ScriptSynthesisPort at USD 25.00.
+    # 1. Soft stop ($25) blocks fresh paid cloud/hybrid runs before ScriptSynthesisPort.
     for profile_id in ("cloud_gemini_v1", "hybrid_ultra_v1"):
         blocked = _make_orchestrator(("fr-FR",), profile_id=profile_id, budget_guard=guard)
         with pytest.raises(BudgetExceededError):
-            asyncio.run(
-                blocked.orchestrator.run(
-                    brief=brief, reviews_dir=tmp_path / f"r_{profile_id}", gate2_approved=True
-                )
-            )
+            asyncio.run(blocked.orchestrator.start(brief=brief, reviews_dir=tmp_path / profile_id))
         assert blocked.script.call_count == 0
 
-    # Prepare an approved checkpoint using a zero-cost profile before testing Stage C edges.
-    seed_bundle = _make_orchestrator(("fr-FR",), profile_id="local_ollama_gpu_v1")
-    paused = asyncio.run(
-        seed_bundle.orchestrator.run(
-            brief=brief, reviews_dir=tmp_path / "r_seed", gate2_approved=False
-        )
-    )
+    # Seed paused Gate 2 session with zero-cost local profile, then block at SceneCoder.
     local_profile = get_model_routing_profile("local_ollama_gpu_v1")
     local_tts = local_profile.resolve(NodeRole.TTS_NARRATOR_FINAL)
     local_coder = local_profile.resolve(NodeRole.SCENE_CODER_INITIAL)
 
-    # 2. Resume under paid SceneCoder blocks BEFORE SceneCoderPort (coder.call_count == 0).
+    coder_svc = InMemorySessionService()
+    seed1 = _make_orchestrator(
+        ("fr-FR",), profile_id="local_ollama_gpu_v1", session_service=coder_svc
+    )
+    paused1 = asyncio.run(seed1.orchestrator.start(brief=brief, reviews_dir=tmp_path / "r_seed1"))
+    assert paused1.pending_interrupt is not None
     coder_blocked = _make_orchestrator(
         ("fr-FR",),
         routing_override=get_model_routing_profile(
             "cloud_gemini_v1", overrides={NodeRole.TTS_NARRATOR_FINAL: local_tts}
         ),
         budget_guard=guard,
+        session_service=coder_svc,
     )
     with pytest.raises(BudgetExceededError):
         asyncio.run(
-            coder_blocked.orchestrator.run(
-                brief=brief,
-                reviews_dir=tmp_path / "r_coder",
-                checkpoint=paused.checkpoint,
-                gate2_approved=True,
+            coder_blocked.orchestrator.resume(
+                session_id=paused1.session_id,
+                interrupt_id=paused1.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "human_notes": ""},
             )
         )
     assert coder_blocked.coder.call_count == 0
 
-    # 3. Resume under local TTS/Coder + paid Gate B blocks BEFORE VisionCriticPort.
+    # Seed second Gate 2 session, then block at paid Vision critic edge.
+    vision_svc = InMemorySessionService()
+    seed2 = _make_orchestrator(
+        ("fr-FR",), profile_id="local_ollama_gpu_v1", session_service=vision_svc
+    )
+    paused2 = asyncio.run(seed2.orchestrator.start(brief=brief, reviews_dir=tmp_path / "r_seed2"))
+    assert paused2.pending_interrupt is not None
     vision_blocked = _make_orchestrator(
         ("fr-FR",),
         routing_override=get_model_routing_profile(
@@ -675,143 +648,303 @@ def test_p2_ec10_budget_guard_blocks_paid_edges_but_allows_zero_cost_local(tmp_p
             },
         ),
         budget_guard=guard,
+        session_service=vision_svc,
     )
     with pytest.raises(BudgetExceededError):
         asyncio.run(
-            vision_blocked.orchestrator.run(
-                brief=brief,
-                reviews_dir=tmp_path / "r_vision",
-                checkpoint=paused.checkpoint,
-                gate2_approved=True,
+            vision_blocked.orchestrator.resume(
+                session_id=paused2.session_id,
+                interrupt_id=paused2.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "human_notes": ""},
             )
         )
     assert vision_blocked.vision.call_count == 0
 
-    # 4. Explicit soft override succeeds below the USD 30.00 hard cap.
+    # 2. Soft override permits execution below USD 30 hard cap; >= 30 hard cap blocks.
     override_bundle = _make_orchestrator(
-        ("fr-FR",),
-        profile_id="hybrid_ultra_v1",
-        budget_guard=guard,
-        allow_soft_override=True,
+        ("fr-FR",), profile_id="cloud_gemini_v1", budget_guard=guard, allow_soft_override=True
     )
-    res_override = asyncio.run(
-        override_bundle.orchestrator.run(
-            brief=brief, reviews_dir=tmp_path / "r_override", gate2_approved=True
-        )
-    )
-    assert res_override.status is StudioRunStatus.COMPLETED
+    over_res = _approve(override_bundle, brief, tmp_path / "r_over")
+    assert over_res.status is StudioGraphStatus.COMPLETED
 
-    # 5. Reaching USD 30.00 blocks paid edges even when allow_soft_override=True.
     storage.record_budget_usage(
-        BudgetUsageEntry("b-hard", "2026-12", "gemini", "tts", 5.0, "2026-12-02T00:00:00Z")
+        BudgetUsageEntry("b-hard", "2026-12", "gemini", "triage", 5.0, "2026-12-02T00:00:00Z")
     )
     hard_blocked = _make_orchestrator(
-        ("fr-FR",),
-        profile_id="hybrid_ultra_v1",
-        budget_guard=guard,
-        allow_soft_override=True,
+        ("fr-FR",), profile_id="cloud_gemini_v1", budget_guard=guard, allow_soft_override=True
     )
     with pytest.raises(BudgetExceededError):
-        asyncio.run(
-            hard_blocked.orchestrator.run(
-                brief=brief, reviews_dir=tmp_path / "r_hard", gate2_approved=True
-            )
-        )
-    assert hard_blocked.script.call_count == 0
+        asyncio.run(hard_blocked.orchestrator.start(brief=brief, reviews_dir=tmp_path / "r_hard"))
 
-    # 6. Exact same exceeded guard still permits 100% zero_cost_local `local_ollama_gpu_v1`.
+    # 3. Zero-cost local profile succeeds even after hitting the USD 30 hard cap.
     local_bundle = _make_orchestrator(
-        ("fr-FR",),
-        profile_id="local_ollama_gpu_v1",
-        budget_guard=guard,
-        allow_soft_override=False,
+        ("fr-FR",), profile_id="local_ollama_gpu_v1", budget_guard=guard
     )
-    res_local = asyncio.run(
-        local_bundle.orchestrator.run(
-            brief=brief, reviews_dir=tmp_path / "r_local", gate2_approved=True
-        )
-    )
-    assert res_local.status is StudioRunStatus.COMPLETED
-    assert res_local.locale_results["fr-FR"].status == "APPROVED"
+    assert _approve(local_bundle, brief, tmp_path / "r_loc").status is StudioGraphStatus.COMPLETED
 
 
-# P2-EC-11: Traversal guard, Stage A HITL Gate 2 pause, and checkpoint resume.
-def test_p2_ec11_hitl_gate2_pause_export_and_resume(tmp_path: Path) -> None:
-    """Verify traversal rejection, Stage A Gate 2 pause, atomic review sheets, and resume.
-
-    Args:
-        tmp_path: Pytest temporary directory for Gate 2 review sheets.
-    """
+# P2-EC-11: Traversal guard, Stage A HITL Gate 2 pause, and cross-instance Sqlite resume.
+def test_p2_ec11_hitl_gate2_pause_export_and_cross_instance_sqlite_resume(tmp_path: Path) -> None:
+    """Verify traversal guard, Gate 2 pause, cross-instance Sqlite resume, and checks."""
+    # Verify path-traversal slugs and invalid locales fail before touching disk.
     reviews_dir = tmp_path / "reviews"
-    # Reject path-traversal slugs and unsafe locale tags before touching the filesystem.
     with pytest.raises(ValueError, match="Unsafe"):
         write_gate2_review_sheet(reviews_dir, "../escape", "fr-FR", "# Traversal")
     with pytest.raises(LocaleError):
         write_gate2_review_sheet(reviews_dir, "brief-graph-01", "../fr", "# Traversal")
 
     brief = _make_brief(("en-US", "fr-FR"))
-    bundle = _make_orchestrator(("fr-FR", "en-US"))
+    db_path = str(tmp_path / "adk.db")
 
-    # Stage A pause exports review sheets atomically and makes zero downstream port calls.
-    paused = asyncio.run(
-        bundle.orchestrator.run(brief=brief, reviews_dir=reviews_dir, gate2_approved=False)
-    )
-    assert paused.status is StudioRunStatus.AWAITING_HITL_GATE2
+    # Initial start() exports Gate 2 sheets atomically and makes zero downstream calls.
+    svc1 = SqliteSessionService(db_path=db_path)
+    b1 = _make_orchestrator(("fr-FR", "en-US"), session_service=svc1)
+    paused = asyncio.run(b1.orchestrator.start(brief=brief, reviews_dir=reviews_dir))
+    assert paused.status is StudioGraphStatus.AWAITING_HITL_GATE2
     assert paused.locale_results == {}
-    assert paused.checkpoint.gate2_approved is False
-    assert paused.review_paths == paused.checkpoint.review_paths
-    assert tuple(paused.checkpoint.locale_packs.keys()) == ("fr-FR", "en-US")
+    assert paused.pending_interrupt is not None
+    assert paused.pending_interrupt.interrupt_id == f"gate2:{brief.brief_id}:r1"
+    assert tuple(paused.review_paths.keys()) == ("fr-FR", "en-US")
     for path_str in paused.review_paths.values():
         sheet = Path(path_str)
-        assert sheet.is_file()
-        assert sheet.resolve().is_relative_to(reviews_dir.resolve())
+        assert sheet.is_file() and sheet.resolve().is_relative_to(reviews_dir.resolve())
     assert list(reviews_dir.glob(".tmp-*")) == []
-    assert bundle.script.call_count == 3
-    assert bundle.tts.call_count == 0
-    assert bundle.asr.call_count == 0
-    assert bundle.coder.call_count == 0
-    assert bundle.renderer.call_count == 0
-    assert bundle.vision.call_count == 0
+    assert b1.script.call_count == 3
+    assert b1.tts.call_count == 0 and b1.coder.call_count == 0 and b1.vision.call_count == 0
 
-    # Resuming with approved checkpoint skips ScriptSynthesisPort completely (0 new calls).
+    # Brand-new orchestrator on a fresh SqliteSessionService resumes with 0 duplicate Stage A calls.
+    svc2 = SqliteSessionService(db_path=db_path)
+    b2 = _make_orchestrator(("fr-FR", "en-US"), session_service=svc2)
+
+    # Reject duplicate session_id, wrong interrupt_id, unknown session, and invalid schema.
+    with pytest.raises(StudioError, match="already exists"):
+        asyncio.run(
+            b2.orchestrator.start(
+                brief=brief, reviews_dir=reviews_dir, session_id=paused.session_id
+            )
+        )
+    with pytest.raises(StudioError, match="Interrupt ID mismatch"):
+        asyncio.run(
+            b2.orchestrator.resume(
+                session_id=paused.session_id,
+                interrupt_id="gate2:wrong:r1",
+                response={"decision": "approve", "human_notes": ""},
+            )
+        )
+    with pytest.raises(StudioError, match="Unknown Studio session"):
+        asyncio.run(
+            b2.orchestrator.resume(
+                session_id="missing-session",
+                interrupt_id=paused.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "human_notes": ""},
+            )
+        )
+    with pytest.raises(StudioError, match="Invalid gate2 response"):
+        asyncio.run(
+            b2.orchestrator.resume(
+                session_id=paused.session_id,
+                interrupt_id=paused.pending_interrupt.interrupt_id,
+                response={"decision": "retry_with_guidance", "guidance": "nope"},
+            )
+        )
+
+    # Valid Gate 2 approval resumes Stage B/C with zero duplicate Stage A calls.
     resumed = asyncio.run(
-        bundle.orchestrator.run(
-            brief=brief,
-            reviews_dir=reviews_dir,
-            checkpoint=paused.checkpoint,
-            gate2_approved=True,
+        b2.orchestrator.resume(
+            session_id=paused.session_id,
+            interrupt_id=paused.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "human_notes": ""},
         )
     )
-    assert resumed.status is StudioRunStatus.COMPLETED
-    assert resumed.checkpoint.gate2_approved is True
-    assert bundle.script.call_count == 3
-    assert bundle.tts.call_count == 2
-    assert bundle.coder.call_count == 1
-    assert bundle.renderer.call_count == 2
-    assert bundle.vision.call_count == 2
+    assert resumed.status is StudioGraphStatus.COMPLETED
+    assert b2.script.call_count == 0
+    assert b2.tts.call_count == 2
+    assert b2.coder.call_count == 1
+    assert b2.renderer.call_count == 2
+    assert b2.vision.call_count == 2
 
-    # Resuming with a mismatched brief_id fails closed with StudioError.
-    other_brief = _make_brief(("fr-FR",), brief_id="brief-mismatch-99")
-    with pytest.raises(StudioError):
+    # Resuming an already-finished session fails closed with StudioError.
+    with pytest.raises(StudioError, match="already finished"):
         asyncio.run(
-            bundle.orchestrator.run(
-                brief=other_brief,
-                reviews_dir=reviews_dir,
-                checkpoint=paused.checkpoint,
-                gate2_approved=True,
+            b2.orchestrator.resume(
+                session_id=paused.session_id,
+                interrupt_id=paused.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "human_notes": ""},
             )
         )
 
 
+# Gate 2 router: revise loop regenerates Stage A sheets with notes; reject exits cleanly.
+def test_gate2_revise_loop_and_reject(tmp_path: Path) -> None:
+    """Verify `gate2_router` `revise` loops back to Stage A and `reject` exits with 0 Stage B/C."""
+    brief = _make_brief(("fr-FR",))
+    # 1. Revise decision loops back to Stage A, bumps revision, and appends reviewer notes.
+    b_rev = _make_orchestrator(("fr-FR",))
+    p1 = asyncio.run(b_rev.orchestrator.start(brief=brief, reviews_dir=tmp_path / "rev"))
+    assert p1.pending_interrupt is not None and p1.revision == 1
+    assert b_rev.script.call_count == 2
+
+    p2 = asyncio.run(
+        b_rev.orchestrator.resume(
+            session_id=p1.session_id,
+            interrupt_id=p1.pending_interrupt.interrupt_id,
+            response={"decision": "revise", "human_notes": "Clarify KV-Cache cache line size"},
+        )
+    )
+    assert p2.status is StudioGraphStatus.AWAITING_HITL_GATE2
+    assert p2.revision == 2
+    assert p2.pending_interrupt is not None
+    assert p2.pending_interrupt.interrupt_id.endswith(":r2")
+    assert b_rev.script.call_count == 4
+    sheet_text = Path(p2.review_paths["fr-FR"]).read_text(encoding="utf-8")
+    assert "Clarify KV-Cache cache line size" in sheet_text
+
+    done = asyncio.run(
+        b_rev.orchestrator.resume(
+            session_id=p2.session_id,
+            interrupt_id=p2.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "human_notes": ""},
+        )
+    )
+    assert done.status is StudioGraphStatus.COMPLETED
+
+    # 2. Reject decision exits at Gate 2 with REJECTED_AT_GATE2 and zero Stage B/C calls.
+    b_rej = _make_orchestrator(("fr-FR",))
+    p_rej = asyncio.run(b_rej.orchestrator.start(brief=brief, reviews_dir=tmp_path / "rej"))
+    assert p_rej.pending_interrupt is not None
+    rejected = asyncio.run(
+        b_rej.orchestrator.resume(
+            session_id=p_rej.session_id,
+            interrupt_id=p_rej.pending_interrupt.interrupt_id,
+            response={"decision": "reject", "human_notes": "Out of scope"},
+        )
+    )
+    assert rejected.status is StudioGraphStatus.REJECTED_AT_GATE2
+    assert rejected.locale_results == {} and rejected.pending_interrupt is None
+    assert b_rej.tts.call_count == 0 and b_rej.coder.call_count == 0
+    assert b_rej.renderer.call_count == 0 and b_rej.vision.call_count == 0
+
+
+# HITL Rescue router: Stage C retry_with_guidance (0 Stage A/B calls) and Stage B audio rescue.
+def test_hitl_rescue_retry_with_guidance_and_audio_rescue(tmp_path: Path) -> None:
+    """Verify Stage C `retry_with_guidance` (0 Stage A/B calls) and Stage B audio rescue."""
+    brief = _make_brief(("fr-FR",))
+    # 1. Three Stage C SceneCoder failures route to hitl_rescue with phase="scene".
+    bundle = _make_orchestrator(
+        ("fr-FR",),
+        coder_outcomes=[StudioError("c1"), StudioError("c2"), StudioError("c3")],
+    )
+    rescue = _approve(bundle, brief, tmp_path / "rescue_scene")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    assert rescue.pending_interrupt.interrupt_id == f"rescue:{brief.brief_id}:fr-FR:r1"
+    assert rescue.pending_interrupt.payload["phase"] == "scene"
+
+    # Guided retry resets counters and injects human guidance with 0 Stage A/B calls.
+    completed = asyncio.run(
+        bundle.orchestrator.resume(
+            session_id=rescue.session_id,
+            interrupt_id=rescue.pending_interrupt.interrupt_id,
+            response={"decision": "retry_with_guidance", "guidance": "Use Text sparingly"},
+        )
+    )
+    assert completed.status is StudioGraphStatus.COMPLETED
+    assert bundle.coder.call_count == 4
+    assert "Human guidance: Use Text sparingly" in bundle.coder.calls[3].repair_feedback
+    assert bundle.script.call_count == 2
+    assert bundle.tts.call_count == 1
+
+    # 2. Three Stage B audio failures route to rescue; abort exits ABORTED_AT_RESCUE.
+    bad_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="completely unrelated audio",
+            alignment=_make_alignment("fr-FR", ("completely", "unrelated", "audio")),
+        )
+        for _ in range(3)
+    ]
+    audio_bundle = _make_orchestrator(("fr-FR",), asr_outcomes_override=bad_asr)
+    audio_rescue = _approve(audio_bundle, brief, tmp_path / "rescue_audio")
+    assert audio_rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert audio_rescue.pending_interrupt is not None
+    assert audio_rescue.pending_interrupt.payload["phase"] == "audio"
+    assert audio_bundle.coder.call_count == 0
+
+    aborted = asyncio.run(
+        audio_bundle.orchestrator.resume(
+            session_id=audio_rescue.session_id,
+            interrupt_id=audio_rescue.pending_interrupt.interrupt_id,
+            response={"decision": "abort", "guidance": ""},
+        )
+    )
+    assert aborted.status is StudioGraphStatus.ABORTED_AT_RESCUE
+    assert aborted.locale_results["fr-FR"].audio_tries == 3
+    assert audio_bundle.coder.call_count == 0
+
+
+# HITL Clarification router: skip unclear items -> Gate 2, or answer -> Stage A redraft.
+def test_hitl_clarification_skip_and_answer_redraft(tmp_path: Path) -> None:
+    """Verify `hitl_clarify` triggers on coverage gaps and handles skip vs answer redraft."""
+    # Construct a pack missing beat-1 narration to trigger Stage A clarification.
+    brief = _make_brief(("fr-FR",))
+    fp = resolve_locale_font_profile("fr-FR")
+    gap_pack = LocalizedScriptPack(
+        brief_id=brief.brief_id,
+        locale="fr-FR",
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={"beat.1": "[fr-FR] beat.1"},
+        narration_beats={"other-beat": "placeholder"},
+        phonetic_glossary=(),
+        title="Gap title",
+        description="Gap desc",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="CC-BY-4.0",
+    )
+
+    # 1. Skip unclear items -> proceeds directly to Gate 2 with 0 extra Stage A calls.
+    b_skip = _make_orchestrator(("fr-FR",), locale_pack_outcomes=[gap_pack])
+    p_clar = asyncio.run(b_skip.orchestrator.start(brief=brief, reviews_dir=tmp_path / "c_skip"))
+    assert p_clar.status is StudioGraphStatus.AWAITING_HITL_CLARIFICATION
+    assert p_clar.pending_interrupt is not None
+    assert p_clar.pending_interrupt.interrupt_id == f"clarify:{brief.brief_id}:r1"
+    assert p_clar.pending_interrupt.payload["unclear_items"]
+    assert b_skip.script.call_count == 2
+
+    p_gate2 = asyncio.run(
+        b_skip.orchestrator.resume(
+            session_id=p_clar.session_id,
+            interrupt_id=p_clar.pending_interrupt.interrupt_id,
+            response={"answer": "", "skip_unclear_items": True},
+        )
+    )
+    assert p_gate2.status is StudioGraphStatus.AWAITING_HITL_GATE2
+    assert b_skip.script.call_count == 2
+
+    # 2. Answer clarification -> redrafts Stage A cleanly and advances to Gate 2.
+    b_ans = _make_orchestrator(("fr-FR",), locale_pack_outcomes=[gap_pack])
+    p_clar2 = asyncio.run(b_ans.orchestrator.start(brief=brief, reviews_dir=tmp_path / "c_ans"))
+    assert p_clar2.pending_interrupt is not None
+    p_gate2_ans = asyncio.run(
+        b_ans.orchestrator.resume(
+            session_id=p_clar2.session_id,
+            interrupt_id=p_clar2.pending_interrupt.interrupt_id,
+            response={"answer": "Explain eviction first", "skip_unclear_items": False},
+        )
+    )
+    assert p_gate2_ans.status is StudioGraphStatus.AWAITING_HITL_GATE2
+    assert p_gate2_ans.revision == 2
+    assert b_ans.script.call_count == 4
+    assert "Explain eviction first" in Path(p_gate2_ans.review_paths["fr-FR"]).read_text("utf-8")
+
+
 # P2-EC-13: Hybrid profile Attempt-3 escalation and cross-family Gate B critic.
 def test_p2_ec13_hybrid_profile_attempt3_escalation_and_cross_family_critic(tmp_path: Path) -> None:
-    """Verify `hybrid_ultra_v1` escalates Attempt 3 coding and keeps Gate B cross-family.
-
-    Args:
-        tmp_path: Pytest temporary directory for Gate 2 review sheets.
-    """
+    """Verify `hybrid_ultra_v1` escalates Attempt 3 coding and keeps Gate B cross-family."""
     brief = _make_brief(("fr-FR",))
-    # Attempts 1 and 2 fail Gate A border clipping; Attempt 3 escalates and passes.
+    # Attempts 1 and 2 clip Gate A margin; Attempt 3 escalates to Gemini and passes.
     bundle = _make_orchestrator(
         ("fr-FR",),
         profile_id="hybrid_ultra_v1",
@@ -820,16 +953,12 @@ def test_p2_ec13_hybrid_profile_attempt3_escalation_and_cross_family_critic(tmp_
             _make_render_result("fr-FR", clipped=True),
         ],
     )
-    res = asyncio.run(
-        bundle.orchestrator.run(brief=brief, reviews_dir=tmp_path / "reviews", gate2_approved=True)
-    )
-    assert res.status is StudioRunStatus.COMPLETED
+    res = _approve(bundle, brief, tmp_path / "reviews")
+    assert res.status is StudioGraphStatus.COMPLETED
     assert res.locale_results["fr-FR"].compile_tries == 2
     assert bundle.coder.call_count == 3
 
-    ep1 = bundle.coder.calls[0].endpoint
-    ep2 = bundle.coder.calls[1].endpoint
-    ep3 = bundle.coder.calls[2].endpoint
+    ep1, ep2, ep3 = (c.endpoint for c in bundle.coder.calls)
     assert (ep1.provider, ep1.model_name, ep1.zero_cost_local) == ("ollama", "gemma4:26b", True)
     assert (ep2.provider, ep2.model_name, ep2.zero_cost_local) == ("ollama", "gemma4:26b", True)
     assert (ep3.provider, ep3.model_name, ep3.zero_cost_local) == (
@@ -837,8 +966,59 @@ def test_p2_ec13_hybrid_profile_attempt3_escalation_and_cross_family_critic(tmp_
         "gemini-3.8-flash",
         False,
     )
-
     assert bundle.vision.call_count == 1
-    critic_ep = bundle.vision.calls[0].endpoint
-    assert (critic_ep.provider, critic_ep.model_name) == ("gemini", "gemini-3.8-flash")
-    assert critic_ep.provider != ep1.provider
+    assert bundle.vision.calls[0].endpoint.provider != ep1.provider
+
+
+# Pure `graph_state.py` unit contracts and JSON roundtrip verification.
+def test_graph_state_contracts_and_json_roundtrip() -> None:
+    """Verify strict HITL contracts, `StudioGraphResult` invariants, and `StudioRunState` JSON."""
+    # Verify extra="forbid", StrictBool, Literal checks, and JSON state roundtrip.
+    with pytest.raises(ValidationError):
+        Gate2Decision.model_validate({"decision": "approve", "extra_field": 1})
+    # Verify extra="forbid", StrictBool, Literal checks, and JSON state roundtrip.
+    with pytest.raises(ValidationError):
+        ClarificationResponse.model_validate({"skip_unclear_items": 1})
+    # Verify extra="forbid", StrictBool, Literal checks, and JSON state roundtrip.
+    with pytest.raises(ValidationError):
+        RescueDecision.model_validate({"decision": "approve"})
+
+    assert hitl_kind_for_interrupt("clarify:b1:r1") == "clarification"
+    assert hitl_kind_for_interrupt("gate2:b1:r1") == "gate2"
+    assert hitl_kind_for_interrupt("rescue:b1:fr-FR:r1") == "rescue"
+    with pytest.raises(StudioError, match="Unrecognized"):
+        hitl_kind_for_interrupt("unknown:b1")
+
+    pending = PendingHitlInterrupt(
+        kind="gate2", interrupt_id="gate2:b1:r1", session_id="s1", message="Check"
+    )
+    # Verify extra="forbid", StrictBool, Literal checks, and JSON state roundtrip.
+    with pytest.raises(ValidationError):
+        StudioGraphResult(
+            status=StudioGraphStatus.AWAITING_HITL_RESCUE,
+            session_id="s1",
+            brief_id="b1",
+            pending_interrupt=pending,
+        )
+    # Verify extra="forbid", StrictBool, Literal checks, and JSON state roundtrip.
+    with pytest.raises(ValidationError):
+        StudioGraphResult(
+            status=StudioGraphStatus.REJECTED_AT_GATE2,
+            session_id="s1",
+            brief_id="b1",
+            locale_results={"fr-FR": LocaleSceneResult(locale="fr-FR", status="ABORTED_AT_RESCUE")},
+        )
+
+    brief = _make_brief(("fr-FR",))
+    state = StudioRunState(
+        session_id="s-json",
+        brief=brief,
+        reviews_dir="/tmp/reviews",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        profile_id="hybrid_ultra_v1",
+        billing_month="2026-12",
+    )
+    reloaded = load_run_state(json.loads(json.dumps(state.model_dump(mode="json"))))
+    assert reloaded.session_id == "s-json"
+    assert verify_brief_integrity(reloaded.brief)

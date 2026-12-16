@@ -1,9 +1,9 @@
-"""Pure ADK-free graph state models and Gate 2 artifact helpers (`src.studio.graph_state`).
+"""Pure ADK-free HITL contracts, JSON-safe run state, and Gate 2 helpers (`src.studio.graph_state`).
 
-Defines strict immutable Pydantic v2 run status, per-locale scene outcomes,
-resumable HITL Gate 2 checkpoints, French-first locale ordering, and atomic
-traversal-safe Gate 2 Markdown review sheet persistence with zero `google.adk`
-or `src.adapters` dependencies.
+Defines strict immutable Pydantic v2 HITL decision contracts, workflow result
+models, mutable JSON-serializable run state for ADK session persistence,
+French-first locale ordering, and atomic traversal-safe Gate 2 Markdown review
+sheet persistence with zero `google.adk` or `src.adapters` dependencies.
 """
 
 from __future__ import annotations
@@ -11,10 +11,10 @@ from __future__ import annotations
 import os
 import re
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -28,6 +28,7 @@ from pydantic import (
 
 from src.curation.exceptions import LocaleError
 from src.curation.locale_policy import validate_bcp47_locale
+from src.curation.synthesis_brief import SynthesisBrief
 from src.studio.exceptions import StudioError
 from src.studio.locale_pack import LocalizedScriptPack
 from src.studio.models import (
@@ -37,20 +38,41 @@ from src.studio.models import (
     SceneBlueprint,
     VisualStyle,
 )
+from src.studio.pixel_qa import FrameTelemetry
 
 # Shared strict Pydantic v2 config preventing extra fields, mutation, and NaN/Inf.
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+# Mutable JSON-safe config for session-persisted ADK working state.
+_STATE_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
 # Safe filesystem slug allowlist rejecting whitespace, separators, and oversize IDs.
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
+type HitlKind = Literal["clarification", "gate2", "rescue"]
+_PREFIX_TO_KIND: dict[str, HitlKind] = {
+    "clarify": "clarification",
+    "gate2": "gate2",
+    "rescue": "rescue",
+}
 
-# Macro-level workflow states across HITL Gate 2 pause, success, and rescue paths.
-class StudioRunStatus(StrEnum):
-    """Terminal or paused execution status of a Studio ADK 2.0 graph run."""
 
+# Macro-level workflow states across HITL pauses, rejection, completion, and abort.
+class StudioGraphStatus(StrEnum):
+    """Execution or terminal status of a native ADK Studio workflow session."""
+
+    AWAITING_HITL_CLARIFICATION = "AWAITING_HITL_CLARIFICATION"
     AWAITING_HITL_GATE2 = "AWAITING_HITL_GATE2"
+    AWAITING_HITL_RESCUE = "AWAITING_HITL_RESCUE"
+    REJECTED_AT_GATE2 = "REJECTED_AT_GATE2"
     COMPLETED = "COMPLETED"
-    HITL_GATE2_RESCUE = "HITL_GATE2_RESCUE"
+    ABORTED_AT_RESCUE = "ABORTED_AT_RESCUE"
+
+
+# Shared status-to-kind mapping validating AWAITING_* pause consistency.
+_AWAITING_STATUS_KIND: dict[StudioGraphStatus, HitlKind] = {
+    StudioGraphStatus.AWAITING_HITL_CLARIFICATION: "clarification",
+    StudioGraphStatus.AWAITING_HITL_GATE2: "gate2",
+    StudioGraphStatus.AWAITING_HITL_RESCUE: "rescue",
+}
 
 
 # Promote French (`fr-FR` first, else first `fr*`) to index 0 for master coding.
@@ -185,6 +207,77 @@ def _copy_non_blank_paths(mapping: dict[str, str], label: str) -> dict[str, str]
     return cleaned
 
 
+# Strictly typed human responses accepted by ADK RequestInput HITL nodes.
+class Gate2Decision(BaseModel):
+    """Human reviewer decision payload for HITL Gate 2."""
+
+    model_config = _STRICT_CONFIG
+
+    decision: Literal["approve", "revise", "reject"]
+    human_notes: str = ""
+
+
+# Optional clarification payload allowing skip or free-text answer.
+class ClarificationResponse(BaseModel):
+    """Human reviewer response payload when Stage A flags unclear items."""
+
+    model_config = _STRICT_CONFIG
+
+    answer: str = ""
+    skip_unclear_items: StrictBool = False
+
+
+# Bounded retry-exhaustion intervention decision at HITL rescue.
+class RescueDecision(BaseModel):
+    """Human intervention decision after bounded Stage B/C retry exhaustion."""
+
+    model_config = _STRICT_CONFIG
+
+    decision: Literal["retry_with_guidance", "abort"]
+    guidance: str = ""
+
+
+# Lookup table mapping HITL kind strings to their strict Pydantic response model.
+HITL_RESPONSE_MODELS: dict[str, type[BaseModel]] = {
+    "clarification": ClarificationResponse,
+    "gate2": Gate2Decision,
+    "rescue": RescueDecision,
+}
+
+
+# Map deterministic interrupt_id prefixes (`clarify:`, `gate2:`, `rescue:`) to HITL kind.
+def hitl_kind_for_interrupt(interrupt_id: str) -> HitlKind:
+    """Resolve HITL interrupt kind from an `interrupt_id` prefix.
+
+    Args:
+        interrupt_id: Structured interrupt identifier (`<prefix>:<brief_id>:...`).
+
+    Returns:
+        Canonical HITL kind (`"clarification"`, `"gate2"`, or `"rescue"`).
+
+    Raises:
+        StudioError: If `interrupt_id` lacks a recognized prefix.
+    """
+    prefix = interrupt_id.split(":", maxsplit=1)[0]
+    kind = _PREFIX_TO_KIND.get(prefix)
+    if kind is None:
+        raise StudioError(f"Unrecognized HITL interrupt_id prefix: {interrupt_id!r}")
+    return kind
+
+
+# Serialized descriptor surfaced to callers when ADK yields RequestInput.
+class PendingHitlInterrupt(BaseModel):
+    """Frozen descriptor of an active ADK `RequestInput` pause."""
+
+    model_config = _STRICT_CONFIG
+
+    kind: HitlKind
+    interrupt_id: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
 # Immutable per-locale outcome capturing Stage B audio QA and Stage C render/QA outputs.
 class LocaleSceneResult(BaseModel):
     """Frozen per-locale execution outcome across Stage B audio and Stage C visual QA."""
@@ -192,7 +285,7 @@ class LocaleSceneResult(BaseModel):
     model_config = _STRICT_CONFIG
 
     locale: str = Field(min_length=2)
-    status: Literal["APPROVED", "HITL_GATE2_RESCUE"]
+    status: Literal["APPROVED", "ABORTED_AT_RESCUE"]
     artifact: SceneArtifact | None = None
     audio_path: str | None = None
     alignment: AlignmentTrack | None = None
@@ -244,54 +337,33 @@ class LocaleSceneResult(BaseModel):
         return self
 
 
-# Resumable Stage A checkpoint emitted before HITL Gate 2 pause and accepted on resume.
-class StudioGraphCheckpoint(BaseModel):
-    """Immutable Stage A checkpoint binding storyboard blueprint, packs, and Gate 2 state."""
+# Immutable macro-run result returned by `StudioGraphOrchestrator.start()` and `.resume()`.
+class StudioGraphResult(BaseModel):
+    """Frozen workflow summary for HITL pauses, Gate 2 rejection, completion, or rescue abort."""
 
     model_config = _STRICT_CONFIG
 
+    status: StudioGraphStatus
+    session_id: str = Field(min_length=1)
     brief_id: str = Field(min_length=1)
-    visual_style: VisualStyle
-    aspect_profile: AspectProfile
-    profile_id: str = Field(min_length=1)
-    blueprint: SceneBlueprint
-    locale_packs: dict[str, LocalizedScriptPack]
-    review_paths: dict[str, str]
-    gate2_approved: StrictBool = False
+    review_paths: dict[str, str] = Field(default_factory=dict)
+    locale_results: dict[str, LocaleSceneResult] = Field(default_factory=dict)
+    pending_interrupt: PendingHitlInterrupt | None = None
+    revision: StrictInt = Field(default=1, ge=1)
 
-    @field_validator("brief_id", "profile_id")
+    @field_validator("locale_results")
     @classmethod
-    def _strip_required_slug(cls, value: str) -> str:
-        """Strip and reject blank string identifiers.
+    def _copy_locale_results(
+        cls, value: dict[str, LocaleSceneResult]
+    ) -> dict[str, LocaleSceneResult]:
+        """Return a defensive insertion-ordered copy of `locale_results`.
 
         Args:
-            value: Raw identifier string.
+            value: Mapping from locale tag to `LocaleSceneResult`.
 
         Returns:
-            Trimmed non-empty identifier string.
-
-        Raises:
-            ValueError: If `value` is empty or whitespace-only.
+            Shallow copy preserving insertion order.
         """
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Identifier field must not be blank.")
-        return cleaned
-
-    @field_validator("locale_packs")
-    @classmethod
-    def _copy_locale_packs(
-        cls, value: dict[str, LocalizedScriptPack]
-    ) -> dict[str, LocalizedScriptPack]:
-        """Return a defensive insertion-ordered copy of `locale_packs`.
-
-        Args:
-            value: Mapping of locale tag to `LocalizedScriptPack`.
-
-        Returns:
-            Shallow copy preserving French-first insertion order.
-        """
-        # Preserve French-first insertion order instead of sorting keys alphabetically.
         return dict(value.items())
 
     @field_validator("review_paths")
@@ -308,119 +380,236 @@ class StudioGraphCheckpoint(BaseModel):
         return _copy_non_blank_paths(value, "review_paths")
 
     @model_validator(mode="after")
-    def _validate_checkpoint_consistency(self) -> StudioGraphCheckpoint:
-        """Enforce French-first locale ordering and brief/pack/review parity.
+    def _validate_graph_result_invariants(self) -> StudioGraphResult:
+        """Enforce status-specific interrupt and locale-result invariants.
 
         Returns:
-            Validated `StudioGraphCheckpoint` instance.
+            Validated `StudioGraphResult` instance.
 
         Raises:
-            ValueError: If `locale_packs`, `blueprint`, or `review_paths` fail checks.
+            ValueError: If status, `pending_interrupt`, or `locale_results` conflict.
         """
-        if not self.locale_packs:
-            raise ValueError("locale_packs must contain at least one locale.")
-        # Verify French-first canonical deduplicated key order on `locale_packs`.
-        keys = tuple(self.locale_packs.keys())
-        try:
-            expected_order = order_locales_french_first(keys)
-        except LocaleError as err:
-            raise ValueError(str(err)) from err
-        if keys != expected_order:
-            raise ValueError("locale_packs keys must be canonical, deduplicated, and French-first.")
-        if self.blueprint.brief_id != self.brief_id:
-            raise ValueError(
-                f"blueprint.brief_id {self.blueprint.brief_id!r} != {self.brief_id!r}."
-            )
-        # Require exact key parity across `locale_packs` and `review_paths`.
-        if set(self.review_paths) != set(keys):
-            raise ValueError("review_paths keys must match locale_packs keys exactly.")
-        for key, pack in self.locale_packs.items():
-            if pack.locale != key:
-                raise ValueError(f"locale_packs[{key!r}].locale {pack.locale!r} != {key!r}.")
-        return self
+        # Validate every locale result key matches its payload locale.
+        for key, res in self.locale_results.items():
+            if res.locale != key:
+                raise ValueError(f"locale_results[{key!r}].locale {res.locale!r} != {key!r}.")
 
-
-# Final output model returned by `StudioGraphOrchestrator.run`.
-class StudioRunResult(BaseModel):
-    """Immutable macro-run summary covering Gate 2 pause, completion, or rescue."""
-
-    model_config = _STRICT_CONFIG
-
-    status: StudioRunStatus
-    checkpoint: StudioGraphCheckpoint
-    locale_results: dict[str, LocaleSceneResult] = Field(default_factory=dict)
-    review_paths: dict[str, str] = Field(default_factory=dict)
-
-    @field_validator("locale_results")
-    @classmethod
-    def _copy_locale_results(
-        cls, value: dict[str, LocaleSceneResult]
-    ) -> dict[str, LocaleSceneResult]:
-        """Return a defensive insertion-ordered copy of `locale_results`.
-
-        Args:
-            value: Mapping from locale tag to `LocaleSceneResult`.
-
-        Returns:
-            Defensive shallow copy isolating frozen state from caller mutations.
-        """
-        return dict(value.items())
-
-    @field_validator("review_paths")
-    @classmethod
-    def _copy_result_paths(cls, value: dict[str, str]) -> dict[str, str]:
-        """Validate non-blank review paths and return a defensive copy.
-
-        Args:
-            value: Mapping of locale tag to Gate 2 Markdown review file path.
-
-        Returns:
-            Defensive copy preserving insertion order.
-        """
-        return _copy_non_blank_paths(value, "review_paths")
-
-    @model_validator(mode="after")
-    def _validate_run_invariants(self) -> StudioRunResult:
-        """Verify status-specific invariants across checkpoint and per-locale results.
-
-        Returns:
-            Validated `StudioRunResult` instance.
-
-        Raises:
-            ValueError: If locale keys, Gate 2 approval, or terminal status conflict.
-        """
-        for key, result in self.locale_results.items():
-            if result.locale != key:
-                raise ValueError(f"locale_results[{key!r}].locale {result.locale!r} != {key!r}.")
-
-        # Paused runs return before Stage B/C and must have empty per-locale results.
-        if self.status is StudioRunStatus.AWAITING_HITL_GATE2:
-            if self.locale_results:
-                raise ValueError("AWAITING_HITL_GATE2 must have empty locale_results.")
+        # Enforce AWAITING_* interrupt parity vs terminal status emptiness/completeness.
+        expected_kind = _AWAITING_STATUS_KIND.get(self.status)
+        if expected_kind is not None:
+            if self.pending_interrupt is None or self.pending_interrupt.kind != expected_kind:
+                raise ValueError(
+                    f"{self.status.value} requires pending_interrupt.kind={expected_kind!r}."
+                )
             return self
-
-        # Completed and rescue runs require Gate 2 approval and full per-locale results.
-        if not self.checkpoint.gate2_approved:
-            raise ValueError(f"{self.status.value} requires checkpoint.gate2_approved=True.")
-        if set(self.locale_results) != set(self.checkpoint.locale_packs):
-            raise ValueError("locale_results keys must match checkpoint.locale_packs exactly.")
-        if self.status is StudioRunStatus.COMPLETED:
-            if any(res.status != "APPROVED" for res in self.locale_results.values()):
-                raise ValueError("COMPLETED requires all locale_results to have status='APPROVED'.")
-        elif not any(res.status == "HITL_GATE2_RESCUE" for res in self.locale_results.values()):
-            raise ValueError(
-                "HITL_GATE2_RESCUE requires at least one locale_result with "
-                "status='HITL_GATE2_RESCUE'."
-            )
+        if self.pending_interrupt is not None:
+            raise ValueError(f"{self.status.value} must not carry pending_interrupt.")
+        if self.status is StudioGraphStatus.REJECTED_AT_GATE2:
+            if self.locale_results:
+                raise ValueError("REJECTED_AT_GATE2 must have empty locale_results.")
+            return self
+        if self.status is StudioGraphStatus.COMPLETED:
+            if not self.locale_results or any(
+                r.status != "APPROVED" for r in self.locale_results.values()
+            ):
+                raise ValueError("COMPLETED requires non-empty APPROVED locale_results.")
+            return self
+        if not any(r.status == "ABORTED_AT_RESCUE" for r in self.locale_results.values()):
+            raise ValueError("ABORTED_AT_RESCUE requires at least one ABORTED_AT_RESCUE result.")
         return self
+
+
+# JSON-serializable per-locale buffer persisted inside ADK session `ctx.state`.
+class LocaleBuffer(BaseModel):
+    """Mutable JSON-safe per-locale working buffer across Stage B and Stage C."""
+
+    model_config = _STATE_CONFIG
+
+    locale: str
+    audio_path: str | None = None
+    alignment: AlignmentTrack | None = None
+    current_source: str | None = None
+    repair_feedback: list[str] = Field(default_factory=list)
+    reused_master_code: bool = False
+    needs_spot_check: bool = False
+    compile_tries: int = 0
+    visual_tries: int = 0
+    audio_tries: int = 0
+    render_artifact: SceneArtifact | None = None
+    render_frames: list[FrameTelemetry] = Field(default_factory=list)
+    render_duration: float | None = None
+    outcome: Literal["pending", "failed", "approved"] = "pending"
+    exhausted: bool = False
+
+    def to_result(self, status: Literal["APPROVED", "ABORTED_AT_RESCUE"]) -> LocaleSceneResult:
+        """Freeze this buffer into an immutable `LocaleSceneResult`.
+
+        Args:
+            status: Terminal locale outcome (`APPROVED` or `ABORTED_AT_RESCUE`).
+
+        Returns:
+            Validated frozen `LocaleSceneResult` for `self.locale`.
+        """
+        return LocaleSceneResult(
+            locale=self.locale,
+            status=status,
+            artifact=self.render_artifact,
+            audio_path=self.audio_path,
+            alignment=self.alignment,
+            compile_tries=self.compile_tries,
+            visual_tries=self.visual_tries,
+            audio_tries=self.audio_tries,
+            reused_master_code=self.reused_master_code,
+            needs_human_visual_spot_check=self.needs_spot_check,
+            rescue_reasons=() if status == "APPROVED" else tuple(self.repair_feedback),
+        )
+
+
+# Complete JSON-safe ADK session state persisted across pauses and process restarts.
+class StudioRunState(BaseModel):
+    """JSON-serializable ADK `ctx.state` payload for one Studio macro-run."""
+
+    model_config = _STATE_CONFIG
+
+    session_id: str
+    brief: SynthesisBrief
+    reviews_dir: str
+    visual_style: VisualStyle
+    aspect_profile: AspectProfile
+    profile_id: str
+    draft_audio: bool = False
+    output_dir: str | None = None
+    billing_month: str = ""
+    revision: int = 1
+    human_notes: list[str] = Field(default_factory=list)
+    unclear_items: list[str] = Field(default_factory=list)
+    skip_unclear: bool = False
+    blueprint: SceneBlueprint | None = None
+    locale_packs: dict[str, LocalizedScriptPack] = Field(default_factory=dict)
+    review_paths: dict[str, str] = Field(default_factory=dict)
+    gate2_decision: Gate2Decision | None = None
+    stage_b_pending: list[str] = Field(default_factory=list)
+    audio_failed: dict[str, LocaleBuffer] = Field(default_factory=dict)
+    stage_c_queue: list[LocaleBuffer] = Field(default_factory=list)
+    active: LocaleBuffer | None = None
+    master_source_code: str | None = None
+    locale_results: dict[str, LocaleSceneResult] = Field(default_factory=dict)
+    rescue_rounds: dict[str, int] = Field(default_factory=dict)
+    rescue_decision: RescueDecision | None = None
+    rescue_locale: str | None = None
+    rescue_phase: Literal["audio", "scene"] | None = None
+    pending_interrupt: PendingHitlInterrupt | None = None
+    final_status: StudioGraphStatus | None = None
+    result: StudioGraphResult | None = None
+
+
+# Load and slice ctx.state dict into a validated StudioRunState.
+def load_run_state(raw: Mapping[str, Any]) -> StudioRunState:
+    """Validate JSON-safe `ctx.state` dictionary into a `StudioRunState`.
+
+    Args:
+        raw: Session state mapping returned by `ctx.state.to_dict()` or ADK storage.
+
+    Returns:
+        Validated `StudioRunState` instance.
+    """
+    filtered = {k: raw[k] for k in StudioRunState.model_fields if k in raw}
+    return StudioRunState.model_validate(filtered)
+
+
+# Diff mutated StudioRunState against pre-step JSON dict for ctx.state.update().
+def run_state_delta(before: Mapping[str, Any], run: StudioRunState) -> dict[str, Any]:
+    """Compute a JSON-safe delta dictionary of changed `StudioRunState` fields.
+
+    Args:
+        before: Snapshot of `ctx.state` before a node step ran.
+        run: Mutated `StudioRunState` after the node step ran.
+
+    Returns:
+        Dictionary containing only keys whose JSON-serialized values changed.
+    """
+    after = run.model_dump(mode="json")
+    return {key: val for key, val in after.items() if before.get(key) != val}
+
+
+# Assemble expected narration string in storyboard beat order for Stage B QA.
+def expected_narration(blueprint: SceneBlueprint, pack: LocalizedScriptPack) -> str:
+    """Assemble expected Stage B narration text in storyboard beat order.
+
+    Args:
+        blueprint: Language-neutral `SceneBlueprint` defining beat sequence.
+        pack: Localized script pack containing `narration_beats`.
+
+    Returns:
+        Space-joined expected narration text for Audio QA alignment scoring.
+    """
+    nb = pack.narration_beats
+    ordered = " ".join(nb[b.beat_id] for b in blueprint.beats if b.beat_id in nb)
+    return ordered or " ".join(nb.values())
+
+
+def find_unclear_items(
+    blueprint: SceneBlueprint, packs: Mapping[str, LocalizedScriptPack]
+) -> list[str]:
+    """Identify missing storyboard beat narrations or string keys across packs.
+
+    Args:
+        blueprint: Language-neutral `SceneBlueprint`.
+        packs: Mapping of locale tag to `LocalizedScriptPack`.
+
+    Returns:
+        Human-readable diagnostics for any missing beat narration or string keys.
+    """
+    issues: list[str] = []
+    # Check beat narrations and string keys in deterministic locale/beat order.
+    for loc, pack in packs.items():
+        for beat in blueprint.beats:
+            if not pack.narration_beats.get(beat.beat_id, "").strip():
+                issues.append(f"{loc}: missing narration for beat '{beat.beat_id}'")
+            for key in beat.string_keys:
+                if not pack.strings.get(key, "").strip():
+                    issues.append(f"{loc}: missing string '{key}'")
+    return issues
+
+
+# Render accumulated human notes as a Markdown trailer on regenerated sheets.
+def render_review_notes(revision: int, notes: Sequence[str]) -> str:
+    """Format accumulated human notes appended to regenerated Gate 2 sheets.
+
+    Args:
+        revision: Current Stage A revision counter (`>= 1`).
+        notes: Chronological human reviewer notes or clarification answers.
+
+    Returns:
+        Markdown section string, or `""` when `notes` is empty.
+    """
+    if not notes:
+        return ""
+    lines = [f"- {' '.join(note.splitlines()).strip()}" for note in notes if note.strip()]
+    if not lines:
+        return ""
+    return f"\n\n## Revision r{revision} — Human Reviewer Notes\n\n" + "\n".join(lines) + "\n"
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
+    "HITL_RESPONSE_MODELS",
+    "ClarificationResponse",
+    "Gate2Decision",
+    "HitlKind",
+    "LocaleBuffer",
     "LocaleSceneResult",
-    "StudioGraphCheckpoint",
-    "StudioRunResult",
-    "StudioRunStatus",
+    "PendingHitlInterrupt",
+    "RescueDecision",
+    "StudioGraphResult",
+    "StudioGraphStatus",
+    "StudioRunState",
+    "expected_narration",
+    "find_unclear_items",
+    "hitl_kind_for_interrupt",
+    "load_run_state",
     "order_locales_french_first",
+    "render_review_notes",
+    "run_state_delta",
     "write_gate2_review_sheet",
 ]
