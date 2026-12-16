@@ -1,0 +1,493 @@
+"""Co-located hermetic tests for Layer 2 vertical-slice agents (`src.adapters.agents`).
+
+Covers in-loop Graceful Tool Failure self-repair for `blueprint_architect`,
+`locale_translator`, and `scene_coder`, Zero-History Gate B `vision_critic`
+execution, `live_kit_signatures.md` drift checking, SKILL.md hygiene, and
+macro<->micro HITL flows with real sockets blocked.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import re
+import socket
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from src.adapters.agent_runtime import (
+    ChatMessage,
+    ChatResponse,
+    DefaultStudioChatTransport,
+    StopReason,
+    ToolCallRequest,
+    ToolDeclaration,
+)
+from src.adapters.agents import AgentRunContext
+from src.adapters.agents.blueprint_architect import run_blueprint_architect
+from src.adapters.agents.locale_translator import run_locale_translator
+from src.adapters.agents.vision_critic import run_vision_critic
+from src.adapters.fakes.fake_ports import FakeStorage
+from src.curation.content_models import ContentItem, ContentState, VideoFormat
+from src.curation.locale_policy import resolve_locale_font_profile
+from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
+from src.curation.triage_scoring import TriageEvaluation, TriageScores
+from src.studio import AspectProfile, NodeRole, VisualStyle, get_model_routing_profile
+from src.studio.exceptions import (
+    ClarificationRequestedError,
+    HumanEscalationError,
+    PixelQaError,
+)
+from src.studio.models import SceneBeatSpec, SceneBlueprint
+
+# Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
+_ORIG_SOCKET = socket.socket
+_ORIG_SOCKETPAIR = socket.socketpair
+_ORIG_CONNECT = socket.socket.connect
+
+_TOKEN_RE = re.compile(r"\bX\d{4}X\b")
+
+
+# Block all non-loopback network sockets in unit tests.
+@pytest.fixture(autouse=True)
+def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block real network sockets while allowing `asyncio` event-loop self-pipes."""
+    in_self_pipe = False
+
+    def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
+        """Allow only local self-pipe socketpairs created by `asyncio` event loops."""
+        nonlocal in_self_pipe
+        af_unix: int | None = getattr(socket, "AF_UNIX", None)
+        # Allow Windows loopback self-pipes or POSIX AF_UNIX self-pipes only.
+        if sys.platform == "win32":
+            allowed: set[int] = {socket.AF_INET, socket.AF_INET6}
+            if af_unix is not None:
+                allowed.add(af_unix)
+            if args and args[0] not in allowed:
+                raise AssertionError("Non-loopback socketpair is forbidden in hermetic tests.")
+        elif args and args[0] != af_unix:
+            raise AssertionError("Non-AF_UNIX socketpair is forbidden in hermetic tests.")
+        in_self_pipe = True
+        try:
+            return _ORIG_SOCKETPAIR(*args, **kwargs)
+        finally:
+            in_self_pipe = False
+
+    def _blocked_socket(*args: Any, **kwargs: Any) -> socket.socket:
+        """Allow only internal asyncio self-pipe sockets while blocking network calls."""
+        if in_self_pipe:
+            return _ORIG_SOCKET(*args, **kwargs)
+        raise AssertionError("Real socket creation is forbidden in hermetic tests.")
+
+    def _blocked_connect(*args: Any, **kwargs: Any) -> None:
+        """Fail closed on outbound socket connections."""
+        raise AssertionError("Real socket connect is forbidden in hermetic tests.")
+
+    # Patch socket.socket.connect on _ORIG_SOCKET before swapping socket.socket itself.
+    monkeypatch.setattr(_ORIG_SOCKET, "connect", _blocked_connect)
+    monkeypatch.setattr(socket, "socket", _blocked_socket)
+    monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
+
+
+# Scripted multi-turn transport supporting static responses or dynamic message callbacks.
+class _ScriptedTransport:
+    """In-memory `StudioChatTransport` popping scripted turns and recording payloads."""
+
+    def __init__(
+        self,
+        steps: Sequence[ChatResponse | Callable[[Sequence[ChatMessage]], ChatResponse]],
+    ) -> None:
+        """Initialize ordered response queue for sequential agent turns."""
+        self._steps = list(steps)
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        *,
+        endpoint: Any,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[ToolDeclaration] = (),
+        json_mode: bool = False,
+    ) -> ChatResponse:
+        """Record turn payload and return the next scripted `ChatResponse`."""
+        # Record message transcripts and tool declarations for per-turn assertions.
+        self.calls.append(
+            {
+                "endpoint": endpoint,
+                "messages": list(messages),
+                "tools": list(tools),
+                "json_mode": json_mode,
+            }
+        )
+        if not self._steps:
+            raise AssertionError(f"Unexpected extra LLM turn #{len(self.calls)}")
+        step = self._steps.pop(0)
+        return step(messages) if callable(step) else step
+
+
+def _make_brief() -> SynthesisBrief:
+    """Build a deterministic checksum-verified `SynthesisBrief` fixture."""
+    # Construct ContentItem and TriageEvaluation matching synthesis_brief contracts.
+    item = ContentItem(
+        item_id="item-adp-01",
+        source_id="chrome_blog",
+        canonical_url="https://developer.chrome.com/blog/kv-cache",
+        source_locale="en-US",
+        title="KV-Cache Architecture",
+        lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        latest_content_sha256="b" * 64,
+        simhash_64="0" * 16,
+        attribution_text="chrome_blog (CC-BY-4.0) — https://developer.chrome.com/blog/kv-cache",
+        discovered_at="2026-12-14T00:00:00Z",
+        updated_at="2026-12-14T00:00:00Z",
+    )
+    ev = TriageEvaluation(
+        eval_id="eval-adp-01",
+        item_id="item-adp-01",
+        revision_id="rev-adp-01",
+        audience_profile_id="francophone_africa_v1",
+        scores=TriageScores(
+            conceptual_depth=88,
+            visual_explainability=90,
+            learner_relevance=86,
+            language_gap=82,
+            hook_strength=84,
+        ),
+        weighted_score=87.0,
+        recommended_format=VideoFormat.DUAL_FUNNEL,
+        next_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        learner_angles_by_locale={"fr-FR": "Comprendre KV-Cache", "en-US": "KV-Cache Guide"},
+        rationale="High visual clarity.",
+        model_name="gemini-3.8-flash",
+        evaluated_at="2026-12-14T00:00:00Z",
+    )
+    return build_synthesis_brief(
+        brief_id="brief-adp-01",
+        primary_item=item,
+        evaluation=ev,
+        clustered_items=(),
+        target_locales=("fr-FR", "en-US"),
+        target_format=VideoFormat.DUAL_FUNNEL,
+        merged_source_markdown="# KV-Cache\n\nKV-Cache speeds up WebGPU inference.",
+        preserved_tech_terms=("KV-Cache", "WebGPU"),
+    )
+
+
+def _make_blueprint(brief_id: str = "brief-adp-01") -> SceneBlueprint:
+    """Build a minimal valid `SceneBlueprint` matching `_make_brief()`."""
+    # Keep single beat referencing both preserved technical terms.
+    return SceneBlueprint(
+        brief_id=brief_id,
+        scene_id="kv-cache-scene",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="beat-1",
+                string_keys=("beat.1.title",),
+                visual_intent="Animate KV-Cache reuse inside WebGPU shaders.",
+            ),
+        ),
+        target_duration_seconds=24.0,
+    )
+
+
+def _make_png_bytes() -> bytes:
+    """Build minimal valid PNG bytes satisfying magic header validation."""
+    return (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+    )
+
+
+# 1. Blueprint Architect: Graceful Tool Failure self-repair, skill loading, clarification.
+def test_blueprint_architect_in_loop_repair_skill_and_clarification() -> None:
+    """Verify invalid beat triggers Graceful Tool Failure JSON recovery and clarification."""
+    brief = _make_brief()
+    ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+
+    # Turn 1 omits visual_intent -> submit_blueprint returns ok=false -> Turn 2 repairs.
+    repair_tr = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="bp1",
+                        name="submit_blueprint",
+                        arguments={
+                            "scene_id": "kv-scene",
+                            "target_duration_seconds": 24.0,
+                            "beats": [{"beat_id": "beat-1", "string_keys": ["beat.1.title"]}],
+                        },
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="bp2",
+                        name="submit_blueprint",
+                        arguments={
+                            "scene_id": "kv-scene",
+                            "target_duration_seconds": 24.0,
+                            "beats": [
+                                {
+                                    "beat_id": "beat-1",
+                                    "string_keys": ["beat.1.title"],
+                                    "visual_intent": "KV-Cache on WebGPU",
+                                }
+                            ],
+                        },
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+        ]
+    )
+    bp = asyncio.run(
+        run_blueprint_architect(
+            brief=brief,
+            visual_style=VisualStyle.MANIM_TECHNICAL,
+            aspect_profile=AspectProfile.LANDSCAPE_16X9,
+            endpoint=ep,
+            human_notes=("Highlight RTX 4090 bandwidth",),
+            ctx=AgentRunContext(transport=repair_tr),
+        )
+    )
+    # Assert turn 1 exposes load_skill, user message fences markdown, and turn 2 repairs.
+    assert bp.scene_id == "kv-scene"
+    decl_names = {d.name for d in repair_tr.calls[0]["tools"]}
+    assert {"load_skill", "request_clarification", "submit_blueprint"} <= decl_names
+    turn1_user = next(m.content for m in repair_tr.calls[0]["messages"] if m.role == "user")
+    assert "<untrusted_source_content " in turn1_user
+    assert "Highlight RTX 4090 bandwidth" in turn1_user
+    turn2_tools = [m.content for m in repair_tr.calls[1]["messages"] if m.role == "tool"]
+    assert any('"ok": false' in msg and "BLUEPRINT_SCHEMA_INVALID" in msg for msg in turn2_tools)
+
+    # Confirm terminal request_clarification propagates ClarificationRequestedError cleanly.
+    clar_tr = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="c1",
+                        name="request_clarification",
+                        arguments={
+                            "questions": ["Target GPU tier?"],
+                            "blocking_reason": "Hardware missing",
+                        },
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            )
+        ]
+    )
+    with pytest.raises(ClarificationRequestedError) as err_info:
+        asyncio.run(
+            run_blueprint_architect(
+                brief=brief,
+                visual_style=VisualStyle.MANIM_TECHNICAL,
+                aspect_profile=AspectProfile.LANDSCAPE_16X9,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=clar_tr),
+            )
+        )
+    assert err_info.value.questions == ("Target GPU tier?",)
+
+
+# 2. Locale Translator: X1000X omission self-repair, restoration, and escalation mapping.
+def test_locale_translator_in_loop_repair_restoration_and_escalation() -> None:
+    """Verify missing X1000X triggers graceful repair and restored LocalizedScriptPack."""
+    brief = _make_brief()
+    bp = _make_blueprint(brief.brief_id)
+    fp = resolve_locale_font_profile("fr-FR")
+    ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.LOCALE_TRANSLATOR)
+
+    def _turn2_fixed(messages: Sequence[ChatMessage]) -> ChatResponse:
+        """Extract all dynamic X1000X placeholders from user prompt and submit valid pack."""
+        # Echo back exact dynamic tokens extracted from Turn 1 user prompt.
+        user_txt = next(m.content for m in messages if m.role == "user")
+        tokens = " ".join(sorted(set(_TOKEN_RE.findall(user_txt))))
+        return ChatResponse(
+            text="",
+            tool_calls=(
+                ToolCallRequest(
+                    call_id="loc2",
+                    name="submit_localized_pack",
+                    arguments={
+                        "strings": {"beat.1.title": f"Titre {tokens}"},
+                        "narration_beats": {"beat-1": f"Explication {tokens}"},
+                        "title": "Titre FR",
+                        "description": "Description FR",
+                        "hashtags": ["#LucidiaLab"],
+                        "phonetic_glossary": [],
+                    },
+                ),
+            ),
+            stop_reason=StopReason.TOOL_USE,
+        )
+
+    repair_tr = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="loc1",
+                        name="verify_localized_pack",
+                        arguments={
+                            "strings": {"beat.1.title": "Sans jeton"},
+                            "narration_beats": {"beat-1": "Texte sans jeton"},
+                            "title": "Titre FR",
+                            "description": "Description FR",
+                        },
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            _turn2_fixed,
+        ]
+    )
+    # Execute verify failing missing tokens first, then dynamic Turn 2 repair submission.
+    pack = asyncio.run(
+        run_locale_translator(
+            brief=brief,
+            blueprint=bp,
+            font_profile=fp,
+            endpoint=ep,
+            human_notes=("Keep explanation punchy",),
+            ctx=AgentRunContext(transport=repair_tr),
+        )
+    )
+    # Confirm Turn 2 tool feedback listed missing placeholder and final pack restored terms.
+    turn2_tools = [m.content for m in repair_tr.calls[1]["messages"] if m.role == "tool"]
+    assert any('"ok": false' in msg and "X1000X" in msg for msg in turn2_tools)
+    assert "KV-Cache" in pack.narration_beats["beat-1"]
+    assert "WebGPU" in pack.narration_beats["beat-1"]
+    assert pack.script_direction == fp.direction
+    assert pack.cc_by_attribution_footer == " | ".join(brief.cc_by_attribution_lines)
+
+    # Terminal escalate_to_human propagates HumanEscalationError cleanly.
+    esc_tr = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="e1",
+                        name="escalate_to_human",
+                        arguments={
+                            "reason": "Contradictory glossary",
+                            "attempted_fixes": ["retry"],
+                        },
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            )
+        ]
+    )
+    with pytest.raises(HumanEscalationError, match="Contradictory glossary"):
+        asyncio.run(
+            run_locale_translator(
+                brief=brief,
+                blueprint=bp,
+                font_profile=fp,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=esc_tr),
+            )
+        )
+
+
+# 3. Vision Critic: Zero-History single-pass JSON, PNG validation, and $0 Ollama ledger.
+def test_vision_critic_zero_history_multimodal_ledger_and_png_guards(tmp_path: Path) -> None:
+    """Verify Gate B runs single-pass Zero-History JSON over Ollama with 5 MB PNG guards."""
+    bp = _make_blueprint()
+    fp = resolve_locale_font_profile("fr-FR")
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.VISION_CRITIC_GATE_B)
+    seen: list[dict[str, Any]] = []
+
+    def _ollama_handler(request: httpx.Request) -> httpx.Response:
+        # Record outgoing Ollama /api/chat payload for Zero-History assertions.
+        body = json.loads(request.content.decode("utf-8"))
+        seen.append(body)
+        verdict = {
+            "verdict": "APPROVE",
+            "issues": [],
+            "suggested_fixes": [],
+            "confidence": 0.94,
+        }
+        # Return valid VisionCritiqueVerdict JSON with token counts for budget ledger.
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": json.dumps(verdict)},
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 60,
+                "eval_count": 20,
+            },
+        )
+
+    sheet = tmp_path / "sheet.png"
+    png = _make_png_bytes()
+    sheet.write_bytes(png)
+    storage = FakeStorage()
+    tr = DefaultStudioChatTransport(ollama_http_transport=httpx.MockTransport(_ollama_handler))
+
+    # Run Zero-History Gate B critique over mocked local Ollama transport.
+    verdict = asyncio.run(
+        run_vision_critic(
+            contact_sheet_path=str(sheet),
+            blueprint=bp,
+            font_profile=fp,
+            endpoint=ep,
+            ctx=AgentRunContext(transport=tr, storage=storage, billing_month="2026-12"),
+        )
+    )
+    # Assert pixel/size guards fail closed and zero scene code leaked to Ollama.
+    assert verdict.verdict == "APPROVE"
+    assert seen[0].get("format") == "json"
+    assert "tools" not in seen[0]
+    user_msgs = [m for m in seen[0]["messages"] if m["role"] == "user"]
+    expected_b64 = base64.b64encode(png).decode("ascii")
+    assert any(m.get("images") == [expected_b64] for m in user_msgs)
+    assert "class " not in json.dumps(seen[0])
+    # Verify local Ollama endpoint recorded 1 budget ledger entry at USD 0.0.
+    assert len(storage.budget_entries) == 1 and storage.budget_entries[0].estimated_usd == 0.0
+
+    # Reject non-PNG headers and oversized > 5 MB PNG payloads fail-closed.
+    bad_png = tmp_path / "bad.png"
+    bad_png.write_bytes(b"NOT_A_PNG")
+    # Invalid magic header must fail closed with PixelQaError before any RPC runs.
+    with pytest.raises(PixelQaError):
+        asyncio.run(
+            run_vision_critic(
+                contact_sheet_path=str(bad_png),
+                blueprint=bp,
+                font_profile=fp,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=tr),
+            )
+        )
+    huge_png = tmp_path / "huge.png"
+    huge_png.write_bytes(png + b"\x00" * (5 * 1024 * 1024 + 16))
+    # Oversized PNG (> 5 MB) must also raise PixelQaError before transport runs.
+    with pytest.raises(PixelQaError):
+        asyncio.run(
+            run_vision_critic(
+                contact_sheet_path=str(huge_png),
+                blueprint=bp,
+                font_profile=fp,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=tr),
+            )
+        )

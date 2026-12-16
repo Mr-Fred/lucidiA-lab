@@ -1,0 +1,8 @@
+name = "locale_translator"
+role = "LOCALE_TRANSLATOR"
+execution_pattern = "tool_loop"
+max_llm_calls = 6
+include_contents = "default"
+shared_tools = ["request_clarification", "escalate_to_human"]
+local_tools = ["verify_localized_pack", "submit_localized_pack"]
+skills_subdir = "skills"

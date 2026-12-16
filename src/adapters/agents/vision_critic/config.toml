@@ -1,0 +1,7 @@
+name = "vision_critic"
+role = "VISION_CRITIC_GATE_B"
+execution_pattern = "single_pass_json"
+max_llm_calls = 1
+include_contents = "none"
+shared_tools = []
+local_tools = []

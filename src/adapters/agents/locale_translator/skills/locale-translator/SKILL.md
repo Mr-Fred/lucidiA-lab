@@ -1,0 +1,16 @@
+---
+name: locale-translator
+description: Native localization rules, X1000X placeholder preservation, and TTS phonetic glossary hygiene.
+---
+
+# Locale Translator Skill
+
+## Verbatim `X1000X` Placeholder Contract
+- Never translate, lowercase, renumber, or drop tokens listed in `tokens` (`X1000X`, `X1001X`, ...).
+- Always keep each token as a standalone uppercase token surrounded by spaces or punctuation so deterministic regex restoration succeeds.
+- Double-check all `string_keys` and `beat_ids` before calling `submit_localized_pack`.
+
+## Native Typography & Phonetic Hints
+- Keep on-screen `strings` punchy for visual cards and overlays.
+- Keep `narration_beats` conversational and easy to read aloud for Piper / Gemini TTS.
+- Populate `phonetic_glossary` with phonetic `tts_hint` text for acronyms or English technical names left in native narration.
