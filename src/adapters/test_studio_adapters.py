@@ -1477,6 +1477,18 @@ def test_summarize_manim_stderr_and_studio_smoke_cli(
     assert "scene.py:69" in compact and "AttributeError: 'SimEvalScene'" in compact
     assert summarize_manim_stderr("boom") == "boom"
 
+    wrapped_rich_err = (
+        "╭────────────────── Traceback (most recent call last) ──────────────────╮\n"
+        "│ /tmp/lucidia_studio_smoke_ab12cd34/renders/smoke-01-scene/en-US/sc   │\n"
+        "│ ene.py:24 in construct                                                │\n"
+        "│ ❱  24 │   │   self.play()                                             │\n"
+        "╰───────────────────────────────────────────────────────────────────────╯\n"
+        "ValueError: Called Scene.play with no animations\n"
+    )
+    unwrapped = summarize_manim_stderr(wrapped_rich_err, max_chars=500)
+    assert "scene.py:24" in unwrapped and "self.play()" in unwrapped
+    assert "ValueError: Called Scene.play with no animations" in unwrapped
+
     ok_cmd = ["studio-smoke", "--db", str(tmp_path / "ok.db"), "--dry-run-studio"]
     assert asyncio.run(lucidia_tool.run_async_cli(ok_cmd)) == 0
     assert "STUDIO_SMOKE_OK COMPLETED locales=['en-US']" in capsys.readouterr().out
@@ -1562,6 +1574,7 @@ def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
         "class BrokenScene(Scene):\n"
         "    def construct(self) -> None:\n"
         "        self.rectangle(width=3, color=BLUE)\n"
+        "        self.play(run_time=0.5)\n"
         "        self.add(safe_text('x', bogus=1))\n"
     )
     bp = _make_blueprint()
@@ -1586,7 +1599,14 @@ def test_pre_manim_lint_retry_and_diagnose_localization_failure() -> None:
     p2 = json.loads(ok_transport.prompts[1])
     fb = "\n".join(p2["repair_feedback"])
     assert "[PREFLIGHT_LINT_FAILED]" in fb
-    for tok in ("'typing'", "'__future__'", "self.rectangle", "'BLUE'", "safe_text"):
+    for tok in (
+        "'typing'",
+        "'__future__'",
+        "self.rectangle",
+        "requires >=1 Animation",
+        "'BLUE'",
+        "safe_text",
+    ):
         assert tok in fb
     assert "1: from __future__ import annotations" in p2["numbered_prior_source"]
     assert p2["prior_source"] == bad_scene

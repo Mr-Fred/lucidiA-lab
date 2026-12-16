@@ -91,6 +91,32 @@ def _arg_names(args: ast.arguments) -> set[str]:
     return {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)} | set(ex)
 
 
+# Return True when `node` is a static int/float literal `<= 0` (excluding booleans).
+def _is_non_positive_num(node: ast.AST) -> bool:
+    """Return True when an AST expression is a numeric constant `<= 0`.
+
+    Args:
+        node: Parsed AST expression for a wait duration argument.
+
+    Returns:
+        True if `node` statically evaluates to a numeric constant `<= 0`.
+    """
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    ):
+        return node.value <= 0
+    return (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+        and node.operand.value >= 0
+    )
+
+
 type _FnNode = ast.FunctionDef | ast.AsyncFunctionDef
 type _FnTask = tuple[_FnNode, set[str], bool, set[str]]
 
@@ -109,7 +135,7 @@ class _SceneAstChecker:
         self.issues: list[str] = []
         self.kit_aliases: dict[str, str] = {}
         self.allowed_keys = allowed_keys
-        self.future_ann = self.has_construct = self._in_scene = False
+        self.future_ann = self.has_construct = self._in_scene = self._in_if = False
         self.table_vars: set[str] = {"strings"}
         self.deferred: list[_FnTask] = []
         self._cls_attrs: set[str] = set()
@@ -186,7 +212,17 @@ class _SceneAstChecker:
                 self._expr(item.context_expr, scope)
                 if item.optional_vars is not None:
                     _bind_target(item.optional_vars, scope)
-        elif isinstance(s, (ast.If, ast.While)):
+        elif isinstance(s, ast.If):
+            self._expr(s.test, scope)
+            prev_if = self._in_if
+            self._in_if = True
+            try:
+                self._stmts(s.body, scope, defer=False)
+            finally:
+                self._in_if = prev_if
+            if s.orelse:
+                self._stmts(s.orelse, scope, defer=False)
+        elif isinstance(s, ast.While):
             self._expr(s.test, scope)
         elif isinstance(s, (ast.Try, ast.TryStar)):
             # Walk try body first, then except handlers, then orelse and finalbody.
@@ -198,6 +234,8 @@ class _SceneAstChecker:
                     scope.add(h.name)
                 self._stmts(h.body, scope, defer=False)
         for field in ("body", "orelse", "finalbody"):
+            if field in {"body", "orelse"} and isinstance(s, ast.If):
+                continue
             if field == "body" and isinstance(s, (ast.Try, ast.TryStar)):
                 continue
             if sub := getattr(s, field, None):
@@ -307,17 +345,66 @@ class _SceneAstChecker:
             # Forbid mixing unscaled raw `Text(...)` into `load_scene_workspace` scenes.
             if fn_node.id == "Text" and "load_scene_workspace" in self.kit_aliases.values():
                 self._err(call.lineno, "Forbidden raw Text(...) with load_scene_workspace.")
-        elif isinstance(fn_node, ast.Attribute) and fn_node.attr == "get":
-            arg0 = call.args[0] if call.args else None
-            if (
-                self.allowed_keys is not None
-                and isinstance(fn_node.value, ast.Name)
-                and fn_node.value.id in self.table_vars
-                and isinstance(arg0, ast.Constant)
-                and isinstance(k := arg0.value, str)
-                and k not in self.allowed_keys
-            ):
-                self._err(call.lineno, f"Bad key {k!r}; valid={sorted(self.allowed_keys)}")
+        elif isinstance(fn_node, ast.Attribute):
+            # Reject empty/literal Scene.play calls, unguarded *mobjects, and wait(<=0).
+            s_attr = _self_attr(fn_node, ast.Load) if self._in_scene else None
+            if s_attr == "play":
+                self._check_scene_play(call)
+            elif s_attr == "wait":
+                dur = (
+                    call.args[0]
+                    if call.args
+                    else next((k.value for k in call.keywords if k.arg == "duration"), None)
+                )
+                if dur is not None and _is_non_positive_num(dur):
+                    self._err(call.lineno, "self.wait(duration) requires duration > 0.")
+            elif fn_node.attr == "get":
+                arg0 = call.args[0] if call.args else None
+                if (
+                    self.allowed_keys is not None
+                    and isinstance(fn_node.value, ast.Name)
+                    and fn_node.value.id in self.table_vars
+                    and isinstance(arg0, ast.Constant)
+                    and isinstance(k := arg0.value, str)
+                    and k not in self.allowed_keys
+                ):
+                    self._err(call.lineno, f"Bad key {k!r}; valid={sorted(self.allowed_keys)}")
+
+    def _check_scene_play(self, call: ast.Call) -> None:
+        """Validate `self.play(...)` receives non-empty Manim `Animation` expressions.
+
+        Args:
+            call: AST `Call` node targeting `self.play(...)`.
+        """
+        if not call.args:
+            msg = (
+                "self.play(...) requires >=1 Animation (e.g. FadeIn(mob)); "
+                "use self.wait(dt) for pauses."
+            )
+            self._err(call.lineno, msg)
+            return
+        for arg in call.args:
+            if isinstance(arg, ast.Constant):
+                msg = (
+                    "self.play(...) arguments must be Manim Animations (e.g. FadeIn(mob)), "
+                    "not literals/Ellipsis."
+                )
+                self._err(call.lineno, msg)
+            elif isinstance(arg, ast.Starred):
+                if isinstance(arg.value, (ast.List, ast.Tuple, ast.Set)) and not arg.value.elts:
+                    self._err(
+                        call.lineno,
+                        "self.play(*[]) passes no animations; pass explicit Animation objects.",
+                    )
+                elif not self._in_if and any(
+                    _self_attr(n, ast.Load) in {"mobjects", "foreground_mobjects"}
+                    for n in ast.walk(arg.value)
+                ):
+                    msg = (
+                        "Unguarded self.play(*[...self.mobjects]) fails if empty; "
+                        "pass explicit mobjects or guard with `if anims:`."
+                    )
+                    self._err(call.lineno, msg)
 
 
 # Public entry point combining `static_guard` and deterministic AST/signature scene lint.
