@@ -54,3 +54,32 @@ def test_scene_linter_passes_valid_and_catches_multi_error_scene() -> None:
     assert "self.play(*[])" in j and "Unguarded self.play(*[...self.mobjects])" in j
     assert "requires duration > 0" in j
     assert "[PREFLIGHT_LINT_FAILED]" in rep.format_feedback(bad)
+
+
+# Verify linter blocks clock.total_duration writes, FadeOut(self.mobjects), and 2-arg get.
+def test_scene_linter_catches_clock_write_mobjects_list_and_strings_get_arity() -> None:
+    """Confirm linter blocks read-only clock writes, FadeOut(self.mobjects), and 2-arg get."""
+    # Construct synthetic scene exercising all three Manim runtime traps.
+    bad = (
+        "from __future__ import annotations\n"
+        "from manim import FadeOut, Scene\n"
+        "from lucidia_manim_kit import attribution_footer, load_scene_workspace, safe_text\n"
+        "class RuntimeTrap(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        self.add(attribution_footer('CC', layout=lyt, font_profile=fnt))\n"
+        "        clk.total_duration = 10.0\n"
+        "        self.clock.total_duration = 10.0\n"
+        "        txt = s.get('hook.title', 'fallback')\n"
+        "        self.add(safe_text(txt, layout=lyt, font_profile=fnt))\n"
+        "        self.play(FadeOut(self.mobjects))\n"
+    )
+    rep = lint_scene_candidate(
+        bad, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("hook.title",)
+    )
+    joined = "\n".join(rep.issues)
+    assert not rep.passed
+    assert joined.count("total_duration is read-only") == 2
+    assert "Invalid Scene attribute 'self.clock'" in joined
+    assert "FadeOut(self.mobjects) is invalid" in joined
+    assert "strictly 1 positional arg" in joined

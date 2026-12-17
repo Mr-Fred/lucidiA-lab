@@ -907,3 +907,101 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
     # Confirm swapped framework returned validated blueprint while transport stayed untouched.
     assert swapped_bp.scene_id == "kv-cache-scene"
     assert not unused_transport.calls
+
+
+# 7. Gemma 4 e4b ergonomics: translator defaults, coder kit hint, and critic anti-echo framing.
+def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
+    """Verify translator defaults, scene_coder kit hint, and vision_critic prompt framing."""
+    from src.adapters.agents.locale_translator.tools import build_translator_tools
+    from src.adapters.agents.scene_coder.tools import build_scene_coder_tools
+    from src.adapters.agents.vision_critic.schemas import build_critic_prompt
+
+    brief = _make_brief()
+    bp = _make_blueprint(brief.brief_id)
+    fp = resolve_locale_font_profile("en-US")
+
+    # Empty description or nested dict in narration_beats returns Graceful Tool Failure JSON.
+    verify_loc, submit_loc = build_translator_tools(
+        brief, bp, fp, {"X1000X": "KV-Cache", "X1001X": "WebGPU"}
+    )
+    for fn in (verify_loc.handler, submit_loc.handler):
+        missing_desc = fn(
+            strings={"beat.1.title": "X1000X"},
+            narration_beats={"beat-1": "X1001X"},
+            title="Title",
+            description="",
+        )
+        assert missing_desc["ok"] is False
+        assert missing_desc["error_type"] == "TRANSLATION_SCHEMA_INVALID"
+        nested_beats = fn(
+            strings={"beat.1.title": "X1000X"},
+            narration_beats={"beat-1": {"string_keys": ["beat.1.title"]}},
+            title="Title",
+            description="Desc",
+        )
+        assert nested_beats["ok"] is False
+        assert "plain spoken string" in " ".join(nested_beats["fix_hints"])
+
+    # scene_coder lint feedback highlights both layout=layout and font_profile=font on kit calls.
+    verify_sc, _ = build_scene_coder_tools(VisualStyle.MANIM_TECHNICAL, ("beat.1.title",))
+    missing_kw_src = (
+        "from __future__ import annotations\n"
+        "from manim import FadeIn, Scene\n"
+        "from lucidia_manim_kit import attribution_footer, load_scene_workspace, safe_text\n\n"
+        "class HintScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        self.add(attribution_footer('CC-BY', layout=layout, font_profile=font))\n"
+        "        self.play(FadeIn(safe_text(strings.get('beat.1.title'), font_size=28)))\n"
+    )
+    sc_err = verify_sc.handler(missing_kw_src)
+    assert sc_err["ok"] is False and sc_err["error_type"] == "LINT_FAILED"
+    assert any("BOTH layout=layout and font_profile=font" in h for h in sc_err["fix_hints"])
+    assert not any("class HintScene" in h for h in sc_err["fix_hints"])
+
+    # vision_critic user prompt emits pure JSON metadata while instructions stay in prompt.md.
+    critic_prompt = build_critic_prompt(bp, fp)
+    critic_meta = json.loads(critic_prompt)
+    assert set(critic_meta) == {
+        "scene_id",
+        "aspect_profile",
+        "locale",
+        "direction",
+        "font_family",
+        "beats",
+    }
+    critic_md = (Path(__file__).resolve().parent / "vision_critic" / "prompt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Never echo" in critic_md and '"verdict"' in critic_md and '"confidence"' in critic_md
+
+    # blueprint_architect enforces unified lowercase [a-z0-9._-]+ beat_id/string_keys policy.
+    from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+
+    bp_tool = build_submit_blueprint_tool(
+        brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9
+    )
+    ws_err = bp_tool.handler(
+        "scene-ws",
+        10.0,
+        [{"beat_id": "b1", "string_keys": ["Local Inference"], "visual_intent": "KV-Cache"}],
+    )
+    assert ws_err["ok"] is False and ws_err["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+    punct_err = bp_tool.handler(
+        "scene-punct",
+        10.0,
+        [{"beat_id": "b1", "string_keys": ["Bad!Key"], "visual_intent": "KV-Cache"}],
+    )
+    assert punct_err["ok"] is False and punct_err["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+    ok_bp = bp_tool.handler(
+        "scene-ok",
+        10.0,
+        [
+            {
+                "beat_id": "beat-1",
+                "string_keys": ["intro.title", "b1_setup"],
+                "visual_intent": "KV-Cache",
+            }
+        ],
+    )
+    assert ok_bp["ok"] is True

@@ -396,10 +396,14 @@ def build_localize_prompt(
     prompt = (
         f"locale={fp.locale} direction={fp.direction}\ntokens={tokens_json}\n"
         f"string_keys={keys_json} beat_ids={beats_id_json}\nbeats={beats_summary}\n{fenced}\n"
-        f"CHECKLIST: Emit ONLY JSON for locale={fp.locale}. Populate all {keys_json} in "
-        f"`strings` and all {beats_id_json} in `narration_beats`. Include EVERY placeholder "
-        f"from {tokens_json} verbatim (exact uppercase X1000X spelling, never translated, "
-        "guessed, or omitted, even when locale=en-US) in `narration_beats` or `strings`."
+        f"CHECKLIST: Call `verify_localized_pack` then `submit_localized_pack` for "
+        f"locale={fp.locale} (do NOT print raw JSON text). Pass `title` (non-empty string), "
+        f"`description` (non-empty string), `strings` (dict mapping each key in {keys_json} to "
+        f"an on-screen string), and `narration_beats` (dict mapping each beat_id in "
+        f"{beats_id_json} to a plain spoken string, never nested objects). Include EVERY "
+        f"placeholder from {tokens_json} verbatim (exact uppercase X1000X spelling, never "
+        "translated, guessed, or omitted, even when locale=en-US) in `narration_beats` or "
+        "`strings`."
     )
     return prompt, token_map, tokens_json
 

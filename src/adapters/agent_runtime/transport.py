@@ -25,7 +25,7 @@ from src.studio.model_routing import ModelEndpointSpec
 
 _logger = logging.getLogger(__name__)
 # Cap Ollama generation length and ensure at least 180s for multi-turn tool calls.
-_DEFAULT_OLLAMA_NUM_PREDICT: int = 4096
+_DEFAULT_OLLAMA_NUM_PREDICT: int = 8192
 _MIN_OLLAMA_CHAT_TIMEOUT_S: float = 180.0
 
 
@@ -114,6 +114,8 @@ def _to_ollama_messages(messages: Sequence[ChatMessage]) -> list[dict[str, objec
         if msg.images:
             row["images"] = [base64.b64encode(img).decode("ascii") for img in msg.images]
         if msg.role == "assistant" and msg.tool_calls:
+            # Strip leaked thinking/channel text on assistant tool-call turns.
+            row["content"] = ""
             row["tool_calls"] = [
                 {"function": {"name": tc.name, "arguments": dict(tc.arguments)}}
                 for tc in msg.tool_calls
@@ -272,13 +274,12 @@ class DefaultStudioChatTransport:
             "model": endpoint.model_name,
             "messages": _to_ollama_messages(messages),
             "stream": False,
-            "think": False,
             "options": {
                 "temperature": endpoint.temperature,
                 "num_predict": _DEFAULT_OLLAMA_NUM_PREDICT,
             },
         }
-        # Omit format='json' whenever tools are active to preserve tool calling.
+        # Omit format='json' and think=false when tools are active to preserve tool parsing.
         if tools:
             payload["tools"] = [
                 {
@@ -291,9 +292,10 @@ class DefaultStudioChatTransport:
                 }
                 for t in tools
             ]
-        elif json_mode:
-            # Never pass format="json" alongside tools; only use it for single-pass JSON.
-            payload["format"] = "json"
+        else:
+            payload["think"] = False
+            if json_mode:
+                payload["format"] = "json"
 
         chat_url = f"{base_url.rstrip('/')}/api/chat"
         try:
@@ -312,6 +314,16 @@ class DefaultStudioChatTransport:
                     resp = await client.post(
                         chat_url, json={k: v for k, v in payload.items() if k != "think"}
                     )
+                # Map Ollama tool-call parse 500s to MALFORMED_TOOL_CALL for model reflection.
+                if tools and resp.status_code == 500:
+                    err_low = resp.text.lower()
+                    if any(k in err_low for k in ("tool call", "invalid arguments", "unmarshal")):
+                        _logger.warning("Ollama tool parse 500 for %s", endpoint.model_name)
+                        return ChatResponse(
+                            text="",
+                            stop_reason=StopReason.MALFORMED_TOOL_CALL,
+                            raw_stop_reason=f"ollama_tool_parse_500: {resp.text.strip()[:200]}",
+                        )
                 resp.raise_for_status()
                 return _parse_ollama_chat_payload(resp.json())
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as err:

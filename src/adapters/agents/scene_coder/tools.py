@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -36,11 +37,27 @@ def _check_scene(
         )
     rpt = lint_scene_candidate(source_code, visual_style, allowed_string_keys=allowed_keys)
     if not rpt.passed:
-        return graceful_tool_error(
-            "LINT_FAILED",
-            list(rpt.issues),
-            [rpt.format_feedback(source_code)],
+        # Keep tool error compact by returning only referenced offending lines, not full code.
+        src_lines = source_code.splitlines()
+        line_nums = sorted(
+            {int(m) for issue in rpt.issues for m in re.findall(r"\[L(\d+)\]", issue)}
         )
+        snippets = [
+            f"L{n}: {src_lines[n - 1].strip()}" for n in line_nums[:12] if 1 <= n <= len(src_lines)
+        ]
+        hints = [
+            "Offending lines: " + " | ".join(snippets)
+            if snippets
+            else "Fix every listed lint issue in your source_code and re-verify."
+        ]
+        kit_names = ("safe_text", "code_card", "architecture_dag", "attribution_footer")
+        if any(name in issue for issue in rpt.issues for name in kit_names):
+            hints.append(
+                "Pass BOTH layout=layout and font_profile=font as keyword arguments to "
+                "safe_text, code_card, architecture_dag, and attribution_footer "
+                "(or call load_skill('manim-scene-coder'))."
+            )
+        return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
     return {"ok": True}
 
 
