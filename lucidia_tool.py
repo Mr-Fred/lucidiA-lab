@@ -104,6 +104,16 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--allow-soft-override", {"action": "store_true"}),
         ("--dry-run-studio", {"action": "store_true"}),
     ],
+    "studio-bench": [
+        ("--models", {"required": True}),
+        ("--profile", {"default": "local_ollama_gpu_v1"}),
+        ("--briefs-dir", {"default": "data/briefs"}),
+        ("--limit", {"type": int, "default": 10}),
+        ("--locale", {"default": "en-US"}),
+        ("--style", {"default": "MANIM_TECHNICAL"}),
+        ("--out", {"default": "data/studio/bench.jsonl"}),
+        ("--billing-month", {"default": None}),
+    ],
 }
 # Canonical positional argument names keyed by CLI subcommand.
 _POSITIONALS: dict[str, str] = {
@@ -265,6 +275,11 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
             await run_studio_resume(args, repo)
         else:
             await run_studio_smoke(args, repo)
+    elif args.command == "studio-bench":
+        # Import bench harness lazily so Context A commands load zero Studio/agent deps.
+        from src.adapters.studio_model_bench import run_studio_bench
+
+        await run_studio_bench(args, repo)
     elif args.command == "budget":
         month = args.billing_month or time.strftime("%Y-%m")
         print(f"{month}: USD {repo.get_monthly_spend_usd(month):.4f}")
