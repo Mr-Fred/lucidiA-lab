@@ -959,12 +959,23 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     assert any("BOTH layout=layout and font_profile=font" in h for h in sc_err["fix_hints"])
     assert not any("class HintScene" in h for h in sc_err["fix_hints"])
 
-    # vision_critic user prompt frames metadata with explicit anti-echo and verdict schema cues.
+    # vision_critic user prompt emits pure JSON metadata while instructions stay in prompt.md.
     critic_prompt = build_critic_prompt(bp, fp)
-    assert "Do NOT echo these metadata fields" in critic_prompt
-    assert '"verdict"' in critic_prompt and '"confidence"' in critic_prompt
+    critic_meta = json.loads(critic_prompt)
+    assert set(critic_meta) == {
+        "scene_id",
+        "aspect_profile",
+        "locale",
+        "direction",
+        "font_family",
+        "beats",
+    }
+    critic_md = (Path(__file__).resolve().parent / "vision_critic" / "prompt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Never echo" in critic_md and '"verdict"' in critic_md and '"confidence"' in critic_md
 
-    # blueprint_architect rejects whitespace inside string_keys/beat_id via Graceful Tool Failure.
+    # blueprint_architect enforces unified lowercase [a-z0-9._-]+ beat_id/string_keys policy.
     from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
 
     bp_tool = build_submit_blueprint_tool(
@@ -976,3 +987,21 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         [{"beat_id": "b1", "string_keys": ["Local Inference"], "visual_intent": "KV-Cache"}],
     )
     assert ws_err["ok"] is False and ws_err["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+    punct_err = bp_tool.handler(
+        "scene-punct",
+        10.0,
+        [{"beat_id": "b1", "string_keys": ["Bad!Key"], "visual_intent": "KV-Cache"}],
+    )
+    assert punct_err["ok"] is False and punct_err["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+    ok_bp = bp_tool.handler(
+        "scene-ok",
+        10.0,
+        [
+            {
+                "beat_id": "beat-1",
+                "string_keys": ["intro.title", "b1_setup"],
+                "visual_intent": "KV-Cache",
+            }
+        ],
+    )
+    assert ok_bp["ok"] is True

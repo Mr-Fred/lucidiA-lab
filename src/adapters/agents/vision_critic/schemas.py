@@ -74,14 +74,7 @@ def build_critic_prompt(
         "font_family": font_profile.font_family,
         "beats": beats,
     }
-    meta_json = json.dumps(meta, ensure_ascii=False)
-    return (
-        "Inspect the attached 2x2 contact sheet PNG against these storyboard expectations:\n"
-        f"{meta_json}\n"
-        "Do NOT echo these metadata fields. Reply strictly with the Gate B JSON verdict "
-        'containing keys "verdict" ("APPROVE" or "REVISE"), "issues", '
-        '"suggested_fixes", and "confidence".'
-    )
+    return json.dumps(meta, ensure_ascii=False)
 
 
 # Validate structured_output strictly into VisualCritiqueVerdict(extra="forbid").

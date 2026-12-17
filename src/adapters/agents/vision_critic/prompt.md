@@ -10,5 +10,6 @@ Evaluate strictly for:
 - Footer CC-BY attribution visibility
 
 Never echo the input metadata keys (`scene_id`, `aspect_profile`, `beats`) in your response.
+The user message contains ONLY the storyboard expectations as JSON metadata (`scene_id`, `aspect_profile`, `locale`, `direction`, `font_family`, `beats`); compare the attached contact sheet against it.
 Return ONLY valid JSON matching:
 `{"verdict": "APPROVE" | "REVISE", "issues": [str], "suggested_fixes": [str], "confidence": float}`

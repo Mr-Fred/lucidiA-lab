@@ -97,7 +97,14 @@ def _arg_names(args: ast.arguments) -> set[str]:
 
 # Return True when `node` is a static int/float literal `<= 0` (excluding booleans).
 def _is_non_positive_num(node: ast.AST) -> bool:
-    """Return True when an AST expression is a numeric constant `<= 0`."""
+    """Return True when an AST expression is a numeric constant `<= 0`.
+
+    Args:
+        node: Parsed AST expression for a wait duration argument.
+
+    Returns:
+        True if `node` statically evaluates to a numeric constant `<= 0`.
+    """
     if isinstance(node, ast.Constant) and isinstance(v := node.value, (int, float)):
         return not isinstance(v, bool) and v <= 0
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
@@ -325,7 +332,7 @@ class _SceneAstChecker:
             if attr and attr not in (_SCENE_SELF_ATTRS | self._cls_attrs):
                 self._err(
                     expr.lineno,
-                    f"Invalid Scene attribute 'self.{attr}'; Scene self only has add/play/wait.",
+                    f"Invalid Scene attribute 'self.{attr}'; self has only add/play/wait/remove.",
                 )
         elif isinstance(expr, ast.Call):
             self._call(expr, scope)
@@ -414,7 +421,11 @@ class _SceneAstChecker:
                     self._err(call.lineno, f"Bad key {k!r}; valid={sorted(self.allowed_keys)}")
 
     def _check_scene_play(self, call: ast.Call) -> None:
-        """Validate `self.play(...)` receives non-empty Manim `Animation` expressions."""
+        """Validate `self.play(...)` receives non-empty Manim `Animation` expressions.
+
+        Args:
+            call: AST `Call` node targeting `self.play(...)`.
+        """
         if not call.args:
             self._err(call.lineno, "self.play(...) requires >=1 Animation; use self.wait(dt).")
             return

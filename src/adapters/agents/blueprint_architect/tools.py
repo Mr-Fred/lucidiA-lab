@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -15,6 +16,9 @@ from src.curation.exceptions import SchemaValidationError
 from src.curation.synthesis_brief import SynthesisBrief
 from src.studio import models as sm
 from src.studio.exceptions import StudioError
+
+# Match lowercase ASCII segments joined by single underscore, dot, or hyphen.
+_KEY_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 
 
 # Build bound submit_blueprint terminal ToolSpec with Graceful Tool Failure validation.
@@ -49,20 +53,23 @@ def build_submit_blueprint_tool(
                 }
             )
             bp = materialize_blueprint(sub, brief, visual_style, aspect_profile)
-            # Reject whitespace in beat_id/string_keys so downstream tool keys stay parser-safe.
+            # Enforce unified lowercase ASCII key syntax across beat_id and string_keys.
             bad = [
                 tok
                 for b in bp.beats
                 for tok in (b.beat_id, *b.string_keys)
-                if any(c.isspace() for c in tok)
+                if not _KEY_RE.fullmatch(tok)
             ]
             if bad:
                 return graceful_tool_error(
                     "BLUEPRINT_SCHEMA_INVALID",
-                    [f"Whitespace is not allowed in beat_id/string_keys: {bad}"],
                     [
-                        "Use compact snake_case identifiers with no spaces "
-                        "(e.g. b1_setup, ollama_title)."
+                        "Invalid beat_id/string_keys identifiers "
+                        f"(use lowercase [a-z0-9] joined by _ . -): {bad}"
+                    ],
+                    [
+                        "Use compact lowercase identifiers with no spaces, "
+                        "e.g. b1_setup, intro.title, beat-1."
                     ],
                 )
         except ValidationError as err:
