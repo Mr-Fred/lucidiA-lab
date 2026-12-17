@@ -49,6 +49,22 @@ def build_submit_blueprint_tool(
                 }
             )
             bp = materialize_blueprint(sub, brief, visual_style, aspect_profile)
+            # Reject whitespace in beat_id/string_keys so downstream tool keys stay parser-safe.
+            bad = [
+                tok
+                for b in bp.beats
+                for tok in (b.beat_id, *b.string_keys)
+                if any(c.isspace() for c in tok)
+            ]
+            if bad:
+                return graceful_tool_error(
+                    "BLUEPRINT_SCHEMA_INVALID",
+                    [f"Whitespace is not allowed in beat_id/string_keys: {bad}"],
+                    [
+                        "Use compact snake_case identifiers with no spaces "
+                        "(e.g. b1_setup, ollama_title)."
+                    ],
+                )
         except ValidationError as err:
             # Convert field validation failures into structured repair hints inside the loop.
             issues = [

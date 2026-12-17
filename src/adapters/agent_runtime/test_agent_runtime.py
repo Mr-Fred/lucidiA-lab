@@ -756,6 +756,7 @@ def test_ollama_format_json_gating_zero_history_and_quarantine(tmp_path: Path) -
     # Confirm single-pass Zero-History output parses into structured_output and sends image bytes.
     assert vc_res.structured_output == {"verdict": "APPROVE"}
     assert seen_payloads[0].get("format") == "json"
+    assert seen_payloads[0].get("think") is False
     assert "tools" not in seen_payloads[0]
     expected_b64 = base64.b64encode(b"pngbytes").decode("ascii")
     user_msgs = [m for m in seen_payloads[0]["messages"] if m["role"] == "user"]
@@ -763,7 +764,7 @@ def test_ollama_format_json_gating_zero_history_and_quarantine(tmp_path: Path) -
         "critique" in m.get("content", "") and m.get("images") == [expected_b64] for m in user_msgs
     )
 
-    # Tool-calling request omits format="json" and parses parallel tool calls.
+    # Tool-calling request omits format="json" and think, and parses parallel tool calls.
     tool_resp = asyncio.run(
         http_tr.chat(
             endpoint=local_ep,
@@ -776,6 +777,7 @@ def test_ollama_format_json_gating_zero_history_and_quarantine(tmp_path: Path) -
         )
     )
     assert "format" not in seen_payloads[1]
+    assert "think" not in seen_payloads[1]
     assert "tools" in seen_payloads[1]
     assert tool_resp.stop_reason is StopReason.TOOL_USE and len(tool_resp.tool_calls) == 2
 
@@ -864,5 +866,45 @@ def test_gemini_empty_candidates_fail_closed(tmp_path: Path) -> None:
                     request=AgentRequest(user_prompt="hi"),
                     endpoint=ep,
                     transport=_ScriptedTransport([blocked]),
+                )
+            )
+
+
+# 9. Ollama tool-call parse 500 maps to StopReason.MALFORMED_TOOL_CALL while other 500s fail.
+def test_ollama_tool_parse_500_maps_to_malformed_tool_call() -> None:
+    """Verify Ollama tool-parse HTTP 500 triggers MALFORMED_TOOL_CALL retry instead of crash."""
+    responses: list[httpx.Response] = [
+        httpx.Response(500, text='{"error":"error parsing tool call: invalid arguments"}'),
+        httpx.Response(500, text='{"error":"CUDA out of memory"}'),
+        httpx.Response(500, text='{"error":"error parsing tool call: invalid arguments"}'),
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return responses.pop(0)
+
+    http_tr = DefaultStudioChatTransport(ollama_http_transport=httpx.MockTransport(_handler))
+    local_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.LOCALE_TRANSLATOR)
+    tools = [ToolDeclaration(name="verify_localized_pack", description="v", parameters={})]
+
+    # Tool-parse 500 with active tools maps cleanly to StopReason.MALFORMED_TOOL_CALL.
+    malformed = asyncio.run(
+        http_tr.chat(
+            endpoint=local_ep,
+            messages=[ChatMessage(role="user", content="localize")],
+            tools=tools,
+        )
+    )
+    assert malformed.stop_reason is StopReason.MALFORMED_TOOL_CALL
+    assert "ollama_tool_parse_500" in malformed.raw_stop_reason
+
+    # Unrelated 500 with active tools and tool-parse 500 without tools still fail closed.
+    for call_tools in (tools, ()):
+        with pytest.raises(StudioError, match="Ollama chat call failed"):
+            asyncio.run(
+                http_tr.chat(
+                    endpoint=local_ep,
+                    messages=[ChatMessage(role="user", content="localize")],
+                    tools=call_tools,
                 )
             )

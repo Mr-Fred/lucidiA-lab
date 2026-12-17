@@ -40,7 +40,10 @@ def _validate_and_assemble(
         return None, graceful_tool_error(
             "TRANSLATION_SCHEMA_INVALID",
             issues or [str(err)],
-            ["Provide strings, narration_beats, non-empty title/description, and valid entries."],
+            [
+                "Pass non-empty title and description strings, and map each beat_id in "
+                "narration_beats to a plain spoken string (not a nested dict).",
+            ],
         )
     # Run key, beat, and X1000X checks before allowing pack assembly.
     issues, hints = verify_submission(sub, blueprint, token_map)
@@ -70,8 +73,8 @@ def build_translator_tools(
     """
 
     def _run_check(
-        strings: dict[str, str],
-        narration_beats: dict[str, str],
+        strings: dict[str, Any],
+        narration_beats: dict[str, Any],
         title: str,
         description: str,
         hashtags: list[str] | None = None,
@@ -94,8 +97,8 @@ def build_translator_tools(
         )
 
     def _verify(
-        strings: dict[str, str],
-        narration_beats: dict[str, str],
+        strings: dict[str, Any],
+        narration_beats: dict[str, Any],
         title: str,
         description: str,
         hashtags: list[str] | None = None,
@@ -109,8 +112,8 @@ def build_translator_tools(
         return err if err is not None else {"ok": True, "verified": True}
 
     def _submit(
-        strings: dict[str, str],
-        narration_beats: dict[str, str],
+        strings: dict[str, Any],
+        narration_beats: dict[str, Any],
         title: str,
         description: str,
         hashtags: list[str] | None = None,

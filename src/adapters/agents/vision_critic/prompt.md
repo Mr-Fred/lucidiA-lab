@@ -9,5 +9,6 @@ Evaluate strictly for:
 - Readable contrast on visible elements
 - Footer CC-BY attribution visibility
 
+Never echo the input metadata keys (`scene_id`, `aspect_profile`, `beats`) in your response.
 Return ONLY valid JSON matching:
 `{"verdict": "APPROVE" | "REVISE", "issues": [str], "suggested_fixes": [str], "confidence": float}`
