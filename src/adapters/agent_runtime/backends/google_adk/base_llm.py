@@ -154,6 +154,7 @@ class StudioAdkBaseLlm(BaseLlm):
     transport: Any
     endpoint: Any
     json_mode: bool = False
+    think: bool | None = None
     _turns: int = PrivateAttr(default=0)
 
     @property
@@ -174,7 +175,7 @@ class StudioAdkBaseLlm(BaseLlm):
             Single `LlmResponse` reflecting text, parallel tool calls, or retryable errors.
 
         Raises:
-            StudioError: On non-retryable fail-closed stops (`MAX_TOKENS`, `SAFETY`,
+            StudioError: On non-retryable fail-closed stops (`SAFETY`,
                 `RECITATION`, or `UNKNOWN`).
         """
         # Convert ADK request payload, increment turn count, and invoke shared transport.
@@ -187,6 +188,7 @@ class StudioAdkBaseLlm(BaseLlm):
             messages=messages,
             tools=decls,
             json_mode=self.json_mode and not decls,
+            think=self.think,
         )
         # Map normalized StopReason onto ADK LlmResponse or fail closed.
         usage = types.GenerateContentResponseUsageMetadata(
@@ -226,7 +228,19 @@ class StudioAdkBaseLlm(BaseLlm):
                 usage_metadata=usage,
             )
             return
-        # Fail closed on MAX_TOKENS, SAFETY, RECITATION, or UNKNOWN stop reasons.
+        if resp.stop_reason is StopReason.MAX_TOKENS:
+            # Yield retryable MAX_TOKENS response so ReflectAndRetryModelPlugin asks for brevity.
+            yield LlmResponse(
+                error_code="MAX_TOKENS",
+                error_message=(
+                    f"Response truncated at the output token limit (raw={resp.raw_stop_reason!r}). "
+                    "Reply again far more concisely: shorter code, no explanations or prose."
+                ),
+                finish_reason=types.FinishReason.MAX_TOKENS,
+                usage_metadata=usage,
+            )
+            return
+        # Fail closed on SAFETY, RECITATION, or UNKNOWN stop reasons.
         raise StudioError(
             f"Agent LLM halted fail-closed on stop_reason={resp.stop_reason.value} "
             f"(raw={resp.raw_stop_reason!r})."

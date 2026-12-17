@@ -136,15 +136,17 @@ class _ScriptedTransport:
         messages: Sequence[ChatMessage],
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
+        think: bool | None = None,
     ) -> ChatResponse:
         """Record turn payload and return the next scripted `ChatResponse`."""
-        # Record message transcripts and tool declarations for per-turn assertions.
+        # Record message transcripts, tool declarations, and think setting for assertions.
         self.calls.append(
             {
                 "endpoint": endpoint,
                 "messages": list(messages),
                 "tools": list(tools),
                 "json_mode": json_mode,
+                "think": think,
             }
         )
         if not self._steps:
@@ -729,10 +731,11 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
             messages: Sequence[ChatMessage],
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
+            think: bool | None = None,
         ) -> ChatResponse:
             """Return clarification on first architect attempt, then blueprint/pack/escalate."""
             nonlocal coder_calls
-            del endpoint, json_mode
+            del endpoint, json_mode, think
             # Route each Studio agent invocation dynamically based on declared tool names.
             names = {t.name for t in tools}
             user_txt = next(m.content for m in messages if m.role == "user")

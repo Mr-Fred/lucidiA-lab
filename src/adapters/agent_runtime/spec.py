@@ -36,6 +36,8 @@ class AgentConfig(BaseModel):
     local_tools: tuple[str, ...] = ()
     skills_subdir: str | None = None
     framework_override: str | None = None
+    # None = transport default; False disables model thinking (Ollama `think`).
+    think: bool | None = None
 
     @model_validator(mode="after")
     def _validate_invariants(self) -> AgentConfig:

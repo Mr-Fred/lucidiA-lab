@@ -805,10 +805,16 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
             messages: Sequence[Any],
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
+            think: bool | None = None,
         ) -> ChatResponse:
             """Inspect declared tool names and emit matching valid tool call or JSON."""
             recorded.append(
-                {"endpoint": endpoint, "messages": list(messages), "tools": list(tools)}
+                {
+                    "endpoint": endpoint,
+                    "messages": list(messages),
+                    "tools": list(tools),
+                    "think": think,
+                }
             )
             tool_names = {t.name for t in tools}
             user_txt = next(m.content for m in messages if m.role == "user")

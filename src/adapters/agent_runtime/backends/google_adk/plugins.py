@@ -14,6 +14,7 @@ from google.adk.plugins import (
     ReflectAndRetryModelPlugin,
     ReflectAndRetryToolPlugin,
 )
+from google.genai import types
 
 from src.curation.content_models import BudgetUsageEntry
 from src.ports.storage_port import StoragePort
@@ -154,6 +155,10 @@ def build_retry_plugins(
         ReflectAndRetryModelPlugin(
             max_retries=model_max_retries,
             throw_exception_if_retry_exceeded=True,
+            on_model_errors=[
+                types.FinishReason.MALFORMED_FUNCTION_CALL,
+                types.FinishReason.MAX_TOKENS,
+            ],
         ),
         ReflectAndRetryToolPlugin(
             max_retries=tool_max_retries,

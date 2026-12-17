@@ -145,6 +145,7 @@ class GoogleAdkBackend:
             transport=transport or DefaultStudioChatTransport(),
             endpoint=endpoint,
             json_mode=single_pass and not adk_tools,
+            think=bundle.config.think,
         )
         agent = LlmAgent(
             name=bundle.config.name,
