@@ -1,4 +1,4 @@
-"""Local static_guard + scene_linter tools for Scene Coder."""
+"""Harness static_guard, scene_linter, and fenced-code extractors for Scene Coder."""
 
 from __future__ import annotations
 
@@ -6,20 +6,54 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from src.adapters.agent_runtime import ToolSpec, graceful_tool_error, wrap_graceful_tool
+from src.adapters.agent_runtime import graceful_tool_error
 from src.studio import models as sm
-from src.studio.exceptions import StaticGuardError, StudioError
+from src.studio.exceptions import StaticGuardError
 from src.studio.scene_linter import lint_scene_candidate
 from src.studio.static_guard import validate_scene_source
 
+# Extract fenced ```python / ```py / ``` blocks (including unclosed EOF fences).
+_FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)(?:```|$)", re.DOTALL | re.IGNORECASE)
 
-# Shared static guard + pre-Manim AST linter check returning Graceful Tool Failure JSON.
-def _check_scene(
+
+# Extract a single Python Scene draft from fenced Markdown or bare import-prefixed code.
+def extract_python_block(text: str) -> str | None:
+    """Extract Python source code from a Markdown code fence or raw import block.
+
+    Args:
+        text: Raw model response text emitted by `scene_coder`.
+
+    Returns:
+        Stripped Python source string when extractable and non-empty, else `None`.
+    """
+    match = _FENCE_RE.search(text)
+    if match is not None:
+        extracted = match.group(1).strip()
+        return extracted or None
+    stripped = text.strip()
+    # Accept raw un-fenced Python only when the reply opens directly with imports.
+    if stripped.startswith(("from ", "import ")):
+        return stripped
+    return None
+
+
+# Validate SceneCoder Python source against hard security guards and deterministic AST lint.
+def check_scene_source(
     source_code: str,
     visual_style: sm.VisualStyle,
-    allowed_keys: tuple[str, ...],
+    allowed_string_keys: Sequence[str],
 ) -> dict[str, Any]:
-    """Run `validate_scene_source` and `lint_scene_candidate` without raising on violations."""
+    """Run `validate_scene_source` and `lint_scene_candidate` without raising on violations.
+
+    Args:
+        source_code: Extracted candidate Python scene source code.
+        visual_style: Target `VisualStyle` selecting static security/lint checks.
+        allowed_string_keys: Permitted `strings.get(...)` keys from `LocalizedScriptPack`.
+
+    Returns:
+        `{"ok": True}` when all static checks pass, else Graceful Tool Failure JSON
+        carrying `error_type`, `issues`, and actionable `fix_hints`.
+    """
     if not source_code.strip():
         return graceful_tool_error(
             "STATIC_GUARD_FAILED",
@@ -35,9 +69,11 @@ def _check_scene(
             [str(err)],
             ["Keep imports within manim, lucidia_manim_kit, math, numpy, typing, __future__."],
         )
-    rpt = lint_scene_candidate(source_code, visual_style, allowed_string_keys=allowed_keys)
+    rpt = lint_scene_candidate(
+        source_code, visual_style, allowed_string_keys=tuple(allowed_string_keys)
+    )
     if not rpt.passed:
-        # Keep tool error compact by returning only referenced offending lines, not full code.
+        # Keep error payload compact by slicing only referenced offending lines.
         src_lines = source_code.splitlines()
         line_nums = sorted(
             {int(m) for issue in rpt.issues for m in re.findall(r"\[L(\d+)\]", issue)}
@@ -48,7 +84,7 @@ def _check_scene(
         hints = [
             "Offending lines: " + " | ".join(snippets)
             if snippets
-            else "Fix every listed lint issue in your source_code and re-verify."
+            else "Fix every listed lint issue in your source_code and return the full script."
         ]
         kit_names = ("safe_text", "code_card", "architecture_dag", "attribution_footer")
         if any(name in issue for issue in rpt.issues for name in kit_names):
@@ -61,55 +97,5 @@ def _check_scene(
     return {"ok": True}
 
 
-# Build verify_manim_scene and terminal submit_scene_code ToolSpecs.
-def build_scene_coder_tools(
-    visual_style: sm.VisualStyle,
-    allowed_string_keys: Sequence[str],
-) -> tuple[ToolSpec, ToolSpec]:
-    """Create verification and terminal submission `ToolSpec`s for `scene_coder`.
-
-    Args:
-        visual_style: Target `VisualStyle` selecting static security/lint rules.
-        allowed_string_keys: Permitted `strings.get(...)` keys from `LocalizedScriptPack`.
-
-    Returns:
-        Two-tuple `(verify_tool, submit_tool)` returning Graceful Tool Failure JSON.
-    """
-    keys = tuple(allowed_string_keys)
-
-    def _verify(source_code: str) -> dict[str, Any]:
-        """Run static_guard and scene_linter on `source_code` without terminating."""
-        # Non-terminal verify gives the coder actionable AST/signature repair hints.
-        return _check_scene(source_code, visual_style, keys)
-
-    def _submit(source_code: str) -> dict[str, Any]:
-        """Re-verify `source_code` and submit only when all static checks pass."""
-        # Gate submission on the same checks so skipping verify never accepts broken code.
-        checked = _check_scene(source_code, visual_style, keys)
-        if not checked.get("ok"):
-            return checked
-        return {
-            "ok": True,
-            "terminal": "submission",
-            "source_code": source_code,
-        }
-
-    caught = (ValueError, StudioError)
-    return (
-        ToolSpec(
-            name="verify_manim_scene",
-            description="Validate Manim scene imports, kit signatures, Group animation, and keys.",
-            handler=wrap_graceful_tool(_verify, catch=caught),
-            is_terminal=False,
-        ),
-        ToolSpec(
-            name="submit_scene_code",
-            description="Submit verified clean-room Manim scene source code.",
-            handler=wrap_graceful_tool(_submit, catch=caught),
-            is_terminal=True,
-        ),
-    )
-
-
 # Explicit sorted exports required by Ruff RUF022.
-__all__ = ["build_scene_coder_tools"]
+__all__ = ["check_scene_source", "extract_python_block"]

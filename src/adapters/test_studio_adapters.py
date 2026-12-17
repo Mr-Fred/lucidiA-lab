@@ -864,17 +864,10 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
                     input_tokens=150,
                     output_tokens=50,
                 )
-            if "submit_scene_code" in tool_names:
+            if "escalate_to_human" in tool_names and "request_clarification" not in tool_names:
                 return ChatResponse(
-                    text="",
-                    tool_calls=(
-                        ToolCallRequest(
-                            "sc1",
-                            "submit_scene_code",
-                            {"source_code": _CLEAN_MANIM_CODE},
-                        ),
-                    ),
-                    stop_reason=StopReason.TOOL_USE,
+                    text=f"```python\n{_CLEAN_MANIM_CODE}```",
+                    stop_reason=StopReason.END_TURN,
                     input_tokens=120,
                     output_tokens=40,
                 )

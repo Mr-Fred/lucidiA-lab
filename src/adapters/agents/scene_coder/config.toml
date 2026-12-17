@@ -1,8 +1,9 @@
 name = "scene_coder"
 role = "SCENE_CODER_INITIAL"
 execution_pattern = "tool_loop"
-max_llm_calls = 6
+max_llm_calls = 3
 include_contents = "default"
 shared_tools = ["escalate_to_human"]
-local_tools = ["verify_manim_scene", "submit_scene_code"]
+local_tools = []
 skills_subdir = "skills"
+think = false
