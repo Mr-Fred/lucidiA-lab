@@ -979,6 +979,60 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     assert any("BOTH layout=layout and font_profile=font" in h for h in sc_err["fix_hints"])
     assert not any("class HintScene" in h for h in sc_err["fix_hints"])
 
+    # Tightened translator FunctionTool schema exposes flat array (no anyOf dict branch or $ref).
+    from google.adk.tools.function_tool import FunctionTool
+
+    from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+
+    decl = FunctionTool(verify_loc.handler)._get_declaration()
+    assert decl is not None and decl.parameters_json_schema is not None
+    str_prop = decl.parameters_json_schema["properties"]["strings"]
+    beat_prop = decl.parameters_json_schema["properties"]["narration_beats"]
+    assert str_prop["type"] == "array" and "anyOf" not in str_prop
+    assert "$ref" not in str(str_prop)
+    assert beat_prop["type"] == "array" and "anyOf" not in beat_prop
+    assert "$ref" not in str(beat_prop)
+    # Whitespace-padded array keys strip cleanly and pass localization verification.
+    padded_ok = verify_loc.handler(
+        strings=[{"key": " beat.1.title ", "text": "X1000X"}],
+        narration_beats=[{"beat_id": " beat-1 ", "text": "X1001X"}],
+        title="Title",
+        description="Desc",
+    )
+    assert padded_ok["ok"] is True
+
+    # Misplaced `from __future__` import fails compile() SyntaxError check before Manim render.
+    misplaced_future = (
+        "from manim import Scene\n\n"
+        "from __future__ import annotations\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        pass\n"
+    )
+    future_err = check_scene_source(misplaced_future, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert future_err["ok"] is False and future_err["error_type"] == "LINT_FAILED"
+    assert any("SyntaxError" in issue for issue in future_err["issues"])
+
+    # blueprint_architect invalid-key fix_hints steer strictly to snake_case examples.
+    bp_tool = build_submit_blueprint_tool(
+        brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9
+    )
+    bad_bp = bp_tool.handler(
+        scene_id="kv_scene",
+        target_duration_seconds=30.0,
+        beats=[
+            {
+                "beat_id": "bad beat!",
+                "string_keys": ["intro title"],
+                "visual_intent": "Show card.",
+            }
+        ],
+    )
+    assert bad_bp["ok"] is False and bad_bp["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+    hints_text = " ".join(bad_bp["fix_hints"])
+    assert "intro_title" in hints_text and "beat_1" in hints_text
+    assert "intro.title" not in hints_text and "beat-1" not in hints_text
+
     # vision_critic user prompt emits pure JSON metadata while instructions stay in prompt.md.
     critic_prompt = build_critic_prompt(bp, fp)
     critic_meta = json.loads(critic_prompt)

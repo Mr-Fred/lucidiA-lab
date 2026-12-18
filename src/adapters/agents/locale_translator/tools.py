@@ -45,7 +45,7 @@ def _coerce_keyed_text_map(
         val = item.get("text", item.get("value"))
         if not isinstance(key, str) or not key.strip() or val is None:
             return raw
-        out[key] = val
+        out[key.strip()] = val
     return out
 
 
@@ -129,8 +129,8 @@ def build_translator_tools(
         )
 
     def _verify(
-        strings: list[dict[str, str]] | dict[str, Any],
-        narration_beats: list[dict[str, str]] | dict[str, Any],
+        strings: list[dict[str, str]],
+        narration_beats: list[dict[str, str]],
         title: str,
         description: str,
         hashtags: list[str] | None = None,
@@ -144,8 +144,8 @@ def build_translator_tools(
         return err if err is not None else {"ok": True, "verified": True}
 
     def _submit(
-        strings: list[dict[str, str]] | dict[str, Any],
-        narration_beats: list[dict[str, str]] | dict[str, Any],
+        strings: list[dict[str, str]],
+        narration_beats: list[dict[str, str]],
         title: str,
         description: str,
         hashtags: list[str] | None = None,
@@ -170,13 +170,19 @@ def build_translator_tools(
     return (
         ToolSpec(
             name="verify_localized_pack",
-            description="Check X1000X placeholders, required beat_ids, and string_keys.",
+            description=(
+                "Check X1000X placeholders, required beat_ids, and string_keys "
+                '(strings=[{"key", "text"}], narration_beats=[{"beat_id", "text"}]).'
+            ),
             handler=wrap_graceful_tool(_verify, catch=caught),
             is_terminal=False,
         ),
         ToolSpec(
             name="submit_localized_pack",
-            description="Validate and submit the finalized localized script pack.",
+            description=(
+                "Validate and submit the finalized localized script pack "
+                '(strings=[{"key", "text"}], narration_beats=[{"beat_id", "text"}]).'
+            ),
             handler=wrap_graceful_tool(_submit, catch=caught),
             is_terminal=True,
         ),

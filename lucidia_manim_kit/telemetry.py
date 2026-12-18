@@ -115,7 +115,11 @@ def _is_visible(mob: Any, *, is_container: bool) -> bool:
         return True
     f_op = _safe_opacity(mob, "get_fill_opacity", "fill_opacity")
     s_op = _safe_opacity(mob, "get_stroke_opacity", "stroke_opacity")
-    return not ((f_op is not None or s_op is not None) and max(f_op or 0.0, s_op or 0.0) <= 0.02)
+    if f_op is not None or s_op is not None:
+        return max(f_op or 0.0, s_op or 0.0) > 0.02
+    # For atomic Manim Groups lacking opacity attrs, infer fade-out from child VMobjects.
+    children = _children_of(mob)
+    return not children or any(_is_visible(ch, is_container=False) for ch in children)
 
 
 # Derive concise human-readable telemetry label for Gate A repair messages.

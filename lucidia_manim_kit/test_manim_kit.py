@@ -743,3 +743,54 @@ def test_audit_text_submobjects_footer_get_top_and_feature_cards_hint(
     res = check_scene_source(bad_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
     assert res["ok"] is False
     assert any("feature_cards" in hint for hint in res["fix_hints"])
+
+
+# Verify atomic Manim Groups raising AttributeError on opacity stay visible until children fade.
+def test_atomic_group_opacity_attribute_error_and_faded_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure `Group.__getattr__` opacity errors never crash and faded children hide cards."""
+    mod = _install_geo_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+
+    class _ChildVMob:
+        """Minimal child VMobject reporting explicit fill and stroke opacity."""
+
+        def __init__(self, fill_op: float, stroke_op: float) -> None:
+            self.pos = [0.0, 0.0, 0.0]
+            self.width = 2.0
+            self.height = 1.0
+            self.fill_opacity = fill_op
+            self.stroke_opacity = stroke_op
+
+    class _ManimLikeGroup:
+        """Atomic Group mimicking Manim CE `Group.__getattr__` raising `AttributeError`."""
+
+        _lucidia_atomic_box = True
+        _lucidia_label = "card:FadeTest"
+
+        def __init__(self, children: list[Any]) -> None:
+            self.submobjects = children
+            self.pos = [0.0, 0.0, 0.0]
+            self.width = 3.0
+            self.height = 1.5
+
+        def get_fill_opacity(self) -> float:
+            """Raise `AttributeError` like Manim CE `Group.__getattr__`."""
+            raise AttributeError("'Group' object has no attribute 'fill_opacity'")
+
+        def get_stroke_opacity(self) -> float:
+            """Raise `AttributeError` like Manim CE `Group.__getattr__`."""
+            raise AttributeError("'Group' object has no attribute 'stroke_opacity'")
+
+    # Visible child keeps the atomic card box emitted without crashing.
+    scene_vis = mod.Scene()
+    scene_vis.add(_ManimLikeGroup([_ChildVMob(0.9, 1.0)]))
+    vis_boxes = extract_scene_bounding_boxes(scene_vis, ly)
+    assert len(vis_boxes) == 1
+    assert vis_boxes[0].label == "card:FadeTest"
+
+    # All children faded to <= 0.02 hides the atomic card (FadeOut without scene.remove).
+    scene_faded = mod.Scene()
+    scene_faded.add(_ManimLikeGroup([_ChildVMob(0.0, 0.0), _ChildVMob(0.0, 0.01)]))
+    assert extract_scene_bounding_boxes(scene_faded, ly) == ()
