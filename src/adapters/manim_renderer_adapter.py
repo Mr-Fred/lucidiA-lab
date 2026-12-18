@@ -26,8 +26,7 @@ from typing import Protocol, runtime_checkable
 
 from lucidia_manim_kit.layout import srt_from_alignment
 from src.adapters.ffmpeg_frame_telemetry import (
-    analyze_raw_luma_frames,
-    build_fallback_frame_telemetry,
+    collect_gate_a_telemetry,
     resolve_manim_aspect_args,
     summarize_manim_stderr,
 )
@@ -377,6 +376,7 @@ class ManimRendererAdapter:
         )
 
         # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
+        (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
         manim_res = await self._runner.run(
             [
                 self._manim_bin,
@@ -487,22 +487,15 @@ class ManimRendererAdapter:
                 f"ffmpeg sheet failed (rc={sheet_res.returncode}): {sheet_res.stderr}"
             )
 
-        # Parse real FFmpeg luma/hash frames when written; else emit stub telemetry.
-        if telemetry_gray.is_file() and telemetry_gray.stat().st_size >= luma_w * luma_h:
-            try:
-                raw_gray = telemetry_gray.read_bytes()
-            except OSError as err:
-                raise RenderError(f"Failed reading luma telemetry {telemetry_gray}: {err}") from err
-            finally:
-                telemetry_gray.unlink(missing_ok=True)
-            frames = analyze_raw_luma_frames(
-                raw_gray, width=luma_w, height=luma_h, duration_seconds=float(effective_dur)
-            )
-        else:
-            telemetry_gray.unlink(missing_ok=True)
-            frames = build_fallback_frame_telemetry(
-                blueprint.scene_id, locale, float(effective_dur)
-            )
+        # Merge FFmpeg luma/freeze hashes with timestamp-aligned Manim mobject boxes.
+        frames = collect_gate_a_telemetry(
+            work_dir=work_dir,
+            scene_id=blueprint.scene_id,
+            locale=locale,
+            luma_w=luma_w,
+            luma_h=luma_h,
+            duration_seconds=float(effective_dur),
+        )
 
         # Build final SceneArtifact descriptor for downstream Gate B and storage.
         artifact = SceneArtifact(

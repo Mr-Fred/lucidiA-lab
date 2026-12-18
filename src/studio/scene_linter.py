@@ -34,14 +34,16 @@ _SCENE_SELF_ATTRS = _ws(
     "remove_foreground_mobject add_foreground_mobjects remove_foreground_mobjects "
     "setup tear_down construct camera renderer mobjects foreground_mobjects time animations"
 )
-_KIT_CALLS: dict[str, object] = {
-    n: getattr(lucidia_manim_kit, n)
-    for n in _ws(
-        "load_scene_workspace safe_text code_card architecture_dag dim_and_reveal_tex "
-        "attribution_footer wrap_localized_text srt_from_alignment"
-    )
+_KIT_CALLS = {
+    n: v for n in lucidia_manim_kit.__all__ if callable(v := getattr(lucidia_manim_kit, n))
 }
-_GROUP_BUILDERS: frozenset[str] = _ws("Group code_card architecture_dag dim_and_reveal_tex")
+_GROUP_BUILDERS = _ws(
+    "Group code_card architecture_dag dim_and_reveal_tex feature_cards attribution_footer"
+)
+_LAYOUT_ATTRS = _ws(
+    "aspect_profile pixel_width pixel_height frame_width frame_height safe_margin "
+    "for_aspect safe_width safe_height x_min_safe x_max_safe y_min_safe y_max_safe clamp_box"
+)
 _LIST_REJECTING_ANIMS: frozenset[str] = _ws(
     "FadeOut FadeIn Create Write Uncreate GrowFromCenter Indicate Transform ReplacementTransform"
 )
@@ -72,11 +74,9 @@ class SceneLintReport:
 # Extract assigned target identifier names into `scope`.
 def _bind_target(target: ast.AST, scope: set[str]) -> None:
     """Add all `Store`/`Del` identifier names from `target` into `scope`."""
-    scope.update(
-        n.id
-        for n in ast.walk(target)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
-    )
+    ok = (ast.Store, ast.Del)
+    names = [n.id for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ok)]
+    scope.update(names)
 
 
 # Extract `self.<attr>` name when `node` matches `ctx` (`ast.Load` or `ast.Store`).
@@ -97,25 +97,23 @@ def _arg_names(args: ast.arguments) -> set[str]:
 
 # Return True when `node` is a static int/float literal `<= 0` (excluding booleans).
 def _is_non_positive_num(node: ast.AST) -> bool:
-    """Return True when an AST expression is a numeric constant `<= 0`.
-
-    Args:
-        node: Parsed AST expression for a wait duration argument.
-
-    Returns:
-        True if `node` statically evaluates to a numeric constant `<= 0`.
-    """
-    if isinstance(node, ast.Constant) and isinstance(v := node.value, (int, float)):
-        return not isinstance(v, bool) and v <= 0
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        op = node.operand
-        if isinstance(op, ast.Constant) and isinstance(v := op.value, (int, float)):
-            return not isinstance(v, bool) and v >= 0
-    return False
+    """Return True when an AST expression is a numeric constant `<= 0`."""
+    neg = isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+    inner: ast.AST = node.operand if isinstance(node, ast.UnaryOp) and neg else node
+    if not (isinstance(inner, ast.Constant) and isinstance(v := inner.value, (int, float))):
+        return False
+    return not isinstance(v, bool) and (-v if neg else v) <= 0
 
 
 type _FnNode = ast.FunctionDef | ast.AsyncFunctionDef
 type _FnTask = tuple[_FnNode, set[str], bool, set[str]]
+
+
+# Extract positional `idx` argument or named keyword argument from an `ast.Call`.
+def _call_arg(call: ast.Call, idx: int, name: str) -> ast.AST | None:
+    """Return positional argument `idx` or keyword `name` from `call`, else None."""
+    k = next((kw.value for kw in call.keywords if kw.arg == name), None)
+    return call.args[idx] if len(call.args) > idx else k
 
 
 # Two-pass AST walker verifying sequential lexical scope, Scene attributes, and kit APIs.
@@ -135,6 +133,7 @@ class _SceneAstChecker:
         self.future_ann = self.has_construct = self._in_scene = self._in_if = False
         self.table_vars: set[str] = {"strings"}
         self.clock_vars: set[str] = {"clock"}
+        self.layout_vars: set[str] = {"layout"}
         self.deferred: list[_FnTask] = []
         self._cls_attrs: set[str] = set()
         self.group_vars: set[str] = set()
@@ -167,39 +166,27 @@ class _SceneAstChecker:
                 # Evaluate RHS before binding LHS so `typing = typing` is flagged immediately.
                 self._expr(s.value, scope)
                 vfn = s.value.func if isinstance(s.value, ast.Call) else None
-                alias = self.kit_aliases.get(vfn.id) if isinstance(vfn, ast.Name) else None
-                if alias == "load_scene_workspace":
+                if (
+                    isinstance(vfn, ast.Name)
+                    and self.kit_aliases.get(vfn.id) == "load_scene_workspace"
+                ):
+                    buckets = (self.layout_vars, self.clock_vars, self.table_vars)
                     for t in s.targets:
-                        elts = t.elts if isinstance(t, ast.Tuple) else ()
-                        if len(elts) >= 2 and isinstance(elts[1], ast.Name):
-                            self.clock_vars.add(elts[1].id)
-                        if len(elts) >= 3 and isinstance(elts[2], ast.Name):
-                            self.table_vars.add(elts[2].id)
+                        for bkt, el in zip(
+                            buckets, t.elts if isinstance(t, ast.Tuple) else (), strict=False
+                        ):
+                            if isinstance(el, ast.Name):
+                                bkt.add(el.id)
                 is_grp = self._is_group_expr(s.value)
                 for t in s.targets:
-                    if isinstance(t, ast.Subscript):
-                        self._expr(t.value, scope)
-                        self._expr(t.slice, scope)
-                    elif isinstance(t, ast.Attribute):
-                        self._expr(t.value, scope)
-                        self._check_attr_write(t)
-                    if isinstance(t, ast.Name):
-                        self.group_vars.add(t.id) if is_grp else self.group_vars.discard(t.id)
-                    _bind_target(t, scope)
+                    self._check_lhs(t, scope, is_grp)
             elif isinstance(s, ast.AnnAssign):
                 if s.value is not None:
                     self._expr(s.value, scope)
-                    if isinstance(s.target, ast.Name):
-                        nm = s.target.id
-                        self.group_vars.add(nm) if self._is_group_expr(s.value) else (
-                            self.group_vars.discard(nm)
-                        )
                 if not self.future_ann:
                     self._expr(s.annotation, scope)
-                if isinstance(s.target, ast.Attribute):
-                    self._expr(s.target.value, scope)
-                    self._check_attr_write(s.target)
-                _bind_target(s.target, scope)
+                grp_val = self._is_group_expr(s.value) if s.value is not None else None
+                self._check_lhs(s.target, scope, grp_val)
             elif isinstance(s, ast.AugAssign):
                 self._expr(s.target, scope)
                 if isinstance(s.target, ast.Attribute):
@@ -231,14 +218,11 @@ class _SceneAstChecker:
                     _bind_target(item.optional_vars, scope)
         elif isinstance(s, ast.If):
             self._expr(s.test, scope)
-            prev_if = self._in_if
-            self._in_if = True
+            prev_if, self._in_if = self._in_if, True
             try:
                 self._stmts(s.body, scope, defer=False)
             finally:
                 self._in_if = prev_if
-            if s.orelse:
-                self._stmts(s.orelse, scope, defer=False)
         elif isinstance(s, ast.While):
             self._expr(s.test, scope)
         elif isinstance(s, (ast.Try, ast.TryStar)):
@@ -250,12 +234,22 @@ class _SceneAstChecker:
                 if h.name:
                     scope.add(h.name)
                 self._stmts(h.body, scope, defer=False)
-        skip = {"body", "orelse"} if isinstance(s, ast.If) else set()
-        if isinstance(s, (ast.Try, ast.TryStar)):
-            skip = {"body"}
+        skip_body = isinstance(s, (ast.If, ast.Try, ast.TryStar))
         for field in ("body", "orelse", "finalbody"):
-            if field not in skip and (sub := getattr(s, field, None)):
+            if not (skip_body and field == "body") and (sub := getattr(s, field, None)):
                 self._stmts(sub, scope, defer=False)
+
+    def _check_lhs(self, target: ast.AST, scope: set[str], is_grp: bool | None) -> None:
+        """Validate subscript/attribute targets, update Group vars, and bind target names."""
+        if isinstance(target, ast.Subscript):
+            self._expr(target.value, scope)
+            self._expr(target.slice, scope)
+        elif isinstance(target, ast.Attribute):
+            self._expr(target.value, scope)
+            self._check_attr_write(target)
+        if is_grp is not None and isinstance(target, ast.Name):
+            self.group_vars.add(target.id) if is_grp else self.group_vars.discard(target.id)
+        _bind_target(target, scope)
 
     def _import_from(self, node: ast.ImportFrom, scope: set[str]) -> None:
         """Bind `ImportFrom` names cleanly and validate `lucidia_manim_kit` exports."""
@@ -327,12 +321,15 @@ class _SceneAstChecker:
                 self._err(expr.lineno, f"Undefined name '{expr.id}' (import/define first).")
         elif isinstance(expr, ast.Attribute):
             self._expr(expr.value, scope)
-            # Reject hallucinated Scene helpers like `self.mobject` or `self.rectangle`.
+            # Reject hallucinated Scene/CanvasLayout attrs like self.mobject or layout.center.
             attr = _self_attr(expr, ast.Load) if self._in_scene else None
+            val_id = expr.value.id if isinstance(expr.value, ast.Name) else ""
             if attr and attr not in (_SCENE_SELF_ATTRS | self._cls_attrs):
+                msg = f"Invalid Scene attribute 'self.{attr}'; use add/play/wait/remove."
+                self._err(expr.lineno, msg)
+            elif val_id in self.layout_vars and expr.attr not in _LAYOUT_ATTRS:
                 self._err(
-                    expr.lineno,
-                    f"Invalid Scene attribute 'self.{attr}'; self has only add/play/wait/remove.",
+                    expr.lineno, f"Invalid layout attr '.{expr.attr}'; use ORIGIN/safe_width."
                 )
         elif isinstance(expr, ast.Call):
             self._call(expr, scope)
@@ -362,63 +359,59 @@ class _SceneAstChecker:
             self._expr(node, scope)
         fn_node = call.func
         if isinstance(fn_node, ast.Name):
-            orig = self.kit_aliases.get(fn_node.id)
-            starred = any(isinstance(a, ast.Starred) for a in call.args) or any(
-                k.arg is None for k in call.keywords
-            )
+            fn = fn_node.id
+            orig = self.kit_aliases.get(fn)
+            has_star = any(isinstance(a, ast.Starred) for a in call.args)
+            starred = has_star or any(k.arg is None for k in call.keywords)
             # Bind positional/keyword args statically against live kit callable signatures.
             if orig in _KIT_CALLS and not starred:
-                sig = inspect.signature(_KIT_CALLS[orig])  # type: ignore[arg-type]
+                sig = inspect.signature(_KIT_CALLS[orig])
                 try:
                     kw = {k.arg: None for k in call.keywords if k.arg is not None}
                     sig.bind(*([None] * len(call.args)), **kw)
                 except TypeError as err:
                     self._err(call.lineno, f"Invalid call to {orig}{sig}: {err}")
-            # Forbid mixing unscaled raw `Text(...)` into `load_scene_workspace` scenes.
-            if fn_node.id == "Text" and "load_scene_workspace" in self.kit_aliases.values():
+            if fn == "Text" and "load_scene_workspace" in self.kit_aliases.values():
                 self._err(call.lineno, "Forbidden raw Text(...) with load_scene_workspace.")
-            # Forbid Create/Write on non-VMobject Group and kit container outputs.
-            if (
-                fn_node.id in {"Create", "Write"}
-                and call.args
-                and self._is_group_expr(call.args[0])
-            ):
-                msg = f"{fn_node.id}(...) only works on VMobjects; use FadeIn(...) instead."
-                self._err(call.lineno, msg)
-            # Forbid passing Python list `self.mobjects` directly to Animation classes.
-            if fn_node.id in _LIST_REJECTING_ANIMS and any(
+            # Reject direct-to-Group Create/Write and unguarded list splats on animations.
+            if fn in {"Create", "Write"} and call.args and self._is_group_expr(call.args[0]):
+                self._err(call.lineno, f"{fn}(...) only works on VMobjects; use FadeIn(...).")
+            if fn in _LIST_REJECTING_ANIMS and any(
                 _self_attr(a, ast.Load) in {"mobjects", "foreground_mobjects"} for a in call.args
             ):
-                self._err(
-                    call.lineno, f"{fn_node.id}(self.mobjects) is invalid (list, not Mobject)."
-                )
+                self._err(call.lineno, f"{fn}(self.mobjects) is invalid (list, not Mobject).")
         elif isinstance(fn_node, ast.Attribute):
-            # Reject empty/literal Scene.play calls, unguarded *mobjects, and wait(<=0).
-            s_attr = _self_attr(fn_node, ast.Load) if self._in_scene else None
-            if s_attr == "play":
-                self._check_scene_play(call)
-            elif s_attr == "wait":
-                kws = [k.value for k in call.keywords if k.arg == "duration"]
-                dur = call.args[0] if call.args else (kws[0] if kws else None)
-                if dur is not None and _is_non_positive_num(dur):
-                    self._err(call.lineno, "self.wait(duration) requires duration > 0.")
-            elif (
-                fn_node.attr == "get"
-                and isinstance(fn_node.value, ast.Name)
-                and fn_node.value.id in self.table_vars
-            ):
-                if len(call.args) != 1 or call.keywords:
-                    self._err(
-                        call.lineno, "LocaleStringTable.get(key) takes strictly 1 positional arg."
-                    )
-                arg0 = call.args[0] if call.args else None
-                if (
-                    self.allowed_keys is not None
-                    and isinstance(arg0, ast.Constant)
-                    and isinstance(k := arg0.value, str)
-                    and k not in self.allowed_keys
-                ):
-                    self._err(call.lineno, f"Bad key {k!r}; valid={sorted(self.allowed_keys)}")
+            self._attr_call(fn_node, call)
+
+    def _attr_call(self, fn_node: ast.Attribute, call: ast.Call) -> None:
+        """Validate `Scene.play`/`wait`, `BeatClock.spend`/`at`, and `strings.get` calls."""
+        s_attr = _self_attr(fn_node, ast.Load) if self._in_scene else None
+        val_id = fn_node.value.id if isinstance(fn_node.value, ast.Name) else ""
+        if s_attr == "play":
+            self._check_scene_play(call)
+        elif s_attr == "wait":
+            dur = _call_arg(call, 0, "duration")
+            if dur is not None and _is_non_positive_num(dur):
+                self._err(call.lineno, "self.wait(duration) requires duration > 0.")
+        elif val_id in self.clock_vars:
+            # Enforce float timestamps on `spend` and string tokens on `at`.
+            a0 = _call_arg(call, 0, "target_time" if fn_node.attr == "spend" else "word")
+            if isinstance(a0, ast.Constant):
+                is_num = not isinstance(a0.value, bool) and isinstance(a0.value, (int, float))
+                if fn_node.attr == "spend" and not is_num:
+                    self._err(call.lineno, "BeatClock.spend(t) needs float; use clock.at('word').")
+                elif fn_node.attr == "at" and not isinstance(a0.value, str):
+                    self._err(call.lineno, "BeatClock.at(word) requires a spoken word string.")
+        elif val_id in self.table_vars and fn_node.attr == "get":
+            # Require single literal/variable key lookup matching manifest keys.
+            if len(call.args) != 1 or call.keywords:
+                self._err(
+                    call.lineno, "LocaleStringTable.get(key) takes strictly 1 positional arg."
+                )
+            arg0 = call.args[0] if call.args else None
+            k = arg0.value if isinstance(arg0, ast.Constant) else None
+            if self.allowed_keys is not None and isinstance(k, str) and k not in self.allowed_keys:
+                self._err(call.lineno, f"Bad key {k!r}; valid={sorted(self.allowed_keys)}")
 
     def _check_scene_play(self, call: ast.Call) -> None:
         """Validate `self.play(...)` receives non-empty Manim `Animation` expressions.

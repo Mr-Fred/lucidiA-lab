@@ -225,15 +225,23 @@ def evaluate_gate_a(
     # Sort frames chronologically so consecutive freeze detection is order-independent.
     ordered = sorted(frames, key=lambda frame: (frame.timestamp_seconds, frame.frame_index))
     clipped: list[int] = []
+    clipped_details: list[str] = []
     blank: list[int] = []
     frozen: list[int] = []
     overlapping: list[int] = []
+    overlap_details: list[str] = []
     max_observed_iou = 0.0
     prev_hash: str | None = None
 
     # Inspect each frame deterministically for clipping, blankness, freeze, and overlap.
     for frame in ordered:
-        if any(box.clips_margin(margin) for box in frame.boxes):
+        frame_clipped = False
+        for box in frame.boxes:
+            if box.clips_margin(margin):
+                frame_clipped = True
+                if lbl := box.label.strip():
+                    clipped_details.append(f"frame {frame.frame_index}:{lbl}")
+        if frame_clipped:
             clipped.append(frame.frame_index)
         if frame.is_blank or (
             frame.active_pixel_ratio is not None
@@ -257,12 +265,20 @@ def evaluate_gate_a(
                     max_observed_iou = iou_val
                 if iou_val > max_iou:
                     frame_overlapped = True
+                    b1 = frame.boxes[i].label.strip()
+                    b2 = frame.boxes[j].label.strip()
+                    if b1 or b2:
+                        overlap_details.append(
+                            f"frame {frame.frame_index}: {b1 or 'box'} vs {b2 or 'box'} "
+                            f"IoU={iou_val:.2f}"
+                        )
         if frame_overlapped:
             overlapping.append(frame.frame_index)
 
     # Summarize each defect category into explicit human-readable violations.
     if clipped:
-        violations.append(f"Safe-margin border clipping on frames: {clipped}.")
+        clip_suffix = f" ({', '.join(dict.fromkeys(clipped_details))})." if clipped_details else "."
+        violations.append(f"Safe-margin border clipping on frames: {clipped}{clip_suffix}")
     if blank:
         violations.append(f"Blank frames detected: {blank}.")
     if frozen:
@@ -271,7 +287,10 @@ def evaluate_gate_a(
             "(animate continuously across the full duration; avoid long self.wait pauses)."
         )
     if overlapping:
-        violations.append(f"Bounding-box overlap (IoU > {max_iou:.2f}) on frames: {overlapping}.")
+        ov_suffix = f" ({', '.join(dict.fromkeys(overlap_details))})." if overlap_details else "."
+        violations.append(
+            f"Bounding-box overlap (IoU > {max_iou:.2f}) on frames: {overlapping}{ov_suffix}"
+        )
 
     return GateAReport(
         passed=len(violations) == 0,
