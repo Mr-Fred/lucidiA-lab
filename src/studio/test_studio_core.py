@@ -907,6 +907,32 @@ def test_p2_ec06_gate_a_pixel_qa_and_critique_verdict() -> None:
     joined_violations = "\n".join(bad_report.violations)
     assert "scene=6.00s is too long vs audio=5.00s" in joined_violations
     assert "avoid long self.wait pauses" in joined_violations
+    assert (
+        joined_violations.endswith(f"({defective_frames[0].frame_index}).")
+        or "frames: [2]." in joined_violations
+    )
+
+    # Verify named box labels appear in clipping and overlap violations when provided.
+    labeled_frames = [
+        FrameTelemetry(
+            frame_index=0,
+            timestamp_seconds=0.0,
+            boxes=(
+                BoundingBox(x_min=0.01, y_min=0.2, x_max=0.4, y_max=0.5, label="text:Ghost"),
+                BoundingBox(
+                    x_min=0.1, y_min=0.2, x_max=0.42, y_max=0.5, label="card:Virtual Clock"
+                ),
+            ),
+            frame_hash="lb0",
+            active_pixel_ratio=0.3,
+        )
+    ]
+    labeled_rep = evaluate_gate_a(
+        labeled_frames, scene_duration_seconds=5.0, alignment_duration_seconds=5.0
+    )
+    labeled_msg = "\n".join(labeled_rep.violations)
+    assert "frame 0:text:Ghost" in labeled_msg
+    assert "frame 0: text:Ghost vs card:Virtual Clock IoU=" in labeled_msg
 
     # Invalid kwargs raise PixelQaError; invalid BoundingBox or verdict raises ValidationError.
     with pytest.raises(PixelQaError):
