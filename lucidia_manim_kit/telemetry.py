@@ -89,6 +89,22 @@ def _children_of(mob: Any) -> list[Any]:
     return list(raw) if raw else []
 
 
+# Safely read fill or stroke opacity without triggering Manim `Group.__getattr__` crashes.
+def _safe_opacity(mob: Any, method_name: str, attr_name: str) -> float | None:
+    """Return numeric opacity from attribute or getter, or `None` if unsupported."""
+    raw = getattr(mob, attr_name, None)
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    fn = getattr(mob, method_name, None)
+    if not callable(fn):
+        return None
+    try:
+        val = fn()
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return float(val) if isinstance(val, (int, float)) else None
+
+
 # Return False when a mobject is effectively faded out / invisible.
 def _is_visible(mob: Any, *, is_container: bool) -> bool:
     """Return True when `mob` should be treated as visually present."""
@@ -97,14 +113,9 @@ def _is_visible(mob: Any, *, is_container: bool) -> bool:
         return False
     if is_container:
         return True
-    fill_fn = getattr(mob, "get_fill_opacity", None)
-    stroke_fn = getattr(mob, "get_stroke_opacity", None)
-    if callable(fill_fn) or callable(stroke_fn):
-        f_op = float(fill_fn()) if callable(fill_fn) else 0.0
-        s_op = float(stroke_fn()) if callable(stroke_fn) else 0.0
-        if max(f_op, s_op) <= 0.02:
-            return False
-    return True
+    f_op = _safe_opacity(mob, "get_fill_opacity", "fill_opacity")
+    s_op = _safe_opacity(mob, "get_stroke_opacity", "stroke_opacity")
+    return not ((f_op is not None or s_op is not None) and max(f_op or 0.0, s_op or 0.0) <= 0.02)
 
 
 # Derive concise human-readable telemetry label for Gate A repair messages.

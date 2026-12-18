@@ -398,9 +398,11 @@ def build_localize_prompt(
         f"string_keys={keys_json} beat_ids={beats_id_json}\nbeats={beats_summary}\n{fenced}\n"
         f"CHECKLIST: Call `verify_localized_pack` then `submit_localized_pack` for "
         f"locale={fp.locale} (do NOT print raw JSON text). Pass `title` (non-empty string), "
-        f"`description` (non-empty string), `strings` (dict mapping each key in {keys_json} to "
-        f"an on-screen string), and `narration_beats` (dict mapping each beat_id in "
-        f"{beats_id_json} to a plain spoken string, never nested objects). Include EVERY "
+        f"`description` (non-empty string), `strings` (JSON array of "
+        f'{{"key": "<string_key>", "text": "<on-screen string>"}} objects covering every key in '
+        f"{keys_json}), and `narration_beats` (JSON array of "
+        f'{{"beat_id": "<beat_id>", "text": "<plain spoken string>"}} objects covering every '
+        f"beat_id in {beats_id_json}, never nested objects). Include EVERY "
         f"placeholder from {tokens_json} verbatim (exact uppercase X1000X spelling, never "
         "translated, guessed, or omitted, even when locale=en-US) in `narration_beats` or "
         "`strings`."

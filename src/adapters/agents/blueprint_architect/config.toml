@@ -6,3 +6,4 @@ include_contents = "default"
 shared_tools = ["request_clarification"]
 local_tools = ["submit_blueprint"]
 skills_subdir = "skills"
+think = false

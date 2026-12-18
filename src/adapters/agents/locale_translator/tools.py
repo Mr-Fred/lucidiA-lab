@@ -21,6 +21,34 @@ from src.studio.exceptions import StudioError
 from src.studio.locale_pack import LocalizedScriptPack
 
 
+# Coerce list-of-entries or mapping arguments into a flat dict for Pydantic validation.
+def _coerce_keyed_text_map(
+    raw: list[dict[str, str]] | dict[str, Any],
+    *,
+    key_fields: tuple[str, ...],
+) -> dict[str, Any] | list[dict[str, str]]:
+    """Convert `[{key/beat_id, text}]` arrays or dicts into `{id: text}` mappings.
+
+    Accepting list-of-objects keeps dynamic `string_keys`/`beat_id` values (including
+    dotted or hyphenated IDs) as JSON string values rather than object keys, avoiding
+    Ollama Gemma 4 unquoted-key tool-call parser HTTP 500s while keeping legacy dicts valid.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, list):
+        return raw
+    out: dict[str, Any] = {}
+    for item in raw:
+        if not isinstance(item, Mapping):
+            return raw
+        key = next((item[k] for k in key_fields if k in item), None)
+        val = item.get("text", item.get("value"))
+        if not isinstance(key, str) or not key.strip() or val is None:
+            return raw
+        out[key] = val
+    return out
+
+
 # Shared deterministic validator converting candidate fields into errors or LocalizedScriptPack.
 def _validate_and_assemble(
     payload: dict[str, Any],
@@ -41,8 +69,10 @@ def _validate_and_assemble(
             "TRANSLATION_SCHEMA_INVALID",
             issues or [str(err)],
             [
-                "Pass non-empty title and description strings, and map each beat_id in "
-                "narration_beats to a plain spoken string (not a nested dict).",
+                "Pass non-empty title and description strings, strings as "
+                '[{"key": "<string_key>", "text": "<on-screen string>"}], and narration_beats as '
+                '[{"beat_id": "<beat_id>", "text": "<plain spoken string>"}] '
+                "(plain spoken string values, never nested dicts).",
             ],
         )
     # Run key, beat, and X1000X checks before allowing pack assembly.
@@ -73,8 +103,8 @@ def build_translator_tools(
     """
 
     def _run_check(
-        strings: dict[str, Any],
-        narration_beats: dict[str, Any],
+        strings: list[dict[str, str]] | dict[str, Any],
+        narration_beats: list[dict[str, str]] | dict[str, Any],
         title: str,
         description: str,
         hashtags: list[str] | None = None,
@@ -83,8 +113,10 @@ def build_translator_tools(
         """Normalize optional args and validate into a `LocalizedScriptPack` or error dict."""
         return _validate_and_assemble(
             {
-                "strings": strings,
-                "narration_beats": narration_beats,
+                "strings": _coerce_keyed_text_map(strings, key_fields=("key", "string_key", "id")),
+                "narration_beats": _coerce_keyed_text_map(
+                    narration_beats, key_fields=("beat_id", "key", "id")
+                ),
                 "title": title,
                 "description": description,
                 "hashtags": hashtags or [],
@@ -97,8 +129,8 @@ def build_translator_tools(
         )
 
     def _verify(
-        strings: dict[str, Any],
-        narration_beats: dict[str, Any],
+        strings: list[dict[str, str]] | dict[str, Any],
+        narration_beats: list[dict[str, str]] | dict[str, Any],
         title: str,
         description: str,
         hashtags: list[str] | None = None,
@@ -112,8 +144,8 @@ def build_translator_tools(
         return err if err is not None else {"ok": True, "verified": True}
 
     def _submit(
-        strings: dict[str, Any],
-        narration_beats: dict[str, Any],
+        strings: list[dict[str, str]] | dict[str, Any],
+        narration_beats: list[dict[str, str]] | dict[str, Any],
         title: str,
         description: str,
         hashtags: list[str] | None = None,

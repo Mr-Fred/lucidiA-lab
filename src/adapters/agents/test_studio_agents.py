@@ -954,6 +954,14 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         )
         assert nested_beats["ok"] is False
         assert "plain spoken string" in " ".join(nested_beats["fix_hints"])
+        # Array-of-objects shape avoids dotted/hyphenated object keys in Ollama Gemma 4 parser.
+        array_ok = fn(
+            strings=[{"key": "beat.1.title", "text": "X1000X"}],
+            narration_beats=[{"beat_id": "beat-1", "text": "X1001X"}],
+            title="Title",
+            description="Desc",
+        )
+        assert array_ok["ok"] is True
 
     # scene_coder lint feedback highlights both layout=layout and font_profile=font on kit calls.
     missing_kw_src = (
