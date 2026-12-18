@@ -12,10 +12,11 @@ from lucidia_manim_kit.components import (
     attribution_footer,
     code_card,
     dim_and_reveal_tex,
+    feature_cards,
     safe_text,
 )
 
-# Re-export pure Python layout, BeatClock, localization, and SRT primitives.
+# Re-export pure Python layout, BeatClock, BeatStage, localization, and SRT primitives.
 from lucidia_manim_kit.layout import (
     BeatClock,
     CanvasLayout,
@@ -24,16 +25,19 @@ from lucidia_manim_kit.layout import (
     srt_from_alignment,
     wrap_localized_text,
 )
+from lucidia_manim_kit.stage import BeatStage
 
 # Explicit alphabetically sorted package exports required by Ruff RUF022.
 __all__ = [
     "BeatClock",
+    "BeatStage",
     "CanvasLayout",
     "LocaleStringTable",
     "architecture_dag",
     "attribution_footer",
     "code_card",
     "dim_and_reveal_tex",
+    "feature_cards",
     "load_scene_workspace",
     "safe_text",
     "srt_from_alignment",
