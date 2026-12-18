@@ -129,7 +129,10 @@ def _mob_label(mob: Any) -> str:
 # Detect an untagged single-frame card containing nested text labels inside its border.
 def _framed_card_label(children: list[Any]) -> str | None:
     """Return a merged card label when `children` is one frame enclosing text labels."""
-    if len(children) < 2 or any(_children_of(ch) for ch in children):
+    # Ignore glyph/line submobjects nested inside leaf text/TeX/code classes.
+    if len(children) < 2 or any(
+        _children_of(ch) for ch in children if type(ch).__name__ not in _LEAF_TEXT_CLASSES
+    ):
         return None
     texts: list[tuple[Any, tuple[float, float, float, float]]] = []
     shapes: list[tuple[Any, tuple[float, float, float, float]]] = []

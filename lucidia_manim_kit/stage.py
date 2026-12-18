@@ -86,8 +86,12 @@ class BeatStage:
             footer = attribution_footer(attribution_text, layout=layout, font_profile=font_profile)
             scene.add(footer)
             _register_ids((footer,), self._persistent_ids)
-            footer_pos = getattr(footer, "pos", [0.0, layout.y_min_safe + 0.25, 0.0])
-            footer_top = float(footer_pos[1]) + _mob_dim(footer, "height", 0.36) / 2.0
+            get_top = getattr(footer, "get_top", None)
+            if callable(get_top):
+                footer_top = float(get_top()[1])
+            else:
+                footer_pos = getattr(footer, "pos", [0.0, layout.y_min_safe + 0.25, 0.0])
+                footer_top = float(footer_pos[1]) + _mob_dim(footer, "height", 0.36) / 2.0
 
         # Add a thin persistent timeline progress bar directly above the footer pill.
         self._bar_y = footer_top + 0.14

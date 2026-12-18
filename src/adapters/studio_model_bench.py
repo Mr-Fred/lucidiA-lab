@@ -231,7 +231,7 @@ async def run_model_bench(
                 bp = await run_blueprint_architect(
                     brief=brief,
                     visual_style=visual_style,
-                    aspect_profile=bp_aspect(brief),
+                    aspect_profile=_bp_aspect(brief),
                     endpoint=ep_bp,
                     ctx=ctx,
                 )
@@ -273,7 +273,7 @@ async def run_model_bench(
             except BudgetExceededError:
                 raise
             except LucidiaError as err:
-                # Record failure and skip downstream stages dependent on missing blueprint.
+                # Record localization failure and skip Stage 3 scene coding requiring a pack.
                 c, in_t, out_t, sec = metered.metrics()
                 rows.append(
                     BenchRow(
@@ -302,7 +302,7 @@ async def run_model_bench(
             except BudgetExceededError:
                 raise
             except LucidiaError as err:
-                # Record failure and skip downstream stages dependent on missing blueprint.
+                # Record scene-coding failure observation for this model and brief.
                 c, in_t, out_t, sec = metered.metrics()
                 rows.append(
                     BenchRow(
@@ -313,8 +313,15 @@ async def run_model_bench(
 
 
 # Map target SynthesisBrief video format cleanly to AspectProfile without ADK imports.
-def bp_aspect(brief: SynthesisBrief) -> Any:
-    """Resolve `AspectProfile` corresponding to `brief.target_format`."""
+def _bp_aspect(brief: SynthesisBrief) -> Any:
+    """Resolve `AspectProfile` corresponding to `brief.target_format`.
+
+    Args:
+        brief: Verified `SynthesisBrief` specifying `target_format`.
+
+    Returns:
+        Matching `AspectProfile` (`PORTRAIT_9X16` or `LANDSCAPE_16X9`).
+    """
     from src.curation.content_models import VideoFormat
     from src.studio.models import AspectProfile
 

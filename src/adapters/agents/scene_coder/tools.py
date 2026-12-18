@@ -86,11 +86,17 @@ def check_scene_source(
             if snippets
             else "Fix every listed lint issue in your source_code and return the full script."
         ]
-        kit_names = ("safe_text", "code_card", "architecture_dag", "attribution_footer")
+        kit_names = (
+            "safe_text",
+            "code_card",
+            "architecture_dag",
+            "feature_cards",
+            "attribution_footer",
+        )
         if any(name in issue for issue in rpt.issues for name in kit_names):
             hints.append(
                 "Pass BOTH layout=layout and font_profile=font as keyword arguments to "
-                "safe_text, code_card, architecture_dag, and attribution_footer "
+                "safe_text, code_card, architecture_dag, feature_cards, and attribution_footer "
                 "(or call load_skill('manim-scene-coder'))."
             )
         return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)

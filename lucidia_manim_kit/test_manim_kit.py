@@ -690,3 +690,56 @@ def test_beat_stage_auto_clear_motion_and_telemetry_hook(
     assert getattr(mod.Scene, "_lucidia_telemetry_hooked", False) is False
     mob_json = json.loads((tmp_path / "mobject_telemetry.json").read_text(encoding="utf-8"))
     assert len(mob_json["snapshots"]) >= 3
+
+
+# Verify Text glyph submobjects, Group.get_top footer anchor, and feature_cards lint hint.
+def test_audit_text_submobjects_footer_get_top_and_feature_cards_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify leaf Text glyph submobjects merge, footer uses `get_top()`, and hint fires."""
+    from src.adapters.agents.scene_coder.tools import check_scene_source
+    from src.studio.models import VisualStyle
+
+    mod = _install_geo_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. Untagged Group(RoundedRectangle, Text) where Text has nested glyph submobjects -> 1 card.
+    glyph_text = mod.Text("Card Title")
+    glyph_text.submobjects = [mod.RoundedRectangle(width=0.3, height=0.3)]
+    untagged_card = mod.Group(mod.RoundedRectangle(width=4.0, height=1.4), glyph_text)
+    scene1 = mod.Scene()
+    scene1.add(untagged_card)
+    boxes = extract_scene_bounding_boxes(scene1, ly)
+    assert len(boxes) == 1
+    assert boxes[0].label == "card:Card Title"
+
+    # 2. Manim-like Group footer implementing get_top() without `.pos` pins progress bar via top.
+    class _FooterStub:
+        """Minimal footer stub exposing `get_top()` without any `.pos` attribute."""
+
+        _lucidia_atomic_box = True
+        _lucidia_label = "footer:CC-BY-4.0"
+
+        def get_top(self) -> list[float]:
+            """Return top anchor Y coordinate `-3.10` in Manim world coordinates."""
+            return [0.0, -3.10, 0.0]
+
+    footer_stub = _FooterStub()
+    assert not hasattr(footer_stub, "pos")
+    monkeypatch.setattr("lucidia_manim_kit.stage.attribution_footer", lambda *a, **kw: footer_stub)
+    scene2 = mod.Scene()
+    stage = BeatStage(scene2, layout=ly, font_profile=en, attribution_text="CC-BY-4.0")
+    assert stage._bar_y == pytest.approx(-3.10 + 0.14, abs=1e-6)
+
+    # 3. Invalid feature_cards kwarg surfaces `feature_cards` inside fix_hints.
+    bad_src = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import feature_cards\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(feature_cards([('A', 'B')], bogus=1))\n"
+    )
+    res = check_scene_source(bad_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert res["ok"] is False
+    assert any("feature_cards" in hint for hint in res["fix_hints"])
