@@ -597,6 +597,10 @@ def load_scene_workspace(
 
     layout = CanvasLayout.for_aspect(aspect_enum)
     font_profile = resolve_locale_font_profile(canonical)
+    # Install fail-safe Gate A mobject telemetry hook when Manim is active.
+    from lucidia_manim_kit.telemetry import install_manim_telemetry_hook
+
+    install_manim_telemetry_hook(layout=layout, work_dir=base)
     return (layout, clock, strings, font_profile)
 
 
