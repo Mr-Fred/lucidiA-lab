@@ -19,21 +19,25 @@ import pytest
 
 from lucidia_manim_kit import (
     BeatClock,
+    BeatStage,
     CanvasLayout,
     LocaleStringTable,
     architecture_dag,
     attribution_footer,
     code_card,
     dim_and_reveal_tex,
+    feature_cards,
     load_scene_workspace,
     safe_text,
     srt_from_alignment,
     wrap_localized_text,
 )
+from lucidia_manim_kit.telemetry import extract_scene_bounding_boxes
 from src.curation.exceptions import LocaleError
 from src.curation.locale_policy import resolve_locale_font_profile
 from src.studio.exceptions import AudioQaError, RenderError, StudioError
 from src.studio.models import AlignmentTrack, AspectProfile, WordTiming
+from src.studio.pixel_qa import FrameTelemetry, evaluate_gate_a
 from src.studio.static_guard import validate_manim_source
 
 _KIT_DIR = Path(__file__).resolve().parent
@@ -366,3 +370,376 @@ def test_realistic_manim_scene_passes_static_guard() -> None:
         "        self.wait(ck.spend(ck.at('cache')))\n"
         "        if ck.remaining() > 0.05: self.wait(ck.remaining())\n"
     )
+
+
+# Geometry-accurate fake Manim stubs testing non-overlap, BeatStage, and telemetry hooks.
+def _install_geo_manim(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """Install a geometry-accurate stub `manim` module inside `sys.modules`."""
+
+    class _GeoMob:
+        """Fake Manim mobject accurately tracking center, dimensions, and group transforms."""
+
+        def __init__(self, width: float = 1.6, height: float = 0.6, **kwargs: Any) -> None:
+            self.width = float(width)
+            self.height = float(height)
+            self.pos = [0.0, 0.0, 0.0]
+            self.opacity = 1.0
+            self.kwargs = kwargs
+
+        @property
+        def animate(self) -> Any:
+            """Return an animate proxy forwarding `.scale` to mutate geometry in place."""
+            mob = self
+
+            class _AnimProxy:
+                def scale(self, factor: float) -> _GeoMob:
+                    return mob.scale(factor)
+
+            return _AnimProxy()
+
+        def scale(self, factor: float) -> _GeoMob:
+            self.width *= factor
+            self.height *= factor
+            return self
+
+        def move_to(self, pos: list[float]) -> _GeoMob:
+            self.pos = [float(pos[0]), float(pos[1]), float(pos[2]) if len(pos) > 2 else 0.0]
+            return self
+
+        def set_opacity(self, value: float) -> _GeoMob:
+            self.opacity = float(value)
+            return self
+
+        def get_center(self) -> list[float]:
+            return list(self.pos)
+
+        def get_left(self) -> list[float]:
+            return [self.pos[0] - self.width / 2.0, self.pos[1], 0.0]
+
+        def get_right(self) -> list[float]:
+            return [self.pos[0] + self.width / 2.0, self.pos[1], 0.0]
+
+        def get_bottom(self) -> list[float]:
+            return [self.pos[0], self.pos[1] - self.height / 2.0, 0.0]
+
+        def get_top(self) -> list[float]:
+            return [self.pos[0], self.pos[1] + self.height / 2.0, 0.0]
+
+    class _GeoGroup(_GeoMob):
+        """Composite `Group` tracking children bounds and propagating shifts/scales."""
+
+        def __init__(self, *children: Any) -> None:
+            self.children = list(children)
+            super().__init__(width=1.0, height=0.5)
+            self._recompute_bounds()
+
+        def _recompute_bounds(self) -> None:
+            if not self.children:
+                return
+            min_x = min(c.get_left()[0] for c in self.children)
+            max_x = max(c.get_right()[0] for c in self.children)
+            min_y = min(c.get_bottom()[1] for c in self.children)
+            max_y = max(c.get_top()[1] for c in self.children)
+            self.pos = [(min_x + max_x) / 2.0, (min_y + max_y) / 2.0, 0.0]
+            self.width = max(0.01, max_x - min_x)
+            self.height = max(0.01, max_y - min_y)
+
+        def move_to(self, pos: list[float]) -> _GeoGroup:
+            dx = float(pos[0]) - self.pos[0]
+            dy = float(pos[1]) - self.pos[1]
+            for ch in self.children:
+                ch.move_to([ch.pos[0] + dx, ch.pos[1] + dy, 0.0])
+            self._recompute_bounds()
+            return self
+
+        def scale(self, factor: float) -> _GeoGroup:
+            cx, cy = self.pos[0], self.pos[1]
+            for ch in self.children:
+                ch.scale(factor)
+                ch.move_to([cx + (ch.pos[0] - cx) * factor, cy + (ch.pos[1] - cy) * factor, 0.0])
+            self._recompute_bounds()
+            return self
+
+    class _Text(_GeoMob):
+        def __init__(self, text: str, **kwargs: Any) -> None:
+            lines = text.splitlines() or [text]
+            w = max(0.4, max(len(ln) for ln in lines) * 0.22)
+            super().__init__(width=w, height=0.45 * len(lines), text=text, **kwargs)
+
+    class _RoundedRectangle(_GeoMob):
+        def __init__(self, **kwargs: Any) -> None:
+            w = float(kwargs.pop("width", 2.0))
+            h = float(kwargs.pop("height", 1.0))
+            super().__init__(width=w, height=h, **kwargs)
+
+    class _Arrow(_GeoMob):
+        def __init__(self, start: list[float], end: list[float], **kwargs: Any) -> None:
+            w = max(0.2, abs(float(end[0]) - float(start[0])))
+            h = max(0.2, abs(float(end[1]) - float(start[1])))
+            super().__init__(width=w, height=h, **kwargs)
+            self.move_to([(start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0, 0.0])
+
+    class _CurvedArrow(_Arrow):
+        pass
+
+    class _Line(_Arrow):
+        pass
+
+    class _Anim:
+        def __init__(self, target: Any, *extra: Any, **kwargs: Any) -> None:
+            self.target = target
+            self.extra = extra
+            self.kwargs = kwargs
+
+    class _FadeIn(_Anim):
+        pass
+
+    class _FadeOut(_Anim):
+        pass
+
+    class _Transform(_Anim):
+        pass
+
+    # Align class names with Manim connector exclusion lists in telemetry.py.
+    _Text.__name__ = "Text"
+    _Arrow.__name__ = "Arrow"
+    _CurvedArrow.__name__ = "CurvedArrow"
+    _Line.__name__ = "Line"
+
+    class _Scene:
+        """Fake Manim `Scene` maintaining live `.mobjects`, `.renderer.time`, and hooks."""
+
+        def __init__(self) -> None:
+            self.mobjects: list[Any] = []
+            self.foreground_mobjects: list[Any] = []
+            self.camera = types.SimpleNamespace(background_color="#000000")
+            self.renderer = types.SimpleNamespace(time=0.0)
+            self.plays: list[Any] = []
+
+        def add(self, *mobs: Any) -> None:
+            for mob in mobs:
+                if mob not in self.mobjects:
+                    self.mobjects.append(mob)
+
+        def remove(self, *mobs: Any) -> None:
+            self.mobjects = [m for m in self.mobjects if m not in mobs]
+
+        def play(self, *anims: Any, **kwargs: Any) -> None:
+            dt = float(kwargs.get("run_time", 1.0))
+            self.renderer.time += dt
+            for anim in anims:
+                if isinstance(anim, _FadeIn) and anim.target not in self.mobjects:
+                    self.mobjects.append(anim.target)
+                elif isinstance(anim, _FadeOut) and anim.target in self.mobjects:
+                    self.mobjects.remove(anim.target)
+            self.plays.append((anims, kwargs))
+
+        def wait(self, duration: float = 1.0) -> None:
+            self.renderer.time += float(duration)
+
+        def tear_down(self) -> None:
+            pass
+
+    mod = types.ModuleType("manim")
+    mod.DOWN = [0.0, -1.0, 0.0]  # type: ignore[attr-defined]
+    mod.ORIGIN = [0.0, 0.0, 0.0]  # type: ignore[attr-defined]
+    mod.Group = _GeoGroup  # type: ignore[attr-defined]
+    mod.Text = _Text  # type: ignore[attr-defined]
+    mod.RoundedRectangle = _RoundedRectangle  # type: ignore[attr-defined]
+    mod.Arrow = _Arrow  # type: ignore[attr-defined]
+    mod.CurvedArrow = _CurvedArrow  # type: ignore[attr-defined]
+    mod.Line = _Line  # type: ignore[attr-defined]
+    mod.FadeIn = _FadeIn  # type: ignore[attr-defined]
+    mod.FadeOut = _FadeOut  # type: ignore[attr-defined]
+    mod.Transform = _Transform  # type: ignore[attr-defined]
+    mod.Scene = _Scene  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "manim", mod)
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name: mod if name == "manim" else importlib.__import__(name),
+    )
+    return mod
+
+
+# Verify DAG/cards never collide on 16:9 or 9:16 and curved edges exclude telemetry.
+def test_architecture_dag_and_feature_cards_no_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `architecture_dag` and `feature_cards` prevent overlap across 16:9 and 9:16."""
+    mod = _install_geo_manim(monkeypatch)
+    fr = resolve_locale_font_profile("en-US")
+
+    # Exercise 3 wide-label nodes plus skip (0->2) and feedback (2->0) edges across aspects.
+    for aspect in (AspectProfile.LANDSCAPE_16X9, AspectProfile.PORTRAIT_9X16):
+        ly = CanvasLayout.for_aspect(aspect)
+        scene = mod.Scene()
+        dag = architecture_dag(
+            [
+                ("e1", "Event Jumping (Short-term)"),
+                ("e2", "Virtual Clock Sync"),
+                ("e3", "Targeted Log Pull"),
+            ],
+            [("e1", "e2"), ("e2", "e3"), ("e1", "e3"), ("e3", "e1")],
+            layout=ly,
+            font_profile=fr,
+        )
+        scene.add(dag)
+        boxes = extract_scene_bounding_boxes(scene, ly)
+        # Only the 3 node cards appear (4 Arrow/CurvedArrow connectors are excluded).
+        assert len(boxes) == 3
+        assert all(not box.clips_margin(ly.safe_margin) for box in boxes)
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                assert boxes[i].iou(boxes[j]) == 0.0
+        curved = [c for c in dag.children if type(c).__name__ == "CurvedArrow"]
+        assert len(curved) == 2 and all(c._lucidia_ignore_telemetry for c in curved)
+
+    # Verify feature_cards prevents overlap for 2-column horizontal and 4-card portrait stacks.
+    for aspect, cards in (
+        (AspectProfile.LANDSCAPE_16X9, [("Week 1", "Baseline metric"), ("Week N", "Rolling sync")]),
+        (
+            AspectProfile.PORTRAIT_9X16,
+            [("Step 1", "Read"), ("Step 2", "Plan"), ("Step 3", "Code"), ("Step 4", "Verify")],
+        ),
+    ):
+        ly = CanvasLayout.for_aspect(aspect)
+        scene = mod.Scene()
+        scene.add(feature_cards(cards, layout=ly, font_profile=fr))
+        boxes = extract_scene_bounding_boxes(scene, ly)
+        assert len(boxes) == len(cards)
+        assert all(not box.clips_margin(ly.safe_margin) for box in boxes)
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                assert boxes[i].iou(boxes[j]) == 0.0
+
+
+# Verify BeatStage clearing, motion, offscreen clamping, and workspace telemetry hook restore.
+def test_beat_stage_auto_clear_motion_and_telemetry_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `BeatStage` clears ghost mobjects, keeps footer, and flushes/restores hooks."""
+    mod = _install_geo_manim(monkeypatch)
+    orig_play, orig_wait, orig_td = mod.Scene.play, mod.Scene.wait, mod.Scene.tear_down
+
+    # Prepare workspace so load_scene_workspace installs the Manim telemetry hook.
+    (tmp_path / "locales").mkdir()
+    (tmp_path / "alignment.json").write_text(_make_alignment("en-US").model_dump_json())
+    (tmp_path / "locales" / "en-US.json").write_text(
+        json.dumps({"locale": "en-US", "strings": {"b1": "Beat 1", "b2": "Beat 2"}})
+    )
+    ly, ck, st, fp = load_scene_workspace(aspect="16:9", work_dir=tmp_path)
+    assert getattr(mod.Scene, "_lucidia_telemetry_hooked", False) is True
+
+    scene = mod.Scene()
+    stage = BeatStage(
+        scene,
+        layout=ly,
+        font_profile=fp,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=ck.total_duration,
+    )
+    assert scene.camera.background_color == "#0B1120"
+
+    # Present Beat 1 alongside a stray mobject and verify spotlight keeps scale exact 1.0x.
+    stray = mod.Text("ghost overlay")
+    scene.add(stray)
+    c1 = feature_cards([("Week 1", "Single Grade")], layout=ly, font_profile=fp)
+    stage.present(c1, header=st.get("b1"), enter_time=0.4)
+    w_before = c1.width
+    stage.spotlight(c1, duration=0.8, scale_factor=1.05)
+    assert c1.width == pytest.approx(w_before, rel=1e-6)
+    stage.hold(1.2)
+
+    # Beat 2 must evict both c1 and stray ghost text while preserving persistent footer pill.
+    c2 = feature_cards([("Week N", "Rolling Window")], layout=ly, font_profile=fp)
+    stage.present(c2, header=st.get("b2"), enter_time=0.4)
+    assert stray not in scene.mobjects and c1 not in scene.mobjects and c2 in scene.mobjects
+    footer_labels = [
+        b.label for b in extract_scene_bounding_boxes(scene, ly) if "footer" in b.label
+    ]
+    assert footer_labels == ["footer:CC-BY-4.0"]
+    assert any(isinstance(anim, mod.Transform) for anims, _ in scene.plays for anim in anims)
+
+    # Offscreen mobjects clamp safely into [0, 1] slivers without error; backdrops ignored.
+    off_left = mod.Text("left offscreen").move_to([-25.0, 0.0, 0.0])
+    off_right = mod.Text("right offscreen").move_to([25.0, 0.0, 0.0])
+    backdrop = mod.RoundedRectangle(width=ly.frame_width, height=ly.frame_height)
+    scene.add(off_left, off_right, backdrop)
+    off_boxes = extract_scene_bounding_boxes(scene, ly)
+    left_box = next(b for b in off_boxes if "left offscreen" in b.label)
+    right_box = next(b for b in off_boxes if "right offscreen" in b.label)
+    assert (left_box.x_min, left_box.x_max) == (0.0, 0.0001)
+    assert (right_box.x_min, right_box.x_max) == (0.9999, 1.0)
+    assert left_box.clips_margin(0.04) and right_box.clips_margin(0.04)
+    assert all("RoundedRectangle" not in b.label for b in off_boxes)
+
+    # Verify Gate A flags offscreen slivers by exact label without raising ValidationError.
+    report = evaluate_gate_a(
+        [FrameTelemetry(frame_index=0, timestamp_seconds=0.0, boxes=off_boxes, frame_hash="h0")],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert report.passed is False
+    assert "text:left offscreen" in "\n".join(report.violations)
+    assert "text:right offscreen" in "\n".join(report.violations)
+
+    # Flush atomic JSON on tear_down and restore original Scene methods cleanly.
+    scene.tear_down()
+    assert mod.Scene.play is orig_play
+    assert mod.Scene.wait is orig_wait
+    assert mod.Scene.tear_down is orig_td
+    assert getattr(mod.Scene, "_lucidia_telemetry_hooked", False) is False
+    mob_json = json.loads((tmp_path / "mobject_telemetry.json").read_text(encoding="utf-8"))
+    assert len(mob_json["snapshots"]) >= 3
+
+
+# Verify Text glyph submobjects, Group.get_top footer anchor, and feature_cards lint hint.
+def test_audit_text_submobjects_footer_get_top_and_feature_cards_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify leaf Text glyph submobjects merge, footer uses `get_top()`, and hint fires."""
+    from src.adapters.agents.scene_coder.tools import check_scene_source
+    from src.studio.models import VisualStyle
+
+    mod = _install_geo_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. Untagged Group(RoundedRectangle, Text) where Text has nested glyph submobjects -> 1 card.
+    glyph_text = mod.Text("Card Title")
+    glyph_text.submobjects = [mod.RoundedRectangle(width=0.3, height=0.3)]
+    untagged_card = mod.Group(mod.RoundedRectangle(width=4.0, height=1.4), glyph_text)
+    scene1 = mod.Scene()
+    scene1.add(untagged_card)
+    boxes = extract_scene_bounding_boxes(scene1, ly)
+    assert len(boxes) == 1
+    assert boxes[0].label == "card:Card Title"
+
+    # 2. Manim-like Group footer implementing get_top() without `.pos` pins progress bar via top.
+    class _FooterStub:
+        """Minimal footer stub exposing `get_top()` without any `.pos` attribute."""
+
+        _lucidia_atomic_box = True
+        _lucidia_label = "footer:CC-BY-4.0"
+
+        def get_top(self) -> list[float]:
+            """Return top anchor Y coordinate `-3.10` in Manim world coordinates."""
+            return [0.0, -3.10, 0.0]
+
+    footer_stub = _FooterStub()
+    assert not hasattr(footer_stub, "pos")
+    monkeypatch.setattr("lucidia_manim_kit.stage.attribution_footer", lambda *a, **kw: footer_stub)
+    scene2 = mod.Scene()
+    stage = BeatStage(scene2, layout=ly, font_profile=en, attribution_text="CC-BY-4.0")
+    assert stage._bar_y == pytest.approx(-3.10 + 0.14, abs=1e-6)
+
+    # 3. Invalid feature_cards kwarg surfaces `feature_cards` inside fix_hints.
+    bad_src = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import feature_cards\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(feature_cards([('A', 'B')], bogus=1))\n"
+    )
+    res = check_scene_source(bad_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert res["ok"] is False
+    assert any("feature_cards" in hint for hint in res["fix_hints"])

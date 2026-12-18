@@ -83,3 +83,46 @@ def test_scene_linter_catches_clock_write_mobjects_list_and_strings_get_arity() 
     assert "Invalid Scene attribute 'self.clock'" in joined
     assert "FadeOut(self.mobjects) is invalid" in joined
     assert "strictly 1 positional arg" in joined
+
+
+# Verify BeatClock.spend/at literal traps, layout.center rejection, and BeatStage pass-path.
+def test_scene_linter_catches_clock_string_layout_center_and_accepts_beat_stage() -> None:
+    """Confirm linter blocks `clock.spend(str)`, `layout.center`, and accepts `BeatStage`."""
+    # Valid BeatStage + feature_cards + ORIGIN scene must pass cleanly.
+    stage_ok = (
+        "from __future__ import annotations\n"
+        "from manim import ORIGIN, Scene\n"
+        "from lucidia_manim_kit import BeatStage, feature_cards, load_scene_workspace\n"
+        "class CleanStageScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
+        "        cards = feature_cards([('A', s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(cards, header=s.get('k1'))\n"
+        "        cards.move_to(ORIGIN)\n"
+        "        st.hold(clk.spend(clk.at('cache')))\n"
+    )
+    assert lint_scene_candidate(
+        stage_ok, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    ).passed
+
+    # Invalid clock.spend("word"), clock.at(1.5), lyt.center, and Create(feature_cards(...)).
+    traps = (
+        "from manim import Create, Scene\n"
+        "from lucidia_manim_kit import feature_cards, load_scene_workspace\n"
+        "class BadStage(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        cards = feature_cards([('A', s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+        "        cards.move_to(lyt.center)\n"
+        "        self.play(Create(cards))\n"
+        "        self.wait(clk.spend('cache'))\n"
+        "        self.wait(clk.at(1.5))\n"
+    )
+    rep = lint_scene_candidate(traps, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",))
+    joined = "\n".join(rep.issues)
+    assert not rep.passed
+    assert "Invalid layout attr '.center'" in joined
+    assert "only works on VMobjects" in joined
+    assert "BeatClock.spend(t) needs float" in joined
+    assert "BeatClock.at(word) requires a spoken word string" in joined

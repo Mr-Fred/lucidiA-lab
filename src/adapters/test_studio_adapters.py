@@ -552,6 +552,115 @@ def test_manim_renderer_time_fits_moderate_overshoot_and_rejects_extreme(tmp_pat
     assert ext_res.scene_duration_seconds == 15.0
 
 
+# Verify timestamp-aligned mobject_telemetry.json merge, setpts scaling, and Gate A detection.
+def test_collect_gate_a_telemetry_timestamp_alignment_and_named_failures(tmp_path: Path) -> None:
+    """Verify `collect_gate_a_telemetry` aligns snapshots by timestamp and detects overlap."""
+    from src.adapters.ffmpeg_frame_telemetry import collect_gate_a_telemetry
+
+    work_dir = tmp_path / "scene_work"
+    work_dir.mkdir()
+    # Build 4 distinct 160x90 non-blank grayscale frames matching LANDSCAPE_16X9 preview luma.
+    raw_gray = b"".join(bytes([120 + idx * 15]) * (160 * 90) for idx in range(4))
+    gray_path = work_dir / "telemetry.gray"
+    mob_path = work_dir / "mobject_telemetry.json"
+
+    # 1. With total_scene_time=12.0s compressed to duration=6.0s via setpts, timestamps halve.
+    snapshots = [
+        {
+            "timestamp_seconds": 0.0,
+            "boxes": [
+                {"x_min": 0.08, "y_min": 0.1, "x_max": 0.4, "y_max": 0.4, "label": "card:Week 1"}
+            ],
+        },
+        {
+            "timestamp_seconds": 6.0,
+            "boxes": [
+                {"x_min": 0.20, "y_min": 0.2, "x_max": 0.55, "y_max": 0.6, "label": "card:Node A"},
+                {"x_min": 0.22, "y_min": 0.2, "x_max": 0.57, "y_max": 0.6, "label": "card:Node B"},
+            ],
+        },
+        {
+            "timestamp_seconds": 12.0,
+            "boxes": [
+                {"x_min": 0.0, "y_min": 0.2, "x_max": 0.3, "y_max": 0.5, "label": "text:Clipped"}
+            ],
+        },
+    ]
+    gray_path.write_bytes(raw_gray)
+    mob_path.write_text(json.dumps({"total_scene_time": 12.0, "snapshots": snapshots}))
+    frames = collect_gate_a_telemetry(
+        work_dir=work_dir,
+        scene_id="s1",
+        locale="en-US",
+        luma_w=160,
+        luma_h=90,
+        duration_seconds=6.0,
+    )
+    # After 2x scaling (0.0, 3.0, 6.0), frame timestamps 0.0, 1.5 -> snap 0; 3.0, 4.5 -> snap 6s.
+    assert frames[0].boxes[0].label == "card:Week 1"
+    assert frames[1].boxes[0].label == "card:Week 1"
+    assert [b.label for b in frames[2].boxes] == ["card:Node A", "card:Node B"]
+    assert [b.label for b in frames[3].boxes] == ["card:Node A", "card:Node B"]
+    assert not gray_path.exists() and not mob_path.exists()
+
+    report = evaluate_gate_a(frames, scene_duration_seconds=6.0, alignment_duration_seconds=6.0)
+    assert report.passed is False
+    assert report.overlapping_frames == (2, 3)
+    joined = "\n".join(report.violations)
+    assert "card:Node A vs card:Node B IoU=0.89" in joined
+
+    # 2. Verify latest-snapshot <= frame_timestamp fallback holds across tpad duration tail.
+    gray_path.write_bytes(raw_gray)
+    mob_path.write_text(
+        json.dumps(
+            {
+                "total_scene_time": 3.0,
+                "snapshots": [
+                    {
+                        "timestamp_seconds": 0.0,
+                        "boxes": [
+                            {
+                                "x_min": 0.1,
+                                "y_min": 0.1,
+                                "x_max": 0.4,
+                                "y_max": 0.4,
+                                "label": "card:A",
+                            }
+                        ],
+                    },
+                    {
+                        "timestamp_seconds": 2.5,
+                        "boxes": [
+                            {
+                                "x_min": 0.01,
+                                "y_min": 0.2,
+                                "x_max": 0.3,
+                                "y_max": 0.5,
+                                "label": "text:Ghost",
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+    )
+    padded_frames = collect_gate_a_telemetry(
+        work_dir=work_dir,
+        scene_id="s1",
+        locale="en-US",
+        luma_w=160,
+        luma_h=90,
+        duration_seconds=6.0,
+    )
+    assert padded_frames[1].boxes[0].label == "card:A"
+    assert padded_frames[2].boxes[0].label == "text:Ghost"
+    assert padded_frames[3].boxes[0].label == "text:Ghost"
+    clip_report = evaluate_gate_a(
+        padded_frames, scene_duration_seconds=6.0, alignment_duration_seconds=6.0
+    )
+    assert "text:Ghost" in "\n".join(clip_report.violations)
+
+
 # Verify DefaultStudioJsonTransport Gemini AFC disabled, API key redaction, and Ollama SSRF guard.
 def test_studio_json_transport_gemini_afc_ollama_redaction_and_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -805,10 +914,16 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
             messages: Sequence[Any],
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
+            think: bool | None = None,
         ) -> ChatResponse:
             """Inspect declared tool names and emit matching valid tool call or JSON."""
             recorded.append(
-                {"endpoint": endpoint, "messages": list(messages), "tools": list(tools)}
+                {
+                    "endpoint": endpoint,
+                    "messages": list(messages),
+                    "tools": list(tools),
+                    "think": think,
+                }
             )
             tool_names = {t.name for t in tools}
             user_txt = next(m.content for m in messages if m.role == "user")
@@ -858,17 +973,10 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
                     input_tokens=150,
                     output_tokens=50,
                 )
-            if "submit_scene_code" in tool_names:
+            if "escalate_to_human" in tool_names and "request_clarification" not in tool_names:
                 return ChatResponse(
-                    text="",
-                    tool_calls=(
-                        ToolCallRequest(
-                            "sc1",
-                            "submit_scene_code",
-                            {"source_code": _CLEAN_MANIM_CODE},
-                        ),
-                    ),
-                    stop_reason=StopReason.TOOL_USE,
+                    text=f"```python\n{_CLEAN_MANIM_CODE}```",
+                    stop_reason=StopReason.END_TURN,
                     input_tokens=120,
                     output_tokens=40,
                 )

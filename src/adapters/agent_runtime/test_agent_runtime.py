@@ -175,9 +175,10 @@ class _ScriptedTransport:
         messages: Sequence[ChatMessage],
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
+        think: bool | None = None,
     ) -> ChatResponse:
         """Record request details and pop the next scripted `ChatResponse`."""
-        # Capture endpoint, ordered messages, tool declarations, and json_mode per turn.
+        # Capture endpoint, ordered messages, tool declarations, json_mode, and think per turn.
         idx = len(self.calls)
         self.calls.append(
             {
@@ -185,6 +186,7 @@ class _ScriptedTransport:
                 "messages": list(messages),
                 "tools": list(tools),
                 "json_mode": json_mode,
+                "think": think,
             }
         )
         return self._responses[idx]
@@ -481,8 +483,50 @@ def test_adk_multi_tool_single_turn_and_stop_reason_contracts(tmp_path: Path) ->
     # Confirm bounded ReflectAndRetryModelPlugin retry recovers on turn 2.
     assert res_mal.final_text == "recovered" and res_mal.llm_turns == 2
 
-    # MAX_TOKENS, SAFETY, and UNKNOWN fail closed with StudioError.
-    for bad_reason in (StopReason.MAX_TOKENS, StopReason.SAFETY, StopReason.UNKNOWN):
+    # Confirm MAX_TOKENS triggers bounded ReflectAndRetryModelPlugin retry for brevity.
+    trunc_transport = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="too long", stop_reason=StopReason.MAX_TOKENS, raw_stop_reason="length"
+            ),
+            ChatResponse(text="short", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    res_trunc = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="retry brevity", local_tools=local_specs),
+            endpoint=ep,
+            transport=trunc_transport,
+        )
+    )
+    assert res_trunc.final_text == "short" and res_trunc.llm_turns == 2
+    assert any(
+        "concisely" in str(tc.arguments)
+        for m in trunc_transport.calls[1]["messages"]
+        for tc in m.tool_calls
+    )
+
+    # Confirm 3 consecutive MAX_TOKENS exhaust retries and surface StudioError.
+    exhaust_tr = _ScriptedTransport(
+        [
+            ChatResponse(text="1", stop_reason=StopReason.MAX_TOKENS, raw_stop_reason="length"),
+            ChatResponse(text="2", stop_reason=StopReason.MAX_TOKENS, raw_stop_reason="length"),
+            ChatResponse(text="3", stop_reason=StopReason.MAX_TOKENS, raw_stop_reason="length"),
+        ]
+    )
+    with pytest.raises(StudioError):
+        asyncio.run(
+            run_agent_bundle(
+                bundle=bundle,
+                request=AgentRequest(user_prompt="always long", local_tools=local_specs),
+                endpoint=ep,
+                transport=exhaust_tr,
+            )
+        )
+
+    # SAFETY and UNKNOWN remain strictly fail-closed with StudioError.
+    for bad_reason in (StopReason.SAFETY, StopReason.UNKNOWN):
         bad_transport = _ScriptedTransport([ChatResponse(text="cut", stop_reason=bad_reason)])
         with pytest.raises(StudioError, match="fail-closed"):
             asyncio.run(
@@ -780,6 +824,29 @@ def test_ollama_format_json_gating_zero_history_and_quarantine(tmp_path: Path) -
     assert "think" not in seen_payloads[1]
     assert "tools" in seen_payloads[1]
     assert tool_resp.stop_reason is StopReason.TOOL_USE and len(tool_resp.tool_calls) == 2
+
+    # Explicit think=False overrides default and sends think=False even when tools are active.
+    asyncio.run(
+        http_tr.chat(
+            endpoint=local_ep,
+            messages=[ChatMessage(role="user", content="no think with tools")],
+            tools=[ToolDeclaration(name="fn_a", description="A", parameters={"type": "object"})],
+            think=False,
+        )
+    )
+    assert seen_payloads[2].get("think") is False
+
+    # Config with think = false loads cleanly into AgentConfig.think.
+    no_think_bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "no_think_agent",
+            config_toml=(
+                'name = "no_think"\nrole = "coder"\nexecution_pattern = "tool_loop"\n'
+                'max_llm_calls = 3\ninclude_contents = "default"\nthink = false\n'
+            ),
+        )
+    )
+    assert no_think_bundle.config.think is False
 
     # Non-loopback Ollama URL fails closed with UrlPolicyError.
     remote_ep = local_ep.model_copy(update={"base_url": "https://evil.example.com"})

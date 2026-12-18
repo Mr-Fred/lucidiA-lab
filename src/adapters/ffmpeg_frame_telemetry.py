@@ -8,12 +8,19 @@ analysis for `ManimRendererAdapter` (`src.adapters.ffmpeg_frame_telemetry`).
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import math
 import re
+from pathlib import Path
+
+from pydantic import ValidationError
 
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
 from src.studio.pixel_qa import BoundingBox, FrameTelemetry
+
+_logger = logging.getLogger(__name__)
 
 # Foreground pixel count / total pixels <= 0.1% is classified as a blank frame.
 _BLANK_PIXEL_RATIO = 0.001
@@ -234,10 +241,118 @@ def summarize_manim_stderr(stderr: str, *, max_chars: int = 500) -> str:
     return f"...{summary[-(max_chars - 3) :]}"
 
 
+# Align parsed mobject bounding-box snapshots onto FFmpeg frames by timestamp.
+def _load_mobject_snapshots(
+    mob_path: Path, *, duration_seconds: float
+) -> list[tuple[float, tuple[BoundingBox, ...]]]:
+    """Read, validate, scale (for `setpts`), and unlink `mobject_telemetry.json`."""
+    try:
+        raw = json.loads(mob_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        _logger.debug("Ignoring unreadable mobject telemetry %s: %s", mob_path, err)
+        return []
+    finally:
+        mob_path.unlink(missing_ok=True)
+    if not isinstance(raw, dict) or not isinstance(raw.get("snapshots"), list):
+        return []
+
+    total_raw = raw.get("total_scene_time")
+    scale = (
+        duration_seconds / float(total_raw)
+        if isinstance(total_raw, (int, float))
+        and not isinstance(total_raw, bool)
+        and math.isfinite(float(total_raw))
+        and float(total_raw) > duration_seconds + 1e-3
+        and duration_seconds > 0.0
+        else 1.0
+    )
+    parsed: list[tuple[float, tuple[BoundingBox, ...]]] = []
+    # Validate each snapshot's timestamp and BoundingBox list fail-safely.
+    for entry in raw["snapshots"]:
+        if not isinstance(entry, dict):
+            continue
+        ts_val = entry.get("timestamp_seconds", 0.0)
+        raw_boxes = entry.get("boxes", [])
+        if not isinstance(ts_val, (int, float)) or not isinstance(raw_boxes, list):
+            continue
+        boxes: list[BoundingBox] = []
+        for item in raw_boxes:
+            try:
+                boxes.append(BoundingBox.model_validate(item))
+            except ValidationError:
+                continue
+        if boxes:
+            parsed.append((round(max(0.0, float(ts_val)) * scale, 6), tuple(boxes)))
+    parsed.sort(key=lambda pair: pair[0])
+    return parsed
+
+
+# Combine FFmpeg raw luma/hash frames with Manim per-mobject bounding boxes by timestamp.
+def collect_gate_a_telemetry(
+    *,
+    work_dir: Path,
+    scene_id: str,
+    locale: str,
+    luma_w: int,
+    luma_h: int,
+    duration_seconds: float,
+) -> tuple[FrameTelemetry, ...]:
+    """Merge FFmpeg luma/freeze hashes with timestamp-aligned Manim mobject boxes.
+
+    Args:
+        work_dir: Per-scene render directory containing telemetry files.
+        scene_id: Rendered scene identifier.
+        locale: Canonical BCP-47 locale tag.
+        luma_w: Expected raw grayscale width in pixels.
+        luma_h: Expected raw grayscale height in pixels.
+        duration_seconds: Effective final MP4 duration in seconds.
+
+    Returns:
+        Tuple of `FrameTelemetry` records ready for `evaluate_gate_a`.
+
+    Raises:
+        RenderError: If `telemetry.gray` exists and fails reading or size validation.
+    """
+    telemetry_gray = work_dir / "telemetry.gray"
+    if telemetry_gray.is_file() and telemetry_gray.stat().st_size >= luma_w * luma_h:
+        try:
+            raw_gray = telemetry_gray.read_bytes()
+        except OSError as err:
+            raise RenderError(f"Failed reading luma telemetry {telemetry_gray}: {err}") from err
+        finally:
+            telemetry_gray.unlink(missing_ok=True)
+        base_frames = analyze_raw_luma_frames(
+            raw_gray, width=luma_w, height=luma_h, duration_seconds=duration_seconds
+        )
+    else:
+        telemetry_gray.unlink(missing_ok=True)
+        base_frames = build_fallback_frame_telemetry(scene_id, locale, duration_seconds)
+
+    mob_path = work_dir / "mobject_telemetry.json"
+    if not mob_path.is_file():
+        return base_frames
+    snapshots = _load_mobject_snapshots(mob_path, duration_seconds=duration_seconds)
+    if not snapshots:
+        return base_frames
+
+    merged: list[FrameTelemetry] = []
+    # Match each FFmpeg frame to the latest snapshot at or before its timestamp.
+    for frame in base_frames:
+        chosen = snapshots[0][1]
+        for snap_ts, snap_boxes in snapshots:
+            if snap_ts <= frame.timestamp_seconds + 1e-6:
+                chosen = snap_boxes
+            else:
+                break
+        merged.append(frame.model_copy(update={"boxes": chosen}))
+    return tuple(merged)
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "analyze_raw_luma_frames",
     "build_fallback_frame_telemetry",
+    "collect_gate_a_telemetry",
     "resolve_manim_aspect_args",
     "summarize_manim_stderr",
 ]

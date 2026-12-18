@@ -15,7 +15,7 @@ from typing import Any
 from src.adapters.agent_runtime import build_default_shared_tool_registry, load_agent_bundle
 from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
 from src.adapters.agents.locale_translator.tools import build_translator_tools
-from src.adapters.agents.scene_coder.tools import build_scene_coder_tools
+from src.adapters.agents.scene_coder.tools import check_scene_source
 from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.locale_policy import resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
@@ -202,7 +202,9 @@ def test_graceful_tool_failure_json_contracts() -> None:
     assert len(tool_files) == 3
     for tf in tool_files:
         text = tf.read_text(encoding="utf-8")
-        assert "wrap_graceful_tool" in text and "graceful_tool_error" in text
+        assert "graceful_tool_error" in text
+        if tf.parent.name in {"blueprint_architect", "locale_translator"}:
+            assert "wrap_graceful_tool" in text
 
     brief, bp = _make_sample_fixtures()
     fp = resolve_locale_font_profile("fr-FR")
@@ -240,8 +242,7 @@ def test_graceful_tool_failure_json_contracts() -> None:
         good = fn({"beat.1": "X1000X"}, {"beat-1": "X1000X"}, "Titre", "Desc")
         assert good["ok"] is True
 
-    # Exercise scene_coder tools with bad and clean Manim code.
-    v_sc, s_sc = build_scene_coder_tools(VisualStyle.MANIM_TECHNICAL, ("beat.1",))
+    # Exercise scene_coder harness checker with bad and clean Manim code.
     clean_src = (
         "from __future__ import annotations\n"
         "from manim import Scene, Text\n\n"
@@ -249,10 +250,11 @@ def test_graceful_tool_failure_json_contracts() -> None:
         "    def construct(self) -> None:\n"
         "        self.add(Text('ok'))\n"
     )
-    for fn in (v_sc.handler, s_sc.handler):
-        bad_sc: dict[str, Any] = fn("import os\n")
-        assert bad_sc["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_sc)
-        assert fn(clean_src)["ok"] is True
+    bad_sc: dict[str, Any] = check_scene_source(
+        "import os\n", VisualStyle.MANIM_TECHNICAL, ("beat.1",)
+    )
+    assert bad_sc["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_sc)
+    assert check_scene_source(clean_src, VisualStyle.MANIM_TECHNICAL, ("beat.1",))["ok"] is True
 
 
 # Test 6: Zero-History Gate B strictness and zero Gemma 3 mixin regression.

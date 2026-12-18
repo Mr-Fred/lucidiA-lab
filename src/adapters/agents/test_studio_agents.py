@@ -36,6 +36,7 @@ from src.adapters.agents import AgentRunContext
 from src.adapters.agents.blueprint_architect import run_blueprint_architect
 from src.adapters.agents.locale_translator import run_locale_translator
 from src.adapters.agents.scene_coder import run_scene_coder
+from src.adapters.agents.scene_coder.tools import check_scene_source, extract_python_block
 from src.adapters.agents.vision_critic import run_vision_critic
 from src.adapters.fakes.fake_ports import FakeStorage
 from src.adapters.fakes.fake_studio_ports import (
@@ -65,6 +66,7 @@ from src.studio.exceptions import (
     ClarificationRequestedError,
     HumanEscalationError,
     PixelQaError,
+    StaticGuardError,
 )
 from src.studio.models import SceneBeatSpec, SceneBlueprint
 
@@ -136,15 +138,17 @@ class _ScriptedTransport:
         messages: Sequence[ChatMessage],
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
+        think: bool | None = None,
     ) -> ChatResponse:
         """Record turn payload and return the next scripted `ChatResponse`."""
-        # Record message transcripts and tool declarations for per-turn assertions.
+        # Record message transcripts, tool declarations, and think setting for assertions.
         self.calls.append(
             {
                 "endpoint": endpoint,
                 "messages": list(messages),
                 "tools": list(tools),
                 "json_mode": json_mode,
+                "think": think,
             }
         )
         if not self._steps:
@@ -515,9 +519,18 @@ def test_vision_critic_zero_history_multimodal_ledger_and_png_guards(tmp_path: P
         )
 
 
-# 4. Scene Coder: verify_manim_scene repair, blocked invalid submit, and escalation.
+# 4. Scene Coder: plain-code fenced drafts, harness verification, and escalation.
 def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
-    """Verify Graceful Tool Failure self-repair, submit gating, and escalate_to_human."""
+    """Verify fenced code extraction, harness lint repair, prose retry, 3-draft cap, escalate."""
+    # Confirm extract_python_block handles fenced, py-fenced, unclosed, bare import, and prose.
+    assert (
+        extract_python_block("```python\nfrom manim import Scene\n```") == "from manim import Scene"
+    )
+    assert extract_python_block("```py\nx = 1\n```") == "x = 1"
+    assert extract_python_block("```python\nfrom a import b\nx = 1") == "from a import b\nx = 1"
+    assert extract_python_block("from manim import Scene") == "from manim import Scene"
+    assert extract_python_block("I cannot help with prose only.") is None
+
     bp = _make_blueprint()
     fp = resolve_locale_font_profile("fr-FR")
     pack = LocalizedScriptPack(
@@ -563,23 +576,11 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
         "        self.add(Text('KV-Cache'))\n"
     )
 
-    # Turn 1 calls verify_manim_scene on broken scene -> Turn 2 submits clean_scene.
+    # (a) Turn 1 returns fenced broken_scene -> Turn 2 sees numbered lint feedback -> fixed.
     tr_verify = _ScriptedTransport(
         [
-            ChatResponse(
-                text="",
-                tool_calls=(
-                    ToolCallRequest("v1", "verify_manim_scene", {"source_code": broken_scene}),
-                ),
-                stop_reason=StopReason.TOOL_USE,
-            ),
-            ChatResponse(
-                text="",
-                tool_calls=(
-                    ToolCallRequest("s1", "submit_scene_code", {"source_code": clean_scene}),
-                ),
-                stop_reason=StopReason.TOOL_USE,
-            ),
+            ChatResponse(text=f"```python\n{broken_scene}```", stop_reason=StopReason.END_TURN),
+            ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN),
         ]
     )
     code1 = asyncio.run(
@@ -593,30 +594,22 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
             ctx=AgentRunContext(transport=tr_verify),
         )
     )
-    assert code1 == clean_scene
-    # Confirm numbered_prior_source was included and Turn 2 saw LINT_FAILED feedback.
+    assert code1 == clean_scene.strip()
+    assert len(tr_verify.calls) == 2
+    assert all(c["think"] is False for c in tr_verify.calls)
+    decl_names = {d.name for d in tr_verify.calls[0]["tools"]}
+    assert {"escalate_to_human", "load_skill"} <= decl_names
+    assert "verify_manim_scene" not in decl_names and "submit_scene_code" not in decl_names
     t1_usr = next(m.content for m in tr_verify.calls[0]["messages"] if m.role == "user")
     assert '"numbered_prior_source": "1: old_line()"' in t1_usr
-    t2_tools = [m.content for m in tr_verify.calls[1]["messages"] if m.role == "tool"]
-    assert any('"ok": false' in m and "LINT_FAILED" in m for m in t2_tools)
+    t2_usr = next(m.content for m in tr_verify.calls[1]["messages"] if m.role == "user")
+    assert '"numbered_prior_source"' in t2_usr and "Create" in t2_usr
 
-    # Calling submit_scene_code directly with broken code returns ok=false without halting loop.
-    tr_submit_bad = _ScriptedTransport(
+    # (b) Turn 1 returns prose without Python block -> Turn 2 gets format reminder -> fixed.
+    tr_prose = _ScriptedTransport(
         [
-            ChatResponse(
-                text="",
-                tool_calls=(
-                    ToolCallRequest("sb1", "submit_scene_code", {"source_code": broken_scene}),
-                ),
-                stop_reason=StopReason.TOOL_USE,
-            ),
-            ChatResponse(
-                text="",
-                tool_calls=(
-                    ToolCallRequest("sb2", "submit_scene_code", {"source_code": clean_scene}),
-                ),
-                stop_reason=StopReason.TOOL_USE,
-            ),
+            ChatResponse(text="Here is how I would animate it.", stop_reason=StopReason.END_TURN),
+            ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN),
         ]
     )
     code2 = asyncio.run(
@@ -625,11 +618,31 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
             script_pack=pack,
             alignment=align,
             endpoint=ep,
-            ctx=AgentRunContext(transport=tr_submit_bad),
+            ctx=AgentRunContext(transport=tr_prose),
         )
     )
-    assert code2 == clean_scene
-    assert len(tr_submit_bad.calls) == 2
+    assert code2 == clean_scene.strip()
+    t2_prose_usr = next(m.content for m in tr_prose.calls[1]["messages"] if m.role == "user")
+    assert "exactly ONE complete" in t2_prose_usr
+
+    # (c) 3 broken drafts raise StaticGuardError cleanly.
+    tr_exhaust = _ScriptedTransport(
+        [
+            ChatResponse(text=f"```python\n{broken_scene}```", stop_reason=StopReason.END_TURN),
+            ChatResponse(text=f"```python\n{broken_scene}```", stop_reason=StopReason.END_TURN),
+            ChatResponse(text=f"```python\n{broken_scene}```", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    with pytest.raises(StaticGuardError, match="no verified scene after 3 drafts"):
+        asyncio.run(
+            run_scene_coder(
+                blueprint=bp,
+                script_pack=pack,
+                alignment=align,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=tr_exhaust),
+            )
+        )
 
     # Terminal escalate_to_human raises HumanEscalationError immediately.
     tr_esc = _ScriptedTransport(
@@ -729,10 +742,11 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
             messages: Sequence[ChatMessage],
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
+            think: bool | None = None,
         ) -> ChatResponse:
             """Return clarification on first architect attempt, then blueprint/pack/escalate."""
             nonlocal coder_calls
-            del endpoint, json_mode
+            del endpoint, json_mode, think
             # Route each Studio agent invocation dynamically based on declared tool names.
             names = {t.name for t in tools}
             user_txt = next(m.content for m in messages if m.role == "user")
@@ -794,7 +808,7 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
                     ),
                     stop_reason=StopReason.TOOL_USE,
                 )
-            if "submit_scene_code" in names:
+            if "escalate_to_human" in names and "request_clarification" not in names:
                 # Simulate voluntary mid-flight agent escalation to HITL rescue.
                 coder_calls += 1
                 return ChatResponse(
@@ -913,7 +927,6 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
 def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     """Verify translator defaults, scene_coder kit hint, and vision_critic prompt framing."""
     from src.adapters.agents.locale_translator.tools import build_translator_tools
-    from src.adapters.agents.scene_coder.tools import build_scene_coder_tools
     from src.adapters.agents.vision_critic.schemas import build_critic_prompt
 
     brief = _make_brief()
@@ -943,7 +956,6 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         assert "plain spoken string" in " ".join(nested_beats["fix_hints"])
 
     # scene_coder lint feedback highlights both layout=layout and font_profile=font on kit calls.
-    verify_sc, _ = build_scene_coder_tools(VisualStyle.MANIM_TECHNICAL, ("beat.1.title",))
     missing_kw_src = (
         "from __future__ import annotations\n"
         "from manim import FadeIn, Scene\n"
@@ -954,7 +966,7 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         "        self.add(attribution_footer('CC-BY', layout=layout, font_profile=font))\n"
         "        self.play(FadeIn(safe_text(strings.get('beat.1.title'), font_size=28)))\n"
     )
-    sc_err = verify_sc.handler(missing_kw_src)
+    sc_err = check_scene_source(missing_kw_src, VisualStyle.MANIM_TECHNICAL, ("beat.1.title",))
     assert sc_err["ok"] is False and sc_err["error_type"] == "LINT_FAILED"
     assert any("BOTH layout=layout and font_profile=font" in h for h in sc_err["fix_hints"])
     assert not any("class HintScene" in h for h in sc_err["fix_hints"])

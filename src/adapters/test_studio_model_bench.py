@@ -1,0 +1,201 @@
+"""Hermetic tests for `studio-bench` local model comparison harness."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import socket
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import lucidia_tool
+from src.adapters.agent_runtime import (
+    ChatMessage,
+    ChatResponse,
+    StopReason,
+    ToolCallRequest,
+    ToolDeclaration,
+)
+from src.adapters.studio_cli_runner import build_smoke_brief
+from src.adapters.studio_model_bench import BenchRow, bench_summary, run_model_bench
+from src.studio.exceptions import StudioError
+from src.studio.model_routing import ModelEndpointSpec
+
+# Capture unpatched stdlib socket primitives before autouse monkeypatching runs.
+_ORIG_SOCKET = socket.socket
+_ORIG_SOCKETPAIR = socket.socketpair
+_ORIG_CONNECT = socket.socket.connect
+
+_TOKEN_RE = re.compile(r"\bX\d{4}X\b")
+_CLEAN_SCENE = (
+    "from __future__ import annotations\n"
+    "from manim import Scene, Text\n\n"
+    "class BenchScene(Scene):\n"
+    "    def construct(self) -> None:\n"
+    "        self.add(Text('ok'))\n"
+)
+
+
+# Guard real network sockets while permitting asyncio event-loop self-pipes.
+@pytest.fixture(autouse=True)
+def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block real network sockets while allowing `asyncio` event-loop self-pipes."""
+    in_self_pipe = False
+
+    def _guarded_socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
+        """Allow only local self-pipe socketpairs created by `asyncio` event loops."""
+        nonlocal in_self_pipe
+        af_unix: int | None = getattr(socket, "AF_UNIX", None)
+        # Allow Windows loopback self-pipes or POSIX AF_UNIX self-pipes only.
+        if sys.platform == "win32":
+            allowed: set[int] = {socket.AF_INET, socket.AF_INET6}
+            if af_unix is not None:
+                allowed.add(af_unix)
+            if args and args[0] not in allowed:
+                raise AssertionError("Non-loopback socketpair is forbidden.")
+        elif args and args[0] != af_unix:
+            raise AssertionError("Non-AF_UNIX socketpair is forbidden.")
+        in_self_pipe = True
+        try:
+            return _ORIG_SOCKETPAIR(*args, **kwargs)
+        finally:
+            in_self_pipe = False
+
+    def _blocked_socket(*args: Any, **kwargs: Any) -> socket.socket:
+        """Allow only internal asyncio self-pipe sockets."""
+        if in_self_pipe:
+            return _ORIG_SOCKET(*args, **kwargs)
+        raise AssertionError("Real socket creation is forbidden.")
+
+    def _blocked_connect(*args: Any, **kwargs: Any) -> None:
+        """Fail closed on outbound socket connections."""
+        raise AssertionError("Real socket connect is forbidden.")
+
+    # Patch socket.socket.connect on _ORIG_SOCKET before swapping socket.socket itself.
+    monkeypatch.setattr(_ORIG_SOCKET, "connect", _blocked_connect)
+    monkeypatch.setattr(socket, "socket", _blocked_socket)
+    monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
+
+
+# Exercise multi-model sweep, summary aggregation, Ollama-only guard, and CLI flags.
+def test_run_model_bench_summary_provider_guard_and_cli() -> None:
+    """Verify per-model bench metrics, stage skipping on failure, provider guard, and CLI."""
+    seen_models: list[str] = []
+
+    class _BenchTransport:
+        """Scripted multi-model role router succeeding on 'good' and failing on 'bad'."""
+
+        async def chat(
+            self,
+            *,
+            endpoint: ModelEndpointSpec,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolDeclaration] = (),
+            json_mode: bool = False,
+            think: bool | None = None,
+        ) -> ChatResponse:
+            """Return valid tool/code responses for `'good'` and prose for `'bad'`."""
+            del json_mode, think
+            seen_models.append(endpoint.model_name)
+            names = {t.name for t in tools}
+            user_txt = next(m.content for m in messages if m.role == "user")
+            # Route 'bad' straight to plain-text failure while 'good' completes all 3 stages.
+            if endpoint.model_name == "bad":
+                return ChatResponse(text="No tool call.", stop_reason=StopReason.END_TURN)
+            if "submit_blueprint" in names:
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "bp1",
+                            "submit_blueprint",
+                            {
+                                "scene_id": "bench-scene",
+                                "target_duration_seconds": 8.0,
+                                "beats": [
+                                    {
+                                        "beat_id": "beat-1",
+                                        "string_keys": ["beat.1"],
+                                        "visual_intent": "Ollama and KV-Cache",
+                                    }
+                                ],
+                            },
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                    input_tokens=40,
+                    output_tokens=20,
+                )
+            if "submit_localized_pack" in names:
+                # Echo masked X1000X placeholders cleanly back to translator tools.
+                tokens = " ".join(sorted(set(_TOKEN_RE.findall(user_txt))))
+                return ChatResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            "loc1",
+                            "submit_localized_pack",
+                            {
+                                "strings": {"beat.1": f"Title {tokens}"},
+                                "narration_beats": {"beat-1": f"Explain {tokens}"},
+                                "title": f"Guide {tokens}",
+                                "description": f"Note {tokens}",
+                                "hashtags": ["#LucidiaLab"],
+                                "phonetic_glossary": [],
+                            },
+                        ),
+                    ),
+                    stop_reason=StopReason.TOOL_USE,
+                    input_tokens=30,
+                    output_tokens=15,
+                )
+            if "escalate_to_human" in names and "request_clarification" not in names:
+                return ChatResponse(
+                    text=f"```python\n{_CLEAN_SCENE}```",
+                    stop_reason=StopReason.END_TURN,
+                    input_tokens=50,
+                    output_tokens=25,
+                )
+            raise AssertionError(f"Unexpected tool names: {names}")
+
+    brief = build_smoke_brief(["en-US"])
+    rows: list[BenchRow] = asyncio.run(
+        run_model_bench(
+            models=["good", "bad"],
+            briefs=[brief],
+            profile_id="local_ollama_gpu_v1",
+            transport=_BenchTransport(),
+        )
+    )
+    # Confirm 'good' completed 3 stages while 'bad' failed at blueprint and skipped downstream.
+    assert [r.stage for r in rows if r.model == "good"] == ["blueprint", "translate", "scene"]
+    assert all(r.ok for r in rows if r.model == "good")
+    assert [(r.stage, r.ok) for r in rows if r.model == "bad"] == [("blueprint", False)]
+    assert "good" in seen_models and "bad" in seen_models
+
+    # Confirm 'good' achieved 100% E2E and first-call coding while 'bad' failed at blueprint.
+    summary = bench_summary(rows)
+    assert summary["good"]["e2e_success_rate"] == 1.0
+    assert summary["good"]["scene_first_call_rate"] == 1.0
+    assert summary["bad"]["e2e_success_rate"] == 0.0
+
+    # Confirm non-Ollama profiles fail closed before issuing any transport calls.
+    with pytest.raises(StudioError, match="local Ollama"):
+        asyncio.run(
+            run_model_bench(
+                models=["good"],
+                briefs=[brief],
+                profile_id="cloud_gemini_v1",
+                transport=_BenchTransport(),
+            )
+        )
+
+    # Verify lucidia_tool CLI parser wires studio-bench flags cleanly.
+    parsed = lucidia_tool.build_parser().parse_args(["studio-bench", "--models", "a,b"])
+    assert parsed.command == "studio-bench" and parsed.limit == 10
+    assert parsed.models == "a,b"
+    assert Path("data/studio/bench.jsonl").name == "bench.jsonl"

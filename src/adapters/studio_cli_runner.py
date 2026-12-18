@@ -11,7 +11,7 @@ import argparse
 import hashlib
 import json
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -332,20 +332,18 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
     print(json.dumps(summary, ensure_ascii=False))
 
 
-# Execute a self-contained Stage A+B+C live verification brief via RequestInput start/resume.
-async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> None:
-    """Run an end-to-end Stage A+B+C verification brief via `start()` and `resume()`.
+# Build deterministic checksum-verified smoke/bench fallback brief.
+def build_smoke_brief(locales: Sequence[str]) -> SynthesisBrief:
+    """Construct a checksum-verified synthetic `SynthesisBrief` for smoke or bench runs.
 
     Args:
-        args: Parsed CLI namespace for `studio-smoke`.
-        repo: Active `SqliteRepository` owned by `run_async_cli()`.
+        locales: Target BCP-47 locale tags; defaults to `["en-US"]` when empty.
 
-    Raises:
-        StudioError: If any locale is non-approved or rendered artifacts are missing.
+    Returns:
+        Frozen checksum-verified `SynthesisBrief`.
     """
-    raw_locs = [tok.strip() for tok in str(args.locales).split(",") if tok.strip()]
+    raw_locs = [tok.strip() for tok in locales if tok.strip()]
     canonical_locs = [p.locale for p in resolve_target_locales(raw_locs or ["en-US"])]
-    style = VisualStyle[args.style.strip().upper()]
     raw_brief: dict[str, Any] = {
         "brief_id": "brief-studio-smoke",
         "schema_version": "1.0",
@@ -362,10 +360,26 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
     }
     canon = json.dumps(raw_brief, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     raw_brief["brief_sha256"] = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    return SynthesisBrief.model_validate(raw_brief)
+
+
+# Execute a self-contained Stage A+B+C live verification brief via RequestInput start/resume.
+async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> None:
+    """Run an end-to-end Stage A+B+C verification brief via `start()` and `resume()`.
+
+    Args:
+        args: Parsed CLI namespace for `studio-smoke`.
+        repo: Active `SqliteRepository` owned by `run_async_cli()`.
+
+    Raises:
+        StudioError: If any locale is non-approved or rendered artifacts are missing.
+    """
+    raw_locs = [tok.strip() for tok in str(args.locales).split(",") if tok.strip()]
+    style = VisualStyle[args.style.strip().upper()]
     # Keep temporary smoke session DB, WAV audio, and Manim MP4s off repo workspace.
     with tempfile.TemporaryDirectory(prefix="lucidia_studio_smoke_") as tmp_str:
         tmp = Path(tmp_str)
-        brief = SynthesisBrief.model_validate(raw_brief)
+        brief = build_smoke_brief(raw_locs)
         audio_dir = str(tmp / "audio")
         svc = _open_session_service(tmp / "adk_sessions.db")
         draft_orch = _build_studio_orchestrator(
@@ -413,4 +427,4 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = ["run_studio_draft", "run_studio_resume", "run_studio_smoke"]
+__all__ = ["build_smoke_brief", "run_studio_draft", "run_studio_resume", "run_studio_smoke"]

@@ -10,6 +10,14 @@ Tracks beat cursor timing and enforces total audio duration budgets.
 BeatClock(alignment: 'AlignmentTrack') -> 'None'
 ```
 
+### `BeatStage`
+
+Manages persistent footer/progress chrome, automatic beat clearing, and continuous beat motion.
+
+```python
+BeatStage(scene: 'Any', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', attribution_text: 'str' = '', total_duration: 'float | None' = None, accent_color: 'str' = '#38BDF8') -> 'None'
+```
+
 ### `CanvasLayout`
 
 Defines safe margins and normalized pixel/frame dimensions for `16:9` or `9:16`.
@@ -56,6 +64,14 @@ Highlights `active_index` in a formula sequence while dimming surrounding equati
 
 ```python
 dim_and_reveal_tex(tex_lines: 'Sequence[str]', *, active_index: 'int' = 0, layout: 'CanvasLayout', dim_opacity: 'float' = 0.3) -> 'Any'
+```
+
+### `feature_cards`
+
+Arranges dark-slate comparison or pillar cards cleanly inside safe canvas bounds.
+
+```python
+feature_cards(cards: 'Sequence[tuple[str, str]]', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', accent_color: 'str' = '#38BDF8') -> 'Any'
 ```
 
 ### `load_scene_workspace`

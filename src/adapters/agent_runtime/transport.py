@@ -100,6 +100,7 @@ class StudioChatTransport(Protocol):
         messages: Sequence[ChatMessage],
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
+        think: bool | None = None,
     ) -> ChatResponse:
         """Execute one multi-turn chat completion against `endpoint`."""
         ...
@@ -224,6 +225,7 @@ class DefaultStudioChatTransport:
         messages: Sequence[ChatMessage],
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
+        think: bool | None = None,
     ) -> ChatResponse:
         """Dispatch a multi-turn completion to Gemini or loopback-validated Ollama.
 
@@ -232,6 +234,8 @@ class DefaultStudioChatTransport:
             messages: Ordered multi-turn `ChatMessage` sequence.
             tools: Optional tool declarations exposed to the model.
             json_mode: When True and `tools` is empty, request strict JSON formatting.
+            think: Optional Ollama thinking flag (`None` keeps transport default;
+                ignored by the Gemini backend).
 
         Returns:
             Normalized `ChatResponse`.
@@ -251,7 +255,7 @@ class DefaultStudioChatTransport:
                 json_mode=json_mode,
             )
         if endpoint.provider == "ollama":
-            return await self._call_ollama(endpoint, messages, tools, json_mode)
+            return await self._call_ollama(endpoint, messages, tools, json_mode, think=think)
         raise ModelRoutingError(f"Unsupported Studio chat provider: {endpoint.provider!r}.")
 
     async def _call_ollama(
@@ -260,6 +264,8 @@ class DefaultStudioChatTransport:
         messages: Sequence[ChatMessage],
         tools: Sequence[ToolDeclaration],
         json_mode: bool,
+        *,
+        think: bool | None = None,
     ) -> ChatResponse:
         """Execute a loopback-validated Ollama `/api/chat` multi-turn call."""
         base_url = (endpoint.base_url or DEFAULT_OLLAMA_BASE_URL).strip()
@@ -279,7 +285,7 @@ class DefaultStudioChatTransport:
                 "num_predict": _DEFAULT_OLLAMA_NUM_PREDICT,
             },
         }
-        # Omit format='json' and think=false when tools are active to preserve tool parsing.
+        # Omit format='json' whenever tools are active to preserve tool parsing.
         if tools:
             payload["tools"] = [
                 {
@@ -292,10 +298,13 @@ class DefaultStudioChatTransport:
                 }
                 for t in tools
             ]
-        else:
+        elif json_mode:
+            payload["format"] = "json"
+        # Respect explicit per-agent think setting; default to False only when tool-less.
+        if think is not None:
+            payload["think"] = think
+        elif not tools:
             payload["think"] = False
-            if json_mode:
-                payload["format"] = "json"
 
         chat_url = f"{base_url.rstrip('/')}/api/chat"
         try:
