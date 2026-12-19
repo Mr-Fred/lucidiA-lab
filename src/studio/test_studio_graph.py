@@ -688,11 +688,18 @@ def test_p2_ec10_budget_guard_blocks_paid_edges_but_allows_zero_cost_local(tmp_p
     with pytest.raises(BudgetExceededError):
         asyncio.run(hard_blocked.orchestrator.start(brief=brief, reviews_dir=tmp_path / "r_hard"))
 
-    # 3. Zero-cost local profile succeeds even after hitting the USD 30 hard cap.
-    local_bundle = _make_orchestrator(
-        ("fr-FR",), profile_id="local_ollama_gpu_v1", budget_guard=guard
-    )
-    assert _approve(local_bundle, brief, tmp_path / "r_loc").status is StudioGraphStatus.COMPLETED
+    # 3. Zero-cost local profiles succeed even after hitting the USD 30 hard cap.
+    for local_profile_id in (
+        "local_ollama_gpu_v1",
+        "local_a100_v2",
+        "local_l4_v2",
+        "local_t4_v2",
+    ):
+        local_bundle = _make_orchestrator(
+            ("fr-FR",), profile_id=local_profile_id, budget_guard=guard
+        )
+        res = _approve(local_bundle, brief, tmp_path / f"r_{local_profile_id}")
+        assert res.status is StudioGraphStatus.COMPLETED
 
 
 # P2-EC-11: Traversal guard, Stage A HITL Gate 2 pause, and cross-instance Sqlite resume.

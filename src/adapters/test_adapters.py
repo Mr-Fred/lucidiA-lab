@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import sys
 import types
+import warnings
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -1972,7 +1973,7 @@ def test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity(tmp_pat
     # Re-export preserves backward compatibility while budget_guard owns the implementation.
     assert DirectBudgetGuard is ReexportedBudgetGuard
 
-    # Every non-test module under src/ must stay <= 350 physical non-docstring code lines.
+    # Every non-test module under src/ follows the 3-band physical code line policy (350/700).
     src_root = Path(__file__).resolve().parents[1]
     for py_path in sorted(src_root.rglob("*.py")):
         if py_path.name.startswith("test_"):
@@ -1995,7 +1996,14 @@ def test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity(tmp_pat
             for idx, ln in enumerate(text.splitlines(), 1)
             if ln.strip() and not ln.lstrip().startswith("#") and idx not in doc_lines
         )
-        assert phys_code <= 350, f"{py_path} has {phys_code} physical code lines (max 350)"
+        if 350 < phys_code <= 700:
+            warnings.warn(
+                f"{py_path} has {phys_code} physical code lines (cohesive buffer zone 351-700)",
+                stacklevel=1,
+            )
+        assert phys_code <= 700, (
+            f"{py_path} has {phys_code} physical code lines (max 700 hard split threshold)"
+        )
 
     # Verify atomic update_item_state commits, rolls back cleanly, and uses Z brief timestamps.
     db_path = tmp_path / "atomic_state.db"

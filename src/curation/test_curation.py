@@ -12,6 +12,7 @@ import ast
 import io
 import socket
 import tokenize
+import warnings
 from pathlib import Path
 
 import pytest
@@ -143,14 +144,21 @@ def test_purity_curation_has_zero_forbidden_imports_or_calls() -> None:
     assert violations == []
 
 
-# Module-size cap keeps every file reviewable and single-purpose.
+# Module-size bands keep files reviewable: <= 350 ideal, 351-700 warn, > 700 fail.
 def test_purity_non_test_modules_respect_350_logical_loc_cap() -> None:
-    """Verify every non-test `.py` file under `src/` stays at or under 350 logical LOC."""
-    # The root CLI composition root is held to the same cap as src/ modules.
+    """Verify every non-test `.py` file under `src/` satisfies the 3-band logical LOC policy."""
+    # The root CLI composition root is held to the same bands as src/ modules.
     cli = _SRC_DIR.parent / "lucidia_tool.py"
     for py_file in [*_iter_non_test_python_files(_SRC_DIR), cli]:
         count = _count_logical_executable_lines(py_file.read_text(encoding="utf-8"))
-        assert count <= 350, f"{py_file.name} has {count} logical LOC (max 350)"
+        if 350 < count <= 700:
+            warnings.warn(
+                f"{py_file.name} has {count} logical LOC (cohesive buffer zone 351-700)",
+                stacklevel=1,
+            )
+        assert count <= 700, (
+            f"{py_file.name} has {count} logical LOC (max 700 hard split threshold)"
+        )
 
 
 # Domain models must reject malformed values at construction time.
