@@ -10,6 +10,8 @@ Tracks beat cursor timing and enforces total audio duration budgets.
 BeatClock(alignment: 'AlignmentTrack') -> 'None'
 ```
 
+Methods: `beat_start(beat_id: str) -> float`, `beat_end(beat_id: str) -> float`, `spend_beat(beat_id: str) -> float`, `spend_remaining() -> float`, `spend(target_time: float) -> float`, `remaining() -> float`, `at(word: str, occurrence: int = 1) -> float`.
+
 ### `BeatStage`
 
 Manages persistent footer/progress chrome, automatic beat clearing, and continuous beat motion.

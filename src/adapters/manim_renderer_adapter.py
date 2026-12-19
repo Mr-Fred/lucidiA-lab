@@ -511,6 +511,7 @@ class ManimRendererAdapter:
             artifact=artifact,
             frame_telemetry=frames,
             scene_duration_seconds=float(effective_dur),
+            raw_duration_seconds=float(video_dur),
         )
 
 

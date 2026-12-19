@@ -422,9 +422,9 @@ def test_purity_studio_and_ports_zero_forbidden_imports_and_no_graph() -> None:
     graph_files = [path for path in non_test_studio if path.name == "graph.py"]
     pure_studio = [path for path in non_test_studio if path.name != "graph.py"]
     pure_files = [*pure_studio, _STUDIO_PORT_PATH]
-    # Enforce 1 quarantined ADK module (`graph.py`) and 12 pure modules (11 studio + studio_port).
+    # Enforce 1 quarantined ADK module (`graph.py`) and 13 pure modules (12 studio + studio_port).
     assert len(graph_files) == 1
-    assert len(pure_files) == 12
+    assert len(pure_files) == 13
 
     # Walk every AST node across all 12 pure files and 1 quarantined `graph.py`.
     violations: list[str] = []
@@ -1465,3 +1465,136 @@ def test_fakes_scripted_audio_qa_pass_paths_and_retries() -> None:
 
     # Drive async AudioQA pass/retry scenarios without `@pytest.mark.asyncio`.
     asyncio.run(_run_audio_qa_paths())
+
+
+# Verify script-to-ASR projection, Gate A tpad/blank guards, and stage/i18n AST lint.
+def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
+    """Confirm PR #22A fixes Whisper homophones, blank tails, and stage/i18n lint traps."""
+    from lucidia_manim_kit import srt_from_alignment
+    from src.studio.audio_qa import project_script_alignment
+    from src.studio.models import SceneBeatSpec, SceneBlueprint
+    from src.studio.scene_linter import lint_scene_candidate
+
+    # 1. Storyboard-order SRT projection fixes homophones & split compound tokens.
+    bp = SceneBlueprint(
+        brief_id="brief-1",
+        scene_id="eval_scene",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(beat_id="z_intro", string_keys=("k1",), visual_intent="Hook"),
+            SceneBeatSpec(beat_id="a_outro", string_keys=("k2",), visual_intent="End"),
+        ),
+        target_duration_seconds=8.0,
+    )
+    pack = _make_script_pack(
+        "en-US",
+        narration_beats={
+            "a_outro": "real-world JAX tuning",
+            "z_intro": "Traditional evals run",
+        },
+    )
+    asr = AlignmentTrack(
+        locale="en-US",
+        words=(
+            WordTiming(word="Traditional", start=0.0, end=0.8),
+            WordTiming(word="evils", start=0.8, end=1.4),
+            WordTiming(word="run", start=1.4, end=2.0),
+            WordTiming(word="real", start=3.0, end=3.5),
+            WordTiming(word="-world", start=3.5, end=4.0),
+            WordTiming(word="JIAX", start=4.0, end=5.0),
+            WordTiming(word="tuning", start=5.0, end=6.0),
+        ),
+        total_duration_seconds=8.0,
+    )
+    proj = project_script_alignment(bp, pack, asr)
+    assert [w.word for w in proj.words] == [
+        "Traditional",
+        "evals",
+        "run",
+        "real-world",
+        "JAX",
+        "tuning",
+    ]
+    assert [(s.beat_id, s.start_seconds, s.end_seconds) for s in proj.beat_spans] == [
+        ("z_intro", 0.0, 3.0),
+        ("a_outro", 3.0, 8.0),
+    ]
+    srt = srt_from_alignment(proj)
+    assert "Traditional evals run real-world JAX tuning" in srt
+    assert "evils" not in srt and "JIAX" not in srt and "real -world" not in srt
+
+    # 2. Gate A catches long tpad tail clones and chrome-only footer blank frames.
+    footer_only = FrameTelemetry(
+        frame_index=1,
+        timestamp_seconds=6.0,
+        boxes=(BoundingBox(x_min=0.1, y_min=0.85, x_max=0.9, y_max=0.95, label="footer:CC"),),
+    )
+    rep_a = evaluate_gate_a(
+        (footer_only,),
+        scene_duration_seconds=10.0,
+        alignment_duration_seconds=10.0,
+        raw_video_duration_seconds=6.0,
+    )
+    assert rep_a.passed is False
+    joined_a = "\n".join(rep_a.violations)
+    assert "max_tpad_seconds" in joined_a and "clock.spend_beat" in joined_a
+    assert "clear_beat()" in joined_a and rep_a.blank_frames == (1,)
+
+    # 3. Stage & i18n AST lint accepts clean BeatStage scenes and blocks all 4 defect classes.
+    clean_stage = (
+        "from __future__ import annotations\n"
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import (\n"
+        "    BeatStage, architecture_dag, feature_cards, load_scene_workspace, safe_text,\n"
+        ")\n"
+        "class OkScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
+        "        d = architecture_dag([('n1', s.get('k1'))], [], layout=lyt, font_profile=fnt)\n"
+        "        c = feature_cards([(s.get('k1'), s.get('k2'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(d, header=s.get('k1'))\n"
+        "        st.hold(clk.spend_beat('z_intro'))\n"
+        "        st.present(c, header=safe_text(s.get('k2'), layout=lyt, font_profile=fnt))\n"
+        "        st.hold(clk.spend_remaining())\n"
+    )
+    assert lint_scene_candidate(
+        clean_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    ).passed
+
+    bad_stage = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import (\n"
+        "    BeatStage, architecture_dag, attribution_footer, feature_cards,\n"
+        "    load_scene_workspace, safe_text,\n"
+        ")\n"
+        "class BadStageScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
+        "        self.add(attribution_footer('CC', layout=lyt, font_profile=fnt))\n"
+        "        t = safe_text('Hardcoded Title', layout=lyt, font_profile=fnt)\n"
+        "        c = feature_cards([('Card One', 'Body Text')], layout=lyt, font_profile=fnt)\n"
+        "        d = architecture_dag([('n1', 'Node Label')], [], layout=lyt, font_profile=fnt)\n"
+        "        with st.present(s.get('k1'), header='Inline Header'):\n"
+        "            st.hold(clk.spend_beat('z_intro'))\n"
+        "        st.present('raw string')\n"
+        "        st.clear_beat()\n"
+    )
+    rep_l = lint_scene_candidate(
+        bad_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    )
+    joined_l = "\n".join(rep_l.issues)
+    assert not rep_l.passed
+    for expected in (
+        "with stage.present",
+        "requires a Manim mobject",
+        "Do NOT call stage.clear_beat()",
+        "Do NOT call attribution_footer",
+        "'Hardcoded Title'",
+        "'Card One'",
+        "'Node Label'",
+        "'Inline Header'",
+    ):
+        assert expected in joined_l, f"Missing {expected!r} in:\n{joined_l}"

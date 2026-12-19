@@ -8,6 +8,7 @@ consecutive unknown-word runs.
 
 from __future__ import annotations
 
+import difflib
 import math
 import unicodedata
 from collections import Counter
@@ -16,6 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, Stri
 
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.studio.exceptions import AudioQaError
+from src.studio.locale_pack import LocalizedScriptPack
+from src.studio.models import AlignmentTrack, BeatSpan, SceneBlueprint, WordTiming
 
 # Shared strict Pydantic v2 config preventing extra fields, mutation, and NaN/Inf.
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -182,9 +185,132 @@ def score_transcript_alignment(
     )
 
 
+# Linearly distribute `count` word timings monotonically within `[start, end]`.
+def _interpolate_span(
+    words: list[str], start: float, end: float, total_dur: float, prev_end: float
+) -> list[WordTiming]:
+    """Spread `words` evenly across `[start, end]`, clamped strictly monotonic."""
+    t0 = max(prev_end, min(start, total_dur))
+    t1 = max(t0, min(end, total_dur))
+    count = len(words)
+    step = (t1 - t0) / count if count else 0.0
+    out: list[WordTiming] = []
+    cur = t0
+    for idx, word in enumerate(words):
+        w_start = round(max(cur, min(t0 + idx * step, total_dur)), 6)
+        raw_end = t1 if idx == count - 1 else t0 + (idx + 1) * step
+        w_end = round(max(w_start, min(raw_end, total_dur)), 6)
+        out.append(WordTiming(word=word, start=w_start, end=w_end))
+        cur = w_end
+    return out
+
+
+# Project ASR word timestamps monotonically onto authoritative localized script beats.
+def project_script_alignment(
+    blueprint: SceneBlueprint,
+    script_pack: LocalizedScriptPack,
+    asr_alignment: AlignmentTrack,
+) -> AlignmentTrack:
+    """Align ground-truth script words and beat boundaries onto ASR timestamps.
+
+    Matches normalized script tokens monotonically against `asr_alignment.words`
+    via `difflib.SequenceMatcher`, keeping original script spelling/compounds
+    (e.g. `real-world`, `evals`, `JAX`) so `.srt` captions avoid ASR homophones.
+
+    Args:
+        blueprint: Storyboard blueprint defining canonical beat order.
+        script_pack: Authoritative localized script providing `narration_beats`.
+        asr_alignment: Monotonic Whisper/ASR alignment track for the audio file.
+
+    Returns:
+        New `AlignmentTrack` with ground-truth script `words` and contiguous
+        `beat_spans` spanning `[0.0, total_duration_seconds]`.
+    """
+    display_words: list[str] = []
+    beat_ranges: list[tuple[str, int, int]] = []
+    # Collect display tokens strictly in storyboard `blueprint.beats` order.
+    for beat in blueprint.beats:
+        raw_text = normalize_unicode_nfc(script_pack.narration_beats.get(beat.beat_id, "")).strip()
+        tokens = raw_text.split()
+        beat_ranges.append((beat.beat_id, len(display_words), len(display_words) + len(tokens)))
+        display_words.extend(tokens)
+    if not display_words:
+        return asr_alignment
+
+    def _norm_key(token: str) -> str:
+        """Build punctuation-insensitive comparison key for SequenceMatcher."""
+        parts = tokenize_unicode_words(token)
+        return "".join(parts) if parts else token.casefold()
+
+    script_keys = [_norm_key(tok) for tok in display_words]
+    asr_words = asr_alignment.words
+    asr_keys = [_norm_key(w.word) for w in asr_words]
+    total_dur = float(asr_alignment.total_duration_seconds)
+
+    projected: list[WordTiming] = []
+    prev_end = 0.0
+    # Walk monotonic SequenceMatcher opcodes so matched words keep exact ASR timings.
+    matcher = difflib.SequenceMatcher(a=script_keys, b=asr_keys, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if i1 == i2:
+            continue
+        if tag == "equal":
+            for s_idx, a_idx in zip(range(i1, i2), range(j1, j2), strict=True):
+                src = asr_words[a_idx]
+                w_start = round(max(prev_end, min(src.start, total_dur)), 6)
+                w_end = round(max(w_start, min(src.end, total_dur)), 6)
+                projected.append(WordTiming(word=display_words[s_idx], start=w_start, end=w_end))
+                prev_end = w_end
+        elif j1 < j2:
+            # Replace spans absorb split/homophone ASR tokens (e.g. `real` `-world`).
+            placed = _interpolate_span(
+                display_words[i1:i2],
+                asr_words[j1].start,
+                asr_words[j2 - 1].end,
+                total_dur,
+                prev_end,
+            )
+            projected.extend(placed)
+            prev_end = placed[-1].end
+        else:
+            # Delete spans interpolate up to the next matched ASR anchor or audio end.
+            next_start = asr_words[j1].start if j1 < len(asr_words) else total_dur
+            placed = _interpolate_span(
+                display_words[i1:i2], prev_end, next_start, total_dur, prev_end
+            )
+            projected.extend(placed)
+            prev_end = placed[-1].end
+
+    # Build contiguous beat spans ending beat k at the next non-empty beat's start.
+    spans: list[BeatSpan] = []
+    cursor = 0.0
+    last_idx = len(beat_ranges) - 1
+    for idx, (beat_id, start_i, end_i) in enumerate(beat_ranges):
+        if idx == last_idx:
+            span_end = total_dur
+        elif start_i == end_i:
+            span_end = cursor
+        else:
+            next_first = next((s for _, s, e in beat_ranges[idx + 1 :] if s < e), None)
+            raw_end = (
+                projected[next_first].start if next_first is not None else projected[end_i - 1].end
+            )
+            span_end = round(max(cursor, min(raw_end, total_dur)), 6)
+        spans.append(BeatSpan(beat_id=beat_id, start_seconds=cursor, end_seconds=span_end))
+        cursor = span_end
+
+    return AlignmentTrack(
+        locale=asr_alignment.locale,
+        words=tuple(projected),
+        total_duration_seconds=asr_alignment.total_duration_seconds,
+        beat_spans=tuple(spans),
+    )
+
+
 # Explicit sorted exports required by Ruff RUF022.
 __all__ = [
     "AudioQaMetrics",
+    "project_script_alignment",
     "score_transcript_alignment",
     "tokenize_unicode_words",
 ]

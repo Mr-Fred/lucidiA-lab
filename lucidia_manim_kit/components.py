@@ -182,6 +182,9 @@ def code_card(
     if font_profile is not None:
         code_kwargs["paragraph_config"] = {"font": font_profile.code_font_family}
     code_mob = manim.Code(**code_kwargs)
+    # Center Manim CE v0.20+ Code mobject at ORIGIN before framing so borders align.
+    if callable(getattr(code_mob, "move_to", None)):
+        code_mob.move_to([0.0, 0.0, 0.0])
     req_w, req_h = _dim(code_mob, "width", 4.0) + 0.45, _dim(code_mob, "height", 2.0) + 0.45
     group, _ = _framed_card(
         manim, (code_mob,), req_w, req_h, "code_card", stroke_width=2.0, fill_opacity=0.85

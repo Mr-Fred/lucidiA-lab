@@ -16,6 +16,7 @@ import lucidia_manim_kit
 from src.studio import static_guard
 from src.studio.exceptions import StaticGuardError
 from src.studio.models import VisualStyle
+from src.studio.scene_stage_lint import lint_stage_and_i18n
 
 
 # Minimal safe builtins, Scene `self.*`, and runtime kit callable whitelists.
@@ -460,7 +461,9 @@ def lint_scene_candidate(
         return SceneLintReport(passed=True, issues=())
     keys = frozenset(allowed_string_keys) if allowed_string_keys is not None else None
     checker = _SceneAstChecker(allowed_keys=keys)
-    checker.check_module(ast.parse(source_code))
+    tree = ast.parse(source_code)
+    checker.check_module(tree)
+    checker.issues.extend(lint_stage_and_i18n(tree))
     deduped = tuple(dict.fromkeys(checker.issues))
     return SceneLintReport(passed=len(deduped) == 0, issues=deduped)
 

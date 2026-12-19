@@ -794,3 +794,73 @@ def test_atomic_group_opacity_attribute_error_and_faded_children(
     scene_faded = mod.Scene()
     scene_faded.add(_ManimLikeGroup([_ChildVMob(0.0, 0.0), _ChildVMob(0.0, 0.01)]))
     assert extract_scene_bounding_boxes(scene_faded, ly) == ()
+
+
+# Verify BeatClock beat-boundary API and code_card centering before framing.
+def test_beat_clock_spans_and_code_card_centering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Confirm `BeatClock` beat helpers stay monotonic and `code_card` centers `Code`."""
+    from src.studio.models import BeatSpan
+
+    # 1. BeatClock raises on empty beat_spans and unknown beat_id, advances monotonically otherwise.
+    empty_clk = BeatClock(AlignmentTrack(locale="en-US", words=(), total_duration_seconds=5.0))
+    with pytest.raises(AudioQaError, match="no beat_spans"):
+        empty_clk.beat_end("b1")
+
+    clk = BeatClock(
+        AlignmentTrack(
+            locale="en-US",
+            words=(),
+            total_duration_seconds=10.0,
+            beat_spans=(
+                BeatSpan(beat_id="b1", start_seconds=0.0, end_seconds=4.0),
+                BeatSpan(beat_id="b2", start_seconds=4.0, end_seconds=10.0),
+            ),
+        )
+    )
+    assert clk.beat_start("b1") == 0.0 and clk.beat_end("b1") == 4.0
+    assert clk.spend_beat("b1") == 4.0
+    assert clk.spend_remaining() == 6.0
+    assert clk.cursor == 10.0
+    with pytest.raises(AudioQaError, match="Unknown beat_id"):
+        clk.spend_beat("missing")
+
+    # 2. code_card recenters an off-center Manim Code mobject at ORIGIN before _framed_card.
+    mod = _install_geo_manim(monkeypatch)
+    seen_moves: list[list[float]] = []
+
+    class _OffCenterCode:
+        """Minimal Manim Code stub starting off-center to verify centering call."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            self.width = 4.0
+            self.height = 1.5
+            self.pos = [2.2, -1.3, 0.0]
+            self.kwargs = kwargs
+
+        def move_to(self, target: list[float]) -> _OffCenterCode:
+            """Record target coordinates and update stub center."""
+            seen_moves.append(list(target))
+            self.pos = list(target)
+            return self
+
+        def get_left(self) -> list[float]:
+            """Return left edge coordinates."""
+            return [self.pos[0] - self.width / 2.0, self.pos[1], 0.0]
+
+        def get_right(self) -> list[float]:
+            """Return right edge coordinates."""
+            return [self.pos[0] + self.width / 2.0, self.pos[1], 0.0]
+
+        def get_top(self) -> list[float]:
+            """Return top edge coordinates."""
+            return [self.pos[0], self.pos[1] + self.height / 2.0, 0.0]
+
+        def get_bottom(self) -> list[float]:
+            """Return bottom edge coordinates."""
+            return [self.pos[0], self.pos[1] - self.height / 2.0, 0.0]
+
+    setattr(mod, "Code", _OffCenterCode)  # noqa: B010
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    code_card("print('hi')", layout=ly, font_profile=en)
+    assert seen_moves == [[0.0, 0.0, 0.0]]

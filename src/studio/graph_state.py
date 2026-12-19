@@ -438,6 +438,7 @@ class LocaleBuffer(BaseModel):
     render_artifact: SceneArtifact | None = None
     render_frames: list[FrameTelemetry] = Field(default_factory=list)
     render_duration: float | None = None
+    render_raw_duration: float | None = None
     outcome: Literal["pending", "failed", "approved"] = "pending"
     exhausted: bool = False
 

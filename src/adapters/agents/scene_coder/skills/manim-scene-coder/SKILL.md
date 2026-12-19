@@ -8,8 +8,9 @@ description: Clean-room Manim CE v0.20+ kit conventions, BeatClock timing, VMobj
 ## Core Authoring Checklist
 - Consult `references/live_kit_signatures.md` before calling any `lucidia_manim_kit` helper so keyword-only parameters match verbatim.
 - Unpack `layout, clock, strings, font = load_scene_workspace(aspect=...)` once inside `construct(self)`.
-- Prefer `stage = BeatStage(self, layout=layout, font_profile=font, attribution_text=..., total_duration=clock.total_duration)` so CC-BY-4.0 attribution stays pinned, prior beats clear cleanly via `stage.present(...)`, and motion stays continuous via `stage.hold(clock.spend(clock.at(...)))` and `stage.spotlight(...)`.
-- Use `feature_cards(...)` and `architecture_dag(...)` instead of guessing raw `(x, y)` coordinates, use `ORIGIN` instead of `layout.center`, and never pass a string to `clock.spend(...)`.
+- Prefer `stage = BeatStage(self, layout=layout, font_profile=font, attribution_text=..., total_duration=clock.total_duration)` so CC-BY-4.0 attribution stays pinned (never also call `attribution_footer(...)`). Clear prior beats strictly via `stage.present(...)` — NEVER call `stage.clear_beat()` at the end of `construct()`.
+- Synchronize beat pacing deterministically with `stage.hold(clock.spend_beat("<beat_id>"))` for Beats `1..N-1` and `stage.hold(clock.spend_remaining())` (with optional `stage.spotlight(...)`) for the final beat. Never guess word cues for beat endings.
+- Use `feature_cards(...)` and `architecture_dag(...)` (never hand-drawn vertical arrows slicing through center nodes), use `ORIGIN` instead of `layout.center`, pass `strings.get("<key>")` for every UI label (never hardcoded prose strings), and never pass a string to `clock.spend(...)`.
 
 ## Animation, Size & Verification
 - Use `Group(...)` cleanly for layout grouping and animate containers exclusively with `FadeIn(...)`, `FadeOut(...)`, or `stage.present(...)` — NEVER pass containers or kit outputs (`Group`, `code_card`, `architecture_dag`, `feature_cards`, `dim_and_reveal_tex`, `attribution_footer`) to `Create(...)` or `Write(...)`.

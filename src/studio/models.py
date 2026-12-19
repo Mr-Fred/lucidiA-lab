@@ -140,6 +140,30 @@ class WordTiming(BaseModel):
         return self
 
 
+# Immutable per-beat audio span enabling BeatClock.spend_beat() synchronization.
+class BeatSpan(BaseModel):
+    """Contiguous start/end timestamp window for one storyboard beat."""
+
+    model_config = _STRICT_CONFIG
+
+    beat_id: str = Field(min_length=1)
+    start_seconds: StrictFloat = Field(ge=0.0)
+    end_seconds: StrictFloat = Field(ge=0.0)
+
+    @field_validator("beat_id")
+    @classmethod
+    def _validate_beat_id(cls, value: str) -> str:
+        """Ensure `beat_id` is non-blank after trimming."""
+        return _require_non_blank(value, "beat_id")
+
+    @model_validator(mode="after")
+    def _validate_span(self) -> BeatSpan:
+        """Ensure `end_seconds >= start_seconds`."""
+        if self.end_seconds < self.start_seconds:
+            raise ValueError("BeatSpan.end_seconds must be >= BeatSpan.start_seconds.")
+        return self
+
+
 # Ordered audio-alignment track enabling BeatClock synchronization (`P2-EC-05`).
 class AlignmentTrack(BaseModel):
     """Monotonic word-level alignment timeline for synchronizing scene beats."""
@@ -149,6 +173,7 @@ class AlignmentTrack(BaseModel):
     locale: str = Field(min_length=2)
     words: tuple[WordTiming, ...]
     total_duration_seconds: StrictFloat = Field(ge=0.0)
+    beat_spans: tuple[BeatSpan, ...] = ()
 
     @field_validator("locale")
     @classmethod
@@ -195,6 +220,23 @@ class AlignmentTrack(BaseModel):
                     raise ValueError(
                         f"Non-monotonic or overlapping timing between "
                         f"{prev.word!r} and {curr.word!r}."
+                    )
+        # Enforce bounds and monotonicity across optional storyboard beat spans.
+        for idx, span in enumerate(self.beat_spans):
+            if span.end_seconds > self.total_duration_seconds + 1e-6:
+                raise ValueError(
+                    f"BeatSpan {span.beat_id!r} end ({span.end_seconds}) exceeds "
+                    f"total_duration_seconds ({self.total_duration_seconds})."
+                )
+            if idx > 0:
+                prev_span = self.beat_spans[idx - 1]
+                if (
+                    prev_span.start_seconds > span.start_seconds
+                    or prev_span.end_seconds > span.start_seconds + 1e-6
+                ):
+                    raise ValueError(
+                        f"Non-monotonic or overlapping BeatSpan between "
+                        f"{prev_span.beat_id!r} and {span.beat_id!r}."
                     )
         return self
 
@@ -419,6 +461,7 @@ class SceneArtifact(BaseModel):
 __all__ = [
     "AlignmentTrack",
     "AspectProfile",
+    "BeatSpan",
     "SceneArtifact",
     "SceneBeatSpec",
     "SceneBlueprint",
