@@ -221,7 +221,8 @@ def evaluate_gate_a(
             violations.append(
                 f"Raw video ({raw_dur:.2f}s) is {align_dur - raw_dur:.2f}s shorter than audio "
                 f"({align_dur:.2f}s), exceeding max_tpad_seconds ({max_tpad:.2f}s); "
-                "use clock.spend_beat(beat_id) and clock.spend_remaining()."
+                "use stage.hold_until(clock.beat_end(beat_id)) and "
+                "stage.hold_until(clock.total_duration)."
             )
 
     if not frames:

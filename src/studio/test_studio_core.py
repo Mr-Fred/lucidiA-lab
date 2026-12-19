@@ -1538,7 +1538,9 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
     )
     assert rep_a.passed is False
     joined_a = "\n".join(rep_a.violations)
-    assert "max_tpad_seconds" in joined_a and "clock.spend_beat" in joined_a
+    assert (
+        "max_tpad_seconds" in joined_a and "stage.hold_until(clock.beat_end(beat_id))" in joined_a
+    )
     assert "clear_beat()" in joined_a and rep_a.blank_frames == (1,)
 
     # 3. Stage & i18n AST lint accepts clean BeatStage scenes and blocks all 4 defect classes.
@@ -1561,6 +1563,13 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
     )
     assert lint_scene_candidate(
         clean_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    ).passed
+    # Non-trailing clear_beat followed by hold_until(clock.total_duration) passes lint.
+    clear_then_hold = (
+        clean_stage + "        st.clear_beat()\n        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        clear_then_hold, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
     ).passed
 
     bad_stage = (

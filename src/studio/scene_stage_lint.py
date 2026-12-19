@@ -214,14 +214,14 @@ def _check_trailing_clear_beat(tree: ast.Module, stage_vars: set[str], issues: l
                     if attr == "clear_beat":
                         if last_action is None or node.lineno >= last_action[1]:
                             last_action = ("clear_beat", node.lineno)
-                    elif attr in {"present", "hold", "spotlight"} and (
+                    elif attr in {"present", "hold", "hold_until", "spotlight"} and (
                         last_action is None or node.lineno >= last_action[1]
                     ):
                         last_action = (attr, node.lineno)
             if last_action is not None and last_action[0] == "clear_beat":
                 issues.append(
                     f"[L{last_action[1]}] Do NOT call stage.clear_beat() at the end of "
-                    "construct(); hold the final beat through clock.spend_remaining()."
+                    "construct(); hold the final beat with stage.hold_until(clock.total_duration)."
                 )
 
 
