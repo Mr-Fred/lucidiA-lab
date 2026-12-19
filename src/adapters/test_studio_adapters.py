@@ -1520,6 +1520,39 @@ def test_build_localize_prompt_and_diagnose_localization_failure() -> None:
     assert "missing_beat_ids=['beat-1']" in diag
     assert "missing_tokens=['X1000X', 'X1001X']" in diag
 
+    # Cached checksum-verified brief with Related Posts trailer stays valid & cleans at prompt time.
+    from src.adapters.agents.blueprint_architect.schemas import build_blueprint_prompt
+    from src.curation.synthesis_brief import _digest_fields, verify_brief_integrity
+
+    bleed_md = (
+        "# Longitudinal Evals\n\nEvaluate your LLM agents over weeks.\n\n"
+        "## Related Posts\nOptimizing Splash Attention with JAX and XLA on Ironwood.\n"
+    )
+    raw_cached = _make_brief().model_copy(
+        update={
+            "merged_source_markdown": bleed_md,
+            "preserved_tech_terms": ("JAX", "XLA", "LLM"),
+        }
+    )
+    cached_brief = raw_cached.model_copy(
+        update={
+            "brief_sha256": _digest_fields(
+                raw_cached.model_dump(mode="json", exclude={"brief_sha256"})
+            )
+        }
+    )
+    assert verify_brief_integrity(cached_brief) is True
+    bp_prompt = build_blueprint_prompt(
+        cached_brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9
+    )
+    loc_prompt, loc_tokens, _ = build_localize_prompt(
+        cached_brief, plain_bp, resolve_locale_font_profile("en-US")
+    )
+    assert "Splash Attention" not in bp_prompt and "Splash Attention" not in loc_prompt
+    assert 'preserved_tech_terms=["LLM"]' in bp_prompt
+    assert set(loc_tokens.values()) == {"LLM"}
+    assert verify_brief_integrity(cached_brief) is True
+
 
 # Verify Stage C failure logging in graph_steps.py and CLI rescue diagnostics.
 def test_stage_c_failure_logging_and_cli_rescue_diagnostics(

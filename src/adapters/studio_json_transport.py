@@ -22,7 +22,11 @@ import httpx
 
 from src.adapters.gemini_triage_adapter import RawLlmResponse
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
-from src.curation.content_normalizer import fence_untrusted_content
+from src.curation.content_normalizer import (
+    fence_untrusted_content,
+    filter_grounded_tech_terms,
+    strip_related_sections,
+)
 from src.curation.locale_policy import LocaleFontProfile
 from src.curation.synthesis_brief import SynthesisBrief
 from src.studio import models as sm
@@ -375,9 +379,12 @@ def build_localize_prompt(
         Three-tuple `(user_prompt, token_map, tokens_json)` for translation validation.
     """
     sep = f"\n<<BEAT_SEP_{uuid.uuid4().hex}>>\n"
-    src_text = sep.join([brief.merged_source_markdown, *(b.visual_intent for b in blueprint.beats)])
+    # Clean related-post trailers & ground terms across article + intents without mutating brief.
+    cleaned_md = strip_related_sections(brief.merged_source_markdown)
+    src_text = sep.join([cleaned_md, *(b.visual_intent for b in blueprint.beats)])
+    grounded_terms = filter_grounded_tech_terms(src_text, brief.preserved_tech_terms)
     # Mask preserved English CS terms across article + beat intents in a single pass.
-    masked_all, token_map = mask_preserved_terms(src_text, brief.preserved_tech_terms)
+    masked_all, token_map = mask_preserved_terms(src_text, grounded_terms)
     m_art, *m_ints = masked_all.split(sep)
     toks = sorted(token_map)
     body = prepend_masked_token_excerpts(m_art, masked_all.replace(sep, " "), toks)

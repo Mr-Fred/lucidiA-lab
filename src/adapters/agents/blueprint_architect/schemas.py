@@ -7,7 +7,11 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.curation.content_normalizer import fence_untrusted_content
+from src.curation.content_normalizer import (
+    fence_untrusted_content,
+    filter_grounded_tech_terms,
+    strip_related_sections,
+)
 from src.curation.synthesis_brief import SynthesisBrief
 from src.studio import models as sm
 
@@ -44,11 +48,11 @@ def build_blueprint_prompt(
     Returns:
         Grounded prompt string with XML-fenced source content and preserved terms.
     """
-    # Fence untrusted source markdown before prompt assembly to block IPI attacks.
-    fenced = fence_untrusted_content(
-        brief.brief_id, brief.primary_url, brief.merged_source_markdown
-    )
-    terms_json = json.dumps(list(brief.preserved_tech_terms), ensure_ascii=False)
+    # Clean related-post trailers & ground terms without mutating cached SynthesisBrief.
+    cleaned_md = strip_related_sections(brief.merged_source_markdown)
+    grounded_terms = filter_grounded_tech_terms(cleaned_md, brief.preserved_tech_terms)
+    fenced = fence_untrusted_content(brief.brief_id, brief.primary_url, cleaned_md)
+    terms_json = json.dumps(list(grounded_terms), ensure_ascii=False)
     lines = [
         f"brief_id={brief.brief_id} style={visual_style.value} aspect={aspect_profile.value}",
         f"locales={','.join(brief.target_locales)} preserved_tech_terms={terms_json}",

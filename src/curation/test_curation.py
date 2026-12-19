@@ -639,6 +639,38 @@ def test_brief_synthesis_contract_determinism_and_gate1_digest() -> None:
     assert primary.canonical_url in digest
 
 
+# Verify related-post section pruning and boundary-safe term grounding (PR #22B).
+def test_pr22b_strip_related_sections_and_filter_grounded_terms() -> None:
+    """Confirm boilerplate pruning preserves fences/prose and grounds tech terms cleanly."""
+    from src.curation.content_normalizer import (
+        filter_grounded_tech_terms,
+        strip_related_sections,
+    )
+
+    sample = (
+        "# Longitudinal Evals\n\n"
+        "We discuss related posts mid-sentence without triggering pruning.\n\n"
+        "```markdown\n## Related Posts\nKeep this code fence example.\n```\n\n"
+        "## Related Posts\n"
+        "Optimizing Splash Attention with JAX and XLA on Ironwood.\n\n"
+        "## Conclusion\nReal LLM and KV-Cache evals beat Ajax toys.\n\n"
+        "### Read more\nDropped link.\n\n"
+        "## Next Note\nKept after Read more.\n\n"
+        "Related posts:\nDropped standalone tail.\n"
+    )
+    cleaned = strip_related_sections(sample)
+    assert "mid-sentence" in cleaned
+    assert "Keep this code fence example." in cleaned
+    assert "Splash Attention" not in cleaned
+    assert "Dropped link." not in cleaned
+    assert "Dropped standalone tail." not in cleaned
+    assert "## Conclusion" in cleaned and "Kept after Read more." in cleaned
+
+    # JAX must not false-match substring "Ajax", while LLM and KV-Cache match cleanly.
+    grounded = filter_grounded_tech_terms(cleaned, ["LLM", "llm", "KV-Cache", "JAX", "XLA", "  "])
+    assert grounded == ("LLM", "KV-Cache")
+
+
 # Port contracts are verified structurally, with no adapter code needed.
 def test_ports_protocols_are_runtime_checkable_and_structurally_typed() -> None:
     """Verify Hexagonal Port protocols support structural typing and transport DTOs."""

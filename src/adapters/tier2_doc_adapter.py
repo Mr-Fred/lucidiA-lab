@@ -51,6 +51,13 @@ _VOID = frozenset(("area", "base", "br", "col", "embed", "hr", "img")) | frozens
 )
 _DROP = frozenset(("script", "style", "iframe", "noscript", "template", "svg", "object", "embed"))
 _BOILER = frozenset(("nav", "footer", "aside"))
+# Match explicit boilerplate tokens on container class, id, or aria-label attributes.
+_BOIL_ATTR_RE = re.compile(
+    r"(?:^|[\s_-])(?:related[-_ ]?(?:posts?|articles?|stories|content)"
+    r"|recommended[-_ ]?(?:posts?|articles?)|share[-_ ]?(?:bar|buttons?)"
+    r"|newsletter[-_ ]?(?:signup|box)|cookie[-_ ]?(?:banner|consent))(?:$|[\s_-])",
+    re.IGNORECASE,
+)
 _JSON_SKIP = frozenset(("@context", "menu", "nav", "navigation", "footer"))
 _JSON_MAP = {
     **dict.fromkeys(("headline", "title", "name"), "title"),
@@ -102,11 +109,10 @@ class _SemanticHtmlCollector(HTMLParser):
         Args:
             chunk: HTML text fragment emitted during landmark collection.
         """
-        active = {m for _, m in self._stack if m in self.bufs}
-        # Strip navigation/footer boilerplate only during `<body>` fallback collection.
-        if "body" in active and any(m == "boil" for _, m in self._stack):
-            active.discard("body")
-        for key in active:
+        # Strip navigation, footer, aside, and related boilerplate across all landmarks.
+        if any(m == "boil" for _, m in self._stack):
+            return
+        for key in {m for _, m in self._stack if m in self.bufs}:
             self.bufs[key].append(chunk)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -132,8 +138,13 @@ class _SemanticHtmlCollector(HTMLParser):
             self._script = "ld" if st == "application/ld+json" else ("nx" if nx else "skip")
             self._sbuf = []
         hid = low in _DROP or "hidden" in am or is_hidden_style(am.get("style", ""))
+        boil_attr = low in ("section", "div") and bool(
+            _BOIL_ATTR_RE.search(
+                f"{am.get('class', '')} {am.get('id', '')} {am.get('aria-label', '')}"
+            )
+        )
         # Rank open-tag marker: hidden > boilerplate > semantic landmark.
-        mark: str | None = "hid" if hid else ("boil" if low in _BOILER else None)
+        mark: str | None = "hid" if hid else ("boil" if low in _BOILER or boil_attr else None)
         if mark is None and low in ("article", "main", "body"):
             mark = low
         elif mark is None and low == "div" and am.get("role", "").strip().lower() == "main":
