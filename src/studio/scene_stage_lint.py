@@ -7,6 +7,12 @@ workspace-backed scenes without executing untrusted code or importing adapters.
 from __future__ import annotations
 
 import ast
+import re
+
+# Pictograph/emoji Unicode ranges dropped silently by Noto Sans.
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+_ARROW_CALLS = frozenset({"Arrow", "CurvedArrow", "DoubleArrow"})
+_ARROW_KW_NAMES = frozenset({"start", "end", "start_point", "end_point"})
 
 _KIT_SYMBOLS = frozenset(
     {
@@ -225,6 +231,63 @@ def _check_trailing_clear_beat(tree: ast.Module, stage_vars: set[str], issues: l
                 )
 
 
+# Collect AST node ids of module/class/function docstrings so emoji lint ignores them.
+def _collect_docstring_ids(tree: ast.Module) -> set[int]:
+    """Return `id()` values of leading docstring literal nodes in `tree`."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            ids.add(id(node.body[0].value))
+    return ids
+
+
+# Check universal emoji-glyph and center-anchored arrow traps across all Manim scenes.
+def _check_emoji_and_arrows(tree: ast.Module, issues: list[str]) -> None:
+    """Flag emoji string literals and `Arrow`/`DoubleArrow` endpoints using `.get_center()`."""
+    doc_ids = _collect_docstring_ids(tree)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in doc_ids
+            and _EMOJI_RE.search(node.value)
+        ):
+            issues.append(
+                f"[L{node.lineno}] Unicode emoji/pictograph glyph in string literal "
+                "(Noto Sans drops emojis); use plain text or vector shapes "
+                "(Circle, Line, RoundedRectangle)."
+            )
+        elif isinstance(node, ast.Call):
+            fn_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if fn_name not in _ARROW_CALLS:
+                continue
+            endpoints = [
+                *node.args[:2],
+                *(k.value for k in node.keywords if k.arg in _ARROW_KW_NAMES),
+            ]
+            if any(
+                isinstance(ep, ast.Call)
+                and isinstance(ep.func, ast.Attribute)
+                and ep.func.attr == "get_center"
+                for ep in endpoints
+            ):
+                issues.append(
+                    f"[L{node.lineno}] Do NOT connect Arrow/DoubleArrow to .get_center() "
+                    "(clips label text); use architecture_dag(...) or edge anchors "
+                    "(.get_right()/.get_left()/.get_top()/.get_bottom()) with buff=0.18."
+                )
+
+
 # Public entry point invoked by `src.studio.scene_linter.lint_scene_candidate`.
 def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
     """Run deterministic BeatStage lifecycle and hardcoded-UI-prose AST checks.
@@ -235,11 +298,13 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
     Returns:
         List of `[L<n>]` diagnostic strings, empty when all checks pass.
     """
+    issues: list[str] = []
+    # Run universal emoji and arrow-anchor checks even without load_scene_workspace.
+    _check_emoji_and_arrows(tree, issues)
     aliases = _collect_kit_aliases(tree)
     if "load_scene_workspace" not in aliases.values():
-        return []
+        return issues
     string_vars, stage_vars = _collect_bindings(tree, aliases)
-    issues: list[str] = []
     # Check whether BeatStage is instantiated anywhere to guard duplicate footers.
     uses_beat_stage = bool(stage_vars) or any(
         isinstance(n, ast.Call)

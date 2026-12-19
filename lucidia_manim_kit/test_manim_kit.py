@@ -890,3 +890,58 @@ def test_beat_clock_spans_and_code_card_centering(monkeypatch: pytest.MonkeyPatc
     stage.hold_until(4.0)
     assert tscene.renderer.time == pytest.approx(4.0, abs=1e-6)
     assert recorded_runs[-1] == pytest.approx(2.8, abs=1e-6)
+
+
+# Verify enclosed-frame collapse passes clean cards while preserving overlaps & overflow.
+def test_framed_card_collapse_preserves_overlaps_and_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirm `_collapse_enclosing_frames` hides no real Gate A overlap or overflow."""
+    from src.studio.pixel_qa import FrameTelemetry, evaluate_gate_a
+
+    mod = _install_geo_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+
+    def _gate_a(scene: Any) -> Any:
+        boxes = extract_scene_bounding_boxes(scene, ly)
+        frame = FrameTelemetry(frame_index=0, timestamp_seconds=0.5, boxes=boxes)
+        return boxes, evaluate_gate_a(
+            (frame,), scene_duration_seconds=1.0, alignment_duration_seconds=1.0
+        )
+
+    def _frame(w: float, h: float) -> Any:
+        rect = mod.RoundedRectangle(width=w, height=h).move_to([0.0, 0.0, 0.0])
+        # Match real Manim CE class name (`RoundedRectangle` vs `_RoundedRectangle` stub).
+        rect.__class__ = type("RoundedRectangle", (rect.__class__,), {})
+        return rect
+
+    # (a) Clean card enclosing text + non-overlapping small vector Circle -> 1 card box, PASS.
+    s_clean = mod.Scene()
+    card = _frame(5.0, 2.2)
+    label = mod.Text("Single-Turn Limitation").move_to([0.0, 0.3, 0.0])
+    icon = mod.RoundedRectangle(width=0.3, height=0.3).move_to([0.0, -0.6, 0.0])
+    icon.__class__ = type("Circle", (icon.__class__,), {})
+    s_clean.add(card, label, icon)
+    boxes_ok, rep_ok = _gate_a(s_clean)
+    assert len(boxes_ok) == 1 and boxes_ok[0].label == "card:Single-Turn Limitation"
+    assert rep_ok.passed is True
+
+    # (b) Two overlapping texts inside frame (IoU > 0.15) -> NOT collapsed, FAIL.
+    s_ov = mod.Scene()
+    s_ov.add(
+        _frame(5.0, 2.2),
+        mod.Text("Alpha").move_to([0.0, 0.0, 0.0]),
+        mod.Text("Beta").move_to([0.05, 0.0, 0.0]),
+    )
+    boxes_ov, rep_ov = _gate_a(s_ov)
+    assert len(boxes_ov) == 3 and rep_ov.passed is False
+
+    # (c) Text overflowing outside frame right edge -> NOT collapsed, FAIL.
+    s_esc = mod.Scene()
+    t_out = mod.Text("Overflowing Label")
+    t_out.width = 4.0
+    t_out.height = 1.2
+    t_out.move_to([1.2, 0.0, 0.0])
+    s_esc.add(_frame(3.0, 2.0), t_out)
+    boxes_esc, rep_esc = _gate_a(s_esc)
+    assert len(boxes_esc) == 2 and rep_esc.passed is False

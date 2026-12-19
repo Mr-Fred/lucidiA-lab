@@ -1033,6 +1033,29 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     assert "intro_title" in hints_text and "beat_1" in hints_text
     assert "intro.title" not in hints_text and "beat-1" not in hints_text
 
+    # PR #24: reject emojis in on-screen strings & canonicalize narration_beats order.
+    from src.adapters.agents.locale_translator.schemas import TranslationSubmission, assemble_pack
+
+    emoji_err = verify_loc.handler(
+        strings=[{"key": "beat.1.title", "text": "\u2705 X1000X"}],
+        narration_beats=[{"beat_id": "beat-1", "text": "X1001X"}],
+        title="Title",
+        description="Desc",
+    )
+    assert emoji_err["ok"] is False and emoji_err["error_type"] == "LOCALIZATION_INVALID"
+    assert any("emoji" in h.lower() for h in emoji_err["fix_hints"])
+
+    sub = TranslationSubmission(
+        strings={"beat.1.title": "X1000X"},
+        narration_beats={"b2": "Second X1001X", "b1": "First X1000X"},
+        title="Title",
+        description="Desc",
+    )
+    ordered_pack = assemble_pack(
+        sub, brief, fp, {"X1000X": "KV-Cache", "X1001X": "WebGPU"}, beat_order=("b1", "b2")
+    )
+    assert list(ordered_pack.narration_beats.keys()) == ["b1", "b2"]
+
     # vision_critic user prompt emits pure JSON metadata while instructions stay in prompt.md.
     critic_prompt = build_critic_prompt(bp, fp)
     critic_meta = json.loads(critic_prompt)

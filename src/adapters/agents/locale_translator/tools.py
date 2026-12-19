@@ -80,7 +80,13 @@ def _validate_and_assemble(
     if issues:
         return None, graceful_tool_error("LOCALIZATION_INVALID", issues, hints)
     # Only return assembled pack once all required keys and placeholders validate cleanly.
-    return assemble_pack(sub, brief, font_profile, token_map), None
+    return assemble_pack(
+        sub,
+        brief,
+        font_profile,
+        token_map,
+        beat_order=[b.beat_id for b in blueprint.beats],
+    ), None
 
 
 # Build verify_localized_pack and terminal submit_localized_pack ToolSpecs.

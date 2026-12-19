@@ -245,6 +245,50 @@ def _scene_timestamp(scene: Any) -> float:
     return round(max(0.0, val), 6)
 
 
+# Collapse bare frame rectangles cleanly enclosing non-overlapping interior text/icons.
+def _collapse_enclosing_frames(boxes: list[BoundingBox]) -> list[BoundingBox]:
+    """Merge clean `RoundedRectangle`/`Rectangle` + interior `text:` into one `card:` box.
+
+    Never collapses empty frames, overflowing text crossing a frame border, or
+    colliding interior text/icon elements (`IoU > 0.15`) so real Gate A bugs surface.
+    """
+    consumed: set[int] = set()
+    replaced: dict[int, BoundingBox] = {}
+    frames = {"RoundedRectangle", "Rectangle"}
+    for f_idx, f in enumerate(boxes):
+        if f_idx in consumed or f.label not in frames:
+            continue
+        texts: list[tuple[int, BoundingBox]] = []
+        icons: list[tuple[int, BoundingBox]] = []
+        overflow = False
+        for i, b in enumerate(boxes):
+            if i == f_idx or i in consumed:
+                continue
+            inside = f.x_min - 0.005 <= b.x_min and b.x_max <= f.x_max + 0.005
+            inside = inside and f.y_min - 0.005 <= b.y_min and b.y_max <= f.y_max + 0.005
+            if b.label.startswith("text:"):
+                if inside:
+                    texts.append((i, b))
+                elif f.iou(b) > 0.0:
+                    overflow = True
+                    break
+            elif inside and not b.label.startswith(("card:", "footer:")) and b.label not in frames:
+                icons.append((i, b))
+        # Refuse to hide colliding text/icon elements inside the same frame.
+        members = [*texts, *icons]
+        collides = any(
+            members[a][1].iou(members[b][1]) > 0.15
+            for a in range(len(members))
+            for b in range(a + 1, len(members))
+        )
+        if overflow or not texts or collides:
+            continue
+        snippet = texts[0][1].label.removeprefix("text:")[:28]
+        replaced[f_idx] = f.model_copy(update={"label": f"card:{snippet}"})
+        consumed.update(i for i, _ in members)
+    return [replaced.get(i, b) for i, b in enumerate(boxes) if i not in consumed]
+
+
 # Extract all visible collision boxes currently on `scene`.
 def extract_scene_bounding_boxes(scene: Any, layout: CanvasLayout) -> tuple[BoundingBox, ...]:
     """Extract normalized `[0.0, 1.0]` `BoundingBox` entries for active scene mobjects.
@@ -264,7 +308,7 @@ def extract_scene_bounding_boxes(scene: Any, layout: CanvasLayout) -> tuple[Boun
             continue
         seen.add(id(mob))
         _collect_mob_boxes(mob, layout, out)
-    return tuple(out)
+    return tuple(_collapse_enclosing_frames(out))
 
 
 # Append a timestamped mobject telemetry snapshot to `scene._lucidia_snapshots`.
