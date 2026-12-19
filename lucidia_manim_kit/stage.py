@@ -17,7 +17,7 @@ from lucidia_manim_kit.components import (
     safe_text,
 )
 from lucidia_manim_kit.layout import CanvasLayout
-from lucidia_manim_kit.telemetry import record_scene_snapshot
+from lucidia_manim_kit.telemetry import _scene_timestamp, record_scene_snapshot
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.pixel_qa import BoundingBox
 
@@ -153,7 +153,9 @@ class BeatStage:
         # Fade out expired items first, then remove them cleanly from scene memory.
         fade_cls = getattr(manim, "FadeOut", None)
         if callable(fade_cls) and fade_time > 0.0 and callable(getattr(self._scene, "play", None)):
-            self._scene.play(*[fade_cls(mob) for mob in stale], run_time=max(0.1, fade_time))
+            dt = max(0.1, fade_time)
+            self._scene.play(*[fade_cls(mob) for mob in stale], run_time=dt)
+            self._elapsed += dt
         remove_fn = getattr(self._scene, "remove", None)
         if callable(remove_fn):
             remove_fn(*stale)
@@ -247,6 +249,22 @@ class BeatStage:
             self._scene.wait(dt)
         self._elapsed = target_elapsed
         record_scene_snapshot(self._scene, self._layout)
+
+    def hold_until(self, target_time: float) -> None:
+        """Hold with smooth progress-bar motion until exact timeline timestamp `target_time`.
+
+        Subtracts actual elapsed `renderer.time` (including `present`, `clear_beat`, and
+        mid-beat animations) so raw Manim duration matches audio without `setpts` drift.
+
+        Args:
+            target_time: Target cumulative scene timestamp in seconds (e.g. `clock.beat_end(id)`).
+        """
+        # Sync to the greater of internal elapsed tracking and live Manim renderer clock.
+        now = max(self._elapsed, _scene_timestamp(self._scene))
+        self._elapsed = now
+        dt = round(float(target_time) - now, 6)
+        if dt > 0.02:
+            self.hold(dt)
 
     def spotlight(self, target: Any, *, duration: float = 0.8, scale_factor: float = 1.04) -> None:
         """Gently pulse `target` up and back to exact `1.0x` scale to maintain visual motion.

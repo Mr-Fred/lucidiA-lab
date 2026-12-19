@@ -90,7 +90,7 @@ def apply_phonetic_glossary(text: str, glossary: Sequence[PhoneticEntry]) -> str
     return re.compile("|".join(pats)).sub(lambda m: replacements[m.group(0)], normalized)
 
 
-# Concatenate sorted localized beats and substitute phonetic glossary entries.
+# Concatenate ordered localized beats and substitute phonetic glossary entries.
 def _compose_narration_text(script_pack: LocalizedScriptPack) -> str:
     """Assemble glossary-substituted narration prose across all localized beats.
 
@@ -103,9 +103,7 @@ def _compose_narration_text(script_pack: LocalizedScriptPack) -> str:
     Raises:
         AudioQaError: If no non-blank narration text is available.
     """
-    joined = " ".join(
-        v.strip() for _, v in sorted(script_pack.narration_beats.items()) if v.strip()
-    )
+    joined = " ".join(v.strip() for v in script_pack.narration_beats.values() if v.strip())
     if not joined:
         raise AudioQaError(f"LocalizedScriptPack({script_pack.locale!r}) has no narration beats.")
     return apply_phonetic_glossary(joined, script_pack.phonetic_glossary)

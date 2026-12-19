@@ -164,6 +164,8 @@ def evaluate_gate_a(
     safe_margin: float = 0.04,
     max_duration_drift: float = 0.35,
     max_overlap_iou: float = 0.15,
+    raw_video_duration_seconds: float | None = None,
+    max_tpad_seconds: float = 2.5,
 ) -> GateAReport:
     """Run deterministic Gate A QA checks on sampled frame telemetry (`P2-EC-06`).
 
@@ -174,6 +176,8 @@ def evaluate_gate_a(
         safe_margin: Normalized edge safe-margin threshold (default `0.04`, i.e., 4%).
         max_duration_drift: Maximum allowed absolute duration mismatch in seconds.
         max_overlap_iou: Maximum allowed pairwise bounding-box IoU within a frame.
+        raw_video_duration_seconds: Optional pre-`tpad` Manim duration in seconds.
+        max_tpad_seconds: Maximum allowed `tpad` tail clone duration before failing.
 
     Returns:
         Frozen `GateAReport` summarizing clipped, blank, frozen, and overlapping
@@ -187,14 +191,15 @@ def evaluate_gate_a(
     margin = _validate_finite_float(safe_margin, "safe_margin")
     max_drift = _validate_finite_float(max_duration_drift, "max_duration_drift")
     max_iou = _validate_finite_float(max_overlap_iou, "max_overlap_iou")
+    max_tpad = _validate_finite_float(max_tpad_seconds, "max_tpad_seconds")
 
     # Enforce domain bounds on durations, safe margin, drift, and IoU thresholds.
     if scene_dur <= 0.0 or align_dur <= 0.0:
         raise PixelQaError("scene_duration_seconds and alignment_duration_seconds must be > 0.0.")
     if not (0.0 < margin < 0.5):
         raise PixelQaError(f"safe_margin must be in (0.0, 0.5), got {margin!r}.")
-    if max_drift < 0.0:
-        raise PixelQaError(f"max_duration_drift must be >= 0.0, got {max_drift!r}.")
+    if max_drift < 0.0 or max_tpad < 0.0:
+        raise PixelQaError("max_duration_drift and max_tpad_seconds must be >= 0.0.")
     if not (0.0 <= max_iou <= 1.0):
         raise PixelQaError(f"max_overlap_iou must be in [0.0, 1.0], got {max_iou!r}.")
 
@@ -207,6 +212,18 @@ def evaluate_gate_a(
             f"Duration drift {drift:.4f}s exceeds maximum {max_drift:.4f}s "
             f"(scene={scene_dur:.2f}s is {direction} vs audio={align_dur:.2f}s)."
         )
+    # Catch long `tpad` tail clones caused by ending construct() before audio completes.
+    if raw_video_duration_seconds is not None:
+        raw_dur = _validate_finite_float(raw_video_duration_seconds, "raw_video_duration_seconds")
+        if raw_dur <= 0.0:
+            raise PixelQaError("raw_video_duration_seconds must be > 0.0.")
+        if align_dur - raw_dur > max_tpad:
+            violations.append(
+                f"Raw video ({raw_dur:.2f}s) is {align_dur - raw_dur:.2f}s shorter than audio "
+                f"({align_dur:.2f}s), exceeding max_tpad_seconds ({max_tpad:.2f}s); "
+                "use stage.hold_until(clock.beat_end(beat_id)) and "
+                "stage.hold_until(clock.total_duration)."
+            )
 
     if not frames:
         violations.append("No frames sampled for Gate A evaluation.")
@@ -227,6 +244,7 @@ def evaluate_gate_a(
     clipped: list[int] = []
     clipped_details: list[str] = []
     blank: list[int] = []
+    chrome_only_frames: list[int] = []
     frozen: list[int] = []
     overlapping: list[int] = []
     overlap_details: list[str] = []
@@ -243,9 +261,19 @@ def evaluate_gate_a(
                     clipped_details.append(f"frame {frame.frame_index}:{lbl}")
         if frame_clipped:
             clipped.append(frame.frame_index)
-        if frame.is_blank or (
-            frame.active_pixel_ratio is not None
-            and frame.active_pixel_ratio <= _BLANK_ACTIVE_RATIO_THRESHOLD
+        # Treat chrome-only frames (footer:* with no content boxes) as blank stages.
+        chrome_only = bool(frame.boxes) and all(
+            b.label.strip().startswith("footer:") for b in frame.boxes
+        )
+        if chrome_only:
+            chrome_only_frames.append(frame.frame_index)
+        if (
+            frame.is_blank
+            or chrome_only
+            or (
+                frame.active_pixel_ratio is not None
+                and frame.active_pixel_ratio <= _BLANK_ACTIVE_RATIO_THRESHOLD
+            )
         ):
             blank.append(frame.frame_index)
         normalized_hash = frame.frame_hash.strip() if frame.frame_hash is not None else ""
@@ -280,7 +308,12 @@ def evaluate_gate_a(
         clip_suffix = f" ({', '.join(dict.fromkeys(clipped_details))})." if clipped_details else "."
         violations.append(f"Safe-margin border clipping on frames: {clipped}{clip_suffix}")
     if blank:
-        violations.append(f"Blank frames detected: {blank}.")
+        chrome_hint = (
+            " (chrome-only empty stage; do NOT call stage.clear_beat() at the end of construct())"
+            if chrome_only_frames
+            else ""
+        )
+        violations.append(f"Blank frames detected: {blank}{chrome_hint}.")
     if frozen:
         violations.append(
             f"Frozen consecutive frames detected: {frozen} "

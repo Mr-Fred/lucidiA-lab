@@ -173,6 +173,7 @@ class StudioStageSteps:
                     buf.audio_path, buf.alignment = res.audio_path, asr.alignment
                     metrics = audio_qa.score_transcript_alignment(expected, asr.transcript)
                     if metrics.passed:
+                        buf.alignment = audio_qa.project_script_alignment(bp, pack, asr.alignment)
                         by_loc[loc] = buf
                         break
                     reasons.extend(metrics.reasons)
@@ -255,7 +256,7 @@ class StudioStageSteps:
         ep = self._ep(NodeRole.SCENE_CODER_INITIAL, run, tries)
         # Clear prior render outputs before generating replacement scene source.
         active.render_artifact = None
-        active.render_frames, active.render_duration = [], None
+        active.render_frames, active.render_duration, active.render_raw_duration = [], None, None
         try:
             active.current_source = await self._coder_port.generate_scene_code(
                 bp,
@@ -323,6 +324,7 @@ class StudioStageSteps:
             active.render_artifact = rr.artifact
             active.render_frames = list(rr.frame_telemetry)
             active.render_duration = rr.scene_duration_seconds
+            active.render_raw_duration = rr.raw_duration_seconds
             return "gate_a"
         except exceptions.RenderError as err:
             # Render failures route back to SceneCoder or rescue without invoking Vision.
@@ -347,6 +349,7 @@ class StudioStageSteps:
                 tuple(active.render_frames),
                 scene_duration_seconds=dur,
                 alignment_duration_seconds=align.total_duration_seconds,
+                raw_video_duration_seconds=active.render_raw_duration,
             )
             if rep.passed:
                 return "gate_b"

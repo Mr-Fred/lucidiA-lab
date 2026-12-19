@@ -74,20 +74,25 @@ class RenderResult:
     artifact: SceneArtifact
     frame_telemetry: tuple[FrameTelemetry, ...]
     scene_duration_seconds: float
+    raw_duration_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        """Validate that `scene_duration_seconds` is a positive finite float.
+        """Validate that durations are positive finite floats.
 
         Raises:
-            ValueError: If `scene_duration_seconds` is bool, non-finite, or `<= 0.0`.
+            ValueError: If `scene_duration_seconds` or `raw_duration_seconds` is invalid.
         """
         # Reject bools explicitly because `isinstance(True, int)` is True in Python.
-        if (
-            isinstance(self.scene_duration_seconds, bool)
-            or not math.isfinite(self.scene_duration_seconds)
-            or self.scene_duration_seconds <= 0.0
+        for name, val in (
+            ("scene_duration_seconds", self.scene_duration_seconds),
+            ("raw_duration_seconds", self.raw_duration_seconds),
         ):
-            raise ValueError("RenderResult.scene_duration_seconds must be a finite float > 0.0.")
+            if val is None and name == "raw_duration_seconds":
+                continue
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"RenderResult.{name} must be a finite float > 0.0.")
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"RenderResult.{name} must be a finite float > 0.0.")
 
 
 # Port 1: Language-neutral blueprint synthesis and per-locale script localization.

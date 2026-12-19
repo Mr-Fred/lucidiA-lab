@@ -10,6 +10,8 @@ Tracks beat cursor timing and enforces total audio duration budgets.
 BeatClock(alignment: 'AlignmentTrack') -> 'None'
 ```
 
+Methods: `beat_start(beat_id: str) -> float`, `beat_end(beat_id: str) -> float`, `spend_beat(beat_id: str) -> float`, `spend_remaining() -> float`, `spend(target_time: float) -> float`, `remaining() -> float`, `at(word: str, occurrence: int = 1) -> float`.
+
 ### `BeatStage`
 
 Manages persistent footer/progress chrome, automatic beat clearing, and continuous beat motion.
@@ -17,6 +19,8 @@ Manages persistent footer/progress chrome, automatic beat clearing, and continuo
 ```python
 BeatStage(scene: 'Any', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', attribution_text: 'str' = '', total_duration: 'float | None' = None, accent_color: 'str' = '#38BDF8') -> 'None'
 ```
+
+Methods: `present(content, *, header=None, enter_time=0.4)`, `hold(duration, *, total_duration=None)`, `hold_until(target_time)`, `spotlight(target, *, duration=0.8, scale_factor=1.04)`, `clear_beat(*, fade_time=0.22)`, `capture_snapshot()`.
 
 ### `CanvasLayout`
 

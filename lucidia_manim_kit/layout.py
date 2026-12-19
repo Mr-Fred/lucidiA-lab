@@ -22,7 +22,7 @@ from src.curation.locale_policy import (
     validate_bcp47_locale,
 )
 from src.studio.exceptions import AudioQaError, RenderError, StudioError
-from src.studio.models import AlignmentTrack, AspectProfile
+from src.studio.models import AlignmentTrack, AspectProfile, BeatSpan
 
 
 # Validate strictly positive non-bool integer bounds across layout and SRT options.
@@ -344,6 +344,68 @@ class BeatClock:
             `max(0.0, total_duration - cursor)` in seconds.
         """
         return round(max(0.0, self.total_duration - self._cursor), 6)
+
+    def _beat_span(self, beat_id: str) -> BeatSpan:
+        """Locate the `BeatSpan` matching `beat_id` or raise `AudioQaError`."""
+        target = beat_id.strip()
+        spans = self._alignment.beat_spans
+        if not spans:
+            raise AudioQaError("AlignmentTrack contains no beat_spans.")
+        for span in spans:
+            if span.beat_id == target:
+                return span
+        available = [s.beat_id for s in spans]
+        raise AudioQaError(f"Unknown beat_id {beat_id!r}; available={available}")
+
+    def beat_start(self, beat_id: str) -> float:
+        """Return the start timestamp in seconds for `beat_id`.
+
+        Args:
+            beat_id: Canonical storyboard beat identifier.
+
+        Returns:
+            Start timestamp in seconds from `AlignmentTrack.beat_spans`.
+
+        Raises:
+            AudioQaError: If `beat_spans` is empty or `beat_id` is unknown.
+        """
+        return float(self._beat_span(beat_id).start_seconds)
+
+    def beat_end(self, beat_id: str) -> float:
+        """Return the end timestamp in seconds for `beat_id`.
+
+        Args:
+            beat_id: Canonical storyboard beat identifier.
+
+        Returns:
+            End timestamp in seconds from `AlignmentTrack.beat_spans`.
+
+        Raises:
+            AudioQaError: If `beat_spans` is empty or `beat_id` is unknown.
+        """
+        return float(self._beat_span(beat_id).end_seconds)
+
+    def spend_beat(self, beat_id: str) -> float:
+        """Advance the monotonic cursor to the end of `beat_id` and return the delta.
+
+        Args:
+            beat_id: Canonical storyboard beat identifier.
+
+        Returns:
+            Non-negative wait duration in seconds up to `beat_end(beat_id)`.
+
+        Raises:
+            AudioQaError: If `beat_spans` is empty or `beat_id` is unknown.
+        """
+        return self.spend(self.beat_end(beat_id))
+
+    def spend_remaining(self) -> float:
+        """Advance the monotonic cursor to `total_duration` and return the delta.
+
+        Returns:
+            Non-negative wait duration covering the remainder of the narration.
+        """
+        return self.spend(self.total_duration)
 
 
 # Fail-closed loader and lookup table for externalized `locales/<bcp47>.json` strings.

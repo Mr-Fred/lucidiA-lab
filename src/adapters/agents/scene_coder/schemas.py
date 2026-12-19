@@ -42,6 +42,9 @@ def build_scene_coder_prompt(
         "prior_source": prior_source,
         "repair_feedback": list(repair_feedback),
     }
+    # Attach beat boundary timestamps when present so scene_coder avoids word guessing.
+    if alignment.beat_spans:
+        payload["beat_spans"] = [s.model_dump(mode="json") for s in alignment.beat_spans]
     # Attach 1-based line numbers so SceneCoder locates AST/linter errors accurately.
     if prior_source is not None:
         lines = [f"{i}: {ln}" for i, ln in enumerate(prior_source.splitlines(), 1)]
