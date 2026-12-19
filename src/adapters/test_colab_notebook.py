@@ -395,6 +395,22 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     for token in required_profile_tokens:
         assert token in ollama_cell, f"Cell 4 missing required profile token: {token!r}"
 
+    # Verify Cell 4 PROFILE_OLLAMA_MODELS stays synced with list_profile_ollama_models().
+    from src.studio.model_routing import list_profile_ollama_models
+
+    cell4_tree = ast.parse(ollama_cell, filename="colab_cell_4.py")
+    profile_models_node = next(
+        node.value
+        for node in cell4_tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "PROFILE_OLLAMA_MODELS" for t in node.targets)
+    )
+    profile_models_map = ast.literal_eval(profile_models_node)
+    for pid in ("local_a100_v2", "local_l4_v2", "local_t4_v2"):
+        assert profile_models_map[pid] == list_profile_ollama_models(pid), (
+            f"Colab Cell 4 models drift for {pid}"
+        )
+
     # Cell 11 (index 10) performs WAL-safe .backup() on both lucidia.db and ADK_SESSION_DB.
     backup_cell = code_cells[10]
     assert "ADK_SESSION_DB" in backup_cell and ".backup(" in backup_cell
