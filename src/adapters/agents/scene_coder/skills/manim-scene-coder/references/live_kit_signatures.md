@@ -20,6 +20,8 @@ Manages persistent footer/progress chrome, automatic beat clearing, and continuo
 BeatStage(scene: 'Any', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', attribution_text: 'str' = '', total_duration: 'float | None' = None, accent_color: 'str' = '#38BDF8') -> 'None'
 ```
 
+Methods: `present(content, *, header=None, enter_time=0.4)`, `hold(duration, *, total_duration=None)`, `hold_until(target_time)`, `spotlight(target, *, duration=0.8, scale_factor=1.04)`, `clear_beat(*, fade_time=0.22)`, `capture_snapshot()`.
+
 ### `CanvasLayout`
 
 Defines safe margins and normalized pixel/frame dimensions for `16:9` or `9:16`.

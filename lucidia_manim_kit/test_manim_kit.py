@@ -828,10 +828,13 @@ def test_beat_clock_spans_and_code_card_centering(monkeypatch: pytest.MonkeyPatc
     mod = _install_geo_manim(monkeypatch)
     seen_moves: list[list[float]] = []
 
+    seen_code_kwargs: dict[str, Any] = {}
+
     class _OffCenterCode:
-        """Minimal Manim Code stub starting off-center to verify centering call."""
+        """Minimal Manim Code stub starting off-center to verify centering & background_config."""
 
         def __init__(self, **kwargs: Any) -> None:
+            seen_code_kwargs.update(kwargs)
             self.width = 4.0
             self.height = 1.5
             self.pos = [2.2, -1.3, 0.0]
@@ -862,5 +865,28 @@ def test_beat_clock_spans_and_code_card_centering(monkeypatch: pytest.MonkeyPatc
     setattr(mod, "Code", _OffCenterCode)  # noqa: B010
     ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
     en = resolve_locale_font_profile("en-US")
-    code_card("print('hi')", layout=ly, font_profile=en)
+    card = code_card("print('hi')", layout=ly, font_profile=en)
     assert seen_moves == [[0.0, 0.0, 0.0]]
+    assert seen_code_kwargs["background"] == "rectangle"
+    assert seen_code_kwargs["background_config"]["stroke_color"] == "#38BDF8"
+    assert len(card.children) == 1
+    assert getattr(card, "_lucidia_atomic_box", False) is True
+    assert getattr(card, "_lucidia_label", "") == "code_card"
+
+    # 3. BeatStage.hold_until deducts present/clear_beat/renderer.time to match audio target.
+    tscene = mod.Scene()
+    recorded_runs: list[float] = []
+    orig_play = tscene.play
+
+    def _tracked_play(*anims: Any, run_time: float = 0.0, **kwargs: Any) -> None:
+        recorded_runs.append(float(run_time))
+        orig_play(*anims, run_time=run_time, **kwargs)
+
+    tscene.play = _tracked_play
+    stage = BeatStage(tscene, layout=ly, font_profile=en, total_duration=10.0)
+    stage.present(mod.Text("Beat 1"), enter_time=0.4)
+    # Simulate a mid-beat play pushing renderer time to 1.2s before hold_until(4.0).
+    tscene.renderer.time = 1.2
+    stage.hold_until(4.0)
+    assert tscene.renderer.time == pytest.approx(4.0, abs=1e-6)
+    assert recorded_runs[-1] == pytest.approx(2.8, abs=1e-6)

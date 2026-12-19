@@ -18,6 +18,32 @@ _KIT_SYMBOLS = frozenset(
         "safe_text",
     }
 )
+# Constructor/kit names that return Manim mobjects rather than plain strings.
+_MOBJECT_CALLS = frozenset(
+    {
+        "Circle",
+        "Group",
+        "Rectangle",
+        "RoundedRectangle",
+        "Text",
+        "VGroup",
+        "architecture_dag",
+        "attribution_footer",
+        "code_card",
+        "dim_and_reveal_tex",
+        "feature_cards",
+        "safe_text",
+    }
+)
+
+
+# Return True when `expr` calls a Manim or kit constructor returning a mobject.
+def _is_mobject_call(expr: ast.AST, aliases: dict[str, str]) -> bool:
+    """Return True if `expr` constructs a Manim mobject instead of a plain string."""
+    if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Name):
+        return False
+    canon = aliases.get(expr.func.id, expr.func.id)
+    return canon in _MOBJECT_CALLS
 
 
 # Return True when `node` is a hardcoded prose string literal (>=4 chars with letters).
@@ -94,25 +120,74 @@ def _is_raw_text_expr(expr: ast.AST | None, string_vars: set[str]) -> bool:
     )
 
 
-# Check hardcoded literal prose inside `feature_cards` or `architecture_dag` sequences.
+# Check shape, types, duplicates, and hardcoded prose in `feature_cards` or `architecture_dag`.
 def _check_pair_sequence(
-    seq_node: ast.AST | None, canon: str, lineno: int, issues: list[str]
+    seq_node: ast.AST | None,
+    canon: str,
+    lineno: int,
+    aliases: dict[str, str],
+    issues: list[str],
 ) -> None:
-    """Flag hardcoded prose in `(title, body)` cards or `(node_id, label)` DAG nodes."""
+    """Flag malformed items, mobject/non-str values, duplicates, and hardcoded prose."""
     if not isinstance(seq_node, (ast.List, ast.Tuple)):
         return
-    # For architecture_dag, inspect ONLY label index 1 so ASCII node_id stays allowed.
-    indices = (0, 1) if canon == "feature_cards" else (1,)
+    # For architecture_dag, inspect ONLY label index 1 for prose so ASCII node_id stays allowed.
+    prose_indices = (0, 1) if canon == "feature_cards" else (1,)
     for elt in seq_node.elts:
-        if not isinstance(elt, (ast.List, ast.Tuple)) or len(elt.elts) < 2:
+        if not isinstance(elt, (ast.List, ast.Tuple)) or len(elt.elts) != 2:
+            issues.append(
+                f"[L{lineno}] {canon}(...) items must be 2-tuples of strings "
+                "(never raw strings or 3-tuples)."
+            )
             continue
-        for idx in indices:
+        for idx in (0, 1):
+            item = elt.elts[idx]
+            if _is_mobject_call(item, aliases):
+                issues.append(
+                    f"[L{lineno}] {canon}(...) expects plain str values "
+                    "(e.g. strings.get('<key>')), not Manim mobjects."
+                )
+            elif isinstance(item, ast.Constant) and not isinstance(item.value, str):
+                issues.append(
+                    f"[L{lineno}] {canon}(...) items must be strings, "
+                    f"not {type(item.value).__name__}."
+                )
+        for idx in prose_indices:
             if _is_hardcoded_prose(elt.elts[idx]):
                 val = elt.elts[idx]
                 assert isinstance(val, ast.Constant)
                 issues.append(
                     f"[L{lineno}] Hardcoded UI string {val.value!r} in {canon}(...); "
                     "use strings.get('<key>')."
+                )
+        if canon == "feature_cards" and ast.dump(elt.elts[0]) == ast.dump(elt.elts[1]):
+            issues.append(
+                f"[L{lineno}] feature_cards(...) card title and body repeat the same value; "
+                "use distinct keys/strings."
+            )
+
+
+# Validate `architecture_dag(..., edges=...)` entries are 2-tuples of node_id strings.
+def _check_dag_edges(
+    edges_node: ast.AST | None, lineno: int, aliases: dict[str, str], issues: list[str]
+) -> None:
+    """Flag non-2-tuple or non-string endpoints passed to `architecture_dag(..., edges=...)`."""
+    if not isinstance(edges_node, (ast.List, ast.Tuple)):
+        return
+    for elt in edges_node.elts:
+        if not isinstance(elt, (ast.List, ast.Tuple)) or len(elt.elts) != 2:
+            issues.append(
+                f"[L{lineno}] architecture_dag(..., edges=...) items must be 2-tuples of "
+                "node_id strings."
+            )
+            continue
+        for endpoint in elt.elts:
+            if _is_mobject_call(endpoint, aliases) or (
+                isinstance(endpoint, ast.Constant) and not isinstance(endpoint.value, str)
+            ):
+                issues.append(
+                    f"[L{lineno}] architecture_dag(..., edges=...) endpoints must be "
+                    "node_id strings."
                 )
 
 
@@ -223,7 +298,11 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
                         )
                 elif canon in {"feature_cards", "architecture_dag"}:
                     kw = "cards" if canon == "feature_cards" else "nodes"
-                    _check_pair_sequence(_call_arg(node, 0, kw), canon, node.lineno, issues)
+                    _check_pair_sequence(
+                        _call_arg(node, 0, kw), canon, node.lineno, aliases, issues
+                    )
+                    if canon == "architecture_dag":
+                        _check_dag_edges(_call_arg(node, 1, "edges"), node.lineno, aliases, issues)
 
     _check_trailing_clear_beat(tree, stage_vars, issues)
     return issues

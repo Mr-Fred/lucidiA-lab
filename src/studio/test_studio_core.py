@@ -1598,3 +1598,35 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "'Inline Header'",
     ):
         assert expected in joined_l, f"Missing {expected!r} in:\n{joined_l}"
+
+    # 4. Strict DAG/card shape lint rejects non-2-tuples, mobject labels, int edges & dup keys.
+    bad_shapes = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import (\n"
+        "    architecture_dag, feature_cards, load_scene_workspace, safe_text,\n"
+        ")\n"
+        "class BadShapes(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        lbl = safe_text(s.get('k1'), layout=lyt, font_profile=fnt)\n"
+        "        architecture_dag(['a', 'b'], [], layout=lyt, font_profile=fnt)\n"
+        "        architecture_dag(\n"
+        "            [('a', safe_text(s.get('k1'), layout=lyt, font_profile=fnt))],\n"
+        "            [('a', 1)],\n"
+        "            layout=lyt,\n"
+        "            font_profile=fnt,\n"
+        "        )\n"
+        "        feature_cards([(s.get('k1'), s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+    )
+    rep_s = lint_scene_candidate(
+        bad_shapes, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    )
+    joined_s = "\n".join(rep_s.issues)
+    assert not rep_s.passed
+    for expected in (
+        "items must be 2-tuples of strings",
+        "not Manim mobjects",
+        "edges=...) endpoints must be node_id strings",
+        "repeat the same value",
+    ):
+        assert expected in joined_s, f"Missing {expected!r} in:\n{joined_s}"
