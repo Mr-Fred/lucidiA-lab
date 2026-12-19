@@ -1104,14 +1104,14 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     assert ok_bp["ok"] is True
 
 
-# Verify Colab L4 regression fixes: max_llm_calls=6, beat_id hint, and candidate_source.
+# Verify Colab L4 regression fixes: max_llm_calls=10, beat_id hint, and candidate_source.
 def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() -> None:
     """Confirm scene_coder allows 4-turn skill lookup, clarifies keys, and keeps last draft."""
     from src.adapters.agent_runtime import load_agent_bundle
     from src.adapters.agents.scene_coder.tools import check_scene_source
 
     sc_dir = Path(__file__).resolve().parent / "scene_coder"
-    assert load_agent_bundle(sc_dir).config.max_llm_calls == 6
+    assert load_agent_bundle(sc_dir).config.max_llm_calls == 10
 
     # check_scene_source clarifies beat_id vs string_keys and omits load_skill hint on repairs.
     bad_key_scene = (
