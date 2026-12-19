@@ -13,6 +13,7 @@ import hashlib
 import html
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
@@ -34,6 +35,15 @@ _ATTR_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _SUBHEADING_RE = re.compile(r"^#{2,3}\s+(.+)$", re.MULTILINE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{16}$")
+# Fence, Markdown heading, and boilerplate recommendation-section label patterns.
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+_RELATED_LABEL_RE = re.compile(
+    r"^(?:related\s+(?:posts?|articles?|stories|content|links?)"
+    r"|read\s+(?:more|next)|recommended(?:\s+(?:posts?|articles?|reading))?"
+    r"|more\s+from\s+\S.*|you\s+(?:might|may)\s+also\s+like|further\s+reading|see\s+also)$",
+    re.IGNORECASE,
+)
 
 _DROP_TAGS: frozenset[str] = frozenset(
     {"script", "style", "iframe", "noscript", "template", "svg", "object", "embed"}
@@ -258,6 +268,86 @@ def normalize_unicode_nfc(text: str) -> str:
     return unicodedata.normalize("NFC", stripped)
 
 
+def strip_related_sections(markdown: str) -> str:
+    """Remove boilerplate related-post/recommendation sections outside fenced code blocks.
+
+    Args:
+        markdown: Raw or normalized Markdown article content.
+
+    Returns:
+        Markdown text with related-post headings/labels and their trailing items removed.
+    """
+    kept: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    skip_level: int | None = None
+    # Track fences so code examples containing headings are never stripped or end skipping.
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        if fence_char is not None:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                fence_char, fence_len = None, 0
+            if skip_level is None:
+                kept.append(line)
+            continue
+        if f_match := _FENCE_OPEN_RE.match(stripped):
+            fence_char, fence_len = f_match.group(1)[0], len(f_match.group(1))
+            if skip_level is None:
+                kept.append(line)
+            continue
+        if h_match := _MD_HEADING_RE.match(stripped):
+            lvl = len(h_match.group(1))
+            lbl = h_match.group(2).strip().strip("*_").strip().rstrip(":").strip()
+            if _RELATED_LABEL_RE.fullmatch(lbl):
+                skip_level = (
+                    lvl if skip_level is None else (0 if skip_level == 0 else min(skip_level, lvl))
+                )
+                continue
+            if skip_level is not None and skip_level > 0 and lvl <= skip_level:
+                skip_level = None
+                kept.append(line)
+                continue
+        elif skip_level is None:
+            plain = stripped.strip("*_").strip().rstrip(":").strip()
+            if (
+                plain
+                and len(plain) <= 64
+                and "." not in plain
+                and _RELATED_LABEL_RE.fullmatch(plain)
+            ):
+                skip_level = 0
+                continue
+        if skip_level is None:
+            kept.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def filter_grounded_tech_terms(markdown: str, candidate_terms: Sequence[str]) -> tuple[str, ...]:
+    """Deduplicate and retain only candidate terms appearing with alphanumeric boundaries.
+
+    Args:
+        markdown: Cleaned Markdown body (and optional intent corpus) to ground against.
+        candidate_terms: Candidate technical terms requested for preservation.
+
+    Returns:
+        Order-preserving deduplicated tuple of terms actually present in `markdown`.
+    """
+    haystack = normalize_unicode_nfc(markdown)
+    kept: list[str] = []
+    seen: set[str] = set()
+    # Boundary match ensures `JAX` matches `(JAX)`/`JAX,` but never substring `Ajax`.
+    for raw in candidate_terms:
+        term = raw.strip()
+        low = term.casefold()
+        if not term or low in seen:
+            continue
+        seen.add(low)
+        pat = rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])"
+        if re.search(pat, haystack, re.IGNORECASE):
+            kept.append(term)
+    return tuple(kept)
+
+
 def html_to_clean_markdown(raw_html: str) -> str:
     """Convert raw HTML into IPI-sanitized, NFC-normalized semantic Markdown.
 
@@ -270,7 +360,7 @@ def html_to_clean_markdown(raw_html: str) -> str:
     parser = _MarkdownHtmlParser()
     parser.feed(raw_html)
     parser.close()
-    return normalize_unicode_nfc(parser.get_markdown())
+    return strip_related_sections(normalize_unicode_nfc(parser.get_markdown()))
 
 
 def compute_content_sha256(text: str) -> str:
@@ -487,3 +577,21 @@ def normalize_document(
         headings=curr_headings,
         has_new_subheadings=has_new_subheadings,
     )
+
+
+# Explicit sorted exports required by Ruff RUF022.
+__all__ = [
+    "NormalizedDocument",
+    "compute_content_sha256",
+    "compute_delta_ratio",
+    "compute_simhash64",
+    "fence_untrusted_content",
+    "filter_grounded_tech_terms",
+    "html_to_clean_markdown",
+    "is_hidden_style",
+    "is_near_duplicate",
+    "normalize_document",
+    "normalize_unicode_nfc",
+    "simhash_similarity",
+    "strip_related_sections",
+]

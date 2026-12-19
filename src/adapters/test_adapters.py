@@ -1252,6 +1252,20 @@ def test_s5b_tier2_extracts_jsonld_next_data_and_semantic_landmarks() -> None:
     assert "Nav Noise" not in doc_lm.markdown_body and "Footer Noise" not in doc_lm.markdown_body
     assert doc_lm.discovered_links == ("https://developer.android.com/ai-in-android/sub",)
 
+    # Nested `<aside>`, `<footer>`, and related-posts `<section>` inside `<article>`/`<main>`.
+    nested_html = (
+        "<html><body><article><h1>Main Title</h1><p>Core article prose.</p>"
+        "<aside>Sidebar Ad</aside>"
+        '<section class="related-posts"><p>Splash Attention JAX</p></section>'
+        "<footer>Inline Footer</footer></article>"
+        "<main><p>Main body.</p><div id='recommended-articles'>Drop Div</div></main>"
+        "</body></html>"
+    )
+    doc_nested = extract_semantic_document(nested_html, base, android)
+    assert "Core article prose." in doc_nested.markdown_body
+    for dropped in ("Sidebar Ad", "Splash Attention JAX", "Inline Footer", "Drop Div"):
+        assert dropped not in doc_nested.markdown_body
+
 
 def test_s5b_tier2_bounded_bfs_enforces_max_depth_2_and_prefix_allowlist() -> None:
     """S5b (`EC-07`): Enforce `max_depth == 2`, block off-prefix links, and batch per depth."""

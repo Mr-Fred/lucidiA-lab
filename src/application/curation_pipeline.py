@@ -14,7 +14,11 @@ from pathlib import Path
 
 from src.application._protocols import _BudgetGuardPort
 from src.curation.content_models import BudgetUsageEntry, ContentItem, ContentState, VideoFormat
-from src.curation.content_normalizer import fence_untrusted_content
+from src.curation.content_normalizer import (
+    fence_untrusted_content,
+    filter_grounded_tech_terms,
+    strip_related_sections,
+)
 from src.curation.exceptions import StorageError
 from src.curation.lifecycle_fsm import validate_transition
 from src.curation.locale_policy import get_audience_profile, resolve_target_locales
@@ -319,12 +323,14 @@ class CurationPipeline:
 
         kids = self._db.list_clustered_children(item_id)
         kid_revs = self._db.get_latest_revisions_by_item_ids([k.item_id for k in kids])
-        # Append clustered duplicate sections so brief merges all corroborating URLs (EC-08).
-        parts = [revs[item_id].markdown_body] + [
-            f"\n\n---\n\n## Corroborating Source: {k.title}\n\n{kid_revs[k.item_id].markdown_body}"
+        # Append clustered duplicate sections after stripping related-post trailers (EC-08).
+        parts = [strip_related_sections(revs[item_id].markdown_body)] + [
+            f"\n\n---\n\n## Corroborating Source: {k.title}\n\n"
+            f"{strip_related_sections(kid_revs[k.item_id].markdown_body)}"
             for k in kids
             if k.item_id in kid_revs
         ]
+        merged_md = "".join(parts)
         brief_id, base_dir = f"brief-{item_id}", briefs_dir.resolve()
         out_file = (base_dir / f"{brief_id}.json").resolve()
         # Enforce strict directory containment even after symlink resolution.
@@ -349,8 +355,8 @@ class CurationPipeline:
             clustered_items=kids,
             target_locales=target_locales,
             target_format=target_format,
-            merged_source_markdown="".join(parts),
-            preserved_tech_terms=preserved_tech_terms,
+            merged_source_markdown=merged_md,
+            preserved_tech_terms=filter_grounded_tech_terms(merged_md, preserved_tech_terms),
         )
         if not verify_brief_integrity(brief):
             raise StorageError(f"SynthesisBrief checksum verification failed for {brief_id!r}")
