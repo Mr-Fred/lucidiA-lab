@@ -1111,3 +1111,25 @@ def test_dynamic_clarification_skip_incomplete_redraft_and_voluntary_escalation(
     assert p_rescue.pending_interrupt is not None
     assert b_esc.coder.call_count == 1
     assert p_rescue.pending_interrupt.payload["compile_tries"] == 1
+
+
+# Verify StudioSteps.scene_coder preserves StaticGuardError.candidate_source for retries.
+def test_scene_coder_retry_preserves_candidate_source_from_static_guard_error(
+    tmp_path: Path,
+) -> None:
+    """Confirm compile try 2 receives candidate_source preserved from StaticGuardError."""
+    from src.studio.exceptions import StaticGuardError
+
+    draft_src = "from manim import Scene\nclass S(Scene):\n    pass\n"
+    brief = _make_brief(("fr-FR",))
+    bundle = _make_orchestrator(
+        ("fr-FR",),
+        coder_outcomes=[
+            StaticGuardError("...[L4] Bad key...", candidate_source=draft_src),
+        ],
+    )
+    res = _approve(bundle, brief, tmp_path / "keep_src")
+    assert res.status is StudioGraphStatus.COMPLETED
+    assert bundle.coder.call_count == 2
+    assert bundle.coder.calls[0].prior_source is None
+    assert bundle.coder.calls[1].prior_source == draft_src

@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from src.adapters.agent_runtime import DefaultStudioChatTransport
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_studio_ports import (
     FakeAudioTranscriptionPort,
@@ -162,6 +163,7 @@ def _build_studio_orchestrator(
     state: Mapping[str, Any] | None = None,
     audio_dir: str = "data/studio/audio",
     session_service: Any | None = None,
+    chat_transport: DefaultStudioChatTransport | None = None,
 ) -> Any:
     """Lazily import `StudioGraphOrchestrator` and wire dry-run or concrete Studio ports.
 
@@ -171,6 +173,7 @@ def _build_studio_orchestrator(
         state: Optional persisted session state used to seed dry-run ASR alignments.
         audio_dir: Default directory for synthesized TTS audio outputs.
         session_service: Optional ADK `BaseSessionService` (e.g., `SqliteSessionService`).
+        chat_transport: Optional shared `DefaultStudioChatTransport` for VRAM flushing.
 
     Returns:
         Configured `StudioGraphOrchestrator` instance.
@@ -207,6 +210,7 @@ def _build_studio_orchestrator(
     budget_guard = MonthlyBudgetGuard(repo)
     allow_soft = bool(args.allow_soft_override)
     llm_adapter = StudioLlmAdapter(
+        chat_transport=chat_transport,
         storage=repo,
         budget_guard=budget_guard,
         billing_month_fn=month_fn,
@@ -242,15 +246,23 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
     brief = _load_verified_brief(Path(args.brief_json))
     style = VisualStyle[args.style.strip().upper()]
     svc = _open_session_service(args.session_db)
-    orch = _build_studio_orchestrator(args, repo, session_service=svc)
-    result = await orch.start(
-        brief=brief,
-        reviews_dir=Path(args.reviews_dir),
-        visual_style=style,
-        draft_audio=bool(args.draft_audio),
-        output_dir=args.output_dir,
-        billing_month=args.billing_month,
+    chat_transport = None if args.dry_run_studio else DefaultStudioChatTransport()
+    orch = _build_studio_orchestrator(
+        args, repo, session_service=svc, chat_transport=chat_transport
     )
+    try:
+        result = await orch.start(
+            brief=brief,
+            reviews_dir=Path(args.reviews_dir),
+            visual_style=style,
+            draft_audio=bool(args.draft_audio),
+            output_dir=args.output_dir,
+            billing_month=args.billing_month,
+        )
+    finally:
+        # Flush Stage A Ollama VRAM before pausing for HITL Gate 2.
+        if chat_transport is not None:
+            await chat_transport.flush_active_ollama_model()
     pending = result.pending_interrupt
     summary = {
         "status": result.status.value,
@@ -298,12 +310,20 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
     else:
         response = {"answer": args.notes, "skip_unclear_items": bool(args.skip_unclear)}
 
-    orch = _build_studio_orchestrator(args, repo, state=state, session_service=svc)
-    result = await orch.resume(
-        session_id=args.session_id,
-        interrupt_id=args.interrupt_id,
-        response=response,
+    chat_transport = None if args.dry_run_studio else DefaultStudioChatTransport()
+    orch = _build_studio_orchestrator(
+        args, repo, state=state, session_service=svc, chat_transport=chat_transport
     )
+    try:
+        result = await orch.resume(
+            session_id=args.session_id,
+            interrupt_id=args.interrupt_id,
+            response=response,
+        )
+    finally:
+        # Reclaim VRAM cleanly when the CLI resume process exits.
+        if chat_transport is not None:
+            await chat_transport.flush_active_ollama_model()
     pending = result.pending_interrupt
     rescue_payload = pending.payload if (pending is not None and pending.kind == "rescue") else None
     if rescue_payload is not None:
@@ -382,30 +402,45 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
         brief = build_smoke_brief(raw_locs)
         audio_dir = str(tmp / "audio")
         svc = _open_session_service(tmp / "adk_sessions.db")
-        draft_orch = _build_studio_orchestrator(
-            args, repo, audio_dir=audio_dir, session_service=svc
-        )
-        draft = await draft_orch.start(
-            brief=brief,
-            reviews_dir=tmp / "reviews",
-            visual_style=style,
-            output_dir=str(tmp / "renders"),
-            billing_month=args.billing_month,
-        )
-        if draft.status.value != "AWAITING_HITL_GATE2" or draft.pending_interrupt is None:
-            raise StudioError(f"studio-smoke unexpected draft status: {draft.status.value}")
-        # Seed second orchestrator with persisted locale packs so dry-run ASR passes cleanly.
-        from src.studio.graph import load_session_state
+        # Share one transport across draft & resume orchestrators so model transitions flush VRAM.
+        chat_transport = None if args.dry_run_studio else DefaultStudioChatTransport()
+        try:
+            draft_orch = _build_studio_orchestrator(
+                args,
+                repo,
+                audio_dir=audio_dir,
+                session_service=svc,
+                chat_transport=chat_transport,
+            )
+            draft = await draft_orch.start(
+                brief=brief,
+                reviews_dir=tmp / "reviews",
+                visual_style=style,
+                output_dir=str(tmp / "renders"),
+                billing_month=args.billing_month,
+            )
+            if draft.status.value != "AWAITING_HITL_GATE2" or draft.pending_interrupt is None:
+                raise StudioError(f"studio-smoke unexpected draft status: {draft.status.value}")
+            # Seed second orchestrator with persisted locale packs so dry-run ASR passes cleanly.
+            from src.studio.graph import load_session_state
 
-        state = await load_session_state(svc, draft.session_id)
-        resume_orch = _build_studio_orchestrator(
-            args, repo, state=state, audio_dir=audio_dir, session_service=svc
-        )
-        render = await resume_orch.resume(
-            session_id=draft.session_id,
-            interrupt_id=draft.pending_interrupt.interrupt_id,
-            response={"decision": "approve", "human_notes": ""},
-        )
+            state = await load_session_state(svc, draft.session_id)
+            resume_orch = _build_studio_orchestrator(
+                args,
+                repo,
+                state=state,
+                audio_dir=audio_dir,
+                session_service=svc,
+                chat_transport=chat_transport,
+            )
+            render = await resume_orch.resume(
+                session_id=draft.session_id,
+                interrupt_id=draft.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "human_notes": ""},
+            )
+        finally:
+            if chat_transport is not None:
+                await chat_transport.flush_active_ollama_model()
         if render.pending_interrupt is not None and render.pending_interrupt.kind == "rescue":
             p = render.pending_interrupt.payload
             print(

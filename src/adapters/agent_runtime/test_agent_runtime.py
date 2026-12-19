@@ -1055,3 +1055,15 @@ def test_ollama_vram_unload_on_model_transitions_and_resilience() -> None:
     with pytest.raises(UrlPolicyError):
         asyncio.run(http_tr.unload_ollama_model("m", base_url="https://evil.example.com"))
     assert events == []
+
+    # flush_active_ollama_model is a no-op when idle, unloads once when active, and resets cache.
+    idle_tr = DefaultStudioChatTransport(ollama_http_transport=httpx.MockTransport(_handler))
+    asyncio.run(idle_tr.flush_active_ollama_model())
+    assert events == []
+    asyncio.run(idle_tr.chat(endpoint=ep_gemma, messages=msg))
+    events.clear()
+    asyncio.run(idle_tr.flush_active_ollama_model())
+    assert events == [("/api/generate", {"model": "gemma4:26b", "keep_alive": 0})]
+    events.clear()
+    asyncio.run(idle_tr.flush_active_ollama_model())
+    assert events == []

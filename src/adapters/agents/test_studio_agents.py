@@ -1102,3 +1102,126 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         ],
     )
     assert ok_bp["ok"] is True
+
+
+# Verify Colab L4 regression fixes: max_llm_calls=6, beat_id hint, and candidate_source.
+def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() -> None:
+    """Confirm scene_coder allows 4-turn skill lookup, clarifies keys, and keeps last draft."""
+    from src.adapters.agent_runtime import load_agent_bundle
+    from src.adapters.agents.scene_coder.tools import check_scene_source
+
+    sc_dir = Path(__file__).resolve().parent / "scene_coder"
+    assert load_agent_bundle(sc_dir).config.max_llm_calls == 6
+
+    # check_scene_source clarifies beat_id vs string_keys and omits load_skill hint on repairs.
+    bad_key_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import BeatStage, load_scene_workspace, safe_text\n"
+        "class BadKeyScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        stage = BeatStage(self, layout=layout, font_profile=font, total_duration=2.0)\n"
+        "        txt = safe_text(strings.get('b1_problem'), layout=layout)\n"
+        "        stage.present(txt, header=strings.get('b1_problem'))\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    chk = check_scene_source(bad_key_scene, VisualStyle.MANIM_TECHNICAL, ("intro_title",))
+    assert chk["ok"] is False
+    hints_joined = "\n".join(chk["fix_hints"])
+    assert "beat_id" in hints_joined and "string_keys" in hints_joined
+    assert "load_skill" not in hints_joined
+
+    # 4-turn skill consultation (list_skills -> load_skill -> load_skill_resource -> code) passes.
+    bp = _make_blueprint()
+    fp = resolve_locale_font_profile("fr-FR")
+    pack = LocalizedScriptPack(
+        brief_id=bp.brief_id,
+        locale="fr-FR",
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={"intro_title": "Titre KV-Cache"},
+        narration_beats={"beat-1": "Explication KV-Cache"},
+        phonetic_glossary=(),
+        title="Titre FR",
+        description="Description FR",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="Example Org (CC-BY-4.0)",
+    )
+    align = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="KV-Cache", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    ep = get_model_routing_profile("local_l4_v2").resolve(NodeRole.SCENE_CODER_INITIAL)
+    clean_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Scene, Text\n\n"
+        "class FourTurnScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(Text('KV-Cache'))\n"
+    )
+    tr_four = _ScriptedTransport(
+        [
+            ChatResponse(
+                text="",
+                tool_calls=(ToolCallRequest("s1", "list_skills", {}),),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest("s2", "load_skill", {"skill_name": "manim-scene-coder"}),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ChatResponse(
+                text="",
+                tool_calls=(
+                    ToolCallRequest(
+                        "s3",
+                        "load_skill_resource",
+                        {
+                            "skill_name": "manim-scene-coder",
+                            "file_path": "references/live_kit_signatures.md",
+                        },
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    out_code = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            ctx=AgentRunContext(transport=tr_four),
+        )
+    )
+    assert out_code == clean_scene.strip()
+    assert len(tr_four.calls) == 4
+
+    # Exhausting _MAX_DRAFTS preserves candidate_source on the raised StaticGuardError.
+    tr_exhaust = _ScriptedTransport(
+        [
+            ChatResponse(text=f"```python\n{bad_key_scene}```", stop_reason=StopReason.END_TURN),
+            ChatResponse(text=f"```python\n{bad_key_scene}```", stop_reason=StopReason.END_TURN),
+            ChatResponse(text=f"```python\n{bad_key_scene}```", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    with pytest.raises(StaticGuardError) as exc_info:
+        asyncio.run(
+            run_scene_coder(
+                blueprint=bp,
+                script_pack=pack,
+                alignment=align,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=tr_exhaust),
+            )
+        )
+    assert exc_info.value.candidate_source == bad_key_scene.strip()

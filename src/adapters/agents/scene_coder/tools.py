@@ -108,8 +108,13 @@ def check_scene_source(
         if any(name in issue for issue in rpt.issues for name in kit_names):
             hints.append(
                 "Pass BOTH layout=layout and font_profile=font as keyword arguments to "
-                "safe_text, code_card, architecture_dag, feature_cards, and attribution_footer "
-                "(or call load_skill('manim-scene-coder'))."
+                "safe_text, code_card, architecture_dag, feature_cards, and attribution_footer."
+            )
+        if any("Bad key " in issue for issue in rpt.issues):
+            hints.append(
+                "Every strings.get('<key>') call (including header=strings.get('<key>')) "
+                "MUST use an exact key from string_keys (each beat's string_keys list), "
+                "NEVER a beat_id — beat_id is ONLY for clock.beat_end('<beat_id>')."
             )
         return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
     return {"ok": True}

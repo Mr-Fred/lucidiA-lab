@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -11,13 +12,31 @@ from src.adapters.agents import AgentRunContext, raise_on_control, run_slice
 from src.adapters.agents.scene_coder.schemas import build_scene_coder_prompt
 from src.adapters.agents.scene_coder.tools import check_scene_source, extract_python_block
 from src.studio import models as sm
-from src.studio.exceptions import StaticGuardError
+from src.studio.exceptions import HumanEscalationError, StaticGuardError
 from src.studio.locale_pack import LocalizedScriptPack
 from src.studio.model_routing import ModelEndpointSpec
 
 _BUNDLE_DIR = Path(__file__).resolve().parent
 # Bounded in-slice draft retries per Stage C compile attempt (`P2-EC-07` bounds macro retries).
 _MAX_DRAFTS = 3
+# Pattern identifying line-numbered AST/lint diagnostics invalidated by a newer draft.
+_LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
+
+
+# Strip stale line-numbered lint diagnostics once a newer candidate source replaces prior_source.
+def _filter_non_line_feedback(feedback: Sequence[str]) -> list[str]:
+    """Keep human, Gate A, and Gate B notes while dropping stale line-specific lint entries."""
+    kept: list[str] = []
+    for item in feedback:
+        text = str(item)
+        if (
+            text.startswith("scene_coder produced no verified scene")
+            or text.startswith("Offending lines:")
+            or _LINE_ISSUE_RE.search(text)
+        ):
+            continue
+        kept.append(text)
+    return kept
 
 
 # Cache immutable config.toml + prompt.md + skills/ bundle across coding retries.
@@ -69,12 +88,21 @@ async def run_scene_coder(
             repair_feedback=cur_fb,
         )
         res = await run_slice(_bundle(), AgentRequest(user_prompt=prompt), endpoint, ctx)
-        raise_on_control(res)
+        try:
+            raise_on_control(res)
+        except HumanEscalationError as err:
+            # Attach the latest candidate draft when escalating so rescue retries keep source.
+            if cur_src is not None and err.candidate_source is None:
+                raise HumanEscalationError(
+                    err.reason, err.attempted_fixes, candidate_source=cur_src
+                ) from err
+            raise
         code = extract_python_block(res.final_text)
         if code is None:
             # Prompt for a clean fenced Python script when only prose was returned.
+            base_fb = _filter_non_line_feedback(cur_fb) if cur_src else cur_fb
             cur_fb = [
-                *repair_feedback,
+                *base_fb,
                 "Reply with exactly ONE complete ```python fenced block containing "
                 "the full Scene source and nothing else.",
             ]
@@ -83,10 +111,11 @@ async def run_scene_coder(
         if chk.get("ok"):
             return code
         cur_src = code
-        cur_fb = [*repair_feedback, *chk["issues"], *chk["fix_hints"]]
+        cur_fb = [*_filter_non_line_feedback(repair_feedback), *chk["issues"], *chk["fix_hints"]]
     raise StaticGuardError(
         f"scene_coder produced no verified scene after {_MAX_DRAFTS} drafts: "
-        f"{' | '.join(str(x) for x in cur_fb[-5:])}"
+        f"{' | '.join(str(x) for x in cur_fb[-5:])}",
+        candidate_source=cur_src,
     )
 
 

@@ -274,6 +274,12 @@ class DefaultStudioChatTransport:
             # Never abort the pipeline if the model is already evicted or unload hiccups.
             _logger.warning("Ollama VRAM unload failed for %s: %s", cleaned_model, err)
 
+    async def flush_active_ollama_model(self) -> None:
+        """Unload the most recently used loopback Ollama model if one is cached."""
+        if self._last_ollama_target is not None:
+            prev_url, prev_model = self._last_ollama_target
+            await self.unload_ollama_model(prev_model, base_url=prev_url)
+
     async def chat(
         self,
         *,
