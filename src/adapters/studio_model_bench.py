@@ -28,6 +28,7 @@ from src.adapters.agents import AgentRunContext
 from src.adapters.agents.blueprint_architect import run_blueprint_architect
 from src.adapters.agents.locale_translator import run_locale_translator
 from src.adapters.agents.scene_coder import run_scene_coder
+from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_cli_runner import _load_verified_brief, build_smoke_brief
 from src.curation.exceptions import BudgetExceededError, LucidiaError
@@ -210,15 +211,24 @@ async def run_model_bench(
         raise StudioError("studio-bench only supports local Ollama profiles ($0).")
 
     fp = resolve_locale_font_profile(locale)
-    metered = _MeteredTransport(transport or DefaultStudioChatTransport())
+    raw_transport = transport if transport is not None else DefaultStudioChatTransport()
+    metered = _MeteredTransport(raw_transport)
     ctx = AgentRunContext(transport=metered, storage=storage, billing_month=billing_month)
     rows: list[BenchRow] = []
+    # Flush the prior model explicitly between distinct model tags to reclaim VRAM.
+    prev_model: str | None = None
+    bench_base_url = base_bp.base_url or DEFAULT_OLLAMA_BASE_URL
 
     # Run models and briefs sequentially so a single local GPU serves without VRAM thrashing.
     for raw_model in models:
         model = raw_model.strip()
         if not model:
             continue
+        if prev_model is not None and prev_model != model:
+            unload_fn = getattr(raw_transport, "unload_ollama_model", None)
+            if callable(unload_fn):
+                await unload_fn(prev_model, base_url=bench_base_url)
+        prev_model = model
         ep_bp = base_bp.model_copy(update={"model_name": model})
         ep_tr = base_tr.model_copy(update={"model_name": model})
         ep_sc = base_sc.model_copy(update={"model_name": model})

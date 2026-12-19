@@ -975,3 +975,83 @@ def test_ollama_tool_parse_500_maps_to_malformed_tool_call() -> None:
                     tools=call_tools,
                 )
             )
+
+
+# 10. Ollama VRAM unload on model transitions, error resilience, and SSRF fail-closed.
+def test_ollama_vram_unload_on_model_transitions_and_resilience() -> None:
+    """Verify keep_alive=0 unloads on model switch only, tolerates errors, and enforces SSRF."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    unload_behavior: list[httpx.Response | Exception] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        events.append((request.url.path, body))
+        if request.url.path == "/api/generate":
+            if unload_behavior:
+                outcome = unload_behavior.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            return httpx.Response(200, json={"done": True})
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": "ok"},
+                "done_reason": "stop",
+                "prompt_eval_count": 4,
+                "eval_count": 2,
+            },
+        )
+
+    http_tr = DefaultStudioChatTransport(ollama_http_transport=httpx.MockTransport(_handler))
+    base_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    ep_gemma = base_ep.model_copy(update={"model_name": "gemma4:26b"})
+    ep_coder = base_ep.model_copy(update={"model_name": "qwen3-coder:30b"})
+    ep_vl = base_ep.model_copy(update={"model_name": "qwen3-vl:8b"})
+    msg = [ChatMessage(role="user", content="ping")]
+
+    # (a) Repeated chat() calls to the same (base_url, model_name) emit ZERO /api/generate calls.
+    asyncio.run(http_tr.chat(endpoint=ep_gemma, messages=msg))
+    asyncio.run(http_tr.chat(endpoint=ep_gemma, messages=msg))
+    assert events == [
+        ("/api/chat", events[0][1]),
+        ("/api/chat", events[1][1]),
+    ]
+    assert all(path == "/api/chat" for path, _ in events)
+
+    # (b) Switching models unloads prior model strictly BEFORE posting chat for new model.
+    events.clear()
+    asyncio.run(http_tr.chat(endpoint=ep_coder, messages=msg))
+    asyncio.run(http_tr.chat(endpoint=ep_coder, messages=msg))
+    asyncio.run(http_tr.chat(endpoint=ep_vl, messages=msg))
+    assert [(p, b.get("model")) for p, b in events] == [
+        ("/api/generate", "gemma4:26b"),
+        ("/api/chat", "qwen3-coder:30b"),
+        ("/api/chat", "qwen3-coder:30b"),
+        ("/api/generate", "qwen3-coder:30b"),
+        ("/api/chat", "qwen3-vl:8b"),
+    ]
+    assert events[0][1] == {"model": "gemma4:26b", "keep_alive": 0}
+    assert events[3][1] == {"model": "qwen3-coder:30b", "keep_alive": 0}
+
+    # (c) Unload HTTP 404, HTTP 500, and ConnectError do not fail chat() transitions.
+    unload_behavior.extend(
+        [
+            httpx.Response(404, text="not found"),
+            httpx.Response(500, text="server error"),
+            httpx.ConnectError("connection refused"),
+        ]
+    )
+    for target_ep in (ep_gemma, ep_coder, ep_vl):
+        res = asyncio.run(http_tr.chat(endpoint=target_ep, messages=msg))
+        assert res.text == "ok"
+
+    # Non-loopback URLs fail closed with UrlPolicyError before any unload request is sent.
+    events.clear()
+    remote_ep = ep_gemma.model_copy(update={"base_url": "https://evil.example.com"})
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(http_tr.chat(endpoint=remote_ep, messages=msg))
+    assert events == []
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(http_tr.unload_ollama_model("m", base_url="https://evil.example.com"))
+    assert events == []
