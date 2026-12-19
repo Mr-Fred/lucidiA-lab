@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +22,8 @@ from src.studio.locale_pack import (
 
 # Shared strict Pydantic v2 config preventing unexpected keys or NaN/Inf floats.
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+# Pictograph/emoji Unicode ranges dropped silently by Noto Sans.
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
 
 # Strict structured submission schema validated before pack assembly.
@@ -113,6 +116,15 @@ def verify_submission(
             "Keep every X1000X placeholder exact uppercase with no stray X...X tokens."
         )
 
+    # Reject Unicode emojis in on-screen strings (Noto Sans drops them silently).
+    emoji_keys = [k for k, v in submission.strings.items() if _EMOJI_RE.search(v)]
+    if emoji_keys:
+        issues.append(f"Unicode emoji glyphs in on-screen `strings`: {emoji_keys}")
+        fix_hints.append(
+            "Remove Unicode emoji glyphs from on-screen strings "
+            "(Noto Sans cannot render them); use plain words only."
+        )
+
     return issues, fix_hints
 
 
@@ -122,6 +134,8 @@ def assemble_pack(
     brief: SynthesisBrief,
     font_profile: LocaleFontProfile,
     token_map: Mapping[str, str],
+    *,
+    beat_order: Sequence[str] = (),
 ) -> LocalizedScriptPack:
     """Restore preserved technical terms and build immutable `LocalizedScriptPack`.
 
@@ -130,6 +144,7 @@ def assemble_pack(
         brief: Source `SynthesisBrief` providing attribution lines.
         font_profile: Canonical `LocaleFontProfile` matching target locale.
         token_map: Mapping from `X1000X` tokens to preserved technical terms.
+        beat_order: Optional storyboard `beat_id` order canonicalizing `narration_beats`.
 
     Returns:
         Validated immutable `LocalizedScriptPack`.
@@ -140,6 +155,9 @@ def assemble_pack(
         sub_map = {tok: term for tok, term in token_map.items() if tok in text}
         return normalize_unicode_nfc(restore_preserved_terms(text, sub_map))
 
+    # Preserve canonical storyboard beat order even if an LLM emits array items reversed.
+    ordered_beats = [b for b in beat_order if b in submission.narration_beats]
+    ordered_beats.extend(k for k in submission.narration_beats if k not in ordered_beats)
     return LocalizedScriptPack(
         brief_id=brief.brief_id,
         locale=font_profile.locale,
@@ -148,7 +166,7 @@ def assemble_pack(
         code_font_family=font_profile.code_font_family,
         visual_qa_supported=font_profile.visual_qa_supported,
         strings={k: _restore_field(v) for k, v in submission.strings.items()},
-        narration_beats={k: _restore_field(v) for k, v in submission.narration_beats.items()},
+        narration_beats={k: _restore_field(submission.narration_beats[k]) for k in ordered_beats},
         phonetic_glossary=submission.phonetic_glossary,
         title=_restore_field(submission.title),
         description=_restore_field(submission.description),

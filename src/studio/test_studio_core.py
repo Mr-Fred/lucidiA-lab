@@ -1639,3 +1639,32 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "repeat the same value",
     ):
         assert expected in joined_s, f"Missing {expected!r} in:\n{joined_s}"
+
+
+# Verify universal emoji-literal and center-anchored arrow AST lint (PR #24).
+def test_pr24_emoji_and_arrow_center_lint() -> None:
+    """Confirm emojis and `.get_center()` Arrow endpoints fail while edge anchors pass."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    bad_src = (
+        "from manim import Arrow, Circle, DoubleArrow, Scene, Text\n"
+        "class EmojiArrowBad(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        a, b = Circle(), Circle()\n"
+        "        self.add(Text('\u2705 \U0001f552'), Arrow(a.get_center(), b.get_center()))\n"
+        "        self.add(DoubleArrow(start=a.get_center(), end=b.get_left()))\n"
+    )
+    rep_bad = lint_scene_candidate(bad_src, VisualStyle.MANIM_TECHNICAL)
+    joined_bad = "\n".join(rep_bad.issues)
+    assert not rep_bad.passed
+    assert "emoji/pictograph" in joined_bad
+    assert joined_bad.count(".get_center()") == 2
+
+    ok_src = (
+        "from manim import Arrow, Circle, Scene\n"
+        "class ArrowOk(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        a, b = Circle(), Circle()\n"
+        "        self.add(Arrow(a.get_right(), b.get_left(), buff=0.18))\n"
+    )
+    assert lint_scene_candidate(ok_src, VisualStyle.MANIM_TECHNICAL).passed
