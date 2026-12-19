@@ -69,6 +69,18 @@ def check_scene_source(
             [str(err)],
             ["Keep imports within manim, lucidia_manim_kit, math, numpy, typing, __future__."],
         )
+    # Catch compile-only syntax errors (e.g. misplaced `from __future__`) before Manim render.
+    try:
+        compile(source_code, "<scene>", "exec")
+    except SyntaxError as err:
+        return graceful_tool_error(
+            "LINT_FAILED",
+            [f"[L{err.lineno or 1}] SyntaxError: {err.msg}"],
+            [
+                "Fix the Python syntax error (put `from __future__ import annotations` on line 1 "
+                "or omit it completely)."
+            ],
+        )
     rpt = lint_scene_candidate(
         source_code, visual_style, allowed_string_keys=tuple(allowed_string_keys)
     )

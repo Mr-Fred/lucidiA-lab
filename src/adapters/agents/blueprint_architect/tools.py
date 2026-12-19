@@ -65,11 +65,11 @@ def build_submit_blueprint_tool(
                     "BLUEPRINT_SCHEMA_INVALID",
                     [
                         "Invalid beat_id/string_keys identifiers "
-                        f"(use lowercase [a-z0-9] joined by _ . -): {bad}"
+                        f"(use lowercase snake_case [a-z0-9_]): {bad}"
                     ],
                     [
-                        "Use compact lowercase identifiers with no spaces, "
-                        "e.g. b1_setup, intro.title, beat-1."
+                        "Use compact lowercase snake_case identifiers with underscores only "
+                        "(no dots, hyphens, or spaces), e.g. b1_setup, intro_title, beat_1."
                     ],
                 )
         except ValidationError as err:
