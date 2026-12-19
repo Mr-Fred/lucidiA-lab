@@ -199,6 +199,12 @@ def _parse_ollama_chat_payload(data: Any) -> ChatResponse:
     )
 
 
+# Normalize Ollama base URLs consistently for endpoint tracking and requests.
+def _normalize_ollama_url(base_url: str | None) -> str:
+    """Normalize an Ollama base URL by applying default, stripping, and removing trailing slash."""
+    return (base_url or DEFAULT_OLLAMA_BASE_URL).strip().rstrip("/")
+
+
 # Production multi-turn transport routing dynamically by endpoint.provider.
 class DefaultStudioChatTransport:
     """Multi-turn `StudioChatTransport` dispatching to Gemini or loopback Ollama."""
@@ -217,6 +223,56 @@ class DefaultStudioChatTransport:
         """
         self._api_key = api_key
         self._ollama_http_transport = ollama_http_transport
+        # Track active (normalized_base_url, model_name) to flush VRAM on switches only.
+        self._last_ollama_target: tuple[str, str] | None = None
+
+    async def unload_ollama_model(
+        self, model_name: str, *, base_url: str = DEFAULT_OLLAMA_BASE_URL
+    ) -> None:
+        """Evict a loaded Ollama model from VRAM via `POST /api/generate` with `keep_alive=0`.
+
+        Args:
+            model_name: Ollama model tag to unload; blank names are ignored.
+            base_url: Loopback Ollama server URL hosting the model.
+
+        Raises:
+            UrlPolicyError: If `base_url` fails loopback SSRF validation.
+        """
+        cleaned_model = model_name.strip()
+        if not cleaned_model:
+            return
+        norm_base_url = _normalize_ollama_url(base_url)
+        # Validate loopback-only host policy before sending any unload request.
+        OllamaJsonTransport(
+            base_url=norm_base_url,
+            timeout_seconds=10.0,
+            transport=self._ollama_http_transport,
+        )
+        # Clear cached target before HTTP call so subsequent switches never duplicate unloads.
+        if self._last_ollama_target == (norm_base_url, cleaned_model):
+            self._last_ollama_target = None
+        unload_url = f"{norm_base_url}/api/generate"
+        try:
+            async with httpx.AsyncClient(
+                transport=self._ollama_http_transport,
+                timeout=10.0,
+                follow_redirects=False,
+            ) as client:
+                resp = await client.post(
+                    unload_url,
+                    json={"model": cleaned_model, "keep_alive": 0},
+                )
+            if resp.status_code >= 400:
+                _logger.warning(
+                    "Ollama VRAM unload returned HTTP %d for %s",
+                    resp.status_code,
+                    cleaned_model,
+                )
+            else:
+                _logger.debug("Unloaded Ollama model %s from %s", cleaned_model, norm_base_url)
+        except httpx.HTTPError as err:
+            # Never abort the pipeline if the model is already evicted or unload hiccups.
+            _logger.warning("Ollama VRAM unload failed for %s: %s", cleaned_model, err)
 
     async def chat(
         self,
@@ -268,14 +324,21 @@ class DefaultStudioChatTransport:
         think: bool | None = None,
     ) -> ChatResponse:
         """Execute a loopback-validated Ollama `/api/chat` multi-turn call."""
-        base_url = (endpoint.base_url or DEFAULT_OLLAMA_BASE_URL).strip()
+        norm_base_url = _normalize_ollama_url(endpoint.base_url)
         timeout = max(float(endpoint.timeout_seconds), _MIN_OLLAMA_CHAT_TIMEOUT_S)
-        # Validate loopback-only host policy before opening httpx client.
+        # Validate NEW endpoint's loopback policy BEFORE checking/unloading previous model.
         OllamaJsonTransport(
-            base_url=base_url,
+            base_url=norm_base_url,
             timeout_seconds=timeout,
             transport=self._ollama_http_transport,
         )
+        # Flush the previously active Ollama model when switching (base_url, model_name).
+        current_target = (norm_base_url, endpoint.model_name)
+        if self._last_ollama_target is not None and self._last_ollama_target != current_target:
+            prev_url, prev_model = self._last_ollama_target
+            await self.unload_ollama_model(prev_model, base_url=prev_url)
+        # Record target before POST so retries/consecutive turns never trigger unloads.
+        self._last_ollama_target = current_target
         payload: dict[str, object] = {
             "model": endpoint.model_name,
             "messages": _to_ollama_messages(messages),
@@ -306,7 +369,7 @@ class DefaultStudioChatTransport:
         elif not tools:
             payload["think"] = False
 
-        chat_url = f"{base_url.rstrip('/')}/api/chat"
+        chat_url = f"{norm_base_url}/api/chat"
         try:
             async with httpx.AsyncClient(
                 transport=self._ollama_http_transport,

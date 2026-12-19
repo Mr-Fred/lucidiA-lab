@@ -199,3 +199,44 @@ def test_run_model_bench_summary_provider_guard_and_cli() -> None:
     assert parsed.command == "studio-bench" and parsed.limit == 10
     assert parsed.models == "a,b"
     assert Path("data/studio/bench.jsonl").name == "bench.jsonl"
+
+
+# Verify run_model_bench unloads prior model once per distinct transition only.
+def test_run_model_bench_unloads_previous_model_once_per_transition() -> None:
+    """Verify unload_ollama_model runs once on model-a -> model-b and skips duplicate tags."""
+    unloaded: list[tuple[str, str]] = []
+
+    class _UnloadAwareTransport:
+        """Fake transport failing fast per blueprint while recording unload invocations."""
+
+        async def unload_ollama_model(self, model_name: str, *, base_url: str = "") -> None:
+            """Record each requested Ollama model unload and base URL."""
+            unloaded.append((model_name, base_url))
+
+        async def chat(
+            self,
+            *,
+            endpoint: ModelEndpointSpec,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolDeclaration] = (),
+            json_mode: bool = False,
+            think: bool | None = None,
+        ) -> ChatResponse:
+            """Return plain prose so each model completes in one fast blueprint attempt."""
+            del endpoint, messages, tools, json_mode, think
+            return ChatResponse(text="No tool call.", stop_reason=StopReason.END_TURN)
+
+    brief = build_smoke_brief(["en-US"])
+    rows = asyncio.run(
+        run_model_bench(
+            models=["model-a", "model-a", "model-b", "model-b"],
+            briefs=[brief],
+            profile_id="local_ollama_gpu_v1",
+            transport=_UnloadAwareTransport(),
+        )
+    )
+    assert len(rows) == 4
+    # Exactly one unload must occur between consecutive distinct tags model-a -> model-b.
+    assert len(unloaded) == 1
+    assert unloaded[0][0] == "model-a"
+    assert unloaded[0][1].startswith("http://")
