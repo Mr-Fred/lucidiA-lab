@@ -384,7 +384,7 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         "gemma4:31b",
         "gemma4:26b",
         "qwen3-coder:30b",
-        "qwen3-vl:8b",
+        "qwen3-vl:8b-instruct",
         "gemma4:12b",
         "vram_mib >= 35000",
         "vram_mib >= 20000",

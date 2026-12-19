@@ -1130,7 +1130,10 @@ def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() ->
     assert chk["ok"] is False
     hints_joined = "\n".join(chk["fix_hints"])
     assert "beat_id" in hints_joined and "string_keys" in hints_joined
+    assert "visual_intent" in hints_joined
     assert "load_skill" not in hints_joined
+    sc_prompt = (sc_dir / "prompt.md").read_text(encoding="utf-8")
+    assert "Arrow, Circle, Create" in sc_prompt
 
     # 4-turn skill consultation (list_skills -> load_skill -> load_skill_resource -> code) passes.
     bp = _make_blueprint()

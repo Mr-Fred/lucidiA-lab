@@ -1007,7 +1007,7 @@ def test_ollama_vram_unload_on_model_transitions_and_resilience() -> None:
     base_ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
     ep_gemma = base_ep.model_copy(update={"model_name": "gemma4:26b"})
     ep_coder = base_ep.model_copy(update={"model_name": "qwen3-coder:30b"})
-    ep_vl = base_ep.model_copy(update={"model_name": "qwen3-vl:8b"})
+    ep_vl = base_ep.model_copy(update={"model_name": "qwen3-vl:8b-instruct"})
     msg = [ChatMessage(role="user", content="ping")]
 
     # (a) Repeated chat() calls to the same (base_url, model_name) emit ZERO /api/generate calls.
@@ -1029,7 +1029,7 @@ def test_ollama_vram_unload_on_model_transitions_and_resilience() -> None:
         ("/api/chat", "qwen3-coder:30b"),
         ("/api/chat", "qwen3-coder:30b"),
         ("/api/generate", "qwen3-coder:30b"),
-        ("/api/chat", "qwen3-vl:8b"),
+        ("/api/chat", "qwen3-vl:8b-instruct"),
     ]
     assert events[0][1] == {"model": "gemma4:26b", "keep_alive": 0}
     assert events[3][1] == {"model": "qwen3-coder:30b", "keep_alive": 0}

@@ -1046,7 +1046,7 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert l4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:26b"
     assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "qwen3-coder:30b"
     assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "qwen3-coder:30b"
-    assert l4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b"
+    assert l4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
 
     assert t4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "gemma4:12b"
     assert t4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).tier == ModelTier.LITE_FAST
@@ -1054,7 +1054,7 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert t4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:12b"
     assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "gemma4:12b"
     assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:12b"
-    assert t4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b"
+    assert t4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
 
     # Verify list_profile_ollama_models returns deterministic deduplicated pipeline order.
     assert list_profile_ollama_models("cloud_gemini_v1") == ()
@@ -1072,9 +1072,9 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert list_profile_ollama_models("local_l4_v2") == (
         "gemma4:26b",
         "qwen3-coder:30b",
-        "qwen3-vl:8b",
+        "qwen3-vl:8b-instruct",
     )
-    assert list_profile_ollama_models("local_t4_v2") == ("gemma4:12b", "qwen3-vl:8b")
+    assert list_profile_ollama_models("local_t4_v2") == ("gemma4:12b", "qwen3-vl:8b-instruct")
     with pytest.raises(ModelRoutingError):
         list_profile_ollama_models("unknown_profile")
 

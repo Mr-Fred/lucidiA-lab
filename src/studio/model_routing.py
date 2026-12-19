@@ -282,7 +282,7 @@ _V2_GEMMA4_26B_GEN = _ollama_ep("gemma4:26b", ModelTier.FRONTIER_FLASH, temperat
 _V2_GEMMA4_12B_DET = _ollama_ep("gemma4:12b", ModelTier.LITE_FAST, temperature=0.0)
 _V2_GEMMA4_12B_GEN = _ollama_ep("gemma4:12b", ModelTier.FRONTIER_FLASH, temperature=0.2)
 _V2_QWEN3_VL_8B_CRITIC = _ollama_ep(
-    "qwen3-vl:8b", ModelTier.HEAVY_REASONING_VISION, temperature=0.0
+    "qwen3-vl:8b-instruct", ModelTier.HEAVY_REASONING_VISION, temperature=0.0
 )
 
 # Built-in 10-role routing profiles covering v1 presets and v2 Colab GPU tiers.
@@ -339,7 +339,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         NodeRole.SCENE_CODER_ESCALATION: _V2_QWEN3_CODER_30B,
         NodeRole.VISION_CRITIC_GATE_B: _V2_GEMMA4_31B_CRITIC,
     },
-    # Colab L4 (24 GB VRAM, ~42 GB disk): gemma4:26b + qwen3-coder:30b + qwen3-vl:8b.
+    # Colab L4 (24 GB VRAM, ~42 GB disk): gemma4:26b + qwen3-coder:30b + qwen3-vl:8b-instruct.
     "local_l4_v2": {
         NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
         NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_26B_DET,
@@ -352,7 +352,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         NodeRole.SCENE_CODER_ESCALATION: _V2_QWEN3_CODER_30B,
         NodeRole.VISION_CRITIC_GATE_B: _V2_QWEN3_VL_8B_CRITIC,
     },
-    # Colab T4 (16 GB VRAM, ~14 GB disk): gemma4:12b + qwen3-vl:8b.
+    # Colab T4 (16 GB VRAM, ~14 GB disk): gemma4:12b + qwen3-vl:8b-instruct.
     "local_t4_v2": {
         NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
         NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_12B_DET,

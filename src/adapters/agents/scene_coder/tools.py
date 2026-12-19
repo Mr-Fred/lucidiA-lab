@@ -114,7 +114,8 @@ def check_scene_source(
             hints.append(
                 "Every strings.get('<key>') call (including header=strings.get('<key>')) "
                 "MUST use an exact key from string_keys (each beat's string_keys list), "
-                "NEVER a beat_id — beat_id is ONLY for clock.beat_end('<beat_id>')."
+                "NEVER a beat_id (only for clock.beat_end('<beat_id>')) and NEVER an "
+                "invented sub-label key from visual_intent prose."
             )
         return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
     return {"ok": True}
