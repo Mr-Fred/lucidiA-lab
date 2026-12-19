@@ -326,6 +326,8 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         "ACTIVE_VISION_MODEL",
         '"think": False',
         '"num_predict": 64',
+        "_has_chat_content",
+        "urllib.error.HTTPError",
         "/api/generate",
         '"keep_alive": 0',
         "ACTIVE_PROFILE",

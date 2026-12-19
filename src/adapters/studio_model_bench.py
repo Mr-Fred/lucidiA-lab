@@ -357,15 +357,21 @@ async def run_studio_bench(args: argparse.Namespace, repo: SqliteRepository) -> 
     # Fall back to deterministic smoke brief when no approved brief JSON files exist locally.
     briefs = [_load_verified_brief(p) for p in brief_paths] or [build_smoke_brief([args.locale])]
     style = VisualStyle[str(args.style).strip().upper()]
-    rows = await run_model_bench(
-        models=models,
-        briefs=briefs,
-        profile_id=str(args.profile),
-        visual_style=style,
-        locale=str(args.locale),
-        storage=repo,
-        billing_month=args.billing_month or "",
-    )
+    # Flush the final benchmarked model from VRAM when the standalone CLI exits.
+    chat_transport = DefaultStudioChatTransport()
+    try:
+        rows = await run_model_bench(
+            models=models,
+            briefs=briefs,
+            profile_id=str(args.profile),
+            visual_style=style,
+            locale=str(args.locale),
+            transport=chat_transport,
+            storage=repo,
+            billing_month=args.billing_month or "",
+        )
+    finally:
+        await chat_transport.flush_active_ollama_model()
     # Persist ordered bench rows as JSONL alongside stdout summary table.
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

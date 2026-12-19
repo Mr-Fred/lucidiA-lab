@@ -240,3 +240,48 @@ def test_run_model_bench_unloads_previous_model_once_per_transition() -> None:
     assert len(unloaded) == 1
     assert unloaded[0][0] == "model-a"
     assert unloaded[0][1].startswith("http://")
+
+
+# Verify run_studio_bench flushes the final active Ollama model on CLI exit.
+def test_run_studio_bench_flushes_active_model_on_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `run_studio_bench` calls `flush_active_ollama_model()` once in `finally`."""
+    import src.adapters.studio_model_bench as smb
+
+    flushed: list[str] = []
+
+    class _FakeBenchTransport:
+        """Fake transport recording `flush_active_ollama_model()` on exit."""
+
+        async def flush_active_ollama_model(self) -> None:
+            """Record exit VRAM flush invocation."""
+            flushed.append("flushed")
+
+        async def chat(
+            self,
+            *,
+            endpoint: ModelEndpointSpec,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolDeclaration] = (),
+            json_mode: bool = False,
+            think: bool | None = None,
+        ) -> ChatResponse:
+            """Return prose so the single bench model exits cleanly."""
+            del endpoint, messages, tools, json_mode, think
+            return ChatResponse(text="No tool call.", stop_reason=StopReason.END_TURN)
+
+    monkeypatch.setattr(smb, "DefaultStudioChatTransport", _FakeBenchTransport)
+    args = lucidia_tool.build_parser().parse_args(
+        [
+            "studio-bench",
+            "--models",
+            "model-final",
+            "--briefs-dir",
+            str(tmp_path / "no_briefs"),
+            "--out",
+            str(tmp_path / "bench.jsonl"),
+        ]
+    )
+    asyncio.run(smb.run_studio_bench(args, repo=None))  # type: ignore[arg-type]
+    assert flushed == ["flushed"]

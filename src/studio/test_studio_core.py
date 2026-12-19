@@ -935,6 +935,78 @@ def test_p2_ec06_gate_a_pixel_qa_and_critique_verdict() -> None:
     assert "frame 0:text:Ghost" in labeled_msg
     assert "frame 0: text:Ghost vs card:Virtual Clock IoU=" in labeled_msg
 
+    # Wide code_card burying small text fails containment even when IoU <= 0.15.
+    burial_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(x_min=0.08, y_min=0.40, x_max=0.92, y_max=0.58, label="code_card"),
+                    BoundingBox(
+                        x_min=0.42, y_min=0.46, x_max=0.58, y_max=0.51, label="text:Bug Detection"
+                    ),
+                ),
+                frame_hash="b0",
+                active_pixel_ratio=0.3,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert burial_rep.passed is False and burial_rep.overlapping_frames == (0,)
+    assert "code_card vs text:Bug Detection" in "\n".join(burial_rep.violations)
+    assert "(cover=1.00)" in "\n".join(burial_rep.violations)
+
+    # Bare unfilled Circle enclosing small text is allowed without false-positive overlap.
+    circle_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(x_min=0.30, y_min=0.25, x_max=0.70, y_max=0.75, label="Circle"),
+                    BoundingBox(x_min=0.47, y_min=0.47, x_max=0.53, y_max=0.53, label="text:12"),
+                ),
+                frame_hash="c0",
+                active_pixel_ratio=0.2,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert circle_rep.passed is True
+
+    # Mobject-only diagnostic frames preserve prev_hash freeze detection across pixel frames.
+    freeze_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=1.0,
+                boxes=(BoundingBox(x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="card:A"),),
+                frame_hash="dup",
+                active_pixel_ratio=0.2,
+            ),
+            FrameTelemetry(
+                frame_index=2,
+                timestamp_seconds=3.0,
+                boxes=(BoundingBox(x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="card:B"),),
+                frame_hash=None,
+                active_pixel_ratio=None,
+            ),
+            FrameTelemetry(
+                frame_index=1,
+                timestamp_seconds=4.0,
+                boxes=(BoundingBox(x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="card:C"),),
+                frame_hash="dup",
+                active_pixel_ratio=0.2,
+            ),
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert freeze_rep.frozen_frames == (1,)
+
     # Invalid kwargs raise PixelQaError; invalid BoundingBox or verdict raises ValidationError.
     with pytest.raises(PixelQaError):
         evaluate_gate_a(clean_frames, scene_duration_seconds=0.0, alignment_duration_seconds=1.0)
