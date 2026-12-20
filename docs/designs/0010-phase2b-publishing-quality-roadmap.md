@@ -106,3 +106,29 @@ Every PR in Phase 2B is gated on zero real-socket leakage (`< 2s` hermetic unit 
 | **PR #26 Integrity & QA** | Insertion-ordered `narration_beats`, ordered `SequenceMatcher` audio QA, Monokai `code_card`, compacted footer, intra-`Group`/empty/divider Gate A checks, `Nx2` beat contact sheets, Attempt-3 model escalation, `strings`/`word_timings` wiring. |
 | **PR #27 Broadcast Audio & `-qh`** | `KokoroTtsAdapter` (`en-US`/`fr-FR` + Piper fallback), `0.45s` pauses + `0.40s` tail silence, `loudnorm=I=-16:TP=-1.5:LRA=11` + BGM/SFX filtergraphs, punctuation-aware `.srt`, two-pass `-ql` → `-qh` `1080p60` promotion. |
 | **PR #28 Motion Kit & Guardrails** | `EDITORIAL_LIGHT` / `STUDIO_DARK` palettes, `CameraStage` (`focus_zoom`, `step_reveal`, `dock_and_zoom`, `reveal_vdict_part`, monotonic HUD), `callout_pointer`, `markup_highlight`, 2D `feature_cards`, zoomed telemetry, GPU-tier `num_ctx`, `0010` spec & updated `ANIMATION_QUALITY_GUIDE.md`. |
+
+---
+
+## 5. Follow-Up Skills, Tooling & Triggered Agent Scaling Policy
+
+### 5.1 Follow-Up PR — Cross-Agent Craft Skills & Fast-Iteration Tooling
+
+Clean-room lessons distilled from the 9 reference repositories, Animo (`animo.video/skills`), `Yusuke710/manim-skill`, and `browser-use/video-use` (`skills/manim-video`) map cleanly onto the existing 4 specialist agents via compact, on-demand `SkillToolset` references (preserving lean always-on prompts):
+
+| Agent / Layer | Planned Reference File(s) | Craft & Guardrails Added |
+| :--- | :--- | :--- |
+| **`blueprint_architect`** | `references/visual_storytelling_playbook.md`, `references/dual_format_and_pruning.md` | Narrative arcs (`Discovery`, `Problem-Solution`, `Comparison`, `Build-Up`), **Variety Audit** (no 2 adjacent beats share archetype/layout/accent), **Macro Tempo Curve**, **Spatial Consistency**, **6-element cap**, **Core-Insight Pruning**, and `9:16` vs. `16:9` beat pacing. |
+| **`locale_translator`** | `references/spoken_narration_craft.md`, `references/ui_microcopy_and_i18n.md` | `~2.5 words/sec` Kokoro cadence, **"See Then Hear"** phrasing with concrete spoken anchor words for `word_timings`, engaging beat-to-beat bridges, crisp 1–4 word UI labels (zero header=body duplicates), French `+25%` expansion & Arabic RTL budgets. |
+| **`scene_coder`** | `references/spatial_composition.md`, `references/repair_recipes.md` *(alongside `animation_patterns.md`)* | **6 Layout Templates**, **3-tier Opacity Hierarchy (`1.0 / 0.35 / 0.15`)**, **When NOT to animate**, Manim CE `v0.20+` `Group`/`Transform` pitfalls, and Gate A/B diagnostic → 1-line fix lookup table. |
+| **`vision_critic`** | Calibrated severity rubric in `prompt.md` *(stays `single_pass_json`, `0` tools)* | Separates blocking defects (`REVISE`: clipping, overlap, low contrast, duplicate labels, sparse unlabelled icons) from minor polish (`APPROVE` with suggestions), plus layout-variety and density checks. |
+| **Engine Tooling** | Pre-render simulator, WAV cache, Gate B stills | `< 1s` dry-run timeline / dead-hold linter (`lint-subtitles.py` pattern), SHA-256 per-beat Kokoro WAV cache (`tts-generate.py` pattern), and optional `-qm` (`720p`) stills for crisper Gate B contact sheets. |
+
+### 5.2 Triggered Agent Topology Policy (Keep 4 Agents by Default)
+
+Keep the current 4-agent topology (`blueprint_architect`, `locale_translator`, `scene_coder`, `vision_critic`) by default — every slice protects a real invariant (single-blueprint multi-locale fan-out, pre-TTS Gate 2 script approval, specialized coding model + repair loop, and blind Zero-History Gate B auditing) while keeping VRAM reloads and orchestration overhead minimal on Colab T4/L4 GPUs. Prefer **skills over extra agents**.
+
+Only split or extend the topology when one of these explicit triggers occurs:
+
+1. **Master `script_writer` split from `locale_translator` (potential 5th agent):** Trigger *only* if spoken narration still feels flat or literal **after** adding `spoken_narration_craft.md`. When triggered, run `script_writer` on the **same text model** (`gemma4:26b` / `qwen3.8:27b`) as `locale_translator` so there is zero extra VRAM flush.
+2. **Per-chapter `scene_coder` fan-out (`5–8 min` Deep Dives):** For `12–18`-beat Deep Dives (`PR #26C`), run the **exact same `scene_coder` role** once per `3–4` beat chapter and stitch chapters via FFmpeg — keeping context well inside `16K–24K` limits and renders inside the `60s` timeout cap.
+3. **Swap-in `remotion_coder` (Phase 3):** When `RemotionRendererAdapter` lands behind `RendererPort`, add `remotion_coder` as a deterministic style-routed sibling of `scene_coder` so any single video run still stays at **4 agents**.
