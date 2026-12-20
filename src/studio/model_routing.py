@@ -69,7 +69,7 @@ class ModelEndpointSpec(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    provider: Literal["none", "gemini", "ollama", "piper", "agy_sdk"]
+    provider: Literal["none", "gemini", "ollama", "piper", "kokoro", "agy_sdk"]
     model_name: str
     tier: ModelTier
     zero_cost_local: StrictBool
@@ -200,7 +200,7 @@ class ModelRoutingProfile(BaseModel):
 
 # Helper constructing validated endpoint presets without repeating boilerplate.
 def _ep(
-    provider: Literal["none", "gemini", "ollama", "piper", "agy_sdk"],
+    provider: Literal["none", "gemini", "ollama", "piper", "kokoro", "agy_sdk"],
     model_name: str,
     tier: ModelTier,
     *,
@@ -250,9 +250,10 @@ def _ollama_ep(
     )
 
 
-# Shared zero-cost deterministic gate and local Piper TTS endpoints.
+# Shared zero-cost deterministic gate and local Piper / Kokoro TTS endpoints.
 _NONE_GATE = _ep("none", "none", ModelTier.ZERO_LLM, zero_cost_local=True)
 _PIPER_DRAFT = _ep("piper", "fr_FR-siwis-medium", ModelTier.TTS_NARRATION, zero_cost_local=True)
+_KOKORO_FINAL = _ep("kokoro", "kokoro-82m", ModelTier.TTS_NARRATION, zero_cost_local=True)
 # Shared Gemini cloud endpoints across fast, frontier, heavy, and TTS tiers.
 _GEMINI_HEAVY = _ep(
     "gemini", "gemini-3.8-flash", ModelTier.HEAVY_REASONING_VISION, zero_cost_local=False
@@ -338,7 +339,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         NodeRole.BLUEPRINT_ARCHITECT: _V2_QWEN38_27B_GEN,
         NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_31B_GEN,
         NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
         NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
         # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 31B for cross-family repair.
         NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_31B_GEN,
@@ -352,7 +353,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_26B_GEN,
         NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_26B_GEN,
         NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
         NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
         # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 26B without extra disk pulls.
         NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_26B_GEN,
@@ -366,7 +367,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_12B_GEN,
         NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_12B_GEN,
         NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
         NodeRole.SCENE_CODER_INITIAL: _V2_GEMMA4_12B_GEN,
         # Escalate Attempt >= 3 on T4 with heavier tier and 240s extended repair timeout.
         NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_12B_ESCALATION,

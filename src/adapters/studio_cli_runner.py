@@ -231,6 +231,7 @@ def _build_studio_orchestrator(
         billing_month_fn=month_fn,
         allow_soft_override=allow_soft,
         session_service=session_service,
+        promote_final=True,
     )
 
 

@@ -1101,7 +1101,10 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
         assert all(v2_profile.resolve(r).temperature == 0.0 for r in det_roles)
         assert all(v2_profile.resolve(r).temperature == 0.2 for r in gen_roles)
         assert v2_profile.resolve(NodeRole.TTS_NARRATOR_DRAFT).provider == "piper"
-        assert v2_profile.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "piper"
+        final_ep = v2_profile.resolve(NodeRole.TTS_NARRATOR_FINAL)
+        assert final_ep.provider == "kokoro"
+        assert final_ep.model_name == "kokoro-82m"
+        assert final_ep.zero_cost_local is True
 
     # Verify exact v2 model assignments, tiers, and Attempt-3 escalation tags.
     assert a100.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "qwen3.8:27b"

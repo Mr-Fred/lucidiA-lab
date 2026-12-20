@@ -175,6 +175,7 @@ class RendererCall:
     source_code: str
     audio_path: str
     output_dir: str | None
+    preview_quality: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -487,6 +488,7 @@ class FakeRendererPort(_QueueFakeBase[RenderResult, RendererCall]):
         audio_path: str,
         *,
         output_dir: str | None = None,
+        preview_quality: bool | None = None,
     ) -> RenderResult:
         """Record call metadata and return scripted or Gate-A-passing render output.
 
@@ -497,6 +499,7 @@ class FakeRendererPort(_QueueFakeBase[RenderResult, RendererCall]):
             alignment: Narration alignment track determining expected duration.
             audio_path: Synthesized narration audio path.
             output_dir: Optional directory prefix for output artifact paths.
+            preview_quality: Optional quality override (`True` for `-ql`, `False` for `-qh`).
 
         Returns:
             Scripted or Gate-A-compliant `RenderResult`.
@@ -512,6 +515,7 @@ class FakeRendererPort(_QueueFakeBase[RenderResult, RendererCall]):
                 source_code,
                 audio_path,
                 output_dir,
+                preview_quality=preview_quality,
             )
         )
         # Enforce non-blank inputs before building artifact paths or popping outcomes.

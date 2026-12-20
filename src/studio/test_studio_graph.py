@@ -1133,3 +1133,105 @@ def test_scene_coder_retry_preserves_candidate_source_from_static_guard_error(
     assert bundle.coder.call_count == 2
     assert bundle.coder.calls[0].prior_source is None
     assert bundle.coder.calls[1].prior_source == draft_src
+
+
+# Two-pass -ql -> -qh promotion renders preview for Gate A/B then 1080p after approval.
+def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(tmp_path: Path) -> None:
+    """Verify `promote_final=True` runs `-ql` for Gate A/B then `-qh` after approval."""
+    brief = _make_brief(("fr-FR", "ar-MA"))
+    ordered = ("fr-FR", "ar-MA")
+    asr_outcomes = [
+        AudioTranscriptionResult(
+            locale=loc,
+            transcript=f"[{loc}] Explain",
+            alignment=_make_alignment(loc, (loc, "Explain")),
+        )
+        for loc in ordered
+    ]
+    script = FakeScriptSynthesisPort()
+    tts = FakeTtsPort()
+    asr = FakeAudioTranscriptionPort(outcomes=asr_outcomes)
+    coder = FakeSceneCoderPort()
+    renderer = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="fr-ql"),
+            _make_render_result("fr-FR", scene_id="fr-qh"),
+            _make_render_result("ar-MA", scene_id="ar-ql"),
+            _make_render_result("ar-MA", scene_id="ar-qh"),
+        ]
+    )
+    vision = FakeVisionCriticPort()
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=script,
+        tts_port=tts,
+        transcription_port=asr,
+        coder_port=coder,
+        renderer_port=renderer,
+        vision_port=vision,
+        promote_final=True,
+    )
+    bundle = _StudioBundle(orch, script, tts, asr, coder, renderer, vision)
+    res = _approve(bundle, brief, tmp_path / "promote_ok")
+    assert res.status is StudioGraphStatus.COMPLETED
+    # fr-FR uses -ql then -qh; ar-MA skips Vision (not visual_qa_supported) then promotes -qh.
+    assert [(c.locale, c.preview_quality) for c in renderer.calls] == [
+        ("fr-FR", True),
+        ("fr-FR", False),
+        ("ar-MA", True),
+        ("ar-MA", False),
+    ]
+    fr_art = res.locale_results["fr-FR"].artifact
+    ar_art = res.locale_results["ar-MA"].artifact
+    assert fr_art is not None and fr_art.scene_id == "fr-qh"
+    assert ar_art is not None and ar_art.scene_id == "ar-qh"
+    assert res.locale_results["ar-MA"].needs_human_visual_spot_check is True
+
+    # Verify -qh RenderError during promotion routes cleanly through stage_c_router retry.
+    brief_fr = _make_brief(("fr-FR",))
+    asr_fr = FakeAudioTranscriptionPort(
+        outcomes=[
+            AudioTranscriptionResult(
+                locale="fr-FR",
+                transcript="[fr-FR] Explain",
+                alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+            )
+        ]
+    )
+    ren_err = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="fr-ql-1"),
+            RenderError("1080p OOM"),
+            _make_render_result("fr-FR", scene_id="fr-ql-2"),
+            _make_render_result("fr-FR", scene_id="fr-qh-2"),
+        ]
+    )
+    coder_err = FakeSceneCoderPort()
+    orch_err = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=FakeScriptSynthesisPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=asr_fr,
+        coder_port=coder_err,
+        renderer_port=ren_err,
+        vision_port=FakeVisionCriticPort(),
+        promote_final=True,
+    )
+    err_res = _approve(
+        _StudioBundle(
+            orch_err,
+            FakeScriptSynthesisPort(),
+            FakeTtsPort(),
+            asr_fr,
+            coder_err,
+            ren_err,
+            FakeVisionCriticPort(),
+        ),
+        brief_fr,
+        tmp_path / "promote_retry",
+    )
+    assert err_res.status is StudioGraphStatus.COMPLETED
+    assert err_res.locale_results["fr-FR"].compile_tries == 1
+    assert [c.preview_quality for c in ren_err.calls] == [True, False, True, False]
+    assert coder_err.call_count == 2
+    assert "1080p OOM" in coder_err.calls[1].repair_feedback

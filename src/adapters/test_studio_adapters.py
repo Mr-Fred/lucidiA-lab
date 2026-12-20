@@ -55,7 +55,7 @@ from src.ports.studio_port import (
     TtsPort,
     VisionCriticPort,
 )
-from src.studio.exceptions import RenderError, StaticGuardError, StudioError
+from src.studio.exceptions import AudioQaError, RenderError, StaticGuardError, StudioError
 from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
 from src.studio.model_routing import NodeRole, get_model_routing_profile
 from src.studio.models import (
@@ -1182,7 +1182,9 @@ def test_studio_audio_adapter_phonetic_glossary_tts_and_whisper(tmp_path: Path) 
     tts_res = asyncio.run(tts.synthesize_narration(pack, gemini_tts_ep))
     assert captured_spoken == ["Le ké vi cache accélère web jé pé u."]
     assert Path(tts_res.audio_path).is_file()
-    assert tts_res.alignment.total_duration_seconds == pytest.approx(2.0, abs=1e-4)
+    assert tts_res.alignment.total_duration_seconds == pytest.approx(2.4, abs=1e-4)
+    assert len(tts_res.alignment.beat_spans) == 1
+    assert tts_res.alignment.beat_spans[0].end_seconds == pytest.approx(2.0, abs=1e-4)
     assert len(storage.budget_entries) == 1
     assert storage.budget_entries[0].estimated_usd > 0.0
 
@@ -2047,3 +2049,221 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
     )
     assert _snapshot_has_box_defect((txt, hit_div)) is True
     assert _snapshot_has_box_defect((txt, clean_div)) is False
+
+
+# Verify wav_stitcher multi-beat cadence padding, BeatSpans, and fail-closed validation.
+def test_wav_stitcher_multibeat_cadence_and_validation() -> None:
+    """Verify `stitch_beat_wavs` inserts `0.45s` pauses, `0.40s` tail, and validates inputs."""
+    from src.adapters.wav_stitcher import (
+        DEFAULT_INTER_BEAT_PAUSE_SECONDS,
+        DEFAULT_TAIL_SILENCE_SECONDS,
+        stitch_beat_wavs,
+    )
+
+    assert DEFAULT_INTER_BEAT_PAUSE_SECONDS == 0.45
+    assert DEFAULT_TAIL_SILENCE_SECONDS == 0.40
+
+    wav1 = _make_wav_bytes(1.0, sample_rate=24000)
+    wav2 = _make_wav_bytes(1.5, sample_rate=24000)
+    stitched, track = stitch_beat_wavs(
+        [("z_hook", "First beat", wav1), ("a_body", "Second beat text", wav2)],
+        locale="en-us",
+    )
+    assert track.locale == "en-US"
+    # 1.0s + 0.45s pause + 1.5s + 0.40s tail = 3.35s total duration.
+    assert track.total_duration_seconds == pytest.approx(3.35, abs=1e-4)
+    assert [(s.beat_id, s.start_seconds, s.end_seconds) for s in track.beat_spans] == [
+        ("z_hook", 0.0, 1.0),
+        ("a_body", 1.45, 2.95),
+    ]
+    assert [w.word for w in track.words] == ["First", "beat", "Second", "beat", "text"]
+    assert track.at_word("First") == 0.0
+    assert track.at_word("Second") == pytest.approx(1.45, abs=1e-4)
+    with wave.open(io.BytesIO(stitched), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert round(wf.getnframes() / wf.getframerate(), 4) == 3.35
+
+    # Reject empty beats, sample-rate mismatch, stereo WAVs, bad headers, and negative cadence.
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([], locale="en-US")
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs(
+            [("b1", "hi", wav1), ("b2", "yo", _make_wav_bytes(1.0, 16000))], locale="en-US"
+        )
+    stereo_buf = io.BytesIO()
+    with wave.open(stereo_buf, "wb") as swf:
+        swf.setnchannels(2)
+        swf.setsampwidth(2)
+        swf.setframerate(24000)
+        swf.writeframes(b"\x00\x00\x00\x00" * 100)
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", stereo_buf.getvalue())], locale="en-US")
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", b"not-a-wav")], locale="en-US")
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", wav1)], locale="en-US", inter_beat_pause_seconds=-0.1)
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", wav1)], locale="en-US", tail_silence_seconds=True)
+
+
+# Verify KokoroTtsAdapter voices, lazy KPipeline, Piper fallback, and StudioTtsAdapter routing.
+def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Kokoro-82M `en-US`/`fr-FR` synthesis, Piper fallback, and multi-beat routing."""
+    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
+
+    # Confirm kokoro_tts_adapter.py has zero top-level imports of studio_audio_adapter.
+    kokoro_tree = ast.parse(Path("src/adapters/kokoro_tts_adapter.py").read_text(encoding="utf-8"))
+    for stmt in kokoro_tree.body:
+        if isinstance(stmt, ast.Import):
+            assert all("studio_audio_adapter" not in a.name for a in stmt.names)
+        elif isinstance(stmt, ast.ImportFrom):
+            assert "studio_audio_adapter" not in (stmt.module or "")
+
+    assert isinstance(KokoroTtsAdapter(), TtsPort)
+    kokoro_ep = get_model_routing_profile("local_a100_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    assert kokoro_ep.provider == "kokoro"
+
+    # 1. Synthesize multi-beat en-US (af_heart) and fr-FR (ff_siwis) in insertion order.
+    synth_calls: list[tuple[str, str, str]] = []
+
+    async def _fake_kokoro_synth(spoken: str, voice: str, locale: str, endpoint: Any) -> bytes:
+        del endpoint
+        synth_calls.append((spoken, voice, locale))
+        return _make_wav_bytes(1.0, sample_rate=24000)
+
+    kokoro = KokoroTtsAdapter(
+        synth_fn=_fake_kokoro_synth, default_output_dir=str(tmp_path / "kokoro")
+    )
+    en_base = _make_pack("en-US")
+    en_pack = en_base.model_copy(
+        update={
+            "narration_beats": {
+                "z_hook": "KV-Cache cuts latency.",
+                "a_body": "WebGPU runs locally.",
+            }
+        }
+    )
+    en_res = asyncio.run(kokoro.synthesize_narration(en_pack, kokoro_ep))
+    assert synth_calls == [
+        ("ké vi cache cuts latency.", "af_heart", "en-US"),
+        ("web jé pé u runs locally.", "af_heart", "en-US"),
+    ]
+    assert en_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
+    assert [(s.beat_id, s.start_seconds, s.end_seconds) for s in en_res.alignment.beat_spans] == [
+        ("z_hook", 0.0, 1.0),
+        ("a_body", 1.45, 2.45),
+    ]
+
+    synth_calls.clear()
+    fr_pack = _make_pack("fr-FR")
+    fr_res = asyncio.run(kokoro.synthesize_narration(fr_pack, kokoro_ep))
+    assert synth_calls == [("Le ké vi cache accélère web jé pé u.", "ff_siwis", "fr-FR")]
+    assert fr_res.alignment.total_duration_seconds == pytest.approx(1.40, abs=1e-4)
+
+    # 2. Lazy importlib.import_module("kokoro") works with KPipeline float audio output.
+    pipeline_calls: list[tuple[str, str, str]] = []
+
+    class _FakeKPipeline:
+        """Stub `kokoro.KPipeline` yielding mono 24 kHz float32 audio chunks."""
+
+        def __init__(self, *, lang_code: str) -> None:
+            self._lang_code = lang_code
+
+        def __call__(self, text: str, *, voice: str) -> list[tuple[str, str, list[float]]]:
+            pipeline_calls.append((self._lang_code, voice, text))
+            return [(text, "", [0.1, -0.1] * 12000)]
+
+    fake_kokoro_mod = types.ModuleType("kokoro")
+    fake_kokoro_mod.KPipeline = _FakeKPipeline  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "kokoro", fake_kokoro_mod)
+    lazy_kokoro = KokoroTtsAdapter(default_output_dir=str(tmp_path / "lazy_kokoro"))
+    lazy_res = asyncio.run(lazy_kokoro.synthesize_narration(fr_pack, kokoro_ep))
+    assert pipeline_calls == [("f", "ff_siwis", "Le ké vi cache accélère web jé pé u.")]
+    assert lazy_res.alignment.total_duration_seconds == pytest.approx(1.40, abs=1e-4)
+
+    # 3. Unsupported locale (ar-MA) and missing/failing kokoro fall back transparently to Piper.
+    piper_cmds: list[list[str]] = []
+
+    class _FallbackPiperRunner:
+        """Fake SubprocessRunner recording Piper fallback invocations."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            cmd = list(argv)
+            piper_cmds.append(cmd)
+            Path(cmd[cmd.index("--output_file") + 1]).write_bytes(_make_wav_bytes(1.2, 22050))
+            return SubprocessResult(0, "", "")
+
+    piper_fb = PiperTtsAdapter(
+        runner=_FallbackPiperRunner(), default_output_dir=str(tmp_path / "piper_fb")
+    )
+    fb_kokoro = KokoroTtsAdapter(
+        piper_fallback=piper_fb, default_output_dir=str(tmp_path / "piper_fb")
+    )
+    ar_pack = _make_pack("ar-MA")
+    ar_res = asyncio.run(fb_kokoro.synthesize_narration(ar_pack, kokoro_ep))
+    assert len(piper_cmds) == 1
+    assert "ar_JO-kareem-medium.onnx" in piper_cmds[0][piper_cmds[0].index("--model") + 1]
+    assert ar_res.alignment.total_duration_seconds == pytest.approx(1.60, abs=1e-4)
+
+    # Missing kokoro module (ImportError) triggers Piper fallback cleanly.
+    monkeypatch.setitem(sys.modules, "kokoro", None)
+    en_fb_res = asyncio.run(fb_kokoro.synthesize_narration(en_pack, kokoro_ep))
+    assert len(piper_cmds) == 3  # 2 beats synthesized via Piper fallback
+    assert en_fb_res.alignment.total_duration_seconds == pytest.approx(3.25, abs=1e-4)
+
+    # OSError / RuntimeError during weight load or inference also triggers Piper fallback.
+    for err_cls in (OSError, RuntimeError):
+        piper_cmds.clear()
+
+        def _broken_synth(
+            spoken: str, voice: str, locale: str, endpoint: Any, _exc: type[Exception] = err_cls
+        ) -> bytes:
+            del spoken, voice, locale, endpoint
+            raise _exc("weights unavailable")
+
+        err_kokoro = KokoroTtsAdapter(
+            piper_fallback=piper_fb,
+            synth_fn=_broken_synth,
+            default_output_dir=str(tmp_path / "piper_fb"),
+        )
+        err_res = asyncio.run(err_kokoro.synthesize_narration(fr_pack, kokoro_ep))
+        assert len(piper_cmds) == 1
+        assert err_res.alignment.total_duration_seconds == pytest.approx(1.60, abs=1e-4)
+
+    # 4. StudioTtsAdapter routes kokoro at $0.00 and preserves multi-beat Gemini cadence.
+    storage = FakeStorage()
+
+    async def _multi_gemini(spoken: str, endpoint: Any) -> bytes:
+        del spoken, endpoint
+        return _make_wav_bytes(1.0, sample_rate=24000)
+
+    studio_tts = StudioTtsAdapter(
+        kokoro_adapter=kokoro,
+        gemini_tts_fn=_multi_gemini,
+        storage=storage,
+        billing_month_fn=lambda: "2026-12",
+        default_output_dir=str(tmp_path / "studio_tts"),
+    )
+    k_res = asyncio.run(studio_tts.synthesize_narration(en_pack, kokoro_ep))
+    assert k_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
+    assert storage.budget_entries[-1].provider == "kokoro"
+    assert storage.budget_entries[-1].estimated_usd == 0.0
+
+    gem_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    g_res = asyncio.run(studio_tts.synthesize_narration(en_pack, gem_ep))
+    assert g_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
+    assert storage.budget_entries[-1].provider == "gemini"
+    assert storage.budget_entries[-1].estimated_usd > 0.0

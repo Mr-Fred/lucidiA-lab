@@ -1074,3 +1074,51 @@ def test_m26_2_attribution_compaction_group_blind_spots_and_dividers(
     s_sep.add(_frame(4.0, 2.0), t_top, sep)
     sep_boxes = extract_scene_bounding_boxes(s_sep, ly)
     assert {b.label for b in sep_boxes} == {"card:Clean Header", "divider:Line"}
+
+
+# Verify punctuation-aware and char-bounded SRT cues from lucidia_manim_kit.captions.
+def test_punctuation_aware_and_char_bounded_srt_captions() -> None:
+    """Verify `srt_from_alignment` splits on punctuation, commas >= 3, and max_chars."""
+    from lucidia_manim_kit.captions import srt_from_alignment as captions_srt
+
+    assert captions_srt is srt_from_alignment
+
+    # 1. Terminal punctuation and comma >= 3 words flush cleanly; early comma stays buffered.
+    punct_words = (
+        WordTiming(word="Hi,", start=0.0, end=0.3),
+        WordTiming(word="watch", start=0.3, end=0.6),
+        WordTiming(word="this.", start=0.6, end=1.0),
+        WordTiming(word="First,", start=1.0, end=1.3),
+        WordTiming(word="check", start=1.3, end=1.6),
+        WordTiming(word="the", start=1.6, end=1.9),
+        WordTiming(word="cache,", start=1.9, end=2.3),
+        WordTiming(word="then", start=2.3, end=2.6),
+        WordTiming(word="run!", start=2.6, end=3.0),
+    )
+    punct_track = AlignmentTrack(locale="en-US", words=punct_words, total_duration_seconds=3.0)
+    punct_srt = srt_from_alignment(punct_track, words_per_cue=7, max_chars_per_cue=56)
+    assert punct_srt == (
+        "1\n00:00:00,000 --> 00:00:01,000\nHi, watch this.\n\n"
+        "2\n00:00:01,000 --> 00:00:02,300\nFirst, check the cache,\n\n"
+        "3\n00:00:02,300 --> 00:00:03,000\nthen run!\n"
+    )
+
+    # 2. Arabic/Hindi punctuation breaks and max_chars_per_cue cap without splitting words.
+    char_words = (
+        WordTiming(word="Architecture", start=0.0, end=0.5),
+        WordTiming(word="overview", start=0.5, end=1.0),
+        WordTiming(word="demonstration", start=1.0, end=1.5),
+        WordTiming(word="مرحبا،", start=1.5, end=2.0),
+        WordTiming(word="كيف؟", start=2.0, end=2.5),
+        WordTiming(word="नमस्ते।", start=2.5, end=3.0),
+    )
+    char_track = AlignmentTrack(locale="ar-MA", words=char_words, total_duration_seconds=3.0)
+    char_srt = srt_from_alignment(char_track, words_per_cue=7, max_chars_per_cue=22)
+    cues = [block.splitlines()[2] for block in char_srt.strip().split("\n\n")]
+    assert cues == ["Architecture overview", "demonstration مرحبا،", "كيف؟", "नमस्ते।"]
+
+    # 3. Invalid max_chars_per_cue fails closed with ValueError.
+    with pytest.raises(ValueError, match="max_chars_per_cue"):
+        srt_from_alignment(punct_track, max_chars_per_cue=0)
+    with pytest.raises(ValueError, match="max_chars_per_cue"):
+        srt_from_alignment(punct_track, max_chars_per_cue=True)

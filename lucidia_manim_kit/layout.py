@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from lucidia_manim_kit.captions import srt_from_alignment
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.curation.locale_policy import (
     LocaleFontProfile,
@@ -60,6 +61,7 @@ def _require_finite_float(value: float, name: str, *, allow_zero: bool = False) 
     Raises:
         ValueError: If `value` is bool, non-numeric, non-finite, or out of bounds.
     """
+    # Validate finite non-bool bounds before rejecting negative or zero values.
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number, got {value!r}.")
     num = float(value)
@@ -116,78 +118,53 @@ class CanvasLayout:
             ValueError: If `aspect_profile` is unsupported or `safe_margin` is invalid.
         """
         # Standard Manim CE 16:9 (14.222 x 8.0) and 9:16 (4.5 x 8.0) coordinate frames.
-        if aspect_profile == AspectProfile.LANDSCAPE_16X9:
-            return cls(
-                aspect_profile=aspect_profile,
-                pixel_width=1920,
-                pixel_height=1080,
-                frame_width=14.222,
-                frame_height=8.0,
-                safe_margin=safe_margin,
-            )
-        if aspect_profile == AspectProfile.PORTRAIT_9X16:
-            return cls(
-                aspect_profile=aspect_profile,
-                pixel_width=1080,
-                pixel_height=1920,
-                frame_width=4.5,
-                frame_height=8.0,
-                safe_margin=safe_margin,
-            )
-        raise ValueError(f"Unsupported AspectProfile: {aspect_profile!r}")
+        specs = {
+            AspectProfile.LANDSCAPE_16X9: (1920, 1080, 14.222, 8.0),
+            AspectProfile.PORTRAIT_9X16: (1080, 1920, 4.5, 8.0),
+        }
+        dims = specs.get(aspect_profile)
+        if dims is None:
+            raise ValueError(f"Unsupported AspectProfile: {aspect_profile!r}")
+        pw, ph, fw, fh = dims
+        return cls(
+            aspect_profile=aspect_profile,
+            pixel_width=pw,
+            pixel_height=ph,
+            frame_width=fw,
+            frame_height=fh,
+            safe_margin=safe_margin,
+        )
 
+    # Compute safe horizontal/vertical spans and bounds inside 4% safe margins.
     @property
     def safe_width(self) -> float:
-        """Return usable horizontal span inside left and right safe margins.
-
-        Returns:
-            Safe horizontal width in Manim frame units.
-        """
+        """Return usable horizontal span inside left and right safe margins."""
+        # Compute canonical 4%-padded width, height, and centered axis limits.
         return round(self.frame_width * (1.0 - 2.0 * self.safe_margin), 6)
 
     @property
     def safe_height(self) -> float:
-        """Return usable vertical span inside top and bottom safe margins.
-
-        Returns:
-            Safe vertical height in Manim frame units.
-        """
+        """Return usable vertical span inside top and bottom safe margins."""
         return round(self.frame_height * (1.0 - 2.0 * self.safe_margin), 6)
 
     @property
     def x_min_safe(self) -> float:
-        """Return minimum Manim X coordinate inside the left safe margin.
-
-        Returns:
-            Minimum safe X coordinate in Manim frame units.
-        """
+        """Return minimum Manim X coordinate inside the left safe margin."""
         return round(-self.safe_width / 2.0, 6)
 
     @property
     def x_max_safe(self) -> float:
-        """Return maximum Manim X coordinate inside the right safe margin.
-
-        Returns:
-            Maximum safe X coordinate in Manim frame units.
-        """
+        """Return maximum Manim X coordinate inside the right safe margin."""
         return round(self.safe_width / 2.0, 6)
 
     @property
     def y_min_safe(self) -> float:
-        """Return minimum Manim Y coordinate inside the bottom safe margin.
-
-        Returns:
-            Minimum safe Y coordinate in Manim frame units.
-        """
+        """Return minimum Manim Y coordinate inside the bottom safe margin."""
         return round(-self.safe_height / 2.0, 6)
 
     @property
     def y_max_safe(self) -> float:
-        """Return maximum Manim Y coordinate inside the top safe margin.
-
-        Returns:
-            Maximum safe Y coordinate in Manim frame units.
-        """
+        """Return maximum Manim Y coordinate inside the top safe margin."""
         return round(self.safe_height / 2.0, 6)
 
     def clamp_box(
@@ -347,6 +324,7 @@ class BeatClock:
 
     def _beat_span(self, beat_id: str) -> BeatSpan:
         """Locate the `BeatSpan` matching `beat_id` or raise `AudioQaError`."""
+        # Match exact beat_id on validated alignment track or fail closed.
         target = beat_id.strip()
         spans = self._alignment.beat_spans
         if not spans:
@@ -551,53 +529,6 @@ def wrap_localized_text(
                 current = word
         wrapped_paragraphs.append(current)
     return "\n".join(wrapped_paragraphs)
-
-
-# Format millisecond-accurate SRT cue timestamps (`HH:MM:SS,mmm`).
-def _format_srt_timestamp(seconds: float) -> str:
-    """Format a non-negative timestamp in seconds as `HH:MM:SS,mmm` for `.srt` cues.
-
-    Args:
-        seconds: Non-negative timestamp in seconds.
-
-    Returns:
-        Deterministic SRT timestamp string with millisecond precision.
-    """
-    # Convert fractional seconds to rounded integer milliseconds cleanly.
-    total_ms = max(0, round(seconds * 1000.0))
-    hours, rem = divmod(total_ms, 3_600_000)
-    minutes, rem = divmod(rem, 60_000)
-    secs, millis = divmod(rem, 1_000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
-
-
-# Emit deterministic UTF-8 `.srt` subtitle cues from an AlignmentTrack.
-def srt_from_alignment(alignment: AlignmentTrack, *, words_per_cue: int = 7) -> str:
-    """Emit deterministic UTF-8 `.srt` subtitles from an `AlignmentTrack`.
-
-    Args:
-        alignment: Monotonic word-level `AlignmentTrack`.
-        words_per_cue: Maximum spoken words grouped into each subtitle cue (`>= 1`).
-
-    Returns:
-        UTF-8 `.srt` subtitle payload (or empty string if `alignment.words` is empty).
-
-    Raises:
-        ValueError: If `words_per_cue` is bool, non-int, or `< 1`.
-    """
-    # Emit empty SRT payload cleanly when alignment contains zero words.
-    chunk_size = _require_positive_int(words_per_cue, "words_per_cue")
-    if not alignment.words:
-        return ""
-    blocks: list[str] = []
-    # Group contiguous aligned words into bounded subtitle cues with exact SRT timestamps.
-    for cue_idx, start_idx in enumerate(range(0, len(alignment.words), chunk_size), start=1):
-        chunk = alignment.words[start_idx : start_idx + chunk_size]
-        start_ts = _format_srt_timestamp(chunk[0].start)
-        end_ts = _format_srt_timestamp(max(chunk[-1].end, chunk[0].start))
-        caption_line = " ".join(normalize_unicode_nfc(item.word) for item in chunk)
-        blocks.append(f"{cue_idx}\n{start_ts} --> {end_ts}\n{caption_line}")
-    return "\n\n".join(blocks) + "\n"
 
 
 # Sandbox-safe workspace loader bundling layout, clock, strings, and typography.

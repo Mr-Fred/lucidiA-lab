@@ -61,6 +61,7 @@ class StudioStageSteps:
         vision_port: studio_port.VisionCriticPort,
         budget_guard: studio_port.StudioBudgetGuardPort | None = None,
         allow_soft_override: bool = False,
+        promote_final: bool = False,
     ) -> None:
         """Bind hexagonal ports and budget policy for Studio stage handlers.
 
@@ -74,12 +75,14 @@ class StudioStageSteps:
             vision_port: Zero-History Gate B visual critic port.
             budget_guard: Optional monthly USD spend guard checked before paid RPCs.
             allow_soft_override: Permit paid calls above soft stop up to hard cap.
+            promote_final: When True, render `-ql` for Gate A/B then promote to `-qh`.
         """
         # Store injected ports and budget policy; no ADK or transport state is held here.
         self._routing, self._script_port, self._tts_port = routing, script_port, tts_port
         self._transcription_port, self._coder_port = transcription_port, coder_port
         self._renderer_port, self._vision_port = renderer_port, vision_port
         self._budget_guard, self._allow_soft_override = budget_guard, allow_soft_override
+        self._promote_final = promote_final
 
     def _ep(self, role: NodeRole, run: gs.StudioRunState, attempt: int = 1) -> ModelEndpointSpec:
         """Resolve role endpoint and enforce `StudioBudgetGuardPort` when non-local.
@@ -320,6 +323,7 @@ class StudioStageSteps:
                 _require(active.alignment, "alignment"),
                 _require(active.audio_path, "audio_path"),
                 output_dir=run.output_dir,
+                preview_quality=True if self._promote_final else None,
             )
             active.render_artifact = rr.artifact
             active.render_frames = list(rr.frame_telemetry)
@@ -388,6 +392,27 @@ class StudioStageSteps:
                 # Feed only visual issues and suggested fixes back to SceneCoder.
                 self.record_failure(run, [*verdict.issues, *verdict.suggested_fixes], visual=True)
                 return
+        # Promote approved scene from -ql preview to final -qh (1080p) artifact when enabled.
+        if self._promote_final:
+            pack = _require(run.locale_packs.get(active.locale), "locale_pack")
+            try:
+                promoted = await self._renderer_port.render_scene(
+                    active.current_source or "",
+                    bp,
+                    pack,
+                    _require(active.alignment, "alignment"),
+                    _require(active.audio_path, "audio_path"),
+                    output_dir=run.output_dir,
+                    preview_quality=False,
+                )
+            except exceptions.RenderError as err:
+                # Route -qh promotion failures through stage_c_router bounded retries.
+                self.record_failure(run, (str(err),))
+                return
+            active.render_artifact = promoted.artifact
+            active.render_frames = list(promoted.frame_telemetry)
+            active.render_duration = promoted.scene_duration_seconds
+            active.render_raw_duration = promoted.raw_duration_seconds
         # Persist approved locale outcome and capture first approved scene as master template.
         run.locale_results[active.locale] = active.to_result("APPROVED")
         if run.master_source_code is None:

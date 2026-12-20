@@ -32,6 +32,11 @@ from src.adapters.ffmpeg_frame_telemetry import (
     resolve_manim_aspect_args,
     summarize_manim_stderr,
 )
+from src.adapters.ffmpeg_postprod import (
+    AudioPostProdConfig,
+    build_loudnorm_filter,
+    postprocess_audio,
+)
 from src.curation.locale_policy import validate_bcp47_locale
 from src.ports.studio_port import RenderResult
 from src.studio import static_guard
@@ -359,6 +364,7 @@ class ManimRendererAdapter:
         ffprobe_bin: str = "ffprobe",
         ffmpeg_bin: str = "ffmpeg",
         repo_root: Path | None = None,
+        postprod_config: AudioPostProdConfig | None = None,
     ) -> None:
         """Initialize the sandboxed Manim + FFmpeg renderer adapter.
 
@@ -371,6 +377,7 @@ class ManimRendererAdapter:
             ffprobe_bin: Executable name/path for FFprobe.
             ffmpeg_bin: Executable name/path for FFmpeg.
             repo_root: Optional repository root added to scrubbed `PYTHONPATH`.
+            postprod_config: Optional FFmpeg audio post-production configuration.
 
         Raises:
             RenderError: If `timeout_seconds` is outside `(0.0, 60.0]`.
@@ -389,6 +396,7 @@ class ManimRendererAdapter:
         self._ffprobe_bin = ffprobe_bin
         self._ffmpeg_bin = ffmpeg_bin
         self._repo_root = repo_root or Path(__file__).resolve().parents[2]
+        self._postprod_config = postprod_config or AudioPostProdConfig()
 
     async def render_scene(
         self,
@@ -399,6 +407,7 @@ class ManimRendererAdapter:
         audio_path: str,
         *,
         output_dir: str | None = None,
+        preview_quality: bool | None = None,
     ) -> RenderResult:
         """Validate, render, probe, `tpad`-mux, and contact-sheet a Manim scene (`P2-EC-12`).
 
@@ -409,9 +418,10 @@ class ManimRendererAdapter:
             alignment: Monotonic `AlignmentTrack` synchronized with `audio_path`.
             audio_path: Path to the synthesized narration audio file.
             output_dir: Optional bounded root directory for scene artifacts.
+            preview_quality: Optional per-call quality override (`True` `-ql`, `False` `-qh`).
 
         Returns:
-            `RenderResult` containing `SceneArtifact`, 4 Gate A `FrameTelemetry`
+            `RenderResult` containing `SceneArtifact`, sampled Gate A `FrameTelemetry`
             snapshots, and effective `scene_duration_seconds`.
 
         Raises:
@@ -452,9 +462,11 @@ class ManimRendererAdapter:
         env = build_scrubbed_env(str(self._repo_root))
         scene_cls = _extract_scene_class_name(source_code)
         media_dir = work_dir / "media"
-        quality_flag = "-ql" if self._preview_quality else "-qh"
+        # Resolve per-call -ql preview vs -qh production quality and aspect geometry.
+        use_preview = self._preview_quality if preview_quality is None else preview_quality
+        quality_flag = "-ql" if use_preview else "-qh"
         res_flags, quality_sub, _, (luma_w, luma_h) = resolve_manim_aspect_args(
-            blueprint.aspect_profile, preview_quality=self._preview_quality
+            blueprint.aspect_profile, preview_quality=use_preview
         )
 
         # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
@@ -476,13 +488,24 @@ class ManimRendererAdapter:
         if manim_res.returncode != 0:
             detail = summarize_manim_stderr(manim_res.stderr or manim_res.stdout)
             raise RenderError(f"Manim render failed (rc={manim_res.returncode}): {detail}")
-        # Locate rendered MP4 deterministically whether real Manim or fake runner ran.
-        found_mp4 = sorted(media_dir.rglob("*.mp4")) if media_dir.exists() else []
-        raw_mp4 = (
-            found_mp4[0]
-            if found_mp4
-            else (media_dir / "videos" / "scene" / quality_sub / f"{scene_cls}.mp4")
-        )
+        # Select quality-specific MP4 first so -ql and -qh artifacts never collide.
+        expected_mp4 = media_dir / "videos" / "scene" / quality_sub / f"{scene_cls}.mp4"
+        quality_dir = expected_mp4.parent
+        # Prefer exact quality-subdir MP4, falling back to non-partial MP4s cleanly.
+        if expected_mp4.is_file():
+            raw_mp4 = expected_mp4
+        elif quality_dir.exists():
+            q_mp4s = sorted(
+                p for p in quality_dir.rglob("*.mp4") if "partial_movie_files" not in p.parts
+            )
+            raw_mp4 = q_mp4s[0] if q_mp4s else expected_mp4
+        else:
+            found_mp4 = (
+                sorted(p for p in media_dir.rglob("*.mp4") if "partial_movie_files" not in p.parts)
+                if media_dir.exists()
+                else []
+            )
+            raw_mp4 = found_mp4[0] if found_mp4 else expected_mp4
 
         # 2. Probe rendered video duration via ffprobe.
         probe_res = await self._runner.run(
@@ -509,9 +532,30 @@ class ManimRendererAdapter:
         if not math.isfinite(video_dur) or video_dur <= 0.0:
             raise RenderError(f"ffprobe duration must be finite and > 0.0, got {video_dur!r}.")
 
-        # 3. Mux video + narration audio + .srt captions, padding or fitting moderate overshoot.
+        # 3. Run optional BGM/SFX post-prod, then mux video + audio (with loudnorm) + .srt.
+        needs_mix = self._postprod_config.bgm_path is not None or bool(
+            self._postprod_config.sfx_events
+        )
+        # Run dedicated BGM/SFX mix pass when configured; otherwise apply inline loudnorm.
+        if needs_mix:
+            postprod_wav = work_dir / f"{blueprint.scene_id}_{locale}_postprod.wav"
+            mux_audio_path = str(
+                await postprocess_audio(
+                    audio_path.strip(),
+                    postprod_wav,
+                    work_dir=work_dir,
+                    config=self._postprod_config,
+                    runner=self._runner,
+                    env=env,
+                    timeout_seconds=self._timeout_seconds,
+                    ffmpeg_bin=self._ffmpeg_bin,
+                )
+            )
+        else:
+            mux_audio_path = audio_path.strip()
+
         final_mp4 = work_dir / f"{blueprint.scene_id}_{locale}.mp4"
-        mux_cmd: list[str] = [self._ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", audio_path.strip()]
+        mux_cmd: list[str] = [self._ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", mux_audio_path]
         if srt_text.strip():
             mux_cmd.extend(["-i", str(srt_path)])
         target_dur = float(alignment.total_duration_seconds)
@@ -524,6 +568,9 @@ class ManimRendererAdapter:
             pts_factor = round(target_dur / video_dur, 6)
             mux_cmd.extend(["-vf", f"setpts={pts_factor:.6f}*PTS"])
             fitted_overshoot = True
+        # Apply EBU R128 loudness normalization inline when no BGM/SFX mix ran.
+        if not needs_mix:
+            mux_cmd.extend(["-af", build_loudnorm_filter(self._postprod_config)])
         mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac"])
         if srt_text.strip():
             mux_cmd.extend(["-c:s", "mov_text"])

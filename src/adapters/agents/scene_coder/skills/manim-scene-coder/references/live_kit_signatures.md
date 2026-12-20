@@ -96,10 +96,10 @@ safe_text(text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfi
 
 ### `srt_from_alignment`
 
-Formats an `AlignmentTrack` into `.srt` subtitle cues grouped by `words_per_cue`.
+Formats an `AlignmentTrack` into punctuation- and character-bounded `.srt` subtitle cues.
 
 ```python
-srt_from_alignment(alignment: 'AlignmentTrack', *, words_per_cue: 'int' = 7) -> 'str'
+srt_from_alignment(alignment: 'AlignmentTrack', *, words_per_cue: 'int' = 7, max_chars_per_cue: 'int' = 56) -> 'str'
 ```
 
 ### `wrap_localized_text`
