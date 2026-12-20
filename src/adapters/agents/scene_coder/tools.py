@@ -16,9 +16,13 @@ from src.studio.static_guard import validate_scene_source
 _FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)(?:```|$)", re.DOTALL | re.IGNORECASE)
 
 
-# Extract a single Python Scene draft from fenced Markdown or bare import-prefixed code.
+# Extract a Python Scene draft from Markdown fences, preferring complete Scene blocks.
 def extract_python_block(text: str) -> str | None:
-    """Extract Python source code from a Markdown code fence or raw import block.
+    """Extract Python source code from Markdown code fences or a raw import block.
+
+    When multiple fenced blocks are present (e.g., a brief import snippet followed by
+    the full scene), prefer the longest block containing `class ` and `def construct(`,
+    then the longest containing `def construct(`, then the longest non-empty fence.
 
     Args:
         text: Raw model response text emitted by `scene_coder`.
@@ -26,10 +30,16 @@ def extract_python_block(text: str) -> str | None:
     Returns:
         Stripped Python source string when extractable and non-empty, else `None`.
     """
-    match = _FENCE_RE.search(text)
-    if match is not None:
-        extracted = match.group(1).strip()
-        return extracted or None
+    candidates = [m.group(1).strip() for m in _FENCE_RE.finditer(text) if m.group(1).strip()]
+    if candidates:
+        # Rank complete Scene blocks ahead of stray 1-line import snippets.
+        def _rank(block: str) -> tuple[int, int]:
+            has_construct = "def construct(" in block
+            has_class = "class " in block
+            tier = 2 if (has_class and has_construct) else (1 if has_construct else 0)
+            return (tier, len(block))
+
+        return max(candidates, key=_rank)
     stripped = text.strip()
     # Accept raw un-fenced Python only when the reply opens directly with imports.
     if stripped.startswith(("from ", "import ")):

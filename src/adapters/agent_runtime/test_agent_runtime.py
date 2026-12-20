@@ -1239,3 +1239,98 @@ def test_run_agent_bundle_forwards_thinking_token_budget_to_transport(tmp_path: 
     assert len(tr.calls) == 1
     assert tr.calls[0]["think"] is True
     assert tr.calls[0]["thinking_token_budget"] == 2048
+
+
+# 13. Ollama tool_call_id round-trip & SkillResourceGuardPlugin dedup / non-fatal errors.
+def test_ollama_tool_call_id_and_skill_resource_guard_plugin() -> None:
+    """Verify Ollama tool call IDs round-trip and skill resource loops/fatals are guarded."""
+    from src.adapters.agent_runtime.backends.google_adk.plugins import SkillResourceGuardPlugin
+    from src.adapters.agent_runtime.transport import (
+        _parse_ollama_chat_payload,
+        _to_ollama_messages,
+    )
+
+    # _to_ollama_messages preserves assistant tool_calls[*].id and tool tool_call_id + tool_name.
+    wire = _to_ollama_messages(
+        [
+            ChatMessage(
+                role="assistant",
+                content="thinking",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="cid_42",
+                        name="load_skill_resource",
+                        arguments={"skill_name": "manim-scene-coder", "path": "references/a.md"},
+                    ),
+                ),
+            ),
+            ChatMessage(
+                role="tool",
+                content='{"ok": true}',
+                tool_name="load_skill_resource",
+                tool_call_id="cid_42",
+            ),
+        ]
+    )
+    assert wire[0]["content"] == ""
+    assert wire[0]["tool_calls"] == [
+        {
+            "id": "cid_42",
+            "function": {
+                "name": "load_skill_resource",
+                "arguments": {"skill_name": "manim-scene-coder", "path": "references/a.md"},
+            },
+        }
+    ]
+    assert wire[1]["tool_name"] == "load_skill_resource"
+    assert wire[1]["tool_call_id"] == "cid_42"
+
+    # _parse_ollama_chat_payload preserves server-supplied tool_call id.
+    parsed = _parse_ollama_chat_payload(
+        {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "srv_99", "function": {"name": "load_skill", "arguments": {}}}
+                ],
+            },
+            "done_reason": "stop",
+        }
+    )
+    assert parsed.tool_calls[0].call_id == "srv_99"
+
+    # SkillResourceGuardPlugin deduplicates repeated loads and softens RESOURCE_NOT_FOUND_FATAL.
+    plugin = SkillResourceGuardPlugin()
+    lsr_tool = SimpleNamespace(name="load_skill_resource")
+    args = {"skill_name": "manim-scene-coder", "path": "references/live_kit_signatures.md"}
+    first = asyncio.run(
+        plugin.before_tool_callback(tool=lsr_tool, tool_args=args, tool_context=None)
+    )
+    second = asyncio.run(
+        plugin.before_tool_callback(tool=lsr_tool, tool_args=args, tool_context=None)
+    )
+    assert first is None
+    assert second is not None and second["already_loaded"] is True
+
+    softened = asyncio.run(
+        plugin.after_tool_callback(
+            tool=lsr_tool,
+            tool_args={"path": "assets/template.txt"},
+            tool_context=None,
+            result={"error_code": "RESOURCE_NOT_FOUND_FATAL", "message": "Stop and report."},
+        )
+    )
+    assert softened is not None and softened["ok"] is False
+    assert softened["error_type"] == "RESOURCE_NOT_FOUND"
+    assert "do NOT call escalate_to_human" in softened["message"]
+
+    normal = asyncio.run(
+        plugin.after_tool_callback(
+            tool=lsr_tool,
+            tool_args=args,
+            tool_context=None,
+            result={"ok": True, "content": "# Signatures"},
+        )
+    )
+    assert normal is None

@@ -116,14 +116,22 @@ def _to_ollama_messages(messages: Sequence[ChatMessage]) -> list[dict[str, objec
         if msg.images:
             row["images"] = [base64.b64encode(img).decode("ascii") for img in msg.images]
         if msg.role == "assistant" and msg.tool_calls:
-            # Strip leaked thinking/channel text on assistant tool-call turns.
+            # Strip leaked thinking/channel text while preserving call IDs for Ollama renderers.
             row["content"] = ""
-            row["tool_calls"] = [
-                {"function": {"name": tc.name, "arguments": dict(tc.arguments)}}
-                for tc in msg.tool_calls
-            ]
-        if msg.role == "tool" and msg.tool_name:
-            row["tool_name"] = msg.tool_name
+            serialized_calls: list[dict[str, object]] = []
+            for tc in msg.tool_calls:
+                entry: dict[str, object] = {
+                    "function": {"name": tc.name, "arguments": dict(tc.arguments)}
+                }
+                if tc.call_id:
+                    entry["id"] = tc.call_id
+                serialized_calls.append(entry)
+            row["tool_calls"] = serialized_calls
+        if msg.role == "tool":
+            if msg.tool_name:
+                row["tool_name"] = msg.tool_name
+            if msg.tool_call_id:
+                row["tool_call_id"] = msg.tool_call_id
         out.append(row)
     return out
 

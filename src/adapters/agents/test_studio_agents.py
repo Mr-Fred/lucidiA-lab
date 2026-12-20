@@ -1876,3 +1876,117 @@ def test_m3_topic_agnostic_skill_docs_and_r4_guardrails() -> None:
             assert non_blank == 0 or (cmt_lines / non_blank) >= 0.05, (
                 f"{py_file} comment density {cmt_lines}/{non_blank} < 5%"
             )
+
+
+# Verify multi-fence Python extraction prefers complete Scene blocks & Try-1 resource recovery.
+def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery() -> None:
+    """Select full Scene fence over snippet prefix and recover Try-1 RESOURCE_NOT_FOUND bail."""
+    from src.adapters.agents.scene_coder.tools import extract_python_block
+
+    full_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Scene, Text\n\n"
+        "class ValidScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(Text('OK'))\n"
+    )
+    multi_fence = (
+        "First import snippet:\n"
+        "```python\nfrom manim import Scene\n```\n"
+        "Complete scene:\n"
+        f"```python\n{full_scene}```\n"
+    )
+    assert extract_python_block(multi_fence) == full_scene.strip()
+
+    # Try-1 HumanEscalationError citing missing skill resource retries and succeeds on draft 2.
+    brief = _make_brief()
+    bp = _make_blueprint(brief.brief_id)
+    fp = resolve_locale_font_profile("en-US")
+    pack = LocalizedScriptPack(
+        brief_id=bp.brief_id,
+        locale="en-US",
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={"beat.1.title": "KV-Cache"},
+        narration_beats={"b1_intro_hook": "KV-Cache cuts latency."},
+        phonetic_glossary=(),
+        title="KV-Cache",
+        description="Guide",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="CC-BY-4.0",
+    )
+    align = AlignmentTrack(
+        locale="en-US",
+        words=(WordTiming(word="KV-Cache", start=0.0, end=1.0),),
+        total_duration_seconds=1.0,
+    )
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    res_esc = ChatResponse(
+        text="",
+        tool_calls=(
+            ToolCallRequest(
+                "e_res",
+                "escalate_to_human",
+                {
+                    "reason": "RESOURCE_NOT_FOUND_FATAL on assets/template.txt",
+                    "attempted_fixes": ["load_skill_resource"],
+                },
+            ),
+        ),
+        stop_reason=StopReason.TOOL_USE,
+    )
+    tr_recover = _ScriptedTransport(
+        [
+            res_esc,
+            ChatResponse(text=f"```python\n{full_scene}```", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    code = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            ctx=AgentRunContext(transport=tr_recover),
+        )
+    )
+    assert code == full_scene.strip()
+    assert len(tr_recover.calls) == 2
+
+    # Repeated resource-missing escalations exhaust drafts with StaticGuardError (allows Try 2/3).
+    tr_exhaust = _ScriptedTransport([res_esc, res_esc, res_esc])
+    with pytest.raises(StaticGuardError):
+        asyncio.run(
+            run_scene_coder(
+                blueprint=bp,
+                script_pack=pack,
+                alignment=align,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=tr_exhaust),
+            )
+        )
+
+    # Genuine non-resource initial escalation still propagates HumanEscalationError immediately.
+    real_esc = ChatResponse(
+        text="",
+        tool_calls=(
+            ToolCallRequest(
+                "e_real",
+                "escalate_to_human",
+                {"reason": "Contradictory brief constraints", "attempted_fixes": []},
+            ),
+        ),
+        stop_reason=StopReason.TOOL_USE,
+    )
+    with pytest.raises(HumanEscalationError, match="Contradictory brief"):
+        asyncio.run(
+            run_scene_coder(
+                blueprint=bp,
+                script_pack=pack,
+                alignment=align,
+                endpoint=ep,
+                ctx=AgentRunContext(transport=_ScriptedTransport([real_esc])),
+            )
+        )

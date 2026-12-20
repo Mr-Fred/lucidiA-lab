@@ -24,6 +24,18 @@ _BUNDLE_DIR = Path(__file__).resolve().parent
 _MAX_DRAFTS = 3
 # Pattern identifying line-numbered AST/lint diagnostics invalidated by a newer draft.
 _LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
+# Markers identifying recoverable skill-resource probing escalations from ADK tool responses.
+_SKILL_RESOURCE_ESCALATION_RE = re.compile(
+    r"resource_not_found|assets/|scripts/|template\.txt|load_skill|skill resource",
+    re.IGNORECASE,
+)
+
+
+# Return True when a Try-1 escalation stems from a missing optional skill resource.
+def _is_recoverable_skill_escalation(err: HumanEscalationError) -> bool:
+    """Detect recoverable missing-skill-resource escalations so retries continue."""
+    combined = " ".join((str(err), *err.attempted_fixes))
+    return _SKILL_RESOURCE_ESCALATION_RE.search(combined) is not None
 
 
 # Strip stale line-numbered lint diagnostics once a newer candidate source replaces prior_source.
@@ -93,15 +105,21 @@ async def run_scene_coder(
         res = await run_slice(_bundle(), AgentRequest(user_prompt=prompt), endpoint, ctx)
         try:
             raise_on_control(res)
-        except HumanEscalationError:
-            # Preserve voluntary escalation on initial drafts lacking prior source code.
-            if cur_src is None:
+        except HumanEscalationError as esc_err:
+            # Recover from Try-1 missing-skill-resource escalations instead of aborting.
+            if cur_src is None and not _is_recoverable_skill_escalation(esc_err):
                 raise
-            # Block premature escalation during prior_source repairs and force a code draft.
-            directive = (
-                "Do NOT call escalate_to_human while repairing prior_source; "
-                "fix the listed issues directly and reply with one complete ```python block."
-            )
+            if cur_src is None:
+                directive = (
+                    "Do NOT probe missing skill assets or call escalate_to_human; "
+                    "emit one complete ```python Scene block using your prompt and SKILL.md."
+                )
+            else:
+                # Block premature escalation during prior_source repairs and force a code draft.
+                directive = (
+                    "Do NOT call escalate_to_human while repairing prior_source; "
+                    "fix the listed issues directly and reply with one complete ```python block."
+                )
             cur_fb = cap_repair_feedback([*cur_fb, directive])
             if draft_idx < _MAX_DRAFTS - 1:
                 continue
