@@ -423,9 +423,9 @@ def test_purity_studio_and_ports_zero_forbidden_imports_and_no_graph() -> None:
     graph_files = [path for path in non_test_studio if path.name == "graph.py"]
     pure_studio = [path for path in non_test_studio if path.name != "graph.py"]
     pure_files = [*pure_studio, _STUDIO_PORT_PATH]
-    # Enforce 1 quarantined ADK module (`graph.py`) and 13 pure modules (12 studio + studio_port).
+    # Enforce 1 quarantined ADK module (`graph.py`) and 14 pure modules (13 studio + studio_port).
     assert len(graph_files) == 1
-    assert len(pure_files) == 13
+    assert len(pure_files) == 14
 
     # Walk every AST node across all 12 pure files and 1 quarantined `graph.py`.
     violations: list[str] = []

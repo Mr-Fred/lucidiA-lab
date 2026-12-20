@@ -105,8 +105,10 @@ def build_submit_blueprint_tool(
                 )
             if "b1_intro_hook" in joined or "beats" in joined or "string_keys" in joined:
                 fix_hints.append(
-                    "Make Beat 1 (beats[0]) use beat_id='b1_intro_hook' with at least 1 "
-                    "snake_case string_key (e.g. intro_title, hook_label) before Beat 2."
+                    "Make Beat 1 (beats[0]) use beat_id='b1_intro_hook' with >= 1 snake_case "
+                    "string_key (e.g. intro_title, beat_1; 2 recommended: title + hook). "
+                    "For non-hook beats, supply >= 4 unique string_keys for 'dag' / 'comparison' "
+                    "and >= 3 for 'cards' / 'timeline'."
                 )
             fix_hints.append(
                 "Ensure scene_id is non-empty, target_duration_seconds > 0, Beat 1 is "

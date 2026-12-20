@@ -1990,3 +1990,75 @@ def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery
                 ctx=AgentRunContext(transport=_ScriptedTransport([real_esc])),
             )
         )
+
+
+# Verify submit_blueprint enforces per-archetype minimum distinct string_keys budgets.
+def test_submit_blueprint_archetype_string_key_budgets() -> None:
+    """Reject under-allocated dag/comparison/cards/timeline beats and accept full budgets."""
+    from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+
+    brief = _make_brief()
+    bp_tool = build_submit_blueprint_tool(
+        brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9
+    )
+    intro = {
+        "beat_id": "b1_intro_hook",
+        "string_keys": ["b1_title", "b1_hook"],
+        "visual_intent": "Intro hook with KV-Cache and WebGPU",
+        "visual_archetype": "callout",
+        "camera_action": "focus_zoom",
+    }
+    # Under-allocated dag (2 keys < 4), comparison (2 < 4), cards (2 < 3), timeline (2 < 3).
+    for arch, keys in (
+        ("dag", ["b2_h", "b2_n1"]),
+        ("comparison", ["b2_h", "b2_s1"]),
+        ("cards", ["b2_h", "b2_c1"]),
+        ("timeline", ["b2_h", "b2_t1"]),
+    ):
+        res = bp_tool.handler(
+            "budget_test",
+            20.0,
+            [
+                intro,
+                {
+                    "beat_id": "b2_mech",
+                    "string_keys": keys,
+                    "visual_intent": f"Archetype {arch}",
+                    "visual_archetype": arch,
+                    "camera_action": "step_reveal",
+                },
+            ],
+        )
+        assert res["ok"] is False and res["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+        assert any("distinct string_keys" in iss for iss in res["issues"])
+
+    # Full budgets pass cleanly.
+    ok_res = bp_tool.handler(
+        "budget_ok",
+        30.0,
+        [
+            intro,
+            {
+                "beat_id": "b2_dag",
+                "string_keys": ["b2_h", "b2_n1", "b2_n2", "b2_n3"],
+                "visual_intent": "Three-node DAG",
+                "visual_archetype": "dag",
+                "camera_action": "focus_zoom",
+            },
+            {
+                "beat_id": "b3_cmp",
+                "string_keys": ["b3_h", "b3_lt", "b3_lb", "b3_rt"],
+                "visual_intent": "Split comparison",
+                "visual_archetype": "comparison",
+                "camera_action": "dock_and_zoom",
+            },
+            {
+                "beat_id": "b4_cards",
+                "string_keys": ["b4_h", "b4_c1", "b4_c2"],
+                "visual_intent": "Two cards",
+                "visual_archetype": "cards",
+                "camera_action": "step_reveal",
+            },
+        ],
+    )
+    assert ok_res["ok"] is True

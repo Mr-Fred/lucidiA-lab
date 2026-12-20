@@ -1408,3 +1408,80 @@ def test_rescue_visual_approve_promotes_and_fails_closed(tmp_path: Path) -> None
                 response={"decision": "approve", "guidance": ""},
             )
         )
+
+
+# Verify last Gate-A-clean render_artifact survives failed post-Gate-B repair tries.
+def test_rescue_preserves_last_clean_artifact_across_failed_repair(tmp_path: Path) -> None:
+    """Keep can_approve_visual=True when visual=3 fails compile after visual=2 passed Gate A."""
+    brief = _make_brief(("fr-FR",))
+    fp_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="[fr-FR] Explain",
+            alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+        )
+    ]
+    revise = VisualCritiqueVerdict(
+        verdict="REVISE",
+        issues=("minor spacing",),
+        suggested_fixes=("adjust padding",),
+        confidence=0.85,
+    )
+    good_v2_source = _CLEAN_MANIM_SOURCE.replace("Clean", "CleanV2")
+    renderer = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="ql-v1"),
+            _make_render_result("fr-FR", scene_id="ql-v2-clean"),
+            _make_render_result("fr-FR", scene_id="qh-restored-v2"),
+        ]
+    )
+    coder = FakeSceneCoderPort(
+        outcomes=[
+            _CLEAN_MANIM_SOURCE,
+            good_v2_source,
+            StudioError("visual=3 compile syntax error"),
+            StudioError("compile retry 2"),
+            StudioError("compile retry 3"),
+        ]
+    )
+    vision = FakeVisionCriticPort(outcomes=[revise, revise])
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=FakeScriptSynthesisPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=FakeAudioTranscriptionPort(outcomes=fp_asr),
+        coder_port=coder,
+        renderer_port=renderer,
+        vision_port=vision,
+        promote_final=True,
+    )
+    bundle = _StudioBundle(
+        orch,
+        FakeScriptSynthesisPort(),
+        FakeTtsPort(),
+        FakeAudioTranscriptionPort(outcomes=fp_asr),
+        coder,
+        renderer,
+        vision,
+    )
+    rescue = _approve(bundle, brief, tmp_path / "saved_clean_rescue")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    assert rescue.pending_interrupt.payload["compile_tries"] == 3
+    assert rescue.pending_interrupt.payload["visual_tries"] == 2
+    assert rescue.pending_interrupt.payload["can_approve_visual"] is True
+
+    # Approving restores ql-v2-clean's exact verified source and promotes straight to -qh.
+    approved = asyncio.run(
+        orch.resume(
+            session_id=rescue.session_id,
+            interrupt_id=rescue.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "guidance": "v2 preview is crisp"},
+        )
+    )
+    assert approved.status is StudioGraphStatus.COMPLETED
+    assert approved.locale_results["fr-FR"].status == "APPROVED"
+    assert approved.locale_results["fr-FR"].artifact is not None
+    assert approved.locale_results["fr-FR"].artifact.scene_id == "qh-restored-v2"
+    assert renderer.calls[-1].preview_quality is False
+    assert renderer.calls[-1].source_code == good_v2_source

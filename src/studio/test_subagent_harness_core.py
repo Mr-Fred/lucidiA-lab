@@ -549,3 +549,72 @@ def test_gate2_assigned_stage_calls_r3_duplication_and_recycling() -> None:
     )
     assert not rep2.passed
     assert any("Recycled text (strings.get('b1_b'))" in iss for iss in rep2.issues)
+
+
+# Verify barrier_split icon lint, DAG helper bans, step_reveal parity & prose-var detection.
+def test_scene_contract_lint_icons_dag_methods_step_len_and_prose_vars() -> None:
+    """Catch invalid barrier icons, .get_node/.get_edge_center, cue mismatch, and prose vars."""
+    bad_contracts = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, architecture_dag, barrier_split, load_scene_workspace, safe_text,\n"
+        ")\n"
+        "class BadContracts(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        left_title = 'Traditional Eval'\n"
+        "        sp = barrier_split(\n"
+        "            left_title, [s.get('li')], s.get('rt'), [s.get('ri')],\n"
+        "            layout=lyt, font_profile=fnt,\n"
+        "            left_icon='message-square', right_icon='eye-off',\n"
+        "        )\n"
+        "        dag = architecture_dag([('a', s.get('n1'))], [], layout=lyt, font_profile=fnt)\n"
+        "        _ = dag.get_node('a')\n"
+        "        _ = dag.get_edge_center('a', 'b')\n"
+        "        items = [sp, dag, sp, dag]\n"
+        "        cues = [0.5, 1.0, 1.5]\n"
+        "        st.step_reveal(items, cues)\n"
+        "        hdr = 'Hardcoded Header'\n"
+        "        st.present(sp, header=hdr)\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep = lint_scene_candidate(
+        bad_contracts,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("li", "rt", "ri", "n1"),
+    )
+    assert not rep.passed
+    joined = "\n".join(rep.issues)
+    assert "Unknown Lucide icon 'message-square' in barrier_split(left_icon=...)" in joined
+    assert "Unknown Lucide icon 'eye-off' in barrier_split(right_icon=...)" in joined
+    assert "Do NOT call .get_node()" in joined
+    assert "Do NOT call .get_edge_center()" in joined
+    assert "step_reveal items count (4) does not match cue_times count (3)" in joined
+    assert "Hardcoded UI string via variable 'left_title'" in joined
+    assert "Hardcoded UI string via variable 'hdr'" in joined
+
+    # Clean barrier_split with valid Lucide icons and matched step_reveal passes cleanly.
+    ok_contracts = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, barrier_split, load_scene_workspace\n"
+        "class OkContracts(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        sp = barrier_split(\n"
+        "            s.get('lt'), [s.get('li')], s.get('rt'), [s.get('ri')],\n"
+        "            layout=lyt, font_profile=fnt,\n"
+        "            left_icon='code', right_icon='alert',\n"
+        "        )\n"
+        "        st.present(sp, header=s.get('ht'))\n"
+        "        st.step_reveal([sp, sp], [0.5, 1.5])\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        ok_contracts,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("lt", "li", "rt", "ri", "ht"),
+    ).passed

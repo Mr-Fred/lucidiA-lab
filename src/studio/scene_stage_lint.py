@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from lucidia_manim_kit.palettes import SUPPORTED_LUCIDE_ICONS
+from src.studio.scene_contract_lint import lint_scene_contracts
 
 
 # Split whitespace-separated identifier tokens into a frozenset concisely.
@@ -764,7 +765,9 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
                     motion_count += 1
 
     if not has_ws:
+        issues.extend(lint_scene_contracts(tree, aliases, stage_vars, has_ws=False))
         return issues
+    issues.extend(lint_scene_contracts(tree, aliases, stage_vars, has_ws=True))
     # Reject multi-beat scenes that only present() and hold() without real motion.
     if uses_beat_stage and present_count >= 2 and motion_count == 0:
         issues.append(

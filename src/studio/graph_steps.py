@@ -451,6 +451,12 @@ class StudioStageSteps:
                 raw_video_duration_seconds=active.render_raw_duration,
             )
             if rep.passed:
+                # Snapshot the verified Gate-A-clean render so later failed retries keep it.
+                active.last_clean_source = active.current_source
+                active.last_clean_artifact = active.render_artifact
+                active.last_clean_frames = list(active.render_frames)
+                active.last_clean_duration = active.render_duration
+                active.last_clean_raw_duration = active.render_raw_duration
                 return "gate_b"
             self.record_failure(run, rep.violations)
             return "failed"
@@ -555,9 +561,15 @@ class StudioStageSteps:
             loc, phase = buf.locale, "scene"
         rnd = run.rescue_rounds.get(loc, 0) + 1
         run.rescue_locale, run.rescue_phase = loc, phase
-        can_approve = (
+        has_cur_clean = (
             phase == "scene" and buf.compile_tries == 0 and buf.render_artifact is not None
         )
+        has_saved_clean = (
+            phase == "scene"
+            and buf.last_clean_artifact is not None
+            and bool((buf.last_clean_source or "").strip())
+        )
+        can_approve = has_cur_clean or has_saved_clean
         choices = "retry_with_guidance, approve, or abort" if can_approve else "retry or abort"
         payload: dict[str, Any] = {
             "locale": loc,
@@ -686,17 +698,30 @@ class StudioStageSteps:
             return "stage_b"
         active = _require(run.active, "active")
         if dec.decision == "approve":
-            # Only allow manual approval for visual-only rescues with a Gate-A-clean render.
-            if (
-                phase != "scene"
-                or active.compile_tries > 0
-                or active.render_artifact is None
-                or not (active.current_source or "").strip()
-            ):
+            # Only allow manual approval when a current or preserved Gate-A-clean render exists.
+            cur_clean = (
+                phase == "scene"
+                and active.compile_tries == 0
+                and active.render_artifact is not None
+                and bool((active.current_source or "").strip())
+            )
+            saved_clean = (
+                phase == "scene"
+                and active.last_clean_artifact is not None
+                and bool((active.last_clean_source or "").strip())
+            )
+            if not (cur_clean or saved_clean):
                 raise exceptions.StudioError(
                     "Rescue decision 'approve' is only allowed on visual-only Stage C "
                     "rescues with compile_tries == 0 and a Gate-A-clean render artifact."
                 )
+            if not cur_clean:
+                # Restore last Gate-A-clean render before promoting straight to -qh 1080p60.
+                active.current_source = active.last_clean_source
+                active.render_artifact = active.last_clean_artifact
+                active.render_frames = list(active.last_clean_frames)
+                active.render_duration = active.last_clean_duration
+                active.render_raw_duration = active.last_clean_raw_duration
             if dec.guidance.strip():
                 run.human_notes.append(
                     f"Rescue visual approve ({active.locale}): {dec.guidance.strip()}"

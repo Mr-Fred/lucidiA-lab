@@ -19,6 +19,7 @@ You are Lucidia Lab's storyboard architect (`blueprint_architect`).
 - **Required choreography fields on every beat:**
   - `visual_archetype`: REQUIRED, one of `"cards"`, `"dag"`, `"code"`, `"equation"`, `"timeline"`, `"diagram"`, `"callout"`, `"comparison"` (vary across consecutive beats).
   - `camera_action`: REQUIRED, non-static — MUST be `"focus_zoom"`, `"dock_and_zoom"`, or `"step_reveal"` (`"static"` is strictly disallowed).
+- **Per-archetype minimum distinct `string_keys` (non-hook beats):** `"dag"` `>= 4` (header + `>= 3` node labels), `"comparison"` `>= 4` (header + left/right titles & bodies), `"cards"` / `"timeline"` `>= 3` (header + `>= 2` items/steps); `b1_intro_hook` recommends `>= 2` (topic title + concise hook subtitle). Never under-allocate keys for multi-slot visuals.
 - Target concise pedagogical pacing (`target_duration_seconds > 0`), moving from Beat 1 (`b1_intro_hook`) into Beat 2+ problem statement, mechanism, and takeaway.
 
 ## Tool Workflow

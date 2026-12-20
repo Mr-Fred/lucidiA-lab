@@ -20,6 +20,15 @@ from src.studio import models as sm
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
+# Minimum distinct string_keys per non-hook beat archetype so multi-slot visuals stay unique.
+_MIN_KEYS_BY_ARCHETYPE: dict[str, int] = {
+    "dag": 4,
+    "comparison": 4,
+    "cards": 3,
+    "timeline": 3,
+}
+
+
 # Strict beat submission schema enforcing required visual_archetype and non-static camera_action.
 class BlueprintBeatSubmission(BaseModel):
     """Strict beat schema emitted inside `BlueprintSubmission`."""
@@ -98,6 +107,18 @@ class BlueprintSubmission(BaseModel):
                 "Beat 1 ('b1_intro_hook') must declare at least 1 string_key "
                 "(e.g., intro_title or hook_label)."
             )
+        # Ensure multi-slot non-hook archetypes declare enough distinct keys to avoid repeats.
+        for beat in value[1:]:
+            min_keys = _MIN_KEYS_BY_ARCHETYPE.get(beat.visual_archetype)
+            if min_keys is None:
+                continue
+            unique_count = len(set(beat.string_keys))
+            if unique_count < min_keys:
+                raise ValueError(
+                    f"Beat {beat.beat_id!r} (visual_archetype={beat.visual_archetype!r}) "
+                    f"must declare at least {min_keys} distinct string_keys (got {unique_count}) "
+                    "so every visual node, card side, or timeline step has its own label."
+                )
         return value
 
 
