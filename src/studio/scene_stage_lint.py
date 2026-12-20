@@ -33,6 +33,16 @@ _KIT_SYMBOLS = frozenset(
     }
 )
 _STAGE_CLASSES = frozenset({"BeatStage", "CameraStage"})
+_STAGE_MOTION_METHODS = frozenset(
+    {
+        "dock_and_zoom",
+        "focus_zoom",
+        "reveal_vdict_part",
+        "spotlight",
+        "step_reveal",
+    }
+)
+_MANIM_MOTION_CALLS = frozenset({"Create", "GrowArrow", "LaggedStart", "Write"})
 _STAGE_ACTION_METHODS = frozenset(
     {
         "dock_and_zoom",
@@ -339,6 +349,10 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
         for n in ast.walk(tree)
     )
 
+    present_count = 0
+    last_present_line = 1
+    motion_count = 0
+
     for node in ast.walk(tree):
         # Reject `with stage.present(...):` context-manager misuse.
         if isinstance(node, ast.With):
@@ -359,6 +373,14 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 # Validate stage.present(content, header=...) argument types and i18n.
                 if node.func.value.id in stage_vars and node.func.attr == "present":
+                    present_count += 1
+                    last_present_line = max(last_present_line, node.lineno)
+                    # Count progressive word-timed CameraStage.present(..., cue_times=...) motion.
+                    cue_kw = next((kw for kw in node.keywords if kw.arg == "cue_times"), None)
+                    if cue_kw is not None and not (
+                        isinstance(cue_kw.value, ast.Constant) and cue_kw.value.value is None
+                    ):
+                        motion_count += 1
                     content_arg = _call_arg(node, 0, "content")
                     if _is_raw_text_expr(content_arg, string_vars):
                         issues.append(
@@ -372,7 +394,16 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
                             f"[L{node.lineno}] Hardcoded UI string {hdr_arg.value!r} in "
                             "stage.present(header=...); use strings.get('<key>')."
                         )
+                elif (
+                    node.func.value.id in stage_vars and node.func.attr in _STAGE_MOTION_METHODS
+                ) or node.func.attr in _MANIM_MOTION_CALLS:
+                    motion_count += 1
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr in _MANIM_MOTION_CALLS:
+                    motion_count += 1
             elif isinstance(node.func, ast.Name):
+                if node.func.id in _MANIM_MOTION_CALLS:
+                    motion_count += 1
                 canon = aliases.get(node.func.id)
                 if canon == "attribution_footer" and uses_beat_stage:
                     issues.append(
@@ -410,6 +441,14 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
                     )
                     if canon == "architecture_dag":
                         _check_dag_edges(_call_arg(node, 1, "edges"), node.lineno, aliases, issues)
+
+    # Reject multi-beat scenes that only present() and hold() without real motion.
+    if uses_beat_stage and present_count >= 2 and motion_count == 0:
+        issues.append(
+            f"[L{last_present_line}] Multi-beat scene uses only static present() + "
+            "hold/hold_until() slides; add real motion (step_reveal, focus_zoom, "
+            "dock_and_zoom, spotlight, reveal_vdict_part, or Create/Write)."
+        )
 
     _check_trailing_clear_beat(tree, stage_vars, issues)
     return issues

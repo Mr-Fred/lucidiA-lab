@@ -9,6 +9,7 @@ repair loop), and HITL interrupt specification/application over JSON-safe
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -24,6 +25,88 @@ from src.studio.model_routing import ModelEndpointSpec, ModelRoutingProfile, Nod
 logger = logging.getLogger(__name__)
 # Conservative per-RPC USD preflight estimate checked against StudioBudgetGuardPort.
 _ESTIMATED_PAID_CALL_USD = 0.002
+_LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
+_MAX_FEEDBACK_ITEM_CHARS = 400
+_HUMAN_GUIDANCE_PREFIX = "Human guidance:"
+
+
+# Normalize and truncate a single repair feedback diagnostic to bounded length.
+def _normalize_feedback_item(raw: str) -> str:
+    """Strip whitespace and cap an individual feedback line to 400 characters."""
+    text = str(raw).strip()
+    if len(text) > _MAX_FEEDBACK_ITEM_CHARS:
+        return f"{text[: _MAX_FEEDBACK_ITEM_CHARS - 3]}..."
+    return text
+
+
+# Bound Stage C repair_feedback across compile/Gate A/Gate B/rescue retries.
+def _bound_repair_feedback(
+    existing: Sequence[str],
+    new_items: Sequence[str],
+    *,
+    max_items: int = 10,
+    max_chars: int = 3200,
+) -> list[str]:
+    """Return bounded, deduplicated repair feedback keeping latest and human guidance.
+
+    Args:
+        existing: Previously accumulated feedback lines on `LocaleBuffer`.
+        new_items: Newly emitted failure diagnostics or human guidance lines.
+        max_items: Maximum number of feedback items retained.
+        max_chars: Maximum total character budget across all retained items.
+
+    Returns:
+        Chronologically ordered bounded feedback list.
+    """
+    if max_items <= 0 or max_chars <= 0:
+        return []
+    new_clean = [t for raw in new_items if (t := _normalize_feedback_item(raw))]
+    existing_clean = [t for raw in existing if (t := _normalize_feedback_item(raw))]
+    # Strip stale line-numbered lint notes only from existing items when new diagnostics arrive.
+    if new_clean:
+        existing_clean = [
+            item
+            for item in existing_clean
+            if item.startswith(_HUMAN_GUIDANCE_PREFIX)
+            or not (item.startswith("Offending lines:") or _LINE_ISSUE_RE.search(item))
+        ]
+    # Deduplicate normalized entries while keeping the latest occurrence of each string.
+    seen: set[str] = set()
+    deduped_rev: list[str] = []
+    for item in reversed([*existing_clean, *new_clean]):
+        if item not in seen:
+            seen.add(item)
+            deduped_rev.append(item)
+    deduped = list(reversed(deduped_rev))
+
+    selected_by_idx: dict[int, str] = {}
+    used_chars = 0
+    # Preserve Human guidance entries first so retries never evict operator instructions.
+    for idx in range(len(deduped) - 1, -1, -1):
+        item = deduped[idx]
+        if not item.startswith(_HUMAN_GUIDANCE_PREFIX):
+            continue
+        if len(selected_by_idx) >= max_items:
+            break
+        fitted = item[:max_chars] if len(item) > max_chars else item
+        if used_chars + len(fitted) > max_chars:
+            continue
+        selected_by_idx[idx] = fitted
+        used_chars += len(fitted)
+    # Fill remaining capacity from newest to oldest diagnostic entries.
+    for idx in range(len(deduped) - 1, -1, -1):
+        if idx in selected_by_idx:
+            continue
+        if len(selected_by_idx) >= max_items:
+            break
+        item = deduped[idx]
+        if used_chars + len(item) > max_chars:
+            if not selected_by_idx and used_chars == 0:
+                selected_by_idx[idx] = item[:max_chars]
+            break
+        selected_by_idx[idx] = item
+        used_chars += len(item)
+    return [selected_by_idx[idx] for idx in sorted(selected_by_idx)]
 
 
 # Fail-closed unwrapper replacing repetitive None guards across stage steps.
@@ -224,7 +307,7 @@ class StudioStageSteps:
         """
         # Reused master rejections reset to SceneCoder without burning a compile/visual try.
         active = _require(run.active, "active")
-        active.repair_feedback.extend(errs)
+        active.repair_feedback = _bound_repair_feedback(active.repair_feedback, errs)
         reused = active.reused_master_code
         active.reused_master_code = False
         active.visual_tries += int(not reused and visual)
@@ -272,11 +355,15 @@ class StudioStageSteps:
             active.reused_master_code = False
             return "static_guard"
         except exceptions.StudioError as err:
+            # Capture prior-source presence before candidate_source updates active.current_source.
+            had_prior = active.current_source is not None
             # Preserve candidate_source when StaticGuardError/HumanEscalationError carries a draft.
             active.current_source = getattr(err, "candidate_source", None) or active.current_source
             if isinstance(err, exceptions.HumanEscalationError):
                 self.record_failure(run, (str(err), *err.attempted_fixes))
-                active.exhausted = True
+                # Only short-circuit to rescue on initial draft (no prior) or Attempt 3+.
+                if (not had_prior) or tries >= 3:
+                    active.exhausted = True
             else:
                 self.record_failure(run, (str(err),))
             return "failed"
@@ -577,8 +664,10 @@ class StudioStageSteps:
             # Reset bounded Stage C retry counters for guided human retry (0 Stage A/B calls).
             active.compile_tries = active.visual_tries = 0
             active.exhausted, active.outcome, active.reused_master_code = False, "pending", False
-            if dec.guidance.strip():
-                active.repair_feedback.append(f"Human guidance: {dec.guidance.strip()}")
+            new_guidance = (
+                (f"Human guidance: {dec.guidance.strip()}",) if dec.guidance.strip() else ()
+            )
+            active.repair_feedback = _bound_repair_feedback(active.repair_feedback, new_guidance)
             return "retry"
         run.locale_results[active.locale] = active.to_result("ABORTED_AT_RESCUE")
         run.active = None

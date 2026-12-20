@@ -209,7 +209,7 @@ def _make_brief() -> SynthesisBrief:
 
 def _make_blueprint(brief_id: str = "brief-adp-01") -> SceneBlueprint:
     """Build a minimal valid `SceneBlueprint` matching `_make_brief()`."""
-    # Keep single beat referencing both preserved technical terms.
+    # Keep single b1_intro_hook beat referencing both preserved technical terms.
     return SceneBlueprint(
         brief_id=brief_id,
         scene_id="kv-cache-scene",
@@ -217,9 +217,11 @@ def _make_blueprint(brief_id: str = "brief-adp-01") -> SceneBlueprint:
         aspect_profile=AspectProfile.LANDSCAPE_16X9,
         beats=(
             SceneBeatSpec(
-                beat_id="beat-1",
+                beat_id="b1_intro_hook",
                 string_keys=("beat.1.title",),
                 visual_intent="Animate KV-Cache reuse inside WebGPU shaders.",
+                visual_archetype="cards",
+                camera_action="focus_zoom",
             ),
         ),
         target_duration_seconds=24.0,
@@ -268,9 +270,11 @@ def test_blueprint_architect_in_loop_repair_skill_and_clarification() -> None:
                             "target_duration_seconds": 24.0,
                             "beats": [
                                 {
-                                    "beat_id": "beat-1",
+                                    "beat_id": "b1_intro_hook",
                                     "string_keys": ["beat.1.title"],
                                     "visual_intent": "KV-Cache on WebGPU",
+                                    "visual_archetype": "cards",
+                                    "camera_action": "focus_zoom",
                                 }
                             ],
                         },
@@ -353,7 +357,7 @@ def test_locale_translator_in_loop_repair_restoration_and_escalation() -> None:
                     name="submit_localized_pack",
                     arguments={
                         "strings": {"beat.1.title": f"Titre {tokens}"},
-                        "narration_beats": {"beat-1": f"Explication {tokens}"},
+                        "narration_beats": {"b1_intro_hook": f"Explication {tokens}"},
                         "title": "Titre FR",
                         "description": "Description FR",
                         "hashtags": ["#LucidiaLab"],
@@ -374,7 +378,7 @@ def test_locale_translator_in_loop_repair_restoration_and_escalation() -> None:
                         name="verify_localized_pack",
                         arguments={
                             "strings": {"beat.1.title": "Sans jeton"},
-                            "narration_beats": {"beat-1": "Texte sans jeton"},
+                            "narration_beats": {"b1_intro_hook": "Texte sans jeton"},
                             "title": "Titre FR",
                             "description": "Description FR",
                         },
@@ -399,8 +403,8 @@ def test_locale_translator_in_loop_repair_restoration_and_escalation() -> None:
     # Confirm Turn 2 tool feedback listed missing placeholder and final pack restored terms.
     turn2_tools = [m.content for m in repair_tr.calls[1]["messages"] if m.role == "tool"]
     assert any('"ok": false' in msg and "X1000X" in msg for msg in turn2_tools)
-    assert "KV-Cache" in pack.narration_beats["beat-1"]
-    assert "WebGPU" in pack.narration_beats["beat-1"]
+    assert "KV-Cache" in pack.narration_beats["b1_intro_hook"]
+    assert "WebGPU" in pack.narration_beats["b1_intro_hook"]
     assert pack.script_direction == fp.direction
     assert pack.cc_by_attribution_footer == " | ".join(brief.cc_by_attribution_lines)
 
@@ -543,7 +547,7 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
         code_font_family=fp.code_font_family,
         visual_qa_supported=fp.visual_qa_supported,
         strings={"beat.1.title": "Titre KV-Cache"},
-        narration_beats={"beat-1": "Explication KV-Cache"},
+        narration_beats={"b1_intro_hook": "Explication KV-Cache"},
         phonetic_glossary=(),
         title="Titre FR",
         description="Description FR",
@@ -782,9 +786,11 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
                                 "target_duration_seconds": 12.0,
                                 "beats": [
                                     {
-                                        "beat_id": "beat-1",
+                                        "beat_id": "b1_intro_hook",
                                         "string_keys": ["beat.1"],
                                         "visual_intent": "KV-Cache on WebGPU",
+                                        "visual_archetype": "cards",
+                                        "camera_action": "focus_zoom",
                                     }
                                 ],
                             },
@@ -803,7 +809,7 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
                             "submit_localized_pack",
                             {
                                 "strings": {"beat.1": f"Titre {tokens}"},
-                                "narration_beats": {"beat-1": f"KV {tokens}"},
+                                "narration_beats": {"b1_intro_hook": f"KV {tokens}"},
                                 "title": f"Guide {tokens}",
                                 "description": f"Desc {tokens}",
                                 "hashtags": ["#LucidiaLab"],
@@ -945,7 +951,7 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     for fn in (verify_loc.handler, submit_loc.handler):
         missing_desc = fn(
             strings={"beat.1.title": "X1000X"},
-            narration_beats={"beat-1": "X1001X"},
+            narration_beats={"b1_intro_hook": "X1001X"},
             title="Title",
             description="",
         )
@@ -953,7 +959,7 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         assert missing_desc["error_type"] == "TRANSLATION_SCHEMA_INVALID"
         nested_beats = fn(
             strings={"beat.1.title": "X1000X"},
-            narration_beats={"beat-1": {"string_keys": ["beat.1.title"]}},
+            narration_beats={"b1_intro_hook": {"string_keys": ["beat.1.title"]}},
             title="Title",
             description="Desc",
         )
@@ -962,7 +968,7 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         # Array-of-objects shape avoids dotted/hyphenated object keys in Ollama Gemma 4 parser.
         array_ok = fn(
             strings=[{"key": "beat.1.title", "text": "X1000X"}],
-            narration_beats=[{"beat_id": "beat-1", "text": "X1001X"}],
+            narration_beats=[{"beat_id": "b1_intro_hook", "text": "X1001X"}],
             title="Title",
             description="Desc",
         )
@@ -1000,7 +1006,7 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     # Whitespace-padded array keys strip cleanly and pass localization verification.
     padded_ok = verify_loc.handler(
         strings=[{"key": " beat.1.title ", "text": "X1000X"}],
-        narration_beats=[{"beat_id": " beat-1 ", "text": "X1001X"}],
+        narration_beats=[{"beat_id": " b1_intro_hook ", "text": "X1001X"}],
         title="Title",
         description="Desc",
     )
@@ -1027,10 +1033,19 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         target_duration_seconds=30.0,
         beats=[
             {
+                "beat_id": "b1_intro_hook",
+                "string_keys": ["intro_title"],
+                "visual_intent": "Intro title hook.",
+                "visual_archetype": "cards",
+                "camera_action": "focus_zoom",
+            },
+            {
                 "beat_id": "bad beat!",
                 "string_keys": ["intro title"],
                 "visual_intent": "Show card.",
-            }
+                "visual_archetype": "cards",
+                "camera_action": "focus_zoom",
+            },
         ],
     )
     assert bad_bp["ok"] is False and bad_bp["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
@@ -1043,7 +1058,7 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
 
     emoji_err = verify_loc.handler(
         strings=[{"key": "beat.1.title", "text": "\u2705 X1000X"}],
-        narration_beats=[{"beat_id": "beat-1", "text": "X1001X"}],
+        narration_beats=[{"beat_id": "b1_intro_hook", "text": "X1001X"}],
         title="Title",
         description="Desc",
     )
@@ -1090,13 +1105,29 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
     ws_err = bp_tool.handler(
         "scene-ws",
         10.0,
-        [{"beat_id": "b1", "string_keys": ["Local Inference"], "visual_intent": "KV-Cache"}],
+        [
+            {
+                "beat_id": "b1_intro_hook",
+                "string_keys": ["Local Inference"],
+                "visual_intent": "KV-Cache",
+                "visual_archetype": "cards",
+                "camera_action": "focus_zoom",
+            }
+        ],
     )
     assert ws_err["ok"] is False and ws_err["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
     punct_err = bp_tool.handler(
         "scene-punct",
         10.0,
-        [{"beat_id": "b1", "string_keys": ["Bad!Key"], "visual_intent": "KV-Cache"}],
+        [
+            {
+                "beat_id": "b1_intro_hook",
+                "string_keys": ["Bad!Key"],
+                "visual_intent": "KV-Cache",
+                "visual_archetype": "cards",
+                "camera_action": "focus_zoom",
+            }
+        ],
     )
     assert punct_err["ok"] is False and punct_err["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
     ok_bp = bp_tool.handler(
@@ -1104,9 +1135,11 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         10.0,
         [
             {
-                "beat_id": "beat-1",
+                "beat_id": "b1_intro_hook",
                 "string_keys": ["intro.title", "b1_setup"],
                 "visual_intent": "KV-Cache",
+                "visual_archetype": "cards",
+                "camera_action": "focus_zoom",
             }
         ],
     )
@@ -1155,7 +1188,7 @@ def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() ->
         code_font_family=fp.code_font_family,
         visual_qa_supported=fp.visual_qa_supported,
         strings={"intro_title": "Titre KV-Cache"},
-        narration_beats={"beat-1": "Explication KV-Cache"},
+        narration_beats={"b1_intro_hook": "Explication KV-Cache"},
         phonetic_glossary=(),
         title="Titre FR",
         description="Description FR",
@@ -1259,14 +1292,18 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
         aspect_profile=AspectProfile.LANDSCAPE_16X9,
         beats=(
             SceneBeatSpec(
-                beat_id="b1_setup",
+                beat_id="b1_intro_hook",
                 string_keys=("b1_title", "b1_body"),
                 visual_intent="Introduce KV-Cache reuse.",
+                visual_archetype="cards",
+                camera_action="focus_zoom",
             ),
             SceneBeatSpec(
                 beat_id="b2_flow",
                 string_keys=("b2_label",),
                 visual_intent="Show WebGPU pipeline flow.",
+                visual_archetype="dag",
+                camera_action="dock_and_zoom",
             ),
         ),
         target_duration_seconds=12.0,
@@ -1283,7 +1320,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             {"key": "b2_label", "text": "WebGPU node"},
         ],
         narration_beats=[
-            {"beat_id": "b1_setup", "text": "Explain X1000X reuse."},
+            {"beat_id": "b1_intro_hook", "text": "Explain X1000X reuse."},
             {"beat_id": "b2_flow", "text": "Trace X1001X shaders."},
         ],
         title="Guide",
@@ -1299,7 +1336,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             {"key": "b2_label", "text": "WebGPU node"},
         ],
         narration_beats=[
-            {"beat_id": "b1_setup", "text": "Explain X1000X reuse."},
+            {"beat_id": "b1_intro_hook", "text": "Explain X1000X reuse."},
             {"beat_id": "b2_flow", "text": "Trace X1001X shaders."},
         ],
         title="Guide",
@@ -1315,7 +1352,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             {"key": "b2_label", "text": "Unique label"},
         ],
         narration_beats=[
-            {"beat_id": "b1_setup", "text": "Explain X1000X reuse."},
+            {"beat_id": "b1_intro_hook", "text": "Explain X1000X reuse."},
             {"beat_id": "b2_flow", "text": "Trace X1001X shaders."},
         ],
         title="Guide",
@@ -1331,7 +1368,10 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             {"key": "b2_label", "text": "Shader stage"},
         ],
         narration_beats=[
-            {"beat_id": "b1_setup", "text": "Today reusing cached attention keys saves X1000X."},
+            {
+                "beat_id": "b1_intro_hook",
+                "text": "Today reusing cached attention keys saves X1000X.",
+            },
             {"beat_id": "b2_flow", "text": "Next X1001X runs fast."},
         ],
         title="Guide",
@@ -1347,7 +1387,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             {"key": "b2_label", "text": "X1001X"},
         ],
         narration_beats=[
-            {"beat_id": "b1_setup", "text": "X1000X avoids redundant matrix work."},
+            {"beat_id": "b1_intro_hook", "text": "X1000X avoids redundant matrix work."},
             {"beat_id": "b2_flow", "text": "X1001X pipelines keep latency low."},
         ],
         title="Guide",
@@ -1369,7 +1409,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             "b2_label": "WebGPU",
         },
         narration_beats={
-            "b1_setup": "KV-Cache avoids redundant work.",
+            "b1_intro_hook": "KV-Cache avoids redundant work.",
             "b2_flow": "WebGPU pipelines keep latency low.",
         },
         phonetic_glossary=(),
@@ -1419,6 +1459,10 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     vc_prompt = (agents_dir / "vision_critic" / "prompt.md").read_text(encoding="utf-8")
     for needle in ("Nx2", "REVISE", "3` consecutive", "uncompacted URL", "Low-contrast"):
         assert needle in vc_prompt
+    # R4: vision_critic clarifies padding/margin tile borders so intact cards/footers don't clip.
+    vc_lower = vc_prompt.lower()
+    assert "padding" in vc_lower or "margin" in vc_lower
+    assert "tile" in vc_lower and "not" in vc_lower
 
     # base_llm.py MAX_TOKENS asks for complete concise code without "shorter code".
     max_tok_tr = _ScriptedTransport(
@@ -1459,3 +1503,230 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
         ):
             assert required_tok in doc_text, f"Missing {required_tok!r} in scene_coder guidance"
     assert len(sc_skill.split()) < 900
+
+
+# 9. Phase 2B R3/R6/R7 agent contracts: str fixes, prior_source repair, archetype, b1_intro_hook.
+def test_phase2b_r3_r6_r7_agent_contracts() -> None:
+    """Verify R3 repair guards, R6 required choreography, and R7 `b1_intro_hook` validation."""
+    from src.adapters.agent_runtime import build_default_shared_tool_registry
+    from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+    from src.adapters.agents.locale_translator.tools import build_translator_tools
+    from src.adapters.agents.scene_coder.schemas import build_scene_coder_prompt
+
+    brief = _make_brief()
+    bp = _make_blueprint(brief.brief_id)
+    fp = resolve_locale_font_profile("en-US")
+
+    # R3: raw str attempted_fixes stays a single string in escalate_to_human & HumanEscalationError.
+    shared = build_default_shared_tool_registry()
+    (esc_tool,) = shared.resolve(("escalate_to_human",), agent_name="scene_coder")
+    esc_out = esc_tool.handler("Layout stuck", "tried moving card")
+    assert esc_out["ok"] is True
+    assert esc_out["attempted_fixes"] == ["tried moving card"]
+    assert HumanEscalationError("Layout stuck", "tried moving card").attempted_fixes == (
+        "tried moving card",
+    )
+
+    # R3: build_scene_coder_prompt omits redundant prior_source and bounds repair_feedback.
+    long_fb = [f"Issue #{i} " + ("z" * 450) for i in range(15)]
+    sc_prompt_json = json.loads(
+        build_scene_coder_prompt(
+            bp,
+            LocalizedScriptPack(
+                brief_id=bp.brief_id,
+                locale="en-US",
+                script_direction=fp.direction,
+                font_family=fp.font_family,
+                code_font_family=fp.code_font_family,
+                visual_qa_supported=fp.visual_qa_supported,
+                strings={"beat.1.title": "KV-Cache"},
+                narration_beats={"b1_intro_hook": "KV-Cache cuts latency."},
+                phonetic_glossary=(),
+                title="KV-Cache",
+                description="Guide",
+                hashtags=("#LucidiaLab",),
+                cc_by_attribution_footer="CC-BY-4.0",
+            ),
+            AlignmentTrack(
+                locale="en-US",
+                words=(WordTiming(word="KV-Cache", start=0.0, end=1.0),),
+                total_duration_seconds=1.0,
+            ),
+            prior_source="line1()\nline2()",
+            repair_feedback=long_fb,
+        )
+    )
+    assert sc_prompt_json.get("prior_source") is None
+    assert "1: line1()" in sc_prompt_json["numbered_prior_source"]
+    assert len(sc_prompt_json["repair_feedback"]) <= 10
+    assert sum(len(s) for s in sc_prompt_json["repair_feedback"]) <= 3200
+
+    # R3: run_scene_coder intercepts escalate_to_human when prior_source is present & retries.
+    clean_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Scene, Text\n\n"
+        "class RepairedScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(Text('KV-Cache'))\n"
+    )
+    pack = LocalizedScriptPack(
+        brief_id=bp.brief_id,
+        locale="en-US",
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={"beat.1.title": "KV-Cache"},
+        narration_beats={"b1_intro_hook": "KV-Cache cuts latency."},
+        phonetic_glossary=(),
+        title="KV-Cache",
+        description="Guide",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="CC-BY-4.0",
+    )
+    align = AlignmentTrack(
+        locale="en-US",
+        words=(WordTiming(word="KV-Cache", start=0.0, end=1.0),),
+        total_duration_seconds=1.0,
+    )
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    esc_call = ChatResponse(
+        text="",
+        tool_calls=(
+            ToolCallRequest(
+                "e_prior",
+                "escalate_to_human",
+                {"reason": "No good fix", "attempted_fixes": ["retry"]},
+            ),
+        ),
+        stop_reason=StopReason.TOOL_USE,
+    )
+    tr_retry = _ScriptedTransport(
+        [
+            esc_call,
+            ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    repaired_code = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            prior_source="broken_old()",
+            repair_feedback=("Fix line 1",),
+            ctx=AgentRunContext(transport=tr_retry),
+        )
+    )
+    assert repaired_code == clean_scene.strip()
+    assert len(tr_retry.calls) == 2
+    t2_usr = next(m.content for m in tr_retry.calls[1]["messages"] if m.role == "user")
+    assert "Do NOT call escalate_to_human while repairing prior_source" in t2_usr
+
+    # Exhausting _MAX_DRAFTS via escalate_to_human on prior_source raises StaticGuardError.
+    tr_all_esc = _ScriptedTransport([esc_call, esc_call, esc_call])
+    with pytest.raises(StaticGuardError) as sg_err:
+        asyncio.run(
+            run_scene_coder(
+                blueprint=bp,
+                script_pack=pack,
+                alignment=align,
+                endpoint=ep,
+                prior_source="broken_old()",
+                repair_feedback=("Fix line 1",),
+                ctx=AgentRunContext(transport=tr_all_esc),
+            )
+        )
+    assert sg_err.value.candidate_source == "broken_old()"
+
+    # R6 & R7: submit_blueprint requires visual_archetype, non-static camera_action, b1_intro_hook.
+    bp_tool = build_submit_blueprint_tool(
+        brief, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9
+    )
+    for bad_beat in (
+        {"beat_id": "b1_intro_hook", "string_keys": ["k1"], "visual_intent": "Missing fields"},
+        {
+            "beat_id": "b1_intro_hook",
+            "string_keys": ["k1"],
+            "visual_intent": "Static camera",
+            "visual_archetype": "cards",
+            "camera_action": "static",
+        },
+        {
+            "beat_id": "b1_problem_statement",
+            "string_keys": ["k1"],
+            "visual_intent": "Skipped intro hook",
+            "visual_archetype": "cards",
+            "camera_action": "focus_zoom",
+        },
+        {
+            "beat_id": "b1_intro_hook",
+            "string_keys": [],
+            "visual_intent": "Empty Beat 1 keys",
+            "visual_archetype": "cards",
+            "camera_action": "focus_zoom",
+        },
+    ):
+        err_bp = bp_tool.handler("r6_r7_scene", 10.0, [bad_beat])
+        assert err_bp["ok"] is False and err_bp["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+
+    # R7: locale_translator validates Beat 1 == b1_intro_hook, <=300 chars, <=2 sentences, decimals.
+    bad_bp_raw = SceneBlueprint(
+        brief_id=brief.brief_id,
+        scene_id="no-hook",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_problem_statement",
+                string_keys=("k1",),
+                visual_intent="Problem first",
+                visual_archetype="cards",
+                camera_action="focus_zoom",
+            ),
+        ),
+        target_duration_seconds=10.0,
+    )
+    v_bad_bp, _ = build_translator_tools(
+        brief, bad_bp_raw, fp, {"X1000X": "KV-Cache", "X1001X": "WebGPU"}
+    )
+    res_no_hook = v_bad_bp.handler(
+        strings=[{"key": "k1", "text": "Title"}],
+        narration_beats=[{"beat_id": "b1_problem_statement", "text": "X1000X and X1001X."}],
+        title="Title",
+        description="Desc",
+    )
+    assert res_no_hook["ok"] is False and res_no_hook["error_type"] == "LOCALIZATION_INVALID"
+
+    v_ok, _ = build_translator_tools(brief, bp, fp, {"X1000X": "KV-Cache", "X1001X": "WebGPU"})
+    # Reject > 300 chars, > 2 sentences, and blank b1_intro_hook / Beat 1 string_key.
+    for bad_strings, bad_hook in (
+        ([{"key": "beat.1.title", "text": "   "}], "X1000X and X1001X intro."),
+        ([{"key": "beat.1.title", "text": "KV-Cache"}], "   "),
+        ([{"key": "beat.1.title", "text": "KV-Cache"}], ("Word " * 65) + "X1000X X1001X."),
+        (
+            [{"key": "beat.1.title", "text": "KV-Cache"}],
+            "One sentence. Two sentences! Three sentences with X1000X and X1001X?",
+        ),
+    ):
+        r_bad = v_ok.handler(
+            strings=bad_strings,
+            narration_beats=[{"beat_id": "b1_intro_hook", "text": bad_hook}],
+            title="Title",
+            description="Desc",
+        )
+        assert r_bad["ok"] is False and r_bad["error_type"] == "LOCALIZATION_INVALID"
+
+    # Decimal tokens like v2.0 and Next.js must NOT trigger false >2 sentence rejection.
+    r_decimal = v_ok.handler(
+        strings=[{"key": "beat.1.title", "text": "X1000X v2.0"}],
+        narration_beats=[
+            {
+                "beat_id": "b1_intro_hook",
+                "text": "Discover how X1000X v2.0 and Next.js accelerate X1001X inference.",
+            }
+        ],
+        title="Title",
+        description="Desc",
+    )
+    assert r_decimal["ok"] is True

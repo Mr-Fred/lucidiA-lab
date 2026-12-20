@@ -280,7 +280,8 @@ def _build_contact_sheet_cmd(
             "-i",
             str(final_mp4),
             "-vf",
-            f"fps={sample_fps:.6f},scale={plan.tile_scale},tile={plan.tile_layout}",
+            f"fps={sample_fps:.6f},scale={plan.tile_scale},"
+            f"tile={plan.tile_layout}:padding=8:margin=8:color=0x334155",
             "-frames:v",
             "1",
             str(sheet_png),
@@ -304,9 +305,9 @@ def _build_contact_sheet_cmd(
             escaped = _escape_drawtext_label(label)
             sheet_chain.append(
                 f"drawtext=text='{escaped}':enable='eq(n,{idx})'"
-                ":fontcolor=white:fontsize=16:box=1:boxcolor=black@0.72:boxborderw=4:x=8:y=8"
+                ":fontcolor=white:fontsize=11:box=1:boxcolor=black@0.72:boxborderw=2:x=4:y=2"
             )
-    sheet_chain.append(f"tile={plan.tile_layout}")
+    sheet_chain.append(f"tile={plan.tile_layout}:padding=8:margin=8:color=0x334155")
     frame_count = str(len(plan.sample_times))
     return [
         ffmpeg_bin,
@@ -571,7 +572,7 @@ class ManimRendererAdapter:
         # Apply EBU R128 loudness normalization inline when no BGM/SFX mix ran.
         if not needs_mix:
             mux_cmd.extend(["-af", build_loudnorm_filter(self._postprod_config)])
-        mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac"])
+        mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac", "-ar", "48000"])
         if srt_text.strip():
             mux_cmd.extend(["-c:s", "mov_text"])
         mux_cmd.append(str(final_mp4))

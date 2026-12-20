@@ -30,6 +30,10 @@ _CARD_STRING_MAX_CHARS = 120
 _DEDUP_MIN_CHARS = 4
 _CARD_LEAK_MIN_WORDS = 3
 _CARD_LEAK_MIN_CHARS = 15
+_INTRO_HOOK_BEAT_ID = "b1_intro_hook"
+_INTRO_HOOK_MAX_CHARS = 300
+_INTRO_HOOK_MAX_SENTENCES = 2
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 # Restore valid placeholders for budget/dedup validation without mutating submission.
@@ -103,6 +107,18 @@ def verify_submission(
     expected_keys = [k for beat in blueprint.beats for k in beat.string_keys]
     expected_beats = [beat.beat_id for beat in blueprint.beats]
 
+    # Enforce mandatory Beat 1 topic intro hook (`b1_intro_hook`) contract.
+    if not blueprint.beats or blueprint.beats[0].beat_id != _INTRO_HOOK_BEAT_ID:
+        actual_first = blueprint.beats[0].beat_id if blueprint.beats else "<empty>"
+        issues.append(
+            f"Blueprint Beat 1 must be '{_INTRO_HOOK_BEAT_ID}' for the topic intro hook "
+            f"(got {actual_first!r})."
+        )
+        fix_hints.append(
+            f"Ensure Beat 1 uses beat_id='{_INTRO_HOOK_BEAT_ID}' with a crisp 1-sentence "
+            "topic introduction before Beat 2's problem statement."
+        )
+
     # Fail loudly inside tool feedback when any blueprint string key or beat ID was omitted.
     missing_keys = [k for k in expected_keys if k not in submission.strings]
     if missing_keys:
@@ -148,6 +164,55 @@ def verify_submission(
     restored_beats = {
         k: _restore_for_validation(v, token_map) for k, v in submission.narration_beats.items()
     }
+
+    # Validate Beat 1 intro hook (`b1_intro_hook`) spoken length/conciseness and non-blank strings.
+    if _INTRO_HOOK_BEAT_ID in restored_beats:
+        intro_text = restored_beats[_INTRO_HOOK_BEAT_ID].strip()
+        if not intro_text:
+            issues.append(
+                f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') narration_beats entry must not be blank."
+            )
+            fix_hints.append(
+                "Write a crisp 1-sentence topic introduction for "
+                f"narration_beats['{_INTRO_HOOK_BEAT_ID}']."
+            )
+        else:
+            if len(intro_text) > _INTRO_HOOK_MAX_CHARS:
+                issues.append(
+                    f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') narration exceeds {_INTRO_HOOK_MAX_CHARS} "
+                    f"chars ({len(intro_text)} > {_INTRO_HOOK_MAX_CHARS})."
+                )
+                fix_hints.append(
+                    f"Keep narration_beats['{_INTRO_HOOK_BEAT_ID}'] to a crisp 1-sentence topic "
+                    f"introduction (<= {_INTRO_HOOK_MAX_CHARS} chars, "
+                    f"<= {_INTRO_HOOK_MAX_SENTENCES} sentences)."
+                )
+            sentences = [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(intro_text) if seg.strip()]
+            if len(sentences) > _INTRO_HOOK_MAX_SENTENCES:
+                issues.append(
+                    f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') narration exceeds "
+                    f"{_INTRO_HOOK_MAX_SENTENCES} sentences "
+                    f"({len(sentences)} > {_INTRO_HOOK_MAX_SENTENCES})."
+                )
+                fix_hints.append(
+                    f"Shorten narration_beats['{_INTRO_HOOK_BEAT_ID}'] to 1 clear intro sentence "
+                    f"(at most {_INTRO_HOOK_MAX_SENTENCES} sentences) before Beat 2's problem."
+                )
+
+    if blueprint.beats:
+        blank_intro_keys = [
+            k
+            for k in blueprint.beats[0].string_keys
+            if k in restored_strings and not restored_strings[k].strip()
+        ]
+        if blank_intro_keys:
+            issues.append(
+                f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') on-screen strings must not be blank: "
+                f"{blank_intro_keys}"
+            )
+            fix_hints.append(
+                f"Provide concise non-blank title/hook copy for Beat 1 strings: {blank_intro_keys}"
+            )
 
     # Enforce per-slot on-screen character budgets (<= 80 title/label, <= 120 other keys).
     oversized: list[str] = []

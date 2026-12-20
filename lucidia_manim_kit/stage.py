@@ -197,7 +197,8 @@ class BeatStage:
             The positioned `content` mobject added to the active scene beat.
         """
         self.clear_beat(fade_time=min(0.22, max(0.10, float(enter_time) * 0.5)))
-        top_limit = self._layout.y_max_safe - 0.10
+        # Shift header band below top contact-sheet drawtext badge safe margin.
+        top_limit = self._layout.y_max_safe - 0.26
         bottom_limit = self._content_y_min + 0.18
         new_items: list[Any] = []
 

@@ -11,13 +11,90 @@ import math
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from lucidia_manim_kit.components import _load_manim
+from lucidia_manim_kit.components import _load_manim, safe_text
 from lucidia_manim_kit.layout import CanvasLayout
 from lucidia_manim_kit.palettes import LucidiaPalette
 from lucidia_manim_kit.stage import BeatStage, _mob_dim
 from lucidia_manim_kit.telemetry import record_scene_snapshot
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.exceptions import RenderError
+
+# Leaf Manim text/tex/code classes whose glyph submobjects must never be split apart.
+_LEAF_TEXT_CLASSES = frozenset(
+    {
+        "Brace",
+        "Code",
+        "MarkupText",
+        "MathTex",
+        "Paragraph",
+        "SingleStringMathTex",
+        "Tex",
+        "Text",
+        "Title",
+    }
+)
+_COMPOSITE_GROUP_CLASSES = frozenset({"Group", "VGroup", "_GeoGroup"})
+
+
+# Return child mobjects from either Manim (`submobjects`) or test doubles (`children`).
+def _children_of(mob: Any) -> list[Any]:
+    """Return immediate child mobjects for composite containers."""
+    raw = getattr(mob, "submobjects", None)
+    if raw is None:
+        raw = getattr(mob, "children", None)
+    return list(raw) if raw else []
+
+
+# Return progressive child items for DAGs, feature_cards, or untagged composite Groups.
+def _progressive_subitems(mob: Any, manim: Any | None = None) -> tuple[Any, ...]:
+    """Return progressive sub-items when `mob` is a DAG, card group, or composite Group."""
+    dag_nodes = tuple(getattr(mob, "_lucidia_dag_nodes", ()) or ())
+    dag_edges = tuple(getattr(mob, "_lucidia_dag_edges", ()) or ())
+    if dag_nodes and (dag_edges or len(dag_nodes) >= 2):
+        return (*dag_nodes, *dag_edges)
+    prog_parts = getattr(mob, "_lucidia_progressive_parts", None)
+    if prog_parts is not None:
+        return tuple(prog_parts)
+    cls_name = type(mob).__name__
+    if cls_name in _LEAF_TEXT_CLASSES or cls_name == "VDict":
+        return ()
+    group_types = (
+        tuple(
+            cls
+            for cls in (getattr(manim, "Group", None), getattr(manim, "VGroup", None))
+            if isinstance(cls, type)
+        )
+        if manim is not None
+        else ()
+    )
+    is_composite = cls_name in _COMPOSITE_GROUP_CLASSES or (
+        bool(group_types) and isinstance(mob, group_types)
+    )
+    # Restrict untagged fallback to composite Group/VGroup (never leaf Text/MathTex glyphs).
+    if is_composite and not getattr(mob, "_lucidia_atomic_box", False):
+        children = _children_of(mob)
+        if len(children) >= 2:
+            return tuple(children)
+    return ()
+
+
+# Build one reveal animation with safe FadeIn fallback for Groups or missing classes.
+def _build_item_anim(manim: Any, item: Any, anim_name: str) -> Any | None:
+    """Instantiate `anim_name(item)` falling back to `FadeIn(item)` when unsupported."""
+    fade_cls = getattr(manim, "FadeIn", None)
+    anim_cls = getattr(manim, anim_name, None)
+    if anim_name in {"Create", "Write"} and type(item).__name__ == "Group" and callable(fade_cls):
+        return fade_cls(item)
+    if callable(anim_cls):
+        try:
+            return anim_cls(item)
+        except TypeError:
+            if callable(fade_cls):
+                return fade_cls(item)
+            return None
+    if callable(fade_cls):
+        return fade_cls(item)
+    return None
 
 
 # Read center `(x, y)` and compute/apply uniform safe-box scaling cleanly.
@@ -189,6 +266,190 @@ class CameraStage(BeatStage):
         self._elapsed += dt
         record_scene_snapshot(self._scene, self._layout)
 
+    def _play_staggered(
+        self,
+        manim: Any,
+        items: Sequence[Any],
+        anim_name: str,
+        dt: float,
+    ) -> float:
+        """Animate `items` progressively via `LaggedStart` or staggered sequential plays."""
+        valid_items = [item for item in items if item is not None]
+        if not valid_items:
+            return 0.0
+        anims = [
+            anim
+            for item in valid_items
+            if (anim := _build_item_anim(manim, item, anim_name)) is not None
+        ]
+        play_fn = getattr(self._scene, "play", None)
+        lagged_cls = getattr(manim, "LaggedStart", None)
+        if anims and callable(play_fn):
+            if callable(lagged_cls):
+                play_fn(lagged_cls(*anims, lag_ratio=0.28), run_time=dt)
+                return dt
+            # Sequential staggered fallback when Manim mock does not expose LaggedStart.
+            per_dt = max(0.08, dt / len(anims))
+            for anim in anims:
+                play_fn(anim, run_time=per_dt)
+            return per_dt * len(anims)
+        if callable(add_fn := getattr(self._scene, "add", None)):
+            add_fn(*valid_items)
+            return dt
+        return 0.0
+
+    def _register_active(self, items: Sequence[Any]) -> None:
+        """Register non-persistent beat items in `self._active_beat` once."""
+        for item in items:
+            if (
+                item is not None
+                and item not in self._active_beat
+                and id(item) not in self._persistent_ids
+            ):
+                self._active_beat.append(item)
+
+    def _consolidate_progressive(self, content: Any, sub_items: Sequence[Any]) -> None:
+        """Consolidate individually animated `sub_items` into parent `content` for stage ops."""
+        sub_ids = {id(item) for item in sub_items if item is not None}
+        if sub_ids:
+            self._active_beat = [m for m in self._active_beat if id(m) not in sub_ids]
+            remove_fn = getattr(self._scene, "remove", None)
+            if callable(remove_fn):
+                to_remove = [
+                    item for item in sub_items if item is not None and id(item) != id(content)
+                ]
+                if to_remove:
+                    remove_fn(*to_remove)
+        self._register_active((content,))
+        scene_mobs = getattr(self._scene, "mobjects", ())
+        if content not in scene_mobs and callable(add_fn := getattr(self._scene, "add", None)):
+            add_fn(content)
+
+    def _build_header_mob(self, header: str | None, top_limit: float) -> tuple[Any | None, float]:
+        """Build and position optional beat header below `top_limit`, returning `(hdr, top)`."""
+        if header is None or not header.strip():
+            return None, top_limit
+        hdr = safe_text(
+            header,
+            layout=self._layout,
+            font_profile=self._font_profile,
+            font_size=30.0,
+            max_width_ratio=0.92,
+            wrap_chars=52,
+            color=self._accent_color,
+        )
+        hdr_h = _mob_dim(hdr, "height", 0.45)
+        hdr_y = top_limit - hdr_h / 2.0
+        hdr.move_to([0.0, hdr_y, 0.0])
+        return hdr, hdr_y - hdr_h / 2.0 - 0.18
+
+    def present(
+        self,
+        content: Any,
+        *,
+        header: str | None = None,
+        enter_time: float = 0.4,
+        cue_times: Sequence[float] | None = None,
+        progressive: bool = True,
+    ) -> Any:
+        """Clear the previous beat, frame `content`, and animate multi-part beats progressively.
+
+        Args:
+            content: Built mobject or `Group` representing the active beat visual.
+            header: Optional short section headline pinned above `content`.
+            enter_time: Entry animation duration in seconds (`> 0.0`).
+            cue_times: Optional cumulative word timestamps synced 1-to-1 with progressive parts.
+            progressive: When True, stagger DAG nodes/edges, `feature_cards`, or composite
+                non-atomic `Group` children instead of popping the whole group at once.
+
+        Returns:
+            The positioned `content` mobject added to the active scene beat.
+
+        Raises:
+            RenderError: If `cue_times` length mismatches progressive sub-parts or DAG nodes.
+        """
+        dt = max(0.15, float(enter_time))
+        manim = _load_manim()
+        dag_nodes = tuple(getattr(content, "_lucidia_dag_nodes", ()) or ())
+        dag_edges = tuple(getattr(content, "_lucidia_dag_edges", ()) or ())
+        is_dag = bool(progressive and dag_nodes and (dag_edges or len(dag_nodes) >= 2))
+        parts: tuple[Any, ...] = (
+            _progressive_subitems(content, manim) if (progressive and not is_dag) else ()
+        )
+
+        # Fail closed on cue_times length mismatch before mutating stage state or clearing beats.
+        if is_dag and cue_times is not None and len(cue_times) != len(dag_nodes):
+            raise RenderError(
+                f"present cue_times ({len(cue_times)}) != DAG nodes ({len(dag_nodes)})."
+            )
+        if not is_dag and parts and cue_times is not None and len(cue_times) != len(parts):
+            raise RenderError(
+                f"present cue_times ({len(cue_times)}) != progressive parts ({len(parts)})."
+            )
+
+        self.clear_beat(fade_time=min(0.22, max(0.10, float(enter_time) * 0.5)))
+        # Keep top_limit aligned with BeatStage.present so drawtext badges never overlap headers.
+        top_limit = self._layout.y_max_safe - 0.26
+        bottom_limit = self._content_y_min + 0.18
+        hdr, top_limit = self._build_header_mob(header, top_limit)
+        self._fit_content(content, top_limit, bottom_limit)
+        fade_in = getattr(manim, "FadeIn", None)
+
+        # 1. Progressive architecture_dag: stagger nodes (or step_reveal), then Create edges.
+        if is_dag:
+            if cue_times is not None:
+                if hdr is not None:
+                    self._register_active((hdr,))
+                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
+                    self._play_reveal(hdr_anims, hdr, min(0.25, dt))
+                self.step_reveal(dag_nodes, cue_times, reveal_style="fade")
+            else:
+                self._register_active((*([] if hdr is None else [hdr]), *dag_nodes))
+                if hdr is not None:
+                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
+                    self._play_reveal(hdr_anims, hdr, max(0.15, dt * 0.45))
+                self._elapsed += self._play_staggered(manim, dag_nodes, "FadeIn", dt)
+            if dag_edges:
+                self._register_active(dag_edges)
+                # Use Create (with FadeIn fallback) to avoid Manim CE v0.20+ CurvedArrow issues.
+                self._elapsed += self._play_staggered(
+                    manim, dag_edges, "Create", max(0.20, dt * 0.7)
+                )
+            # Consolidate sub-items into `content` so dock_and_zoom/spotlight see live `content`.
+            self._consolidate_progressive(content, (*dag_nodes, *dag_edges))
+            record_scene_snapshot(self._scene, self._layout)
+            return content
+
+        # 2. Progressive feature_cards or untagged non-atomic composite Group.
+        if parts:
+            if cue_times is not None:
+                if hdr is not None:
+                    self._register_active((hdr,))
+                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
+                    self._play_reveal(hdr_anims, hdr, min(0.25, dt))
+                self.step_reveal(parts, cue_times, reveal_style="fade")
+            else:
+                self._register_active((*([] if hdr is None else [hdr]), *parts))
+                if hdr is not None:
+                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
+                    self._play_reveal(hdr_anims, hdr, max(0.15, dt * 0.45))
+                self._elapsed += self._play_staggered(manim, parts, "FadeIn", dt)
+            # Consolidate sub-items into `content` so dock_and_zoom/spotlight see live `content`.
+            self._consolidate_progressive(content, parts)
+            record_scene_snapshot(self._scene, self._layout)
+            return content
+
+        # 3. Single mobject, atomic card, or progressive=False: standard beat FadeIn fallback.
+        new_items = [hdr, content] if hdr is not None else [content]
+        self._register_active(new_items)
+        if callable(fade_in) and callable(getattr(self._scene, "play", None)):
+            self._scene.play(*[fade_in(mob) for mob in new_items], run_time=dt)
+        elif callable(getattr(self._scene, "add", None)):
+            self._scene.add(*new_items)
+        self._elapsed += dt
+        record_scene_snapshot(self._scene, self._layout)
+        return content
+
     def focus_zoom(
         self,
         target: Any,
@@ -300,11 +561,18 @@ class CameraStage(BeatStage):
         bad_scale = isinstance(dock_scale, bool) or not isinstance(dock_scale, (int, float))
         if bad_scale or not (0.1 <= dock_scale <= 0.9):
             raise ValueError(f"dock_scale must be in [0.1, 0.9], got {dock_scale!r}.")
-        # Reuse already-live primary mobjects without erasing the active beat.
-        live = primary in self._active_beat or primary in getattr(self._scene, "mobjects", ())
+        # Reuse already-live primary mobjects (or their progressive sub-items) without clearing.
+        manim = _load_manim()
+        sub_items = _progressive_subitems(primary, manim)
+        scene_mobs = getattr(self._scene, "mobjects", ())
+        live_primary = primary in self._active_beat or primary in scene_mobs
+        live_subs = any(it in self._active_beat or it in scene_mobs for it in sub_items)
+        live = live_primary or live_subs
         dt = max(0.15, float(enter_time))
         if not live:
             self.clear_beat(fade_time=min(0.22, max(0.10, dt * 0.5)))
+        elif live_subs and not live_primary:
+            self._consolidate_progressive(primary, sub_items)
 
         top, bot = self._layout.y_max_safe - 0.10, self._content_y_min + 0.18
         avail_h, cy, safe_w, gap = (

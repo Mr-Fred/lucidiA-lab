@@ -35,7 +35,7 @@ Extends `BeatStage` with `MovingCameraScene` focus zooms, camera-pinned HUD, wor
 CameraStage(scene: 'Any', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', attribution_text: 'str' = '', total_duration: 'float | None' = None, accent_color: 'str' = '#38BDF8', palette: 'LucidiaPalette | str | None' = None) -> 'None'
 ```
 
-Methods: `focus_zoom(target, *, scale_factor=0.65, duration=0.8, hold_duration=0.0, restore=True)`, `step_reveal(items, cue_times, *, reveal_style='fade', run_time=0.35)`, `dock_and_zoom(primary, detail, *, dock_side='left', dock_scale=0.55, enter_time=0.45)`, `reveal_vdict_part(vdict, key, *, anim='create', run_time=0.4)`, plus all `BeatStage` methods.
+Methods: `present(content, *, header=None, enter_time=0.4, cue_times=None, progressive=True)`, `focus_zoom(target, *, scale_factor=0.65, duration=0.8, hold_duration=0.0, restore=True)`, `step_reveal(items, cue_times, *, reveal_style='fade', run_time=0.35)`, `dock_and_zoom(primary, detail, *, dock_side='left', dock_scale=0.55, enter_time=0.45)`, `reveal_vdict_part(vdict, key, *, anim='create', run_time=0.4)`, plus all `BeatStage` methods.
 
 ### `CanvasLayout`
 

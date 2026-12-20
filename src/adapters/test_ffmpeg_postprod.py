@@ -179,6 +179,7 @@ def test_ffmpeg_postprod_config_and_filtergraph_args(tmp_path: Path) -> None:
     assert "-af" in simple_argv
     assert simple_argv[simple_argv.index("-af") + 1] == "loudnorm=I=-16:TP=-1.5:LRA=11"
     assert "-c:a" in simple_argv and "pcm_s16le" in simple_argv
+    assert simple_argv[simple_argv.index("-ar") + 1] == "48000"
 
     # BGM + SFX path builds sidechaincompress ducking + adelay + amix + loudnorm.
     mix_cfg = AudioPostProdConfig(
@@ -199,6 +200,7 @@ def test_ffmpeg_postprod_config_and_filtergraph_args(tmp_path: Path) -> None:
     assert "amix=inputs=4:duration=first:normalize=0[mixed]" in fc
     assert "[mixed]loudnorm=I=-16:TP=-1.5:LRA=11[out]" in fc
     assert "-c:a" in mix_argv and "aac" in mix_argv
+    assert mix_argv[mix_argv.index("-ar") + 1] == "48000"
 
     # Reject invalid numeric/path configs and escaping outputs fail-closed.
     # Verify default config rejects invalid bounds and escaping output paths.
@@ -338,6 +340,7 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
     assert "-ql" in recorded[0]
     assert "480p15/KvCacheScene.mp4" in (res_ql.artifact.preview_path or "")
     assert "loudnorm=I=-16:TP=-1.5:LRA=11" in recorded[2][recorded[2].index("-af") + 1]
+    assert recorded[2][recorded[2].index("-ar") + 1] == "48000"
 
     # Second call with preview_quality=False MUST select 1080p60 even though 480p15 exists.
     # Verify BGM + SFX config triggers separate postprocess_audio pass before mux.
@@ -369,4 +372,5 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
     assert "-filter_complex" in recorded[2]
     assert "sidechaincompress=" in recorded[2][recorded[2].index("-filter_complex") + 1]
     assert recorded[3][recorded[3].index("-i", 4) + 1].endswith("pp-scene-1_en-US_postprod.wav")
+    assert recorded[3][recorded[3].index("-ar") + 1] == "48000"
     assert "-af" not in recorded[3]

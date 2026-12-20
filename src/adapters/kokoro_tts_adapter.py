@@ -112,7 +112,7 @@ class KokoroTtsAdapter:
 
         Args:
             piper_fallback: Optional `TtsPort` used when Kokoro cannot serve a locale
-                or fails to load (`ImportError`/`OSError`/`RuntimeError`).
+                or fails to load (`ImportError`/`OSError`/`RuntimeError`/`AttributeError`).
             synth_fn: Optional injectable `(spoken_text, voice, locale, endpoint)`
                 callback for `< 2s` hermetic unit tests.
             default_output_dir: Default root directory for synthesized `.wav` files.
@@ -181,6 +181,8 @@ class KokoroTtsAdapter:
             ImportError: If `kokoro` is not installed.
             OSError: If model weight loading fails on disk/network.
             RuntimeError: If Kokoro pipeline inference fails or returns no audio.
+            AttributeError: If an incompatible PyTorch/dependency build (e.g., missing
+                `torch.jit.script`) fails during model initialization or inference.
         """
 
         def _run_kokoro() -> bytes:
@@ -253,7 +255,7 @@ class KokoroTtsAdapter:
                 else:
                     beat_wav = await self._synthesize_via_kokoro_lib(beat_spoken, voice, locale)
                 beat_chunks.append((beat_id, beat_spoken, beat_wav))
-        except (ImportError, OSError, RuntimeError) as err:
+        except (ImportError, OSError, RuntimeError, AttributeError) as err:
             _logger.warning("Kokoro TTS failed for %s (%s); falling back to Piper.", locale, err)
             return await self._get_piper_fallback().synthesize_narration(
                 script_pack, endpoint, output_dir=output_dir

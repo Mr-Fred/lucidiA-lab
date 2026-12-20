@@ -119,9 +119,11 @@ def test_run_model_bench_summary_provider_guard_and_cli() -> None:
                                 "target_duration_seconds": 8.0,
                                 "beats": [
                                     {
-                                        "beat_id": "beat-1",
+                                        "beat_id": "b1_intro_hook",
                                         "string_keys": ["beat.1"],
                                         "visual_intent": "Ollama and KV-Cache",
+                                        "visual_archetype": "cards",
+                                        "camera_action": "focus_zoom",
                                     }
                                 ],
                             },
@@ -142,7 +144,7 @@ def test_run_model_bench_summary_provider_guard_and_cli() -> None:
                             "submit_localized_pack",
                             {
                                 "strings": {"beat.1": f"Title {tokens}"},
-                                "narration_beats": {"beat-1": f"Explain {tokens}"},
+                                "narration_beats": {"b1_intro_hook": f"Explain {tokens}"},
                                 "title": f"Guide {tokens}",
                                 "description": f"Note {tokens}",
                                 "hashtags": ["#LucidiaLab"],

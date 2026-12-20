@@ -91,7 +91,14 @@ def raise_on_control(res: AgentExecutionResult) -> None:
         raise ClarificationRequestedError(res.clarification_questions, reason)
     if res.escalated_reason is not None:
         raw_fixes = payload.get("attempted_fixes", ())
-        fixes = tuple(str(x) for x in raw_fixes) if isinstance(raw_fixes, (list, tuple)) else ()
+        # Wrap bare string attempted_fixes cleanly instead of dropping or splitting chars.
+        if isinstance(raw_fixes, str):
+            cleaned_fix = raw_fixes.strip()
+            fixes: tuple[str, ...] = (cleaned_fix,) if cleaned_fix else ()
+        elif isinstance(raw_fixes, (list, tuple)):
+            fixes = tuple(str(x) for x in raw_fixes)
+        else:
+            fixes = ()
         raise HumanEscalationError(res.escalated_reason, fixes)
 
 

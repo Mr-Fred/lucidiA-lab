@@ -1235,3 +1235,65 @@ def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(tmp_path: Path) -
     assert [c.preview_quality for c in ren_err.calls] == [True, False, True, False]
     assert coder_err.call_count == 2
     assert "1080p OOM" in coder_err.calls[1].repair_feedback
+
+
+# Verify R3: prior_source HumanEscalationError advances to Attempt 3, str fixes, bounded feedback.
+def test_r3_prior_source_escalation_no_short_circuit_and_bounded_feedback(tmp_path: Path) -> None:
+    """Verify R3: `prior_source` escalation advances to Attempt 3 and feedback stays bounded."""
+    from src.studio.exceptions import StaticGuardError
+    from src.studio.graph_steps import _bound_repair_feedback
+
+    draft_src = "from manim import Scene\nclass S(Scene):\n    pass\n"
+    brief = _make_brief(("fr-FR",))
+
+    # 1. Attempt 1 populates prior_source; Attempt 2 HumanEscalationError advances to Attempt 3.
+    bundle_ok = _make_orchestrator(
+        ("fr-FR",),
+        profile_id="hybrid_ultra_v1",
+        coder_outcomes=[
+            StaticGuardError("[L3] Bad key", candidate_source=draft_src),
+            HumanEscalationError("Premature bail", "tried moving card"),
+            _CLEAN_MANIM_SOURCE,
+        ],
+    )
+    res_ok = _approve(bundle_ok, brief, tmp_path / "r3_advance")
+    assert res_ok.status is StudioGraphStatus.COMPLETED
+    assert bundle_ok.coder.call_count == 3
+    assert bundle_ok.coder.calls[1].prior_source == draft_src
+    assert bundle_ok.coder.calls[2].endpoint.model_name == "gemini-3.8-flash"
+    assert "tried moving card" in bundle_ok.coder.calls[2].repair_feedback
+
+    # 2. If Attempt 3 also escalates with raw str attempted_fixes, reasons keep full string.
+    bundle_esc = _make_orchestrator(
+        ("fr-FR",),
+        profile_id="hybrid_ultra_v1",
+        coder_outcomes=[
+            StaticGuardError("[L3] Bad key", candidate_source=draft_src),
+            HumanEscalationError("Draft 2 bail", "single str fix"),
+            HumanEscalationError("Draft 3 bail", "final str fix"),
+        ],
+    )
+    rescue = _approve(bundle_esc, brief, tmp_path / "r3_rescue")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    reasons = rescue.pending_interrupt.payload["reasons"]
+    assert "single str fix" in reasons
+    assert "final str fix" in reasons
+    assert "s" not in reasons and "f" not in reasons
+
+    # 3. _bound_repair_feedback drops stale [L<n>]/Offending lines, keeps guidance & new [L<n>].
+    existing = [
+        "Human guidance: keep cards centered",
+        "[L12] Stale lint error",
+        "Offending lines: old_line()",
+        *[f"Prior issue #{i} " + ("x" * 450) for i in range(12)],
+    ]
+    bounded = _bound_repair_feedback(existing, ["[L99] New line issue", "Gate A overlap"])
+    assert len(bounded) <= 10
+    assert sum(len(item) for item in bounded) <= 3200
+    assert "Human guidance: keep cards centered" in bounded
+    assert "[L12] Stale lint error" not in bounded
+    assert not any(item.startswith("Offending lines:") for item in bounded)
+    assert "[L99] New line issue" in bounded
+    assert "Gate A overlap" in bounded
+    assert all(len(item) <= 400 for item in bounded)

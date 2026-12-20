@@ -256,3 +256,48 @@ def test_scene_linter_moving_camera_vdict_forbidden_3d_and_routing_num_ctx() -> 
         )
     with pytest.raises(ModelRoutingError):
         context_length_for_profile("nonexistent_profile")
+
+    # 5. R6 multi-beat motion lint rejects static CameraStage slides and accepts cue_times/motion.
+    static_cam = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class StaticCam(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards([('A', s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+        "        c2 = feature_cards([('B', s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(c1, header=s.get('k1'), cue_times=None)\n"
+        "        st.hold(1.0)\n"
+        "        st.present(c2, header=s.get('k1'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_static_cam = lint_scene_candidate(
+        static_cam, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    )
+    assert not rep_static_cam.passed
+    assert any(
+        iss.startswith("[L12]") and "static present() + hold/hold_until() slides" in iss
+        for iss in rep_static_cam.issues
+    )
+
+    # Non-None cue_times on present() counts as real progressive motion and passes cleanly.
+    cued_cam = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class CuedCam(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards([('A', s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+        "        c2 = feature_cards([('B', s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(c1, header=s.get('k1'), cue_times=[0.4])\n"
+        "        st.hold(1.0)\n"
+        "        st.present(c2, header=s.get('k1'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        cued_cam, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    ).passed

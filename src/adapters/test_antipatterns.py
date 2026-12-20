@@ -118,9 +118,11 @@ def _make_sample_fixtures() -> tuple[SynthesisBrief, SceneBlueprint]:
         aspect_profile=AspectProfile.LANDSCAPE_16X9,
         beats=(
             SceneBeatSpec(
-                beat_id="beat-1",
+                beat_id="b1_intro_hook",
                 string_keys=("beat.1",),
                 visual_intent="Show KV-Cache hit rate",
+                visual_archetype="cards",
+                camera_action="focus_zoom",
             ),
         ),
         target_duration_seconds=10.0,
@@ -230,7 +232,15 @@ def test_graceful_tool_failure_json_contracts() -> None:
     good_bp = bp_tool.handler(
         "scene-1",
         10.0,
-        [{"beat_id": "beat-1", "string_keys": ["beat.1"], "visual_intent": "KV-Cache"}],
+        [
+            {
+                "beat_id": "b1_intro_hook",
+                "string_keys": ["beat.1"],
+                "visual_intent": "KV-Cache",
+                "visual_archetype": "cards",
+                "camera_action": "focus_zoom",
+            }
+        ],
     )
     assert good_bp["ok"] is True
 
@@ -239,7 +249,7 @@ def test_graceful_tool_failure_json_contracts() -> None:
     for fn in (v_loc.handler, s_loc.handler):
         bad = fn({}, {}, "", "")
         assert bad["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad)
-        good = fn({"beat.1": "X1000X"}, {"beat-1": "X1000X"}, "Titre", "Desc")
+        good = fn({"beat.1": "X1000X"}, {"b1_intro_hook": "X1000X"}, "Titre", "Desc")
         assert good["ok"] is True
 
     # Exercise scene_coder harness checker with bad and clean Manim code.

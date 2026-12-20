@@ -460,7 +460,10 @@ def test_p2_ec12_sandboxed_manim_and_piper_scrubbed_env_shell_false_timeout(
     mux_argv, sheet_argv = recorded[2][0], recorded[3][0]
     assert any("tpad=stop_mode=clone:stop_duration=2.500000" in arg for arg in mux_argv)
     assert "-c:s" in mux_argv and "mov_text" in mux_argv
-    assert any("scale=640:360,tile=2x2" in arg for arg in sheet_argv)
+    assert mux_argv[mux_argv.index("-ar") + 1] == "48000"
+    assert any(
+        "scale=640:360,tile=2x2:padding=8:margin=8:color=0x334155" in arg for arg in sheet_argv
+    )
     assert result.scene_duration_seconds == 6.0
     assert result.artifact.contact_sheet_path is not None
 
@@ -1007,9 +1010,11 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
                                 "target_duration_seconds": 8.0,
                                 "beats": [
                                     {
-                                        "beat_id": "beat-1",
+                                        "beat_id": "b1_intro_hook",
                                         "string_keys": ["hook.title"],
                                         "visual_intent": "Explain KV-Cache and WebGPU",
+                                        "visual_archetype": "cards",
+                                        "camera_action": "focus_zoom",
                                     }
                                 ],
                             },
@@ -1029,7 +1034,7 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
                             "submit_localized_pack",
                             {
                                 "strings": {"hook.title": f"Titre {tokens}"},
-                                "narration_beats": {"beat-1": f"Explication {tokens}"},
+                                "narration_beats": {"b1_intro_hook": f"Explication {tokens}"},
                                 "title": f"Guide {tokens}",
                                 "description": f"Note {tokens}",
                                 "hashtags": ["#LucidiaLab"],
@@ -1099,8 +1104,8 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
             human_notes=("Use French terms",),
         )
     )
-    assert "KV-Cache" in pack.narration_beats["beat-1"]
-    assert "WebGPU" in pack.narration_beats["beat-1"]
+    assert "KV-Cache" in pack.narration_beats["b1_intro_hook"]
+    assert "WebGPU" in pack.narration_beats["b1_intro_hook"]
     # 3. Verify generate_scene_code delegates through scene_coder and passes static guard.
     align = AlignmentTrack(
         locale="fr-FR",
@@ -2021,9 +2026,14 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
     first_sheet, retry_sheet = recorded_cmds[3], recorded_cmds[4]
     first_vf = first_sheet[first_sheet.index("-vf") + 1]
     retry_vf = retry_sheet[retry_sheet.index("-vf") + 1]
-    assert "select=" in first_vf and "tile=2x4" in first_vf and "fontfile=" not in first_vf
+    assert (
+        "select=" in first_vf
+        and "tile=2x4:padding=8:margin=8:color=0x334155" in first_vf
+        and "fontfile=" not in first_vf
+    )
+    assert "fontsize=11:box=1:boxcolor=black@0.72:boxborderw=2:x=4:y=2" in first_vf
     assert r"B2\:kv\'s@3.0s" in first_vf
-    assert "drawtext=" not in retry_vf and "tile=2x4" in retry_vf
+    assert "drawtext=" not in retry_vf and "tile=2x4:padding=8:margin=8:color=0x334155" in retry_vf
     assert "-frames:v" in retry_sheet and "7" in retry_sheet
     assert len(res.frame_telemetry) == 7
     assert tuple(f.timestamp_seconds for f in res.frame_telemetry) == plan_7.sample_times
@@ -2226,8 +2236,8 @@ def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
     assert len(piper_cmds) == 3  # 2 beats synthesized via Piper fallback
     assert en_fb_res.alignment.total_duration_seconds == pytest.approx(3.25, abs=1e-4)
 
-    # OSError / RuntimeError during weight load or inference also triggers Piper fallback.
-    for err_cls in (OSError, RuntimeError):
+    # OSError / RuntimeError / AttributeError during weight load/inference triggers Piper fallback.
+    for err_cls in (OSError, RuntimeError, AttributeError):
         piper_cmds.clear()
 
         def _broken_synth(

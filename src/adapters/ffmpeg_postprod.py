@@ -237,11 +237,11 @@ def build_postprod_ffmpeg_args(
         filters.append(f"[mixed]{loudnorm_expr}[out]")
         argv.extend(["-filter_complex", ";".join(filters), "-map", "[out]"])
 
-    # Select PCM16 for intermediate WAV staging or AAC for compressed audio targets.
+    # Select PCM16 for intermediate WAV staging or AAC for compressed audio targets at 48 kHz.
     codec_args = (
-        ["-c:a", "pcm_s16le"]
+        ["-c:a", "pcm_s16le", "-ar", "48000"]
         if out_path.suffix.lower() == ".wav"
-        else ["-c:a", "aac", "-b:a", "192k"]
+        else ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
     )
     return [*argv, *codec_args, str(out_path)]
 

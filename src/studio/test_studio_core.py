@@ -1714,6 +1714,7 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "        d = architecture_dag([('n1', s.get('k1'))], [], layout=lyt, font_profile=fnt)\n"
         "        c = feature_cards([(s.get('k1'), s.get('k2'))], layout=lyt, font_profile=fnt)\n"
         "        st.present(d, header=s.get('k1'))\n"
+        "        st.spotlight(d)\n"
         "        st.hold(clk.spend_beat('z_intro'))\n"
         "        st.present(c, header=safe_text(s.get('k2'), layout=lyt, font_profile=fnt))\n"
         "        st.hold(clk.spend_remaining())\n"
@@ -1721,6 +1722,30 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
     assert lint_scene_candidate(
         clean_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
     ).passed
+    # Multi-beat BeatStage with >= 2 present() + hold/hold_until() and 0 motion fails with [L<n>].
+    static_slides = (
+        "from __future__ import annotations\n"
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import BeatStage, feature_cards, load_scene_workspace\n"
+        "class StaticSlides(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards([(s.get('k1'), s.get('k2'))], layout=lyt, font_profile=fnt)\n"
+        "        c2 = feature_cards([(s.get('k2'), s.get('k1'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(c1, header=s.get('k1'))\n"
+        "        st.hold(clk.spend_beat('z_intro'))\n"
+        "        st.present(c2, header=s.get('k2'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_static = lint_scene_candidate(
+        static_slides, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    )
+    assert not rep_static.passed
+    assert any(
+        iss.startswith("[L12]") and "static present() + hold/hold_until() slides" in iss
+        for iss in rep_static.issues
+    )
     # Non-trailing clear_beat followed by hold_until(clock.total_duration) passes lint.
     clear_then_hold = (
         clean_stage + "        st.clear_beat()\n        st.hold_until(clk.total_duration)\n"

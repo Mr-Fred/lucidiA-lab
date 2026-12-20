@@ -405,7 +405,11 @@ def architecture_dag(
         dst_t = (node_groups[dst_id], idx_by_id[dst_id], sizes[dst_id])
         arrows.append(_build_dag_arrow(manim, src_t, dst_t, vertical=vertical, color=edge_color))
     dag = manim.Group(*ordered_nodes, *arrows)
-    return _fit_to_safe_zone(dag, layout, max_width_ratio=0.94, max_height_ratio=0.72)
+    fitted = _fit_to_safe_zone(dag, layout, max_width_ratio=0.94, max_height_ratio=0.72)
+    # Tag DAG nodes and edges for progressive CameraStage.present() animation.
+    fitted._lucidia_dag_nodes = tuple(ordered_nodes)
+    fitted._lucidia_dag_edges = tuple(arrows)
+    return fitted
 
 
 # Multi-card 2D grid/stack builder preventing overlapping boxes and concentric stacks.
@@ -484,9 +488,12 @@ def feature_cards(
         card_sizes.append(actual)
 
     _arrange_grid(built_cards, card_sizes, cols=n_cols, h_gap=0.45, v_gap=0.38)
-    return _fit_to_safe_zone(
+    group = _fit_to_safe_zone(
         manim.Group(*built_cards), layout, max_width_ratio=0.94, max_height_ratio=0.70
     )
+    # Tag card sub-parts for progressive CameraStage.present() staggered reveal.
+    group._lucidia_progressive_parts = tuple(built_cards)
+    return group
 
 
 # Vertical MathTex equation stack highlighting active step and dimming others.

@@ -312,7 +312,7 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
 
     # Cell 5 (index 4 among code cells) is the mandatory fail-closed preflight gate.
     gate_cell = code_cells[4]
-    assert "timeout=240" in gate_cell, "Cell 5 _ollama_chat warmup must allow >= 240s on L4"
+    assert "timeout=360" in gate_cell, "Cell 5 _ollama_chat warmup must allow >= 360s on L4"
     assert "sys.path.insert" not in gate_cell, "Cell 5 must verify briefs via VENV_PY subprocess"
     required_gate_tokens = (
         "ffmpeg",
@@ -371,12 +371,16 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
             f"Cell {cell_num} must not hardcode local_ollama_gpu_v1"
         )
 
-    # Cell 2 (index 1) supports Python 3.13 venv packages, Kokoro/espeak-ng, and dpkg recovery.
+    # Cell 2 (index 1) pins Python 3.12 venv packages, Kokoro/espeak-ng, and pkg cleanup.
     setup_cell = code_cells[1]
     assert "--configure" in setup_cell
-    assert "-venv" in setup_cell
+    assert "python3.12-dev" in setup_cell
+    assert "python3.12-venv" in setup_cell
+    assert 'shutil.which("python3.12") or sys.executable' in setup_cell
     assert "espeak-ng" in setup_cell
     assert ".[dev,studio,media,kokoro]" in setup_cell
+    assert "spacy-curated-transformers" in setup_cell
+    assert "curated-transformers" in setup_cell
 
     # Cell 4 (index 3) configures 3-tier VRAM auto-selection and legacy T4 fallback aliases.
     ollama_cell = code_cells[3]

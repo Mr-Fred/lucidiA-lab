@@ -308,12 +308,28 @@ def _collect_mob_boxes(
     viewport: tuple[float, float, float, float] | None = None,
     screen_viewport: tuple[float, float, float, float] | None = None,
     zoomed: bool = False,
+    camera_frame: Any = None,
+    seen_ids: set[int] | None = None,
 ) -> None:
     """Collect atomic leaf or card `BoundingBox` entries into `out`."""
     if mob is None or getattr(mob, "_lucidia_ignore_telemetry", False):
         return
+    if seen_ids is not None:
+        if id(mob) in seen_ids:
+            return
+        seen_ids.add(id(mob))
+    # Never treat MovingCameraScene's active camera.frame viewport box as a visible stage mobject.
+    if camera_frame is not None and mob is camera_frame:
+        return
     cls_name = type(mob).__name__
     if cls_name in _CONNECTOR_CLASSES:
+        return
+    # Defense-in-depth: skip invisible/unstroked ScreenRectangle frames even if detached.
+    if (
+        cls_name == "ScreenRectangle"
+        and float(getattr(mob, "stroke_width", 1.0) or 0.0) <= 0.0
+        and (_safe_opacity(mob, "get_fill_opacity", "fill_opacity") or 0.0) <= 0.02
+    ):
         return
     scr_vp = screen_viewport or (0.0, 0.0, layout.frame_width, layout.frame_height)
     cam_vp = viewport or scr_vp
@@ -367,7 +383,14 @@ def _collect_mob_boxes(
 
     for child in children:
         _collect_mob_boxes(
-            child, layout, out, viewport=cam_vp, screen_viewport=scr_vp, zoomed=zoomed
+            child,
+            layout,
+            out,
+            viewport=cam_vp,
+            screen_viewport=scr_vp,
+            zoomed=zoomed,
+            camera_frame=camera_frame,
+            seen_ids=seen_ids,
         )
 
 
@@ -460,14 +483,19 @@ def extract_scene_bounding_boxes(scene: Any, layout: CanvasLayout) -> tuple[Boun
     out: list[BoundingBox] = []
     screen_vp = (0.0, 0.0, layout.frame_width, layout.frame_height)
     cam_vp, zoomed = _resolve_camera_viewport(scene, layout)
-    # Deduplicate top-level + foreground mobjects while preserving scene draw order.
+    camera_frame = getattr(getattr(scene, "camera", None), "frame", None)
+    # Deduplicate top-level, foreground, and nested Group children while preserving draw order.
     seen: set[int] = set()
     for mob in (*getattr(scene, "mobjects", ()), *getattr(scene, "foreground_mobjects", ())):
-        if id(mob) in seen:
-            continue
-        seen.add(id(mob))
         _collect_mob_boxes(
-            mob, layout, out, viewport=cam_vp, screen_viewport=screen_vp, zoomed=zoomed
+            mob,
+            layout,
+            out,
+            viewport=cam_vp,
+            screen_viewport=screen_vp,
+            zoomed=zoomed,
+            camera_frame=camera_frame,
+            seen_ids=seen,
         )
     return tuple(_collapse_enclosing_frames(out))
 

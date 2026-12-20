@@ -1207,6 +1207,11 @@ def _install_camera_manim(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
                 raise TypeError("Write(Group(...)) is unsupported in Manim CE.")
             super().__init__(target, *extra, **kwargs)
 
+    class _LaggedStart(base_anim):  # type: ignore[misc,valid-type]
+        def __init__(self, *anims: Any, **kwargs: Any) -> None:
+            self.animations = anims
+            super().__init__(anims[0].target if anims else None, **kwargs)
+
     class _MovingCameraScene(base_scene):  # type: ignore[misc,valid-type]
         def __init__(self, layout: CanvasLayout) -> None:
             super().__init__()
@@ -1221,12 +1226,19 @@ def _install_camera_manim(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         def play(self, *anims: Any, **kwargs: Any) -> None:
             dt = float(kwargs.get("run_time", 1.0))
             self.renderer.time += dt
-            for anim in anims:
-                if isinstance(anim, (_Create, _Write, mod.FadeIn)):
-                    if anim.target not in self.mobjects:
+
+            def _apply_anim(anim: Any) -> None:
+                if isinstance(anim, _LaggedStart):
+                    for sub in anim.animations:
+                        _apply_anim(sub)
+                elif isinstance(anim, (_Create, _Write, mod.FadeIn)):
+                    if anim.target is not None and anim.target not in self.mobjects:
                         self.mobjects.append(anim.target)
                 elif isinstance(anim, mod.FadeOut) and anim.target in self.mobjects:
                     self.mobjects.remove(anim.target)
+
+            for anim in anims:
+                _apply_anim(anim)
             self.plays.append((anims, kwargs))
 
     _Code.__name__ = "Code"
@@ -1237,6 +1249,7 @@ def _install_camera_manim(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     _VDict.__name__ = "VDict"
     _Create.__name__ = "Create"
     _Write.__name__ = "Write"
+    _LaggedStart.__name__ = "LaggedStart"
     mod.RoundedRectangle.__name__ = "RoundedRectangle"
     mod.Code = _Code  # type: ignore[attr-defined]
     mod.MarkupText = _MarkupText  # type: ignore[attr-defined]
@@ -1246,6 +1259,7 @@ def _install_camera_manim(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     mod.VDict = _VDict  # type: ignore[attr-defined]
     mod.Create = _Create  # type: ignore[attr-defined]
     mod.Write = _Write  # type: ignore[attr-defined]
+    mod.LaggedStart = _LaggedStart  # type: ignore[attr-defined]
     mod.MovingCameraScene = _MovingCameraScene  # type: ignore[attr-defined]
     return mod
 
@@ -1402,6 +1416,9 @@ def test_m28_1_camera_stage_and_zoomed_telemetry(monkeypatch: pytest.MonkeyPatch
 
     # 2. CameraStage pins HUD to MovingCameraScene and drives focus_zoom + restore.
     mscene = mod.MovingCameraScene(ly)
+    # Mirror real Manim CE MovingCameraScene where camera.frame lives inside scene.mobjects.
+    mscene.camera.frame.__class__ = type("ScreenRectangle", (mscene.camera.frame.__class__,), {})
+    mscene.mobjects.append(mscene.camera.frame)
     cstage = CameraStage(
         mscene,
         layout=ly,
@@ -1417,16 +1434,51 @@ def test_m28_1_camera_stage_and_zoomed_telemetry(monkeypatch: pytest.MonkeyPatch
     node_b = mod.RoundedRectangle(width=2.0, height=1.2).move_to([3.5, 0.8, 0.0])
     cstage.present(mod.Group(node_a, node_b), enter_time=0.3)
 
-    # Zoom onto node_a without restoring first to verify zoomed telemetry & HUD pinning.
+    # Zoom onto node_a without restoring first to verify zoomed telemetry & R1 camera.frame skip.
     expected_x = node_a.get_center()[0]
     cstage.focus_zoom(node_a, scale_factor=0.5, duration=0.4, hold_duration=0.2, restore=False)
     assert mscene.camera.frame.get_center()[0] == pytest.approx(expected_x, abs=1e-4)
     assert mscene.camera.frame.width == pytest.approx(ly.frame_width * 0.5, abs=1e-4)
     zoom_boxes = extract_scene_bounding_boxes(mscene, ly)
+    # Shrunk camera.frame (< 0.85 * frame_width) emits zero ScreenRectangle boxes.
+    assert not any(b.label == "ScreenRectangle" for b in zoom_boxes)
     # node_b at +3.5 is completely outside zoomed viewport [-6.75, 0.35], so skipped!
     assert len([b for b in zoom_boxes if b.label == "RoundedRectangle"]) == 1
     footer_zoom = next(b for b in zoom_boxes if b.label == "footer:CC-BY-4.0")
     assert not footer_zoom.clips_margin(ly.safe_margin)
+
+    # R1 Gate A pass check: MovingCameraScene with camera.frame in mobjects & focus_zoom(<0.85).
+    r1_scene = mod.MovingCameraScene(ly)
+    r1_scene.camera.frame.__class__ = type(
+        "ScreenRectangle", (r1_scene.camera.frame.__class__,), {}
+    )
+    r1_scene.mobjects.append(r1_scene.camera.frame)
+    r1_stage = CameraStage(
+        r1_scene, layout=ly, font_profile=en, attribution_text="CC-BY-4.0 Example"
+    )
+    r1_cards = feature_cards([("Focus", "Target card")], layout=ly, font_profile=en)
+    r1_stage.present(r1_cards, enter_time=0.2)
+    r1_stage.focus_zoom(r1_cards, scale_factor=0.5, duration=0.4, restore=False)
+    r1_boxes = extract_scene_bounding_boxes(r1_scene, ly)
+    assert not any(b.label == "ScreenRectangle" for b in r1_boxes)
+    r1_frame = FrameTelemetry(frame_index=0, timestamp_seconds=0.5, boxes=r1_boxes, frame_hash="r1")
+    assert (
+        evaluate_gate_a(
+            (r1_frame,),
+            scene_duration_seconds=1.0,
+            alignment_duration_seconds=1.0,
+        ).passed
+        is True
+    )
+
+    # Invisible/unstroked small ScreenRectangle is also skipped via R1 defense-in-depth.
+    inv_scene = mod.Scene()
+    inv_rect = mod.Rectangle(width=2.0, height=1.2)
+    inv_rect.__class__ = type("ScreenRectangle", (inv_rect.__class__,), {})
+    inv_rect.stroke_width = 0.0
+    inv_rect.fill_opacity = 0.0
+    inv_scene.add(inv_rect)
+    assert extract_scene_bounding_boxes(inv_scene, ly) == ()
 
     # Verify standalone screen-pinned HUD (_lucidia_hud_world_locked=False) never false-clips.
     hud_scene = mod.MovingCameraScene(ly)
@@ -1473,3 +1525,182 @@ def test_m28_1_camera_stage_and_zoomed_telemetry(monkeypatch: pytest.MonkeyPatch
     box_plain = mod.RoundedRectangle(width=2.0, height=1.0)
     cstage_plain.focus_zoom(box_plain, duration=0.4)
     assert box_plain.width == pytest.approx(2.0, abs=1e-6)
+
+
+# Verify R4 BeatStage header separation and R6 progressive CameraStage.present().
+def test_phase2b_beat_header_band_and_progressive_camera_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `BeatStage` `y_max_safe - 0.26` header band and progressive `CameraStage`."""
+    mod = _install_camera_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    # R4: BeatStage header sits below y_max_safe - 0.26, clear of top-left drawtext badge.
+    plain_scene = mod.Scene()
+    bstage = BeatStage(plain_scene, layout=ly, font_profile=en, total_duration=6.0)
+    bstage.present(mod.RoundedRectangle(width=2.0, height=1.0), header="Intro Title")
+    hdr_mob = next(
+        m
+        for m in plain_scene.mobjects
+        if type(m).__name__ == "Text" and m.kwargs.get("text") == "Intro Title"
+    )
+    assert hdr_mob.get_top()[1] <= ly.y_max_safe - 0.26 + 1e-6
+
+    # R6: architecture_dag (nodes + edges) animates nodes then edges via LaggedStart.
+    mscene = mod.MovingCameraScene(ly)
+    cstage = CameraStage(mscene, layout=ly, font_profile=en, total_duration=10.0)
+    dag = architecture_dag(
+        [("n1", "Ingest"), ("n2", "Encode"), ("n3", "Serve")],
+        [("n1", "n2"), ("n2", "n3")],
+        layout=ly,
+        font_profile=en,
+    )
+    assert len(getattr(dag, "_lucidia_dag_nodes", ())) == 3
+    assert len(getattr(dag, "_lucidia_dag_edges", ())) == 2
+    mscene.plays.clear()
+    t0 = cstage._elapsed
+    cstage.present(dag, header="Pipeline", enter_time=0.4)
+    assert any(isinstance(a, mod.LaggedStart) for anims, _ in mscene.plays for a in anims)
+    assert any(
+        isinstance(sub, mod.Create)
+        for anims, _ in mscene.plays
+        for a in anims
+        if isinstance(a, mod.LaggedStart)
+        for sub in a.animations
+    )
+    assert cstage._elapsed > t0 + 0.4
+
+    # R6: Edge-less multi-node DAG animates nodes progressively without crashing on empty edges.
+    dag_no_edges = architecture_dag([("a", "Left"), ("b", "Right")], [], layout=ly, font_profile=en)
+    mscene.plays.clear()
+    cstage.present(dag_no_edges, enter_time=0.4)
+    assert any(isinstance(a, mod.LaggedStart) for anims, _ in mscene.plays for a in anims)
+
+    # R6: feature_cards progressive reveal (default LaggedStart and word-timed cue_times).
+    cards = feature_cards(
+        [("One", "First"), ("Two", "Second"), ("Three", "Third")],
+        layout=ly,
+        font_profile=en,
+    )
+    assert len(getattr(cards, "_lucidia_progressive_parts", ())) == 3
+    mscene.plays.clear()
+    cstage.present(cards, header="Cards", enter_time=0.4)
+    assert any(isinstance(a, mod.LaggedStart) for anims, _ in mscene.plays for a in anims)
+
+    # Word-timed cue_times reveals parts sequentially; mismatched length raises RenderError.
+    cards_timed = feature_cards([("A", "Alpha"), ("B", "Beta")], layout=ly, font_profile=en)
+    t_before_cues = cstage._elapsed
+    cstage.present(
+        cards_timed, header="Timed", cue_times=[t_before_cues + 0.5, t_before_cues + 1.0]
+    )
+    assert cstage._elapsed >= t_before_cues + 1.0
+    with pytest.raises(RenderError):
+        cstage.present(cards_timed, cue_times=[1.0])
+    with pytest.raises(RenderError):
+        cstage.present(dag, cue_times=[1.0, 2.0])
+
+    # R6: Untagged composite Group animates progressively; progressive=False uses single FadeIn.
+    grp = mod.Group(mod.Text("Left"), mod.Text("Right"))
+    mscene.plays.clear()
+    cstage.present(grp, enter_time=0.4)
+    assert any(isinstance(a, mod.LaggedStart) for anims, _ in mscene.plays for a in anims)
+
+    mscene.plays.clear()
+    cstage.present(grp, enter_time=0.4, progressive=False)
+    assert not any(isinstance(a, mod.LaggedStart) for anims, _ in mscene.plays for a in anims)
+    assert any(isinstance(a, mod.FadeIn) for anims, _ in mscene.plays for a in anims)
+
+
+# Verify Gate 2 Shard 1 regressions: leaf Text/MarkupText glyphs, dock/spotlight, seen_ids dedup.
+def test_phase2b_leaf_text_submobjects_dock_spotlight_and_seen_ids_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify leaf text glyph `.submobjects` stay unsplit, dock/spotlight keep header, and dedup."""
+    mod = _install_camera_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. Text & MarkupText with glyph submobjects (len >= 2) must NOT split via LaggedStart.
+    for text_mob in (
+        mod.Text("Leaf Headline"),
+        mod.MarkupText("Leaf Markup"),
+    ):
+        text_mob.submobjects = [
+            mod.RoundedRectangle(width=0.2, height=0.2),
+            mod.RoundedRectangle(width=0.2, height=0.2),
+        ]
+        t_scene = mod.MovingCameraScene(ly)
+        t_stage = CameraStage(t_scene, layout=ly, font_profile=en, total_duration=6.0)
+        t_scene.plays.clear()
+        t_stage.present(text_mob, enter_time=0.4)
+        assert not any(isinstance(a, mod.LaggedStart) for anims, _ in t_scene.plays for a in anims)
+        assert any(
+            isinstance(a, mod.FadeIn) and a.target is text_mob
+            for anims, _ in t_scene.plays
+            for a in anims
+        )
+        t_boxes = extract_scene_bounding_boxes(t_scene, ly)
+        text_boxes = [b for b in t_boxes if b.label.startswith("text:")]
+        assert len(text_boxes) == 1
+
+    # 2. Progressive present() -> spotlight() & dock_and_zoom() preserve header & avoid IoU=1.0.
+    d_scene = mod.MovingCameraScene(ly)
+    d_stage = CameraStage(
+        d_scene,
+        layout=ly,
+        font_profile=en,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=10.0,
+    )
+    cards = feature_cards(
+        [("One", "First card"), ("Two", "Second card")], layout=ly, font_profile=en
+    )
+    d_stage.present(cards, header="Cards", enter_time=0.4)
+    d_stage.spotlight(cards, duration=0.3)
+    assert any(
+        type(m).__name__ == "Text" and m.kwargs.get("text") == "Cards" for m in d_scene.mobjects
+    )
+    spot_boxes = extract_scene_bounding_boxes(d_scene, ly)
+    spot_frame = FrameTelemetry(
+        frame_index=0, timestamp_seconds=0.5, boxes=spot_boxes, frame_hash="s0"
+    )
+    assert (
+        evaluate_gate_a(
+            (spot_frame,),
+            scene_duration_seconds=1.0,
+            alignment_duration_seconds=1.0,
+        ).passed
+        is True
+    )
+
+    detail = feature_cards([("Detail", "Focused pane")], layout=ly, font_profile=en)
+    d_stage.dock_and_zoom(cards, detail, dock_side="left", dock_scale=0.5)
+    assert any(
+        type(m).__name__ == "Text" and m.kwargs.get("text") == "Cards" for m in d_scene.mobjects
+    )
+    dock_boxes = extract_scene_bounding_boxes(d_scene, ly)
+    for i in range(len(dock_boxes)):
+        for j in range(i + 1, len(dock_boxes)):
+            assert dock_boxes[i].iou(dock_boxes[j]) < 1.0
+    dock_frame = FrameTelemetry(
+        frame_index=0, timestamp_seconds=1.0, boxes=dock_boxes, frame_hash="d0"
+    )
+    assert (
+        evaluate_gate_a(
+            (dock_frame,),
+            scene_duration_seconds=1.0,
+            alignment_duration_seconds=1.0,
+        ).passed
+        is True
+    )
+
+    # 3. extract_scene_bounding_boxes deduplicates via seen_ids when child & Group both live.
+    dup_scene = mod.Scene()
+    shared_child = mod.Text("Shared Child").move_to([-2.0, 0.0, 0.0])
+    sibling = mod.Text("Sibling").move_to([2.0, 0.0, 0.0])
+    parent_grp = mod.Group(shared_child, sibling)
+    dup_scene.add(shared_child, parent_grp)
+    dup_boxes = extract_scene_bounding_boxes(dup_scene, ly)
+    assert [b.label for b in dup_boxes].count("text:Shared Child") == 1
+    assert [b.label for b in dup_boxes].count("text:Sibling") == 1
