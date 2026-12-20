@@ -80,6 +80,7 @@ from src.studio import (
     WordTiming,
     evaluate_gate_a,
     get_model_routing_profile,
+    list_profile_ollama_models,
     mask_preserved_terms,
     render_hitl_gate2_review_markdown,
     restore_preserved_terms,
@@ -414,7 +415,7 @@ def _make_blueprint(
 
 # Purity Test: Enforce `P2-G1` ADK 2.0 quarantine and Studio dependency purity.
 def test_purity_studio_and_ports_zero_forbidden_imports_and_no_graph() -> None:
-    """Verify `P2-G1` ADK quarantine (`graph.py` only), AST purity, and 42 exports."""
+    """Verify `P2-G1` ADK quarantine (`graph.py` only), AST purity, and 43 exports."""
     # Collect all non-test modules under `src/studio/` plus `src/ports/studio_port.py`.
     non_test_studio = sorted(
         path for path in _STUDIO_DIR.rglob("*.py") if not path.name.startswith("test_")
@@ -469,8 +470,8 @@ def test_purity_studio_and_ports_zero_forbidden_imports_and_no_graph() -> None:
     assert graph_imports_adk is True
     assert violations == []
 
-    # Verify all 42 sorted public symbols and exception inheritance chain.
-    assert len(studio_all) == 42
+    # Verify all 43 sorted public symbols and exception inheritance chain.
+    assert len(studio_all) == 43
     assert studio_all == sorted(studio_all)
     for err_cls in (
         StaticGuardError,
@@ -934,6 +935,78 @@ def test_p2_ec06_gate_a_pixel_qa_and_critique_verdict() -> None:
     assert "frame 0:text:Ghost" in labeled_msg
     assert "frame 0: text:Ghost vs card:Virtual Clock IoU=" in labeled_msg
 
+    # Wide code_card burying small text fails containment even when IoU <= 0.15.
+    burial_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(x_min=0.08, y_min=0.40, x_max=0.92, y_max=0.58, label="code_card"),
+                    BoundingBox(
+                        x_min=0.42, y_min=0.46, x_max=0.58, y_max=0.51, label="text:Bug Detection"
+                    ),
+                ),
+                frame_hash="b0",
+                active_pixel_ratio=0.3,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert burial_rep.passed is False and burial_rep.overlapping_frames == (0,)
+    assert "code_card vs text:Bug Detection" in "\n".join(burial_rep.violations)
+    assert "(cover=1.00)" in "\n".join(burial_rep.violations)
+
+    # Bare unfilled Circle enclosing small text is allowed without false-positive overlap.
+    circle_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(x_min=0.30, y_min=0.25, x_max=0.70, y_max=0.75, label="Circle"),
+                    BoundingBox(x_min=0.47, y_min=0.47, x_max=0.53, y_max=0.53, label="text:12"),
+                ),
+                frame_hash="c0",
+                active_pixel_ratio=0.2,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert circle_rep.passed is True
+
+    # Mobject-only diagnostic frames preserve prev_hash freeze detection across pixel frames.
+    freeze_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=1.0,
+                boxes=(BoundingBox(x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="card:A"),),
+                frame_hash="dup",
+                active_pixel_ratio=0.2,
+            ),
+            FrameTelemetry(
+                frame_index=2,
+                timestamp_seconds=3.0,
+                boxes=(BoundingBox(x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="card:B"),),
+                frame_hash=None,
+                active_pixel_ratio=None,
+            ),
+            FrameTelemetry(
+                frame_index=1,
+                timestamp_seconds=4.0,
+                boxes=(BoundingBox(x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="card:C"),),
+                frame_hash="dup",
+                active_pixel_ratio=0.2,
+            ),
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert freeze_rep.frozen_frames == (1,)
+
     # Invalid kwargs raise PixelQaError; invalid BoundingBox or verdict raises ValidationError.
     with pytest.raises(PixelQaError):
         evaluate_gate_a(clean_frames, scene_duration_seconds=0.0, alignment_duration_seconds=1.0)
@@ -979,14 +1052,21 @@ def test_p2_ec06_gate_a_pixel_qa_and_critique_verdict() -> None:
 
 # P2-EC-13: Tiered model routing presets, Attempt-3 escalation, and cross-family Gate B.
 def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
-    """Verify all 3 routing presets, Attempt-3 escalation, and strict validation (`P2-EC-13`)."""
+    """Verify all 6 routing presets, Attempt-3 escalation, and strict validation (`P2-EC-13`)."""
     cloud = get_model_routing_profile("cloud_gemini_v1")
     local = get_model_routing_profile("local_ollama_gpu_v1")
     hybrid = get_model_routing_profile("hybrid_ultra_v1")
+    a100 = get_model_routing_profile("local_a100_v2")
+    l4 = get_model_routing_profile("local_l4_v2")
+    t4 = get_model_routing_profile("local_t4_v2")
 
     # Every built-in profile must map all 10 NodeRole entries.
-    for profile in (cloud, local, hybrid):
+    for profile in (cloud, local, hybrid, a100, l4, t4):
         assert set(profile.routes) == set(NodeRole)
+
+    # All v1 presets preserve default temperature=0.1 for backward compatibility.
+    for v1_profile in (cloud, local, hybrid):
+        assert all(ep.temperature == 0.1 for ep in v1_profile.routes.values())
 
     # Verify cloud_gemini_v1 tiered assignments.
     assert cloud.resolve(NodeRole.DETERMINISTIC_GATES).tier == ModelTier.ZERO_LLM
@@ -1001,6 +1081,74 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert local.resolve(NodeRole.SCENE_CODER_INITIAL).model_name == "gemma4:26b"
     assert local.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "gemma4:31b"
     assert local.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "piper"
+
+    # Verify v2 Colab GPU profiles: zero-cost, 180s Ollama timeout, and role temperatures.
+    det_roles = (
+        NodeRole.STAGE1_BATCH_TRIAGE,
+        NodeRole.METADATA_PACKAGING,
+        NodeRole.VISION_CRITIC_GATE_B,
+    )
+    gen_roles = (
+        NodeRole.BLUEPRINT_ARCHITECT,
+        NodeRole.LOCALE_TRANSLATOR,
+        NodeRole.SCENE_CODER_INITIAL,
+        NodeRole.SCENE_CODER_ESCALATION,
+    )
+    for v2_profile in (a100, l4, t4):
+        assert all(ep.zero_cost_local for ep in v2_profile.routes.values())
+        ollama_eps = [ep for ep in v2_profile.routes.values() if ep.provider == "ollama"]
+        assert all(ep.timeout_seconds == 180.0 for ep in ollama_eps)
+        assert all(v2_profile.resolve(r).temperature == 0.0 for r in det_roles)
+        assert all(v2_profile.resolve(r).temperature == 0.2 for r in gen_roles)
+        assert v2_profile.resolve(NodeRole.TTS_NARRATOR_DRAFT).provider == "piper"
+        assert v2_profile.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "piper"
+
+    # Verify exact v2 model assignments, tiers, and Attempt-3 escalation tags.
+    assert a100.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "qwen3.8:27b"
+    assert a100.resolve(NodeRole.STAGE1_BATCH_TRIAGE).tier == ModelTier.HEAVY_REASONING_VISION
+    assert a100.resolve(NodeRole.BLUEPRINT_ARCHITECT).model_name == "qwen3.8:27b"
+    assert a100.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:31b"
+    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "qwen3-coder:30b"
+    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "qwen3-coder:30b"
+    assert a100.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "gemma4:31b"
+
+    assert l4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "gemma4:26b"
+    assert l4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).tier == ModelTier.FRONTIER_FLASH
+    assert l4.resolve(NodeRole.BLUEPRINT_ARCHITECT).model_name == "gemma4:26b"
+    assert l4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:26b"
+    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "qwen3-coder:30b"
+    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "qwen3-coder:30b"
+    assert l4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
+
+    assert t4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "gemma4:12b"
+    assert t4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).tier == ModelTier.LITE_FAST
+    assert t4.resolve(NodeRole.BLUEPRINT_ARCHITECT).tier == ModelTier.FRONTIER_FLASH
+    assert t4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:12b"
+    assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "gemma4:12b"
+    assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:12b"
+    assert t4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
+
+    # Verify list_profile_ollama_models returns deterministic deduplicated pipeline order.
+    assert list_profile_ollama_models("cloud_gemini_v1") == ()
+    assert list_profile_ollama_models("local_ollama_gpu_v1") == (
+        "gemma4",
+        "gemma4:31b",
+        "gemma4:26b",
+    )
+    assert list_profile_ollama_models("hybrid_ultra_v1") == ("gemma4:26b", "gemma4")
+    assert list_profile_ollama_models("local_a100_v2") == (
+        "qwen3.8:27b",
+        "gemma4:31b",
+        "qwen3-coder:30b",
+    )
+    assert list_profile_ollama_models("local_l4_v2") == (
+        "gemma4:26b",
+        "qwen3-coder:30b",
+        "qwen3-vl:8b-instruct",
+    )
+    assert list_profile_ollama_models("local_t4_v2") == ("gemma4:12b", "qwen3-vl:8b-instruct")
+    with pytest.raises(ModelRoutingError):
+        list_profile_ollama_models("unknown_profile")
 
     # Verify hybrid_ultra_v1 Attempt-3 escalation and cross-family Gate B isolation.
     coder_a1 = hybrid.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1)

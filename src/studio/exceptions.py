@@ -21,6 +21,16 @@ class StudioError(LucidiaError):
 class StaticGuardError(StudioError):
     """Raised when generated Manim or JS scene source violates static security rules."""
 
+    def __init__(self, message: str, *, candidate_source: str | None = None) -> None:
+        """Initialize static guard error with optional last candidate source draft.
+
+        Args:
+            message: Diagnostic summary of static guard or lint violations.
+            candidate_source: Optional latest unverified scene script for retry context.
+        """
+        self.candidate_source = candidate_source
+        super().__init__(message)
+
 
 # Audio QA and word-alignment errors raised during narration verification.
 class AudioQaError(StudioError):
@@ -62,15 +72,23 @@ class ClarificationRequestedError(StudioError):
 class HumanEscalationError(StudioError):
     """Raised when an agent voluntarily escalates an unrecoverable failure to a human."""
 
-    def __init__(self, reason: str, attempted_fixes: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        reason: str,
+        attempted_fixes: Sequence[str] = (),
+        *,
+        candidate_source: str | None = None,
+    ) -> None:
         """Initialize human escalation diagnostics.
 
         Args:
             reason: Concise explanation of the blocking failure.
             attempted_fixes: Diagnostic summary of approaches already tried by the agent.
+            candidate_source: Optional latest unverified scene script for rescue retries.
         """
         self.reason = reason
         self.attempted_fixes = tuple(str(f) for f in attempted_fixes)
+        self.candidate_source = candidate_source
         super().__init__(f"Human escalation requested: {reason}")
 
 

@@ -1,9 +1,9 @@
 """Role-based tiered model routing profiles and Attempt-3 escalation (`P2-EC-13`).
 
 Maps each Studio pipeline role (`NodeRole`) to a concrete provider, model name,
-and cost tier across `cloud_gemini_v1`, `local_ollama_gpu_v1`, and
-`hybrid_ultra_v1`, escalating `SCENE_CODER_INITIAL` to `SCENE_CODER_ESCALATION`
-from attempt 3 onward.
+and cost tier across `cloud_gemini_v1`, `local_ollama_gpu_v1`, `hybrid_ultra_v1`,
+`local_a100_v2`, `local_l4_v2`, and `local_t4_v2`, escalating
+`SCENE_CODER_INITIAL` to `SCENE_CODER_ESCALATION` from attempt 3 onward.
 """
 
 from __future__ import annotations
@@ -205,6 +205,7 @@ def _ep(
     tier: ModelTier,
     *,
     zero_cost_local: bool,
+    temperature: float = 0.1,
     base_url: str | None = None,
     timeout_seconds: float = 120.0,
 ) -> ModelEndpointSpec:
@@ -215,6 +216,7 @@ def _ep(
         model_name: Target model name.
         tier: Cost and capability tier.
         zero_cost_local: Whether execution is local with zero API cost.
+        temperature: Sampling temperature (defaults to `0.1` for v1 presets).
         base_url: Optional local transport base URL.
         timeout_seconds: Per-RPC timeout limit in seconds.
 
@@ -226,73 +228,65 @@ def _ep(
         model_name=model_name,
         tier=tier,
         zero_cost_local=zero_cost_local,
+        temperature=temperature,
         base_url=base_url,
         timeout_seconds=timeout_seconds,
     )
 
 
-# Shared zero-cost deterministic gate endpoint.
+# Helper constructing zero-cost loopback Ollama presets with explicit temperature.
+def _ollama_ep(
+    model_name: str, tier: ModelTier, *, temperature: float, timeout_seconds: float = 180.0
+) -> ModelEndpointSpec:
+    """Build a zero-cost loopback Ollama `ModelEndpointSpec`."""
+    return _ep(
+        "ollama",
+        model_name,
+        tier,
+        zero_cost_local=True,
+        temperature=temperature,
+        base_url=_DEFAULT_OLLAMA_BASE_URL,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+# Shared zero-cost deterministic gate and local Piper TTS endpoints.
 _NONE_GATE = _ep("none", "none", ModelTier.ZERO_LLM, zero_cost_local=True)
-# Shared local Piper TTS endpoint for drafts and local GPU mode.
 _PIPER_DRAFT = _ep("piper", "fr_FR-siwis-medium", ModelTier.TTS_NARRATION, zero_cost_local=True)
-# Shared Gemini cloud endpoints across fast, frontier, and heavy reasoning/vision tiers.
+# Shared Gemini cloud endpoints across fast, frontier, heavy, and TTS tiers.
 _GEMINI_HEAVY = _ep(
-    "gemini",
-    "gemini-3.8-flash",
-    ModelTier.HEAVY_REASONING_VISION,
-    zero_cost_local=False,
+    "gemini", "gemini-3.8-flash", ModelTier.HEAVY_REASONING_VISION, zero_cost_local=False
 )
-_GEMINI_FLASH = _ep(
-    "gemini",
-    "gemini-3.8-flash",
-    ModelTier.FRONTIER_FLASH,
-    zero_cost_local=False,
-)
-_GEMINI_LITE = _ep(
-    "gemini",
-    "gemini-3.5-flash-lite",
-    ModelTier.LITE_FAST,
-    zero_cost_local=False,
-)
+_GEMINI_FLASH = _ep("gemini", "gemini-3.8-flash", ModelTier.FRONTIER_FLASH, zero_cost_local=False)
+_GEMINI_LITE = _ep("gemini", "gemini-3.5-flash-lite", ModelTier.LITE_FAST, zero_cost_local=False)
 _GEMINI_TTS_LITE = _ep(
-    "gemini",
-    "gemini-3.8-flash-lite-tts",
-    ModelTier.TTS_NARRATION,
-    zero_cost_local=False,
+    "gemini", "gemini-3.8-flash-lite-tts", ModelTier.TTS_NARRATION, zero_cost_local=False
 )
 _GEMINI_TTS_FINAL = _ep(
-    "gemini",
-    "gemini-3.8-flash-tts",
-    ModelTier.TTS_NARRATION,
-    zero_cost_local=False,
+    "gemini", "gemini-3.8-flash-tts", ModelTier.TTS_NARRATION, zero_cost_local=False
 )
-# Shared local Ollama loopback endpoints (`zero_cost_local=True`).
-_OLLAMA_LITE = _ep(
-    "ollama",
-    "gemma4",
-    ModelTier.LITE_FAST,
-    zero_cost_local=True,
-    base_url=_DEFAULT_OLLAMA_BASE_URL,
+# Shared v1 local Ollama loopback endpoints preserving default temperature=0.1.
+_OLLAMA_LITE = _ollama_ep("gemma4", ModelTier.LITE_FAST, temperature=0.1, timeout_seconds=120.0)
+_OLLAMA_26B = _ollama_ep("gemma4:26b", ModelTier.FRONTIER_FLASH, temperature=0.1)
+_OLLAMA_31B = _ollama_ep("gemma4:31b", ModelTier.HEAVY_REASONING_VISION, temperature=0.1)
+# Reusable v2 local Ollama endpoints (temp=0.0 deterministic/critic, temp=0.2 authoring/code).
+_V2_QWEN38_27B_DET = _ollama_ep("qwen3.8:27b", ModelTier.HEAVY_REASONING_VISION, temperature=0.0)
+_V2_QWEN38_27B_GEN = _ollama_ep("qwen3.8:27b", ModelTier.HEAVY_REASONING_VISION, temperature=0.2)
+_V2_GEMMA4_31B_GEN = _ollama_ep("gemma4:31b", ModelTier.HEAVY_REASONING_VISION, temperature=0.2)
+_V2_GEMMA4_31B_CRITIC = _ollama_ep("gemma4:31b", ModelTier.HEAVY_REASONING_VISION, temperature=0.0)
+_V2_QWEN3_CODER_30B = _ollama_ep(
+    "qwen3-coder:30b", ModelTier.HEAVY_REASONING_VISION, temperature=0.2
 )
-_OLLAMA_26B = _ep(
-    "ollama",
-    "gemma4:26b",
-    ModelTier.FRONTIER_FLASH,
-    zero_cost_local=True,
-    base_url=_DEFAULT_OLLAMA_BASE_URL,
-    timeout_seconds=180.0,
-)
-_OLLAMA_31B = _ep(
-    "ollama",
-    "gemma4:31b",
-    ModelTier.HEAVY_REASONING_VISION,
-    zero_cost_local=True,
-    base_url=_DEFAULT_OLLAMA_BASE_URL,
-    timeout_seconds=180.0,
+_V2_GEMMA4_26B_DET = _ollama_ep("gemma4:26b", ModelTier.FRONTIER_FLASH, temperature=0.0)
+_V2_GEMMA4_26B_GEN = _ollama_ep("gemma4:26b", ModelTier.FRONTIER_FLASH, temperature=0.2)
+_V2_GEMMA4_12B_DET = _ollama_ep("gemma4:12b", ModelTier.LITE_FAST, temperature=0.0)
+_V2_GEMMA4_12B_GEN = _ollama_ep("gemma4:12b", ModelTier.FRONTIER_FLASH, temperature=0.2)
+_V2_QWEN3_VL_8B_CRITIC = _ollama_ep(
+    "qwen3-vl:8b-instruct", ModelTier.HEAVY_REASONING_VISION, temperature=0.0
 )
 
-# Built-in 10-role routing profiles aligned with Phase 2 PR #6a specification.
-_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
+# Built-in 10-role routing profiles covering v1 presets and v2 Colab GPU tiers.
+_BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
     # All-cloud Gemini profile with dedicated lite/frontier/heavy/TTS assignments.
     "cloud_gemini_v1": {
         NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
@@ -332,6 +326,45 @@ _PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         NodeRole.SCENE_CODER_ESCALATION: _GEMINI_HEAVY,
         NodeRole.VISION_CRITIC_GATE_B: _GEMINI_HEAVY,
     },
+    # Colab A100 (>= 35 GB VRAM): qwen3.8:27b + gemma4:31b + qwen3-coder:30b.
+    "local_a100_v2": {
+        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+        NodeRole.STAGE1_BATCH_TRIAGE: _V2_QWEN38_27B_DET,
+        NodeRole.METADATA_PACKAGING: _V2_QWEN38_27B_DET,
+        NodeRole.BLUEPRINT_ARCHITECT: _V2_QWEN38_27B_GEN,
+        NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_31B_GEN,
+        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _PIPER_DRAFT,
+        NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
+        NodeRole.SCENE_CODER_ESCALATION: _V2_QWEN3_CODER_30B,
+        NodeRole.VISION_CRITIC_GATE_B: _V2_GEMMA4_31B_CRITIC,
+    },
+    # Colab L4 (24 GB VRAM, ~42 GB disk): gemma4:26b + qwen3-coder:30b + qwen3-vl:8b-instruct.
+    "local_l4_v2": {
+        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+        NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_26B_DET,
+        NodeRole.METADATA_PACKAGING: _V2_GEMMA4_26B_DET,
+        NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_26B_GEN,
+        NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_26B_GEN,
+        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _PIPER_DRAFT,
+        NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
+        NodeRole.SCENE_CODER_ESCALATION: _V2_QWEN3_CODER_30B,
+        NodeRole.VISION_CRITIC_GATE_B: _V2_QWEN3_VL_8B_CRITIC,
+    },
+    # Colab T4 (16 GB VRAM, ~14 GB disk): gemma4:12b + qwen3-vl:8b-instruct.
+    "local_t4_v2": {
+        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+        NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_12B_DET,
+        NodeRole.METADATA_PACKAGING: _V2_GEMMA4_12B_DET,
+        NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_12B_GEN,
+        NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_12B_GEN,
+        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _PIPER_DRAFT,
+        NodeRole.SCENE_CODER_INITIAL: _V2_GEMMA4_12B_GEN,
+        NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_12B_GEN,
+        NodeRole.VISION_CRITIC_GATE_B: _V2_QWEN3_VL_8B_CRITIC,
+    },
 }
 
 
@@ -342,8 +375,8 @@ def get_model_routing_profile(
     """Resolve a built-in `ModelRoutingProfile` with optional per-role overrides.
 
     Args:
-        profile_id: Profile name (`cloud_gemini_v1`, `local_ollama_gpu_v1`, or
-            `hybrid_ultra_v1`).
+        profile_id: Built-in profile name (`cloud_gemini_v1`, `local_ollama_gpu_v1`,
+            `hybrid_ultra_v1`, `local_a100_v2`, `local_l4_v2`, or `local_t4_v2`).
         overrides: Optional mapping of role overrides applied atop the base profile.
 
     Returns:
@@ -354,7 +387,7 @@ def get_model_routing_profile(
             strict profile validation.
     """
     key = profile_id.strip()
-    base_routes = _PROFILES.get(key)
+    base_routes = _BUILT_IN_PROFILES.get(key)
     if base_routes is None:
         # Use lazy `%s` logging formatting per repository compliance rules.
         logger.warning("Unknown model routing profile requested: %s", profile_id)
@@ -368,6 +401,29 @@ def get_model_routing_profile(
         raise ModelRoutingError(f"Invalid routing overrides for {key!r}: {err}") from err
 
 
+# Public helper enumerating unique Ollama tags required to pre-pull a routing profile.
+def list_profile_ollama_models(profile_id: str) -> tuple[str, ...]:
+    """Return unique Ollama model tags referenced by `profile_id` in pipeline order.
+
+    Args:
+        profile_id: Built-in routing profile identifier.
+
+    Returns:
+        Deduplicated tuple of Ollama `model_name` strings in `NodeRole` declaration order.
+
+    Raises:
+        ModelRoutingError: If `profile_id` is unknown.
+    """
+    profile = get_model_routing_profile(profile_id)
+    seen: list[str] = []
+    # Iterate NodeRole declaration order because `profile.routes` is sorted alphabetically.
+    for role in NodeRole:
+        ep = profile.routes.get(role)
+        if ep is not None and ep.provider == "ollama" and ep.model_name not in seen:
+            seen.append(ep.model_name)
+    return tuple(seen)
+
+
 # Explicit sorted exports required by Ruff RUF022.
 __all__ = [
     "ModelEndpointSpec",
@@ -375,4 +431,5 @@ __all__ = [
     "ModelTier",
     "NodeRole",
     "get_model_routing_profile",
+    "list_profile_ollama_models",
 ]

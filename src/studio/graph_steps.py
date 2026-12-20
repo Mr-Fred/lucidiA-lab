@@ -255,8 +255,8 @@ class StudioStageSteps:
         tries = min(3, max(active.compile_tries, active.visual_tries) + 1)
         ep = self._ep(NodeRole.SCENE_CODER_INITIAL, run, tries)
         # Clear prior render outputs before generating replacement scene source.
-        active.render_artifact = None
-        active.render_frames, active.render_duration, active.render_raw_duration = [], None, None
+        active.render_artifact, active.render_frames = None, []
+        active.render_duration = active.render_raw_duration = None
         try:
             active.current_source = await self._coder_port.generate_scene_code(
                 bp,
@@ -268,14 +268,14 @@ class StudioStageSteps:
             )
             active.reused_master_code = False
             return "static_guard"
-        except exceptions.HumanEscalationError as err:
-            # Model escalated voluntarily; skip remaining retries and route straight to hitl_rescue.
-            self.record_failure(run, (str(err), *err.attempted_fixes))
-            active.exhausted = True
-            return "failed"
         except exceptions.StudioError as err:
-            # BudgetExceededError is not a StudioError subclass and propagates immediately.
-            self.record_failure(run, (str(err),))
+            # Preserve candidate_source when StaticGuardError/HumanEscalationError carries a draft.
+            active.current_source = getattr(err, "candidate_source", None) or active.current_source
+            if isinstance(err, exceptions.HumanEscalationError):
+                self.record_failure(run, (str(err), *err.attempted_fixes))
+                active.exhausted = True
+            else:
+                self.record_failure(run, (str(err),))
             return "failed"
 
     async def static_guard(self, run: gs.StudioRunState) -> str:

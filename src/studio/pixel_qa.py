@@ -26,6 +26,22 @@ from src.studio.exceptions import PixelQaError
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 # Frames with <= 0.1% active pixels are treated as effectively blank.
 _BLANK_ACTIVE_RATIO_THRESHOLD = 0.001
+# Flag opaque content pairs when the smaller box is > 35% buried inside the larger box.
+_MAX_OPAQUE_CONTAINMENT = 0.35
+
+
+# Identify solid text/card/code boxes where containment means real visual occlusion.
+def _is_opaque_content_label(label: str) -> bool:
+    """Return True for opaque text, card, or code labels (excluding icons and footers).
+
+    Args:
+        label: Telemetry label attached to a `BoundingBox`.
+
+    Returns:
+        True when `label` equals `"code_card"` or starts with `"text:"` or `"card:"`.
+    """
+    cleaned = label.strip()
+    return cleaned == "code_card" or cleaned.startswith(("text:", "card:"))
 
 
 # Normalized [0, 1] frame-space bounding box supporting IoU and safe-margin checks.
@@ -78,6 +94,30 @@ class BoundingBox(BaseModel):
         if union_area <= 0.0:
             return 0.0
         return round(min(1.0, inter_area / union_area), 6)
+
+    def containment(self, other: BoundingBox) -> float:
+        """Compute intersection area divided by the smaller box's area.
+
+        Args:
+            other: Second bounding box in the same frame.
+
+        Returns:
+            Containment score in `[0.0, 1.0]`.
+        """
+        # Compute axis-aligned intersection rectangle relative to the smaller box.
+        inter_x_min = max(self.x_min, other.x_min)
+        inter_y_min = max(self.y_min, other.y_min)
+        inter_x_max = min(self.x_max, other.x_max)
+        inter_y_max = min(self.y_max, other.y_max)
+        if inter_x_max <= inter_x_min or inter_y_max <= inter_y_min:
+            return 0.0
+        inter_area = (inter_x_max - inter_x_min) * (inter_y_max - inter_y_min)
+        area_self = (self.x_max - self.x_min) * (self.y_max - self.y_min)
+        area_other = (other.x_max - other.x_min) * (other.y_max - other.y_min)
+        min_area = min(area_self, area_other)
+        if min_area <= 0.0:
+            return 0.0
+        return round(min(1.0, inter_area / min_area), 6)
 
     def clips_margin(self, safe_margin: float) -> bool:
         """Return True when any edge intrudes inside the normalized `safe_margin` border.
@@ -281,25 +321,41 @@ def evaluate_gate_a(
             if prev_hash is not None and normalized_hash == prev_hash:
                 frozen.append(frame.frame_index)
             prev_hash = normalized_hash
-        else:
+        elif frame.active_pixel_ratio is not None or frame.is_blank:
+            # Keep prev_hash intact across inserted mobject-only diagnostic snapshots.
             prev_hash = None
 
-        # Evaluate unordered bounding-box pairs within the frame for overlap IoU.
+        # Evaluate unordered bounding-box pairs within the frame for overlap IoU and burial.
         frame_overlapped = False
         for i in range(len(frame.boxes)):
             for j in range(i + 1, len(frame.boxes)):
-                iou_val = frame.boxes[i].iou(frame.boxes[j])
+                box_a, box_b = frame.boxes[i], frame.boxes[j]
+                iou_val = box_a.iou(box_b)
                 if iou_val > max_observed_iou:
                     max_observed_iou = iou_val
-                if iou_val > max_iou:
+                cont_val = (
+                    box_a.containment(box_b)
+                    if (
+                        _is_opaque_content_label(box_a.label)
+                        and _is_opaque_content_label(box_b.label)
+                    )
+                    else 0.0
+                )
+                if iou_val > max_iou or cont_val > _MAX_OPAQUE_CONTAINMENT:
                     frame_overlapped = True
-                    b1 = frame.boxes[i].label.strip()
-                    b2 = frame.boxes[j].label.strip()
+                    b1 = box_a.label.strip()
+                    b2 = box_b.label.strip()
                     if b1 or b2:
-                        overlap_details.append(
-                            f"frame {frame.frame_index}: {b1 or 'box'} vs {b2 or 'box'} "
-                            f"IoU={iou_val:.2f}"
-                        )
+                        if iou_val > max_iou:
+                            overlap_details.append(
+                                f"frame {frame.frame_index}: {b1 or 'box'} vs {b2 or 'box'} "
+                                f"IoU={iou_val:.2f}"
+                            )
+                        else:
+                            overlap_details.append(
+                                f"frame {frame.frame_index}: {b1 or 'box'} vs {b2 or 'box'} "
+                                f"IoU={iou_val:.2f} (cover={cont_val:.2f})"
+                            )
         if frame_overlapped:
             overlapping.append(frame.frame_index)
 

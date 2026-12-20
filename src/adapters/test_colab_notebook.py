@@ -322,8 +322,15 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         "latex",
         "dvisvgm",
         "Noto Sans",
-        "gemma4:26b",
-        "gemma4:31b",
+        "REQUIRED_OLLAMA_MODELS",
+        "ACTIVE_VISION_MODEL",
+        '"think": False',
+        '"num_predict": 64',
+        "_has_chat_content",
+        "urllib.error.HTTPError",
+        "/api/generate",
+        '"keep_alive": 0',
+        "ACTIVE_PROFILE",
         "--dry-run-studio",
         "studio-resume",
         "studio-smoke",
@@ -332,26 +339,79 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     )
     for token in required_gate_tokens:
         assert token in gate_cell, f"Cell 5 preflight gate missing required check: {token!r}"
-    # Verify Cell 1 & Cell 2 support pre-PR fork/branch checkout while preserving .venv.
-    assert all(tok in code_cells[0] for tok in ("REPO_URL", "GIT_REF", "LIVE_PREFLIGHT_SMOKE"))
+    assert "local_ollama_gpu_v1" not in gate_cell, (
+        "Cell 5 must use ACTIVE_PROFILE, not hardcoded local_ollama_gpu_v1"
+    )
+    # Verify Cell 1 supports pre-PR fork/branch checkout and STUDIO_PROFILE env override.
+    assert all(
+        tok in code_cells[0]
+        for tok in (
+            "REPO_URL",
+            "GIT_REF",
+            "LIVE_PREFLIGHT_SMOKE",
+            "STUDIO_PROFILE",
+            "LUCIDIA_STUDIO_PROFILE",
+            '"auto"',
+        )
+    )
     assert "FETCH_HEAD" in code_cells[1] and ".venv" in code_cells[1]
 
     # Cell 6 (index 5 among code cells) handles nested Drive lookup + .venv brief verification.
     brief_cell = code_cells[5]
     assert 'rglob("brief-item-22a8a23a1477a196.json")' in brief_cell
+    assert "ACTIVE_TRIAGE_MODEL" in brief_cell, "Cell 6 triage must wire ACTIVE_TRIAGE_MODEL"
     assert "sys.path.insert" not in brief_cell, "Cell 6 must verify briefs via VENV_PY subprocess"
+
+    # Cells 7 & 9 wire ACTIVE_PROFILE with zero hardcoded legacy profile literals.
+    for cell_num, cell_src in ((7, code_cells[6]), (9, code_cells[8])):
+        assert "ACTIVE_PROFILE" in cell_src, f"Cell {cell_num} must pass ACTIVE_PROFILE"
+        assert "local_ollama_gpu_v1" not in cell_src, (
+            f"Cell {cell_num} must not hardcode local_ollama_gpu_v1"
+        )
 
     # Cell 2 (index 1) supports Python 3.13 venv packages and interrupted dpkg recovery.
     setup_cell = code_cells[1]
     assert "--configure" in setup_cell
     assert "-venv" in setup_cell
 
-    # Cell 4 (index 3) configures 16k context and automatic low-VRAM T4 fallback aliases.
+    # Cell 4 (index 3) configures 3-tier VRAM auto-selection and legacy T4 fallback aliases.
     ollama_cell = code_cells[3]
     assert "OLLAMA_CONTEXT_LENGTH" in ollama_cell
-    assert "vram_mib < 20000" in ollama_cell
-    assert "gemma4:e4b" in ollama_cell
-    assert "num_ctx" in ollama_cell
+    required_profile_tokens = (
+        "local_a100_v2",
+        "local_l4_v2",
+        "local_t4_v2",
+        "local_ollama_gpu_v1",
+        "qwen3.8:27b",
+        "gemma4:31b",
+        "gemma4:26b",
+        "qwen3-coder:30b",
+        "qwen3-vl:8b-instruct",
+        "gemma4:12b",
+        "vram_mib >= 35000",
+        "vram_mib >= 20000",
+        'ACTIVE_PROFILE == "local_ollama_gpu_v1" and vram_mib < 20000',
+        "gemma4:e4b",
+        "num_ctx",
+    )
+    for token in required_profile_tokens:
+        assert token in ollama_cell, f"Cell 4 missing required profile token: {token!r}"
+
+    # Verify Cell 4 PROFILE_OLLAMA_MODELS stays synced with list_profile_ollama_models().
+    from src.studio.model_routing import list_profile_ollama_models
+
+    cell4_tree = ast.parse(ollama_cell, filename="colab_cell_4.py")
+    profile_models_node = next(
+        node.value
+        for node in cell4_tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "PROFILE_OLLAMA_MODELS" for t in node.targets)
+    )
+    profile_models_map = ast.literal_eval(profile_models_node)
+    for pid in ("local_a100_v2", "local_l4_v2", "local_t4_v2"):
+        assert profile_models_map[pid] == list_profile_ollama_models(pid), (
+            f"Colab Cell 4 models drift for {pid}"
+        )
 
     # Cell 11 (index 10) performs WAL-safe .backup() on both lucidia.db and ADK_SESSION_DB.
     backup_cell = code_cells[10]

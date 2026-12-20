@@ -660,6 +660,72 @@ def test_collect_gate_a_telemetry_timestamp_alignment_and_named_failures(tmp_pat
     )
     assert "text:Ghost" in "\n".join(clip_report.violations)
 
+    # 3. Unsampled mid-beat overlap surfaces as an extra frame; transient footer-only is ignored.
+    # Paint half the frame bright so luma analysis marks frames 0..3 as non-blank foreground.
+    non_blank_gray = b"".join(
+        bytes([10 + idx * 10]) * (160 * 45) + bytes([200 - idx * 10]) * (160 * 45)
+        for idx in range(4)
+    )
+    gray_path.write_bytes(non_blank_gray)
+    # Seed four clean snapshots aligned exactly to the 4 FFmpeg sample timestamps (0, 2, 4, 6).
+    mid_snaps = [
+        {
+            "timestamp_seconds": float(ts),
+            "boxes": [
+                {"x_min": 0.1, "y_min": 0.1, "x_max": 0.4, "y_max": 0.4, "label": f"card:Beat{ts}"}
+            ],
+        }
+        for ts in (0, 2, 4, 6)
+    ]
+    # Add a transient clear_beat() footer-only snapshot that must be ignored as non-blank.
+    mid_snaps.append(
+        {
+            "timestamp_seconds": 3.8,
+            "boxes": [
+                {"x_min": 0.2, "y_min": 0.85, "x_max": 0.8, "y_max": 0.94, "label": "footer:CC-BY"}
+            ],
+        }
+    )
+    # Add an unsampled mid-beat collision between 4.0s and 6.0s that Gate A must surface.
+    mid_snaps.append(
+        {
+            "timestamp_seconds": 5.0,
+            "boxes": [
+                {
+                    "x_min": 0.2,
+                    "y_min": 0.2,
+                    "x_max": 0.5,
+                    "y_max": 0.35,
+                    "label": "text:Life Events",
+                },
+                {
+                    "x_min": 0.22,
+                    "y_min": 0.2,
+                    "x_max": 0.52,
+                    "y_max": 0.35,
+                    "label": "text:Milestones",
+                },
+            ],
+        }
+    )
+    mob_path.write_text(json.dumps({"total_scene_time": 8.0, "snapshots": mid_snaps}))
+    # Collect telemetry and verify the collision surfaces cleanly as frame 4.
+    mid_frames = collect_gate_a_telemetry(
+        work_dir=work_dir,
+        scene_id="s1",
+        locale="en-US",
+        luma_w=160,
+        luma_h=90,
+        duration_seconds=8.0,
+    )
+    assert len(mid_frames) == 5 and mid_frames[4].frame_index == 4
+    mid_rep = evaluate_gate_a(
+        mid_frames, scene_duration_seconds=8.0, alignment_duration_seconds=8.0
+    )
+    assert mid_rep.blank_frames == ()
+    assert mid_rep.overlapping_frames == (4,)
+    assert "text:Life Events vs text:Milestones" in "\n".join(mid_rep.violations)
+
 
 # Verify DefaultStudioJsonTransport Gemini AFC disabled, API key redaction, and Ollama SSRF guard.
 def test_studio_json_transport_gemini_afc_ollama_redaction_and_errors(

@@ -1,7 +1,7 @@
 name = "scene_coder"
 role = "SCENE_CODER_INITIAL"
 execution_pattern = "tool_loop"
-max_llm_calls = 3
+max_llm_calls = 10
 include_contents = "default"
 shared_tools = ["escalate_to_human"]
 local_tools = []

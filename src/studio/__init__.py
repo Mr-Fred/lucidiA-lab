@@ -53,6 +53,7 @@ from src.studio.model_routing import (
     ModelTier,
     NodeRole,
     get_model_routing_profile,
+    list_profile_ollama_models,
 )
 
 # Re-export core Studio storyboard, alignment, critique, and artifact models.
@@ -144,6 +145,7 @@ __all__ = [
     "build_studio_workflow",
     "evaluate_gate_a",
     "get_model_routing_profile",
+    "list_profile_ollama_models",
     "mask_preserved_terms",
     "order_locales_french_first",
     "render_hitl_gate2_review_markdown",

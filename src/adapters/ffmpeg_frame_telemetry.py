@@ -287,6 +287,28 @@ def _load_mobject_snapshots(
     return parsed
 
 
+# Check whether a mobject snapshot exhibits clipping, IoU overlap, or opaque burial.
+def _snapshot_has_box_defect(boxes: tuple[BoundingBox, ...]) -> bool:
+    """Return True if any box clips the 4% safe margin or overlaps another box."""
+    # Mirror Gate A defaults (safe_margin=0.04, max_iou=0.15, max_cover=0.35).
+    for box in boxes:
+        if box.clips_margin(0.04):
+            return True
+    for i in range(len(boxes)):
+        b1 = boxes[i]
+        lbl1 = b1.label.strip()
+        opaque1 = lbl1 == "code_card" or lbl1.startswith(("text:", "card:"))
+        for j in range(i + 1, len(boxes)):
+            b2 = boxes[j]
+            if b1.iou(b2) > 0.15:
+                return True
+            lbl2 = b2.label.strip()
+            opaque2 = lbl2 == "code_card" or lbl2.startswith(("text:", "card:"))
+            if opaque1 and opaque2 and b1.containment(b2) > 0.35:
+                return True
+    return False
+
+
 # Combine FFmpeg raw luma/hash frames with Manim per-mobject bounding boxes by timestamp.
 def collect_gate_a_telemetry(
     *,
@@ -345,6 +367,28 @@ def collect_gate_a_telemetry(
             else:
                 break
         merged.append(frame.model_copy(update={"boxes": chosen}))
+    # Surface unsampled mid-beat snapshots with clipping or overlap defects.
+    seen_box_sets: set[tuple[BoundingBox, ...]] = {f.boxes for f in merged}
+    for snap_ts, snap_boxes in snapshots:
+        if not (0.0 < snap_ts < duration_seconds - 1e-6):
+            continue
+        if not snap_boxes or snap_boxes in seen_box_sets:
+            continue
+        # Ignore transient clear_beat() chrome-only frames containing only footer chrome.
+        if all(b.label.strip().startswith("footer:") for b in snap_boxes):
+            continue
+        if _snapshot_has_box_defect(snap_boxes):
+            seen_box_sets.add(snap_boxes)
+            merged.append(
+                FrameTelemetry(
+                    frame_index=len(merged),
+                    timestamp_seconds=snap_ts,
+                    boxes=snap_boxes,
+                    is_blank=False,
+                    frame_hash=None,
+                    active_pixel_ratio=None,
+                )
+            )
     return tuple(merged)
 
 
