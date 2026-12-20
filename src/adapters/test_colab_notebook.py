@@ -319,6 +319,8 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         "ffprobe",
         "manim",
         "piper",
+        "espeak-ng",
+        "kokoro",
         "latex",
         "dvisvgm",
         "Noto Sans",
@@ -369,10 +371,12 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
             f"Cell {cell_num} must not hardcode local_ollama_gpu_v1"
         )
 
-    # Cell 2 (index 1) supports Python 3.13 venv packages and interrupted dpkg recovery.
+    # Cell 2 (index 1) supports Python 3.13 venv packages, Kokoro/espeak-ng, and dpkg recovery.
     setup_cell = code_cells[1]
     assert "--configure" in setup_cell
     assert "-venv" in setup_cell
+    assert "espeak-ng" in setup_cell
+    assert ".[dev,studio,media,kokoro]" in setup_cell
 
     # Cell 4 (index 3) configures 3-tier VRAM auto-selection and legacy T4 fallback aliases.
     ollama_cell = code_cells[3]
