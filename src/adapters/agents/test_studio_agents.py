@@ -139,6 +139,7 @@ class _ScriptedTransport:
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
         think: bool | None = None,
+        thinking_token_budget: int | None = None,
     ) -> ChatResponse:
         """Record turn payload and return the next scripted `ChatResponse`."""
         # Record message transcripts, tool declarations, and think setting for assertions.
@@ -149,6 +150,7 @@ class _ScriptedTransport:
                 "tools": list(tools),
                 "json_mode": json_mode,
                 "think": think,
+                "thinking_token_budget": thinking_token_budget,
             }
         )
         if not self._steps:
@@ -695,17 +697,19 @@ def test_live_kit_signatures_drift_guard_and_skill_hygiene() -> None:
             flags=re.MULTILINE,
         )
     )
-    expected_names = set(kit.__all__)
+    expected_names = {n for n in kit.__all__ if callable(getattr(kit, n))}
     assert set(blocks) == expected_names, (
         f"Drift in documented kit symbols: extra={set(blocks) - expected_names}, "
         f"missing={expected_names - set(blocks)}"
     )
-    for name in kit.__all__:
+    for name in sorted(expected_names):
         sig = inspect.signature(getattr(kit, name))
         assert blocks[name] == f"{name}{sig}"
         # Confirm every live parameter identifier is preserved in the documented signature.
         for param_name in sig.parameters:
             assert re.search(rf"\b{re.escape(param_name)}\b", blocks[name])
+    for const_name in sorted(set(kit.__all__) - expected_names):
+        assert f"`{const_name}`" in content
 
     # Verify every SKILL.md follows ADK 2.16.1 folder==name frontmatter and <900-word budget.
     skill_files = sorted(agents_root.glob("*/skills/*/SKILL.md"))
@@ -743,10 +747,11 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
             think: bool | None = None,
+            thinking_token_budget: int | None = None,
         ) -> ChatResponse:
             """Return clarification on first architect attempt, then blueprint/pack/escalate."""
             nonlocal coder_calls
-            del endpoint, json_mode, think
+            del endpoint, json_mode, think, thinking_token_budget
             # Route each Studio agent invocation dynamically based on declared tool names.
             names = {t.name for t in tools}
             user_txt = next(m.content for m in messages if m.role == "user")
@@ -1434,3 +1439,23 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     assert "keep code complete and concise; omit comments, explanations, and prose." in (
         max_resp.error_message
     )
+
+    # PR #28.2: scene_coder prompt & SKILL teach CameraStage, palettes, and forbid 3D/always_redraw.
+    for doc_text in (sc_prompt, sc_skill):
+        for required_tok in (
+            "CameraStage",
+            "MovingCameraScene",
+            "step_reveal",
+            "focus_zoom",
+            "dock_and_zoom",
+            "callout_pointer",
+            "markup_highlight",
+            "feature_cards",
+            "EDITORIAL_LIGHT",
+            "STUDIO_DARK",
+            "ThreeDScene",
+            "MultiCamera",
+            "always_redraw",
+        ):
+            assert required_tok in doc_text, f"Missing {required_tok!r} in scene_coder guidance"
+    assert len(sc_skill.split()) < 900

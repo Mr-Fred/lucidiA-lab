@@ -17,6 +17,7 @@ from lucidia_manim_kit.components import (
     safe_text,
 )
 from lucidia_manim_kit.layout import CanvasLayout
+from lucidia_manim_kit.palettes import LucidiaPalette, resolve_palette
 from lucidia_manim_kit.telemetry import _scene_timestamp, record_scene_snapshot
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.pixel_qa import BoundingBox
@@ -53,6 +54,7 @@ class BeatStage:
         attribution_text: str = "",
         total_duration: float | None = None,
         accent_color: str = "#38BDF8",
+        palette: LucidiaPalette | str | None = None,
     ) -> None:
         """Initialize persistent canvas chrome, footer pill, and progress bar.
 
@@ -63,27 +65,42 @@ class BeatStage:
             attribution_text: Optional non-blank CC-BY-4.0 source attribution text.
             total_duration: Optional narration duration in seconds for progress scaling.
             accent_color: Hex accent color for headers and progress bar fill.
+            palette: Optional `LucidiaPalette` or preset name governing canvas colors.
         """
         self._scene = scene
         self._layout = layout
         self._font_profile = font_profile
+        self._palette = resolve_palette(palette)
         self._total_duration = (
             float(total_duration) if total_duration is not None and total_duration > 0 else None
         )
-        self._accent_color = accent_color
+        self._accent_color = (
+            self._palette.accent_primary
+            if (palette is not None and accent_color == "#38BDF8")
+            else accent_color
+        )
         self._elapsed = 0.0
+        self._max_progress_frac = 0.03
         self._persistent_ids: set[int] = set()
         self._active_beat: list[Any] = []
+        self._footer_mob: Any = None
+        self._track_mob: Any = None
 
-        # Set dark slate studio backdrop instead of pure black `#000000`.
+        # Set palette studio backdrop instead of pure black `#000000`.
         cam = getattr(scene, "camera", None)
         if cam is not None and hasattr(cam, "background_color"):
-            cam.background_color = "#0B1120"
+            cam.background_color = self._palette.background
 
         # Pin optional CC-BY attribution footer inside bottom safe margin chrome.
         footer_top = layout.y_min_safe
         if attribution_text.strip():
-            footer = attribution_footer(attribution_text, layout=layout, font_profile=font_profile)
+            footer = attribution_footer(
+                attribution_text,
+                layout=layout,
+                font_profile=font_profile,
+                palette=self._palette,
+            )
+            self._footer_mob = footer
             scene.add(footer)
             _register_ids((footer,), self._persistent_ids)
             get_top = getattr(footer, "get_top", None)
@@ -99,13 +116,19 @@ class BeatStage:
         self._bar_left = round(-self._bar_width / 2.0, 6)
         self._content_y_min = self._bar_y + 0.06
         self._progress_fill: Any = None
+        track_color = (
+            self._palette.surface_alt
+            if self._palette.name == "studio_dark"
+            else self._palette.border
+        )
         manim = _load_manim()
         line_cls = getattr(manim, "Line", None)
+        # Ignore static track and fill lines during Gate A overlap checks.
         if callable(line_cls):
             track = line_cls(
                 [self._bar_left, self._bar_y, 0.0],
                 [self._bar_left + self._bar_width, self._bar_y, 0.0],
-                color="#1E293B",
+                color=track_color,
                 stroke_width=4.0,
             )
             fill = line_cls(
@@ -118,6 +141,7 @@ class BeatStage:
             fill._lucidia_ignore_telemetry = True
             scene.add(track, fill)
             _register_ids((track, fill), self._persistent_ids)
+            self._track_mob = track
             self._progress_fill = fill
 
     def _fit_content(self, content: Any, top_limit: float, bottom_limit: float) -> Any:
@@ -210,6 +234,10 @@ class BeatStage:
         record_scene_snapshot(self._scene, self._layout)
         return content
 
+    def _bar_coords(self) -> tuple[float, float, float]:
+        """Return `(bar_left, bar_y, bar_width)` for the timeline progress bar."""
+        return (self._bar_left, self._bar_y, self._bar_width)
+
     def hold(self, duration: float, *, total_duration: float | None = None) -> None:
         """Advance beat timing with smooth progress-bar motion instead of static waits.
 
@@ -226,7 +254,10 @@ class BeatStage:
             if total_duration is not None and total_duration > 0
             else (self._total_duration or max(target_elapsed, 1.0))
         )
-        frac = min(1.0, max(0.03, target_elapsed / max(0.1, denom)))
+        raw_frac = min(1.0, max(0.03, target_elapsed / max(0.1, denom)))
+        # Enforce strictly non-decreasing progress bar fill across dynamic total_duration overrides.
+        frac = max(self._max_progress_frac, raw_frac)
+        self._max_progress_frac = frac
         manim = _load_manim()
         # Grow active timeline bar fill proportionally to keep frames non-frozen.
         transform_cls = getattr(manim, "Transform", None)
@@ -237,12 +268,14 @@ class BeatStage:
             and callable(line_cls)
             and callable(getattr(self._scene, "play", None))
         ):
+            bar_left, bar_y, bar_w = self._bar_coords()
             target_bar = line_cls(
-                [self._bar_left, self._bar_y, 0.0],
-                [self._bar_left + self._bar_width * frac, self._bar_y, 0.0],
+                [bar_left, bar_y, 0.0],
+                [bar_left + bar_w * frac, bar_y, 0.0],
                 color=self._accent_color,
                 stroke_width=4.0,
             )
+            # Ignore dynamic progress fill geometry in Gate A mobject telemetry.
             target_bar._lucidia_ignore_telemetry = True
             self._scene.play(transform_cls(self._progress_fill, target_bar), run_time=dt)
         elif callable(getattr(self._scene, "wait", None)):

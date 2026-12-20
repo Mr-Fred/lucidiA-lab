@@ -19,6 +19,7 @@ from pydantic import (
     Field,
     StrictBool,
     StrictFloat,
+    StrictInt,
     ValidationError,
     field_validator,
 )
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 # Default loopback Ollama endpoint matching `src/adapters/ollama_transport.py`.
 _DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+_DEFAULT_CONTEXT_LENGTH = 16384
 
 
 # Enumerate every pipeline node role eligible for independent model routing.
@@ -76,6 +78,7 @@ class ModelEndpointSpec(BaseModel):
     temperature: StrictFloat = Field(default=0.1, ge=0.0, le=2.0)
     timeout_seconds: StrictFloat = Field(default=120.0, gt=0.0)
     base_url: str | None = None
+    num_ctx: StrictInt | None = Field(default=None, ge=1024)
 
     @field_validator("model_name")
     @classmethod
@@ -208,6 +211,7 @@ def _ep(
     temperature: float = 0.1,
     base_url: str | None = None,
     timeout_seconds: float = 120.0,
+    num_ctx: int | None = None,
 ) -> ModelEndpointSpec:
     """Build a `ModelEndpointSpec` concisely for built-in routing tables.
 
@@ -219,6 +223,7 @@ def _ep(
         temperature: Sampling temperature (defaults to `0.1` for v1 presets).
         base_url: Optional local transport base URL.
         timeout_seconds: Per-RPC timeout limit in seconds.
+        num_ctx: Optional Ollama context window override (`>= 1024`).
 
     Returns:
         Validated `ModelEndpointSpec` instance.
@@ -231,12 +236,18 @@ def _ep(
         temperature=temperature,
         base_url=base_url,
         timeout_seconds=timeout_seconds,
+        num_ctx=num_ctx,
     )
 
 
 # Helper constructing zero-cost loopback Ollama presets with explicit temperature.
 def _ollama_ep(
-    model_name: str, tier: ModelTier, *, temperature: float, timeout_seconds: float = 180.0
+    model_name: str,
+    tier: ModelTier,
+    *,
+    temperature: float,
+    timeout_seconds: float = 180.0,
+    num_ctx: int | None = None,
 ) -> ModelEndpointSpec:
     """Build a zero-cost loopback Ollama `ModelEndpointSpec`."""
     return _ep(
@@ -247,7 +258,19 @@ def _ollama_ep(
         temperature=temperature,
         base_url=_DEFAULT_OLLAMA_BASE_URL,
         timeout_seconds=timeout_seconds,
+        num_ctx=num_ctx,
     )
+
+
+# Apply GPU-tier `num_ctx` cleanly across all Ollama routes in a v2 profile.
+def _with_ollama_num_ctx(
+    routes: dict[NodeRole, ModelEndpointSpec], num_ctx: int
+) -> dict[NodeRole, ModelEndpointSpec]:
+    """Return a copy of `routes` binding `num_ctx` onto every Ollama endpoint."""
+    return {
+        role: (ep.model_copy(update={"num_ctx": num_ctx}) if ep.provider == "ollama" else ep)
+        for role, ep in routes.items()
+    }
 
 
 # Shared zero-cost deterministic gate and local Piper / Kokoro TTS endpoints.
@@ -331,48 +354,57 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         NodeRole.SCENE_CODER_ESCALATION: _GEMINI_HEAVY,
         NodeRole.VISION_CRITIC_GATE_B: _GEMINI_HEAVY,
     },
-    # Colab A100 (>= 35 GB VRAM): qwen3.8:27b + gemma4:31b + qwen3-coder:30b.
-    "local_a100_v2": {
-        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
-        NodeRole.STAGE1_BATCH_TRIAGE: _V2_QWEN38_27B_DET,
-        NodeRole.METADATA_PACKAGING: _V2_QWEN38_27B_DET,
-        NodeRole.BLUEPRINT_ARCHITECT: _V2_QWEN38_27B_GEN,
-        NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_31B_GEN,
-        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
-        NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
-        # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 31B for cross-family repair.
-        NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_31B_GEN,
-        NodeRole.VISION_CRITIC_GATE_B: _V2_GEMMA4_31B_CRITIC,
-    },
+    # Colab A100 (>= 35 GB VRAM): qwen3.8:27b + gemma4:31b + qwen3-coder:30b (32K context).
+    "local_a100_v2": _with_ollama_num_ctx(
+        {
+            NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+            NodeRole.STAGE1_BATCH_TRIAGE: _V2_QWEN38_27B_DET,
+            NodeRole.METADATA_PACKAGING: _V2_QWEN38_27B_DET,
+            NodeRole.BLUEPRINT_ARCHITECT: _V2_QWEN38_27B_GEN,
+            NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_31B_GEN,
+            NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+            NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+            NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
+            # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 31B for cross-family repair.
+            NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_31B_GEN,
+            NodeRole.VISION_CRITIC_GATE_B: _V2_GEMMA4_31B_CRITIC,
+        },
+        32768,
+    ),
     # Colab L4 (24 GB VRAM, ~42 GB disk): gemma4:26b + qwen3-coder:30b + qwen3-vl:8b-instruct.
-    "local_l4_v2": {
-        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
-        NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_26B_DET,
-        NodeRole.METADATA_PACKAGING: _V2_GEMMA4_26B_DET,
-        NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_26B_GEN,
-        NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_26B_GEN,
-        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
-        NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
-        # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 26B without extra disk pulls.
-        NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_26B_GEN,
-        NodeRole.VISION_CRITIC_GATE_B: _V2_QWEN3_VL_8B_CRITIC,
-    },
-    # Colab T4 (16 GB VRAM, ~14 GB disk): gemma4:12b + qwen3-vl:8b-instruct.
-    "local_t4_v2": {
-        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
-        NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_12B_DET,
-        NodeRole.METADATA_PACKAGING: _V2_GEMMA4_12B_DET,
-        NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_12B_GEN,
-        NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_12B_GEN,
-        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
-        NodeRole.SCENE_CODER_INITIAL: _V2_GEMMA4_12B_GEN,
-        # Escalate Attempt >= 3 on T4 with heavier tier and 240s extended repair timeout.
-        NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_12B_ESCALATION,
-        NodeRole.VISION_CRITIC_GATE_B: _V2_QWEN3_VL_8B_CRITIC,
-    },
+    "local_l4_v2": _with_ollama_num_ctx(
+        {
+            NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+            NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_26B_DET,
+            NodeRole.METADATA_PACKAGING: _V2_GEMMA4_26B_DET,
+            NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_26B_GEN,
+            NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_26B_GEN,
+            NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+            NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+            NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
+            # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 26B without extra disk pulls.
+            NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_26B_GEN,
+            NodeRole.VISION_CRITIC_GATE_B: _V2_QWEN3_VL_8B_CRITIC,
+        },
+        24576,
+    ),
+    # Colab T4 (16 GB VRAM, ~14 GB disk): gemma4:12b + qwen3-vl:8b-instruct (16K context).
+    "local_t4_v2": _with_ollama_num_ctx(
+        {
+            NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+            NodeRole.STAGE1_BATCH_TRIAGE: _V2_GEMMA4_12B_DET,
+            NodeRole.METADATA_PACKAGING: _V2_GEMMA4_12B_DET,
+            NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_12B_GEN,
+            NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_12B_GEN,
+            NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+            NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+            NodeRole.SCENE_CODER_INITIAL: _V2_GEMMA4_12B_GEN,
+            # Escalate Attempt >= 3 on T4 with heavier tier and 240s extended repair timeout.
+            NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_12B_ESCALATION,
+            NodeRole.VISION_CRITIC_GATE_B: _V2_QWEN3_VL_8B_CRITIC,
+        },
+        16384,
+    ),
 }
 
 
@@ -432,12 +464,34 @@ def list_profile_ollama_models(profile_id: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+# Public helper returning the target Ollama context window for a routing profile.
+def context_length_for_profile(profile_id: str) -> int:
+    """Return the GPU-tier Ollama context length (`num_ctx`) for `profile_id`.
+
+    Args:
+        profile_id: Built-in routing profile identifier.
+
+    Returns:
+        Configured `num_ctx` (`32768` A100, `24576` L4, `16384` T4 / v1 fallback).
+
+    Raises:
+        ModelRoutingError: If `profile_id` is unknown.
+    """
+    profile = get_model_routing_profile(profile_id)
+    for role in NodeRole:
+        ep = profile.routes.get(role)
+        if ep is not None and ep.provider == "ollama" and ep.num_ctx is not None:
+            return int(ep.num_ctx)
+    return _DEFAULT_CONTEXT_LENGTH
+
+
 # Explicit sorted exports required by Ruff RUF022.
 __all__ = [
     "ModelEndpointSpec",
     "ModelRoutingProfile",
     "ModelTier",
     "NodeRole",
+    "context_length_for_profile",
     "get_model_routing_profile",
     "list_profile_ollama_models",
 ]

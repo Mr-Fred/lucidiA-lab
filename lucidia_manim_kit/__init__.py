@@ -6,6 +6,8 @@ loaded Manim component builders so CI stays fast without `manim` installed.
 
 from __future__ import annotations
 
+from lucidia_manim_kit.camera_stage import CameraStage
+
 # Re-export Manim CE v0.20+ lazy component builders.
 from lucidia_manim_kit.components import (
     architecture_dag,
@@ -15,6 +17,7 @@ from lucidia_manim_kit.components import (
     feature_cards,
     safe_text,
 )
+from lucidia_manim_kit.diagrams import callout_pointer, markup_highlight
 
 # Re-export pure Python layout, BeatClock, BeatStage, localization, and SRT primitives.
 from lucidia_manim_kit.layout import (
@@ -25,20 +28,37 @@ from lucidia_manim_kit.layout import (
     srt_from_alignment,
     wrap_localized_text,
 )
+from lucidia_manim_kit.palettes import (
+    EDITORIAL_LIGHT,
+    STUDIO_DARK,
+    LucidiaPalette,
+    lucide_icon,
+    resolve_palette,
+)
+
+# Re-export palette, diagram, and camera-stage helpers cleanly.
 from lucidia_manim_kit.stage import BeatStage
 
 # Explicit alphabetically sorted package exports required by Ruff RUF022.
 __all__ = [
+    "EDITORIAL_LIGHT",
+    "STUDIO_DARK",
     "BeatClock",
     "BeatStage",
+    "CameraStage",
     "CanvasLayout",
     "LocaleStringTable",
+    "LucidiaPalette",
     "architecture_dag",
     "attribution_footer",
+    "callout_pointer",
     "code_card",
     "dim_and_reveal_tex",
     "feature_cards",
     "load_scene_workspace",
+    "lucide_icon",
+    "markup_highlight",
+    "resolve_palette",
     "safe_text",
     "srt_from_alignment",
     "wrap_localized_text",

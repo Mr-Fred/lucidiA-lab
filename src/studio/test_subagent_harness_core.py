@@ -126,3 +126,133 @@ def test_scene_linter_catches_clock_string_layout_center_and_accepts_beat_stage(
     assert "only works on VMobjects" in joined
     assert "BeatClock.spend(t) needs float" in joined
     assert "BeatClock.at(word) requires a spoken word string" in joined
+
+
+# Verify PR #28.2: MovingCameraScene + CameraStage, VDict, forbidden 3D/always_redraw, num_ctx.
+def test_scene_linter_moving_camera_vdict_forbidden_3d_and_routing_num_ctx() -> None:
+    """Confirm PR #28.2 linter guardrails and GPU-tier model_routing `num_ctx` contracts."""
+    import pytest
+    from pydantic import ValidationError
+
+    from src.studio.exceptions import ModelRoutingError
+    from src.studio.model_routing import (
+        ModelEndpointSpec,
+        ModelTier,
+        NodeRole,
+        context_length_for_profile,
+        get_model_routing_profile,
+    )
+
+    # 1. MovingCameraScene + CameraStage + VDict["part"] + new kit symbols pass cleanly.
+    v28_ok = (
+        "from __future__ import annotations\n"
+        "from manim import Circle, Create, MovingCameraScene, Square, VDict, Write\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, EDITORIAL_LIGHT, STUDIO_DARK, callout_pointer,\n"
+        "    feature_cards, load_scene_workspace, lucide_icon, markup_highlight, resolve_palette,\n"
+        ")\n"
+        "class MotionScene(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette(EDITORIAL_LIGHT)\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt, palette=pal)\n"
+        "        cards = feature_cards(\n"
+        "            [('A', s.get('k1'))], layout=lyt, font_profile=fnt, cols=2\n"
+        "        )\n"
+        "        st.present(cards, header=s.get('k1'))\n"
+        "        vd = VDict([('a', Circle()), ('b', Square())])\n"
+        "        self.play(Create(vd['a']), Write(vd['b']))\n"
+        "        ptr = callout_pointer(vd['a'], s.get('k1'), layout=lyt, font_profile=fnt)\n"
+        "        lbl = markup_highlight(s.get('k1'), layout=lyt, font_profile=fnt)\n"
+        "        ico = lucide_icon('cpu')\n"
+        "        st.step_reveal([ptr, lbl, ico], [0.2, 0.4, 0.6])\n"
+        "        st.focus_zoom(vd['a'])\n"
+        "        st.dock_and_zoom(cards, vd)\n"
+        "        st.reveal_vdict_part(vd, 'a')\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        v28_ok, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    ).passed
+
+    # 2. ThreeDScene, MultiCamera, and always_redraw are strictly forbidden.
+    for bad_src in (
+        (
+            "from manim import ThreeDScene\n"
+            "class Bad3D(ThreeDScene):\n"
+            "    def construct(self) -> None:\n"
+            "        self.wait(0.2)\n"
+        ),
+        (
+            "from manim import MultiCamera\n"
+            "class BadMulti(MultiCamera):\n"
+            "    def construct(self) -> None:\n"
+            "        self.wait(0.2)\n"
+        ),
+        (
+            "from manim import Circle, Scene, always_redraw\n"
+            "class BadRedraw(Scene):\n"
+            "    def construct(self) -> None:\n"
+            "        self.add(always_redraw(lambda: Circle()))\n"
+        ),
+    ):
+        rep = lint_scene_candidate(bad_src, VisualStyle.MANIM_TECHNICAL)
+        joined = "\n".join(rep.issues)
+        assert not rep.passed
+        assert (
+            "Raw ThreeDScene, MultiCamera, and freehand always_redraw lambdas are forbidden; "
+            "use MovingCameraScene + CameraStage."
+        ) in joined
+
+    # 3. Trailing clear_beat after CameraStage focus_zoom / step_reveal is flagged cleanly.
+    trailing_clear = (
+        "from manim import Circle, MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace\n"
+        "class TrailingClear(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c = Circle()\n"
+        "        st.present(c, header=s.get('k1'))\n"
+        "        st.focus_zoom(c)\n"
+        "        st.clear_beat()\n"
+    )
+    trail_rep = lint_scene_candidate(
+        trailing_clear, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    )
+    assert not trail_rep.passed
+    assert any("Do NOT call stage.clear_beat()" in iss for iss in trail_rep.issues)
+
+    # 4. ModelEndpointSpec.num_ctx & context_length_for_profile scale strictly by GPU tier.
+    assert context_length_for_profile("local_a100_v2") == 32768
+    assert context_length_for_profile("local_l4_v2") == 24576
+    assert context_length_for_profile("local_t4_v2") == 16384
+    assert context_length_for_profile("local_ollama_gpu_v1") == 16384
+    for pid, expected_ctx in (
+        ("local_a100_v2", 32768),
+        ("local_l4_v2", 24576),
+        ("local_t4_v2", 16384),
+    ):
+        prof = get_model_routing_profile(pid)
+        for ep in prof.routes.values():
+            if ep.provider == "ollama":
+                assert ep.num_ctx == expected_ctx
+            else:
+                assert ep.num_ctx is None
+    for v1_pid in ("cloud_gemini_v1", "local_ollama_gpu_v1", "hybrid_ultra_v1"):
+        prof = get_model_routing_profile(v1_pid)
+        assert all(ep.num_ctx is None for ep in prof.routes.values())
+    assert (
+        get_model_routing_profile("local_l4_v2").resolve(NodeRole.SCENE_CODER_INITIAL).num_ctx
+        == 24576
+    )
+    with pytest.raises(ValidationError):
+        ModelEndpointSpec(
+            provider="ollama",
+            model_name="gemma4:12b",
+            tier=ModelTier.LITE_FAST,
+            zero_cost_local=True,
+            num_ctx=512,
+        )
+    with pytest.raises(ModelRoutingError):
+        context_length_for_profile("nonexistent_profile")

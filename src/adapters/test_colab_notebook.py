@@ -397,8 +397,8 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     for token in required_profile_tokens:
         assert token in ollama_cell, f"Cell 4 missing required profile token: {token!r}"
 
-    # Verify Cell 4 PROFILE_OLLAMA_MODELS stays synced with list_profile_ollama_models().
-    from src.studio.model_routing import list_profile_ollama_models
+    # Verify Cell 4 PROFILE_OLLAMA_MODELS and PROFILE_CONTEXT_LENGTH stay synced with routing.
+    from src.studio.model_routing import context_length_for_profile, list_profile_ollama_models
 
     cell4_tree = ast.parse(ollama_cell, filename="colab_cell_4.py")
     profile_models_node = next(
@@ -412,6 +412,21 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         assert profile_models_map[pid] == list_profile_ollama_models(pid), (
             f"Colab Cell 4 models drift for {pid}"
         )
+
+    profile_ctx_node = next(
+        node.value
+        for node in cell4_tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "PROFILE_CONTEXT_LENGTH" for t in node.targets)
+    )
+    profile_ctx_map = ast.literal_eval(profile_ctx_node)
+    assert profile_ctx_map == {
+        pid: context_length_for_profile(pid)
+        for pid in ("local_a100_v2", "local_l4_v2", "local_t4_v2", "local_ollama_gpu_v1")
+    }
+    assert "str(PROFILE_CONTEXT_LENGTH[ACTIVE_PROFILE])" in ollama_cell
+    assert '"OLLAMA_CONTEXT_LENGTH": "16384"' not in ollama_cell
+    assert ollama_cell.index("ACTIVE_PROFILE =") < ollama_cell.index('"serve"')
 
     # Cell 11 (index 10) performs WAL-safe .backup() on both lucidia.db and ADK_SESSION_DB.
     backup_cell = code_cells[10]

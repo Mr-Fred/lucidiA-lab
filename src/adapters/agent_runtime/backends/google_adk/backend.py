@@ -146,6 +146,7 @@ class GoogleAdkBackend:
             endpoint=endpoint,
             json_mode=single_pass and not adk_tools,
             think=bundle.config.think,
+            thinking_token_budget=bundle.config.thinking_token_budget,
         )
         agent = LlmAgent(
             name=bundle.config.name,

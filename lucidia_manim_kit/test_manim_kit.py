@@ -18,16 +18,24 @@ from typing import Any
 import pytest
 
 from lucidia_manim_kit import (
+    EDITORIAL_LIGHT,
+    STUDIO_DARK,
     BeatClock,
     BeatStage,
+    CameraStage,
     CanvasLayout,
     LocaleStringTable,
+    LucidiaPalette,
     architecture_dag,
     attribution_footer,
+    callout_pointer,
     code_card,
     dim_and_reveal_tex,
     feature_cards,
     load_scene_workspace,
+    lucide_icon,
+    markup_highlight,
+    resolve_palette,
     safe_text,
     srt_from_alignment,
     wrap_localized_text,
@@ -965,6 +973,17 @@ def test_m26_2_attribution_compaction_group_blind_spots_and_dividers(
     assert _compact_attribution_text("Source: Example Org (CC-BY-4.0)") == "Example Org • CC-BY-4.0"
     assert _compact_attribution_text("CC-BY-4.0") == "CC-BY-4.0"
     assert _compact_attribution_text("Source (CC-BY-4.0)") == "Source (CC-BY-4.0)"
+    # Already-compacted bullet strings > 28 chars must stay idempotent without "• •".
+    already_compact = "Example Org • CC-BY-4.0 • example.com"
+    assert len(already_compact) > 28
+    assert _compact_attribution_text(already_compact) == already_compact
+    compacted = _compact_attribution_text(
+        "Source: Example Org (CC-BY-4.0) — https://developer.chrome.com/blog/how-we-built-it"
+    )
+    assert _compact_attribution_text(compacted) == compacted
+    assert "• •" not in _compact_attribution_text(
+        "Source: Example Org • CC-BY-4.0 — https://example.com/post"
+    )
 
     mod = _install_geo_manim(monkeypatch)
     ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
@@ -1122,3 +1141,335 @@ def test_punctuation_aware_and_char_bounded_srt_captions() -> None:
         srt_from_alignment(punct_track, max_chars_per_cue=0)
     with pytest.raises(ValueError, match="max_chars_per_cue"):
         srt_from_alignment(punct_track, max_chars_per_cue=True)
+
+
+# Install extended Manim stubs supporting MovingCameraScene, MarkupText, VDict, and Create/Write.
+def _install_camera_manim(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """Install geometry-accurate `MovingCameraScene` and rich-component Manim stubs."""
+    mod = _install_geo_manim(monkeypatch)
+    base_mob = mod.Text("x").__class__.__mro__[1]
+    base_group = mod.Group
+    base_scene = mod.Scene
+    base_anim = mod.FadeIn(None).__class__.__mro__[1]
+
+    class _ChainAnim:
+        def __init__(self, mob: Any) -> None:
+            self._mob = mob
+
+        def scale(self, factor: float) -> _ChainAnim:
+            self._mob.scale(factor)
+            return self
+
+        def move_to(self, pos: list[float]) -> _ChainAnim:
+            self._mob.move_to(pos)
+            return self
+
+    # Upgrade _GeoMob.animate so `.scale(...).move_to(...)` chains work seamlessly.
+    base_mob.animate = property(lambda self: _ChainAnim(self))
+
+    class _Code(base_mob):  # type: ignore[misc,valid-type]
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(width=4.0, height=1.5, **kwargs)
+
+    class _MarkupText(base_mob):  # type: ignore[misc,valid-type]
+        def __init__(self, text: str, **kwargs: Any) -> None:
+            w = max(0.6, len(text) * 0.14)
+            super().__init__(width=w, height=0.45, text=text, **kwargs)
+
+    class _Circle(base_mob):  # type: ignore[misc,valid-type]
+        def __init__(self, radius: float = 0.2, **kwargs: Any) -> None:
+            super().__init__(width=radius * 2.0, height=radius * 2.0, **kwargs)
+
+    class _Rectangle(base_mob):  # type: ignore[misc,valid-type]
+        def __init__(self, width: float = 1.0, height: float = 0.5, **kwargs: Any) -> None:
+            super().__init__(width=width, height=height, **kwargs)
+
+    class _VGroup(base_group):  # type: ignore[misc,valid-type]
+        pass
+
+    class _VDict(base_group):  # type: ignore[misc,valid-type]
+        def __init__(self, mapping: dict[str, Any] | None = None) -> None:
+            self.submob_dict = dict(mapping or {})
+            super().__init__(*self.submob_dict.values())
+
+        def __getitem__(self, key: str) -> Any:
+            return self.submob_dict[key]
+
+    class _Create(base_anim):  # type: ignore[misc,valid-type]
+        def __init__(self, target: Any, *extra: Any, **kwargs: Any) -> None:
+            if type(target).__name__ == "Group":
+                raise TypeError("Create(Group(...)) is unsupported in Manim CE.")
+            super().__init__(target, *extra, **kwargs)
+
+    class _Write(base_anim):  # type: ignore[misc,valid-type]
+        def __init__(self, target: Any, *extra: Any, **kwargs: Any) -> None:
+            if type(target).__name__ == "Group":
+                raise TypeError("Write(Group(...)) is unsupported in Manim CE.")
+            super().__init__(target, *extra, **kwargs)
+
+    class _MovingCameraScene(base_scene):  # type: ignore[misc,valid-type]
+        def __init__(self, layout: CanvasLayout) -> None:
+            super().__init__()
+            frame = _Rectangle(width=layout.frame_width, height=layout.frame_height)
+            self.camera = types.SimpleNamespace(background_color="#000000", frame=frame)
+
+        def add_foreground_mobjects(self, *mobs: Any) -> None:
+            for mob in mobs:
+                if mob not in self.foreground_mobjects:
+                    self.foreground_mobjects.append(mob)
+
+        def play(self, *anims: Any, **kwargs: Any) -> None:
+            dt = float(kwargs.get("run_time", 1.0))
+            self.renderer.time += dt
+            for anim in anims:
+                if isinstance(anim, (_Create, _Write, mod.FadeIn)):
+                    if anim.target not in self.mobjects:
+                        self.mobjects.append(anim.target)
+                elif isinstance(anim, mod.FadeOut) and anim.target in self.mobjects:
+                    self.mobjects.remove(anim.target)
+            self.plays.append((anims, kwargs))
+
+    _Code.__name__ = "Code"
+    _MarkupText.__name__ = "MarkupText"
+    _Circle.__name__ = "Circle"
+    _Rectangle.__name__ = "Rectangle"
+    _VGroup.__name__ = "VGroup"
+    _VDict.__name__ = "VDict"
+    _Create.__name__ = "Create"
+    _Write.__name__ = "Write"
+    mod.RoundedRectangle.__name__ = "RoundedRectangle"
+    mod.Code = _Code  # type: ignore[attr-defined]
+    mod.MarkupText = _MarkupText  # type: ignore[attr-defined]
+    mod.Circle = _Circle  # type: ignore[attr-defined]
+    mod.Rectangle = _Rectangle  # type: ignore[attr-defined]
+    mod.VGroup = _VGroup  # type: ignore[attr-defined]
+    mod.VDict = _VDict  # type: ignore[attr-defined]
+    mod.Create = _Create  # type: ignore[attr-defined]
+    mod.Write = _Write  # type: ignore[attr-defined]
+    mod.MovingCameraScene = _MovingCameraScene  # type: ignore[attr-defined]
+    return mod
+
+
+# Verify palettes, clean-room Lucide glyphs, and zero top-level manim imports.
+def test_m28_1_palettes_lucide_icons_and_lazy_imports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `EDITORIAL_LIGHT`, `STUDIO_DARK`, `resolve_palette`, and `lucide_icon`."""
+    # Ensure new kit modules contain zero top-level or module-level manim imports.
+    for fname in ("palettes.py", "camera_stage.py", "diagrams.py"):
+        tree = ast.parse((_KIT_DIR / fname).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(alias.name != "manim" for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert (node.module or "").split(".")[0] != "manim"
+
+    assert isinstance(EDITORIAL_LIGHT, LucidiaPalette)
+    assert EDITORIAL_LIGHT.background == "#FAF7F2"
+    assert EDITORIAL_LIGHT.text_primary == "#1E293B"
+    assert EDITORIAL_LIGHT.accent_primary == "#2563EB"
+    assert EDITORIAL_LIGHT.code_formatter_style == "monokai"
+    assert STUDIO_DARK.background == "#0B1120"
+    assert resolve_palette(None) is STUDIO_DARK
+    assert resolve_palette("light") is EDITORIAL_LIGHT
+    assert resolve_palette("editorial_light") is EDITORIAL_LIGHT
+    assert resolve_palette("dark") is STUDIO_DARK
+    assert resolve_palette(EDITORIAL_LIGHT) is EDITORIAL_LIGHT
+    with pytest.raises(RenderError, match="Unknown palette"):
+        resolve_palette("neon")
+
+    mod = _install_camera_manim(monkeypatch)
+    icon_names = ("cpu", "database", "arrow_right", "check", "alert", "clock", "layers", "code")
+    scene = mod.Scene()
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    for idx, name in enumerate(icon_names):
+        icon = lucide_icon(name, color=EDITORIAL_LIGHT.accent_primary, size=0.40)
+        assert getattr(icon, "_lucidia_atomic_box", False) is True
+        assert getattr(icon, "_lucidia_label", "") == f"icon:{name}"
+        assert max(icon.width, icon.height) == pytest.approx(0.40, abs=1e-4)
+        icon.move_to([-4.0 + idx * 1.1, 0.0, 0.0])
+        scene.add(icon)
+    boxes = extract_scene_bounding_boxes(scene, ly)
+    assert len(boxes) == len(icon_names)
+    assert {b.label for b in boxes} == {f"icon:{n}" for n in icon_names}
+
+    with pytest.raises(ValueError, match="size"):
+        lucide_icon("cpu", size=0.0)
+    with pytest.raises(RenderError, match="Unknown Lucide icon"):
+        lucide_icon("rocket")
+
+
+# Verify 2D feature_cards grid, palette builders, markup_highlight, and callout_pointer.
+def test_m28_1_2d_feature_cards_markup_highlight_and_callout_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 2D `feature_cards`, `EDITORIAL_LIGHT` styling, `markup_highlight`, and callouts."""
+    mod = _install_camera_manim(monkeypatch)
+    ly_16 = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    ly_9 = CanvasLayout.for_aspect(AspectProfile.PORTRAIT_9X16)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. 4 cards in 16:9 default to a 2x2 grid with zero pairwise overlap and light styling.
+    cards_4 = [("One", "First"), ("Two", "Second"), ("Three", "Third"), ("Four", "Fourth")]
+    grid = feature_cards(cards_4, layout=ly_16, font_profile=en, palette="light")
+    scene = mod.Scene()
+    scene.add(grid)
+    boxes = extract_scene_bounding_boxes(scene, ly_16)
+    assert len(boxes) == 4
+    assert all(not b.clips_margin(ly_16.safe_margin) for b in boxes)
+    for i in range(4):
+        for j in range(i + 1, 4):
+            assert boxes[i].iou(boxes[j]) == 0.0
+    # Verify 2x2 arrangement has distinct top/bottom rows and left/right columns.
+    ys = sorted({round(b.y_min, 2) for b in boxes})
+    xs = sorted({round(b.x_min, 2) for b in boxes})
+    assert len(ys) == 2 and len(xs) == 2
+    assert grid.children[0].children[0].kwargs["stroke_color"] == EDITORIAL_LIGHT.accent_primary
+    assert grid.children[0].children[0].kwargs["fill_color"] == EDITORIAL_LIGHT.surface
+
+    # Explicit cols=3 and 9:16 single-column fallback stay overlap-free.
+    scene_p = mod.Scene()
+    scene_p.add(feature_cards(cards_4, layout=ly_9, font_profile=en, cols=None))
+    p_boxes = extract_scene_bounding_boxes(scene_p, ly_9)
+    assert len(p_boxes) == 4
+    assert all(not b.clips_margin(ly_9.safe_margin) for b in p_boxes)
+
+    # Palette-enabled code_card, architecture_dag, safe_text, and attribution_footer.
+    dag = architecture_dag(
+        [("a", "In"), ("b", "Out")], [("a", "b")], layout=ly_16, font_profile=en, palette="light"
+    )
+    assert dag.children[0].children[0].kwargs["fill_color"] == EDITORIAL_LIGHT.surface_alt
+    cc = code_card("x = 1", layout=ly_16, font_profile=en, palette=EDITORIAL_LIGHT)
+    cfg = cc.children[0].kwargs["background_config"]
+    assert cfg["stroke_color"] == EDITORIAL_LIGHT.accent_primary
+    stxt = safe_text("Hello", layout=ly_16, font_profile=en, palette="light")
+    assert stxt.kwargs["color"] == EDITORIAL_LIGHT.text_primary
+
+    # 2. markup_highlight resolves role colors, escapes bare `&`, and rejects malformed XML.
+    mk = markup_highlight(
+        'Fast & <span foreground="accent_primary">clean</span> '
+        '<span foreground="warning">alert</span>',
+        layout=ly_16,
+        font_profile=en,
+        palette=EDITORIAL_LIGHT,
+    )
+    assert EDITORIAL_LIGHT.accent_primary in mk.kwargs["text"]
+    assert EDITORIAL_LIGHT.accent_warning in mk.kwargs["text"]
+    assert "&amp;" in mk.kwargs["text"]
+    assert mk.kwargs["color"] == EDITORIAL_LIGHT.text_primary
+    with pytest.raises(RenderError, match="Invalid Pango XML"):
+        markup_highlight("<span>unclosed", layout=ly_16, font_profile=en)
+
+    # 3. callout_pointer clamps pills inside CanvasLayout and ignores arrow telemetry.
+    edge_target = mod.RoundedRectangle(width=2.0, height=1.0).move_to([6.2, 3.2, 0.0])
+    for direction in ("up", "down", "left", "right"):
+        cp = callout_pointer(
+            edge_target,
+            "Hot path",
+            layout=ly_16,
+            font_profile=en,
+            direction=direction,
+            palette=EDITORIAL_LIGHT,
+        )
+        pill, arrow = cp.children
+        assert getattr(pill, "_lucidia_atomic_box", False) is True
+        assert getattr(arrow, "_lucidia_ignore_telemetry", False) is True
+        sc = mod.Scene()
+        sc.add(cp)
+        cboxes = extract_scene_bounding_boxes(sc, ly_16)
+        assert len(cboxes) == 1
+        assert cboxes[0].label == "callout:Hot path"
+        assert not cboxes[0].clips_margin(ly_16.safe_margin)
+
+
+# Verify BeatStage monotonicity, CameraStage methods, HUD pinning, and zoomed telemetry.
+def test_m28_1_camera_stage_and_zoomed_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify monotonic progress bar, `CameraStage` framing/sync, and zoomed telemetry."""
+    mod = _install_camera_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    align = _make_alignment("en-US")
+
+    # 1. BeatStage enforces strictly monotonic _max_progress_frac and EDITORIAL_LIGHT palette.
+    plain_scene = mod.Scene()
+    bstage = BeatStage(
+        plain_scene, layout=ly, font_profile=en, total_duration=4.0, palette=EDITORIAL_LIGHT
+    )
+    assert plain_scene.camera.background_color == "#FAF7F2"
+    bstage.hold(2.0)
+    peak_frac = bstage._max_progress_frac
+    assert peak_frac >= 0.5
+    bstage.hold(0.5, total_duration=200.0)
+    assert bstage._max_progress_frac == peak_frac
+
+    # 2. CameraStage pins HUD to MovingCameraScene and drives focus_zoom + restore.
+    mscene = mod.MovingCameraScene(ly)
+    cstage = CameraStage(
+        mscene,
+        layout=ly,
+        font_profile=en,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=align.total_duration_seconds,
+        palette="light",
+    )
+    assert getattr(cstage._footer_mob, "_lucidia_camera_hud", False) is True
+    assert cstage._footer_mob in mscene.foreground_mobjects
+
+    node_a = mod.RoundedRectangle(width=2.0, height=1.2).move_to([-3.2, 0.8, 0.0])
+    node_b = mod.RoundedRectangle(width=2.0, height=1.2).move_to([3.5, 0.8, 0.0])
+    cstage.present(mod.Group(node_a, node_b), enter_time=0.3)
+
+    # Zoom onto node_a without restoring first to verify zoomed telemetry & HUD pinning.
+    expected_x = node_a.get_center()[0]
+    cstage.focus_zoom(node_a, scale_factor=0.5, duration=0.4, hold_duration=0.2, restore=False)
+    assert mscene.camera.frame.get_center()[0] == pytest.approx(expected_x, abs=1e-4)
+    assert mscene.camera.frame.width == pytest.approx(ly.frame_width * 0.5, abs=1e-4)
+    zoom_boxes = extract_scene_bounding_boxes(mscene, ly)
+    # node_b at +3.5 is completely outside zoomed viewport [-6.75, 0.35], so skipped!
+    assert len([b for b in zoom_boxes if b.label == "RoundedRectangle"]) == 1
+    footer_zoom = next(b for b in zoom_boxes if b.label == "footer:CC-BY-4.0")
+    assert not footer_zoom.clips_margin(ly.safe_margin)
+
+    # Verify standalone screen-pinned HUD (_lucidia_hud_world_locked=False) never false-clips.
+    hud_scene = mod.MovingCameraScene(ly)
+    hud_scene.camera.frame.scale(0.5).move_to([3.0, 2.0, 0.0])
+    screen_hud = mod.Text("Pinned HUD").move_to([0.0, -3.40, 0.0])
+    screen_hud._lucidia_camera_hud = True
+    hud_scene.add(screen_hud)
+    hud_boxes = extract_scene_bounding_boxes(hud_scene, ly)
+    assert len(hud_boxes) == 1 and not hud_boxes[0].clips_margin(ly.safe_margin)
+
+    # Restoring zoom returns camera.frame cleanly to origin & full width.
+    cstage.focus_zoom(node_a, scale_factor=0.5, duration=0.4, restore=True)
+    assert mscene.camera.frame.get_center()[0] == pytest.approx(0.0, abs=1e-4)
+    assert mscene.camera.frame.width == pytest.approx(ly.frame_width, abs=1e-4)
+
+    # 3. step_reveal syncs via alignment word cues & avoids Create(Group) TypeError.
+    t1, t2 = mod.Text("Step A"), mod.Group(mod.RoundedRectangle(width=1.5, height=0.8))
+    cstage.step_reveal(
+        [t1, t2], [align.at_word("requête"), align.at_word("finale")], reveal_style="create"
+    )
+    assert cstage._elapsed >= align.at_word("finale")
+
+    # 4. dock_and_zoom separates primary and detail cleanly for left and top docking.
+    for side in ("left", "top"):
+        p_mob = mod.RoundedRectangle(width=5.0, height=3.0)
+        d_mob = mod.RoundedRectangle(width=5.0, height=3.0)
+        cstage.present(p_mob, enter_time=0.2)
+        cstage.dock_and_zoom(p_mob, d_mob, dock_side=side, dock_scale=0.5)
+        dboxes = [
+            b for b in extract_scene_bounding_boxes(mscene, ly) if b.label == "RoundedRectangle"
+        ]
+        assert len(dboxes) == 2 and dboxes[0].iou(dboxes[1]) == 0.0
+        assert all(not b.clips_margin(ly.safe_margin) for b in dboxes)
+
+    # 5. reveal_vdict_part reveals named VDict child and fails closed on missing key.
+    vd = mod.VDict({"head": mod.Text("Header"), "body": mod.Text("Detail")})
+    cstage.reveal_vdict_part(vd, "head", anim="write")
+    assert vd["head"] in mscene.mobjects
+    with pytest.raises(RenderError, match="Unknown VDict"):
+        cstage.reveal_vdict_part(vd, "missing")
+
+    # 6. Plain Scene focus_zoom falls back safely to BeatStage.spotlight.
+    cstage_plain = CameraStage(plain_scene, layout=ly, font_profile=en)
+    box_plain = mod.RoundedRectangle(width=2.0, height=1.0)
+    cstage_plain.focus_zoom(box_plain, duration=0.4)
+    assert box_plain.width == pytest.approx(2.0, abs=1e-6)

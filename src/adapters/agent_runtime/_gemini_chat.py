@@ -120,6 +120,8 @@ async def call_gemini_chat(
     messages: Sequence[ChatMessage],
     tools: Sequence[ToolDeclaration],
     json_mode: bool,
+    think: bool | None = None,
+    thinking_token_budget: int | None = None,
 ) -> ChatResponse:
     """Invoke `google.genai` async chat completion and normalize into `ChatResponse`.
 
@@ -129,6 +131,8 @@ async def call_gemini_chat(
         messages: Multi-turn conversation messages.
         tools: Tool declarations available to the model.
         json_mode: Whether to request JSON MIME type when `tools` is empty.
+        think: Optional thinking flag enabling bounded thinking on cloud Gemini.
+        thinking_token_budget: Optional `0..8192` thinking token cap applied when `think=True`.
 
     Returns:
         Normalized `ChatResponse`.
@@ -154,6 +158,14 @@ async def call_gemini_chat(
     # Disable automatic function calling so runtime/ADK owns tool execution strictly.
     if (afc_cls := getattr(types, "AutomaticFunctionCallingConfig", None)) is not None:
         cfg_kw["automatic_function_calling"] = afc_cls(disable=True)
+    # Wire bounded ThinkingConfig only on cloud Gemini when think=True and budget is provided.
+    if (
+        think is True
+        and thinking_token_budget is not None
+        and (thinking_cls := getattr(types, "ThinkingConfig", None)) is not None
+    ):
+        bounded_budget = max(0, min(8192, int(thinking_token_budget)))
+        cfg_kw["thinking_config"] = thinking_cls(thinking_budget=bounded_budget)
     if tools:
         decls = [
             types.FunctionDeclaration(

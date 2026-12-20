@@ -249,37 +249,91 @@ def _framed_card_label(children: list[Any]) -> str | None:
     return f"card:{snippet[:28]}"
 
 
+# Resolve active camera viewport `(cx, cy, w, h)` and whether camera is zoomed/panned.
+def _resolve_camera_viewport(
+    scene: Any, layout: CanvasLayout
+) -> tuple[tuple[float, float, float, float], bool]:
+    """Return `((cam_cx, cam_cy, cam_w, cam_h), is_zoomed_or_panned)` from `camera.frame`."""
+    default_vp = (0.0, 0.0, layout.frame_width, layout.frame_height)
+    frame = getattr(getattr(scene, "camera", None), "frame", None)
+    if frame is None:
+        return (default_vp, False)
+    center_fn = getattr(frame, "get_center", None)
+    pos = center_fn() if callable(center_fn) else getattr(frame, "pos", [0.0, 0.0, 0.0])
+    cx, cy = float(pos[0]), float(pos[1])
+    w, h = float(getattr(frame, "width", 0.0) or 0.0), float(getattr(frame, "height", 0.0) or 0.0)
+    if (w <= 0.0 or h <= 0.0) and (f_bounds := _mob_bounds(frame)) is not None:
+        w = w if w > 0.0 else (f_bounds[1] - f_bounds[0])
+        h = h if h > 0.0 else (f_bounds[3] - f_bounds[2])
+    if w > 0.0 and h <= 0.0:
+        h = w * (layout.frame_height / layout.frame_width)
+    elif h > 0.0 and w <= 0.0:
+        w = h * (layout.frame_width / layout.frame_height)
+    if w <= 0.0 or h <= 0.0:
+        return (default_vp, False)
+    moved = any(abs(a - b) > 1e-4 for a, b in zip((cx, cy, w, h), default_vp, strict=True))
+    return ((cx, cy, w, h), moved)
+
+
+# Return True when world bounds lie completely outside the active camera viewport.
+def _outside_viewport(
+    b: tuple[float, float, float, float], vp: tuple[float, float, float, float]
+) -> bool:
+    """Return True if `b` has zero overlap with `vp`."""
+    return (
+        b[1] <= vp[0] - vp[2] / 2.0
+        or b[0] >= vp[0] + vp[2] / 2.0
+        or b[3] <= vp[1] - vp[3] / 2.0
+        or b[2] >= vp[1] + vp[3] / 2.0
+    )
+
+
+# Map world bounds into clamped `[0.0, 1.0]` coordinates relative to `vp`.
+def _normalize_bounds(
+    b: tuple[float, float, float, float], vp: tuple[float, float, float, float]
+) -> tuple[float, float, float, float]:
+    """Normalize `(xl, xr, yb, yt)` against `(cx, cy, vw, vh)` into `(x0, y0, x1, y1)`."""
+    cx, cy, vw, vh = vp
+    x0, x1 = _clamp_span((b[0] - (cx - vw / 2.0)) / vw, (b[1] - (cx - vw / 2.0)) / vw)
+    y0, y1 = _clamp_span(((cy + vh / 2.0) - b[3]) / vh, ((cy + vh / 2.0) - b[2]) / vh)
+    return (x0, y0, x1, y1)
+
+
 # Recursively collect normalized BoundingBox telemetry from scene mobjects.
-def _collect_mob_boxes(mob: Any, layout: CanvasLayout, out: list[BoundingBox]) -> None:
+def _collect_mob_boxes(
+    mob: Any,
+    layout: CanvasLayout,
+    out: list[BoundingBox],
+    *,
+    viewport: tuple[float, float, float, float] | None = None,
+    screen_viewport: tuple[float, float, float, float] | None = None,
+    zoomed: bool = False,
+) -> None:
     """Collect atomic leaf or card `BoundingBox` entries into `out`."""
     if mob is None or getattr(mob, "_lucidia_ignore_telemetry", False):
         return
     cls_name = type(mob).__name__
     if cls_name in _CONNECTOR_CLASSES:
         return
+    scr_vp = screen_viewport or (0.0, 0.0, layout.frame_width, layout.frame_height)
+    cam_vp = viewport or scr_vp
+    is_hud = bool(getattr(mob, "_lucidia_camera_hud", False))
+    world_locked = bool(getattr(mob, "_lucidia_hud_world_locked", False))
+    active_vp = scr_vp if (is_hud and not world_locked) else cam_vp
+    skip_offscreen = zoomed and not is_hud
     # Emit non-ignored Line/DashedLine mobjects as `divider:{cls_name}` sliver boxes.
     if cls_name in _LINE_CLASSES:
         if not _is_visible(mob, is_container=False):
             return
         line_bounds = _mob_bounds(mob, allow_line_sliver=True)
-        if line_bounds is None:
+        if line_bounds is None or (skip_offscreen and _outside_viewport(line_bounds, active_vp)):
             return
-        xl, xr, yb, yt = line_bounds
-        x0, x1 = _clamp_span(
-            (xl + layout.frame_width / 2.0) / layout.frame_width,
-            (xr + layout.frame_width / 2.0) / layout.frame_width,
-        )
-        y0, y1 = _clamp_span(
-            (layout.frame_height / 2.0 - yt) / layout.frame_height,
-            (layout.frame_height / 2.0 - yb) / layout.frame_height,
-        )
+        x0, y0, x1, y1 = _normalize_bounds(line_bounds, active_vp)
         explicit = getattr(mob, "_lucidia_label", None)
-        label = (
-            explicit.strip()[:48]
-            if isinstance(explicit, str) and explicit.strip()
-            else f"divider:{cls_name}"
+        lbl = explicit.strip()[:48] if isinstance(explicit, str) and explicit.strip() else ""
+        out.append(
+            BoundingBox(x_min=x0, y_min=y0, x_max=x1, y_max=y1, label=lbl or f"divider:{cls_name}")
         )
-        out.append(BoundingBox(x_min=x0, y_min=y0, x_max=x1, y_max=y1, label=label))
         return
     children = _children_of(mob)
     atomic = bool(getattr(mob, "_lucidia_atomic_box", False))
@@ -295,38 +349,26 @@ def _collect_mob_boxes(mob: Any, layout: CanvasLayout, out: list[BoundingBox]) -
         xl, xr, yb, yt = bounds
         if (xr - xl) >= 0.85 * layout.frame_width and (yt - yb) >= 0.85 * layout.frame_height:
             return
+    if bounds is not None and skip_offscreen and _outside_viewport(bounds, active_vp):
+        return
 
     if atomic or is_leaf_text or not children:
         if bounds is None:
             return
-        xl, xr, yb, yt = bounds
-        x0, x1 = _clamp_span(
-            (xl + layout.frame_width / 2.0) / layout.frame_width,
-            (xr + layout.frame_width / 2.0) / layout.frame_width,
-        )
-        y0, y1 = _clamp_span(
-            (layout.frame_height / 2.0 - yt) / layout.frame_height,
-            (layout.frame_height / 2.0 - yb) / layout.frame_height,
-        )
+        x0, y0, x1, y1 = _normalize_bounds(bounds, active_vp)
         out.append(BoundingBox(x_min=x0, y_min=y0, x_max=x1, y_max=y1, label=_mob_label(mob)))
         return
 
     card_label = _framed_card_label(children)
     if card_label is not None and bounds is not None:
-        xl, xr, yb, yt = bounds
-        x0, x1 = _clamp_span(
-            (xl + layout.frame_width / 2.0) / layout.frame_width,
-            (xr + layout.frame_width / 2.0) / layout.frame_width,
-        )
-        y0, y1 = _clamp_span(
-            (layout.frame_height / 2.0 - yt) / layout.frame_height,
-            (layout.frame_height / 2.0 - yb) / layout.frame_height,
-        )
+        x0, y0, x1, y1 = _normalize_bounds(bounds, active_vp)
         out.append(BoundingBox(x_min=x0, y_min=y0, x_max=x1, y_max=y1, label=card_label))
         return
 
     for child in children:
-        _collect_mob_boxes(child, layout, out)
+        _collect_mob_boxes(
+            child, layout, out, viewport=cam_vp, screen_viewport=scr_vp, zoomed=zoomed
+        )
 
 
 # Read current Manim scene timeline timestamp from renderer.time or scene.time.
@@ -416,13 +458,17 @@ def extract_scene_bounding_boxes(scene: Any, layout: CanvasLayout) -> tuple[Boun
         Tuple of normalized `BoundingBox` records excluding connectors and backdrops.
     """
     out: list[BoundingBox] = []
+    screen_vp = (0.0, 0.0, layout.frame_width, layout.frame_height)
+    cam_vp, zoomed = _resolve_camera_viewport(scene, layout)
     # Deduplicate top-level + foreground mobjects while preserving scene draw order.
     seen: set[int] = set()
     for mob in (*getattr(scene, "mobjects", ()), *getattr(scene, "foreground_mobjects", ())):
         if id(mob) in seen:
             continue
         seen.add(id(mob))
-        _collect_mob_boxes(mob, layout, out)
+        _collect_mob_boxes(
+            mob, layout, out, viewport=cam_vp, screen_viewport=screen_vp, zoomed=zoomed
+        )
     return tuple(_collapse_enclosing_frames(out))
 
 

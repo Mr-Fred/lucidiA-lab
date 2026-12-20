@@ -17,11 +17,32 @@ _ARROW_KW_NAMES = frozenset({"start", "end", "start_point", "end_point"})
 _KIT_SYMBOLS = frozenset(
     {
         "BeatStage",
+        "CameraStage",
+        "EDITORIAL_LIGHT",
+        "LucidiaPalette",
+        "STUDIO_DARK",
         "architecture_dag",
         "attribution_footer",
+        "callout_pointer",
         "feature_cards",
         "load_scene_workspace",
+        "lucide_icon",
+        "markup_highlight",
+        "resolve_palette",
         "safe_text",
+    }
+)
+_STAGE_CLASSES = frozenset({"BeatStage", "CameraStage"})
+_STAGE_ACTION_METHODS = frozenset(
+    {
+        "dock_and_zoom",
+        "focus_zoom",
+        "hold",
+        "hold_until",
+        "present",
+        "reveal_vdict_part",
+        "spotlight",
+        "step_reveal",
     }
 )
 # Constructor/kit names that return Manim mobjects rather than plain strings.
@@ -29,15 +50,20 @@ _MOBJECT_CALLS = frozenset(
     {
         "Circle",
         "Group",
+        "MarkupText",
         "Rectangle",
         "RoundedRectangle",
         "Text",
+        "VDict",
         "VGroup",
         "architecture_dag",
         "attribution_footer",
+        "callout_pointer",
         "code_card",
         "dim_and_reveal_tex",
         "feature_cards",
+        "lucide_icon",
+        "markup_highlight",
         "safe_text",
     }
 )
@@ -105,7 +131,7 @@ def _collect_bindings(tree: ast.Module, aliases: dict[str, str]) -> tuple[set[st
                 and isinstance(tgt.elts[2], ast.Name)
             ):
                 string_vars.add(tgt.elts[2].id)
-        elif canon == "BeatStage":
+        elif canon in _STAGE_CLASSES:
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name):
                     stage_vars.add(tgt.id)
@@ -220,7 +246,7 @@ def _check_trailing_clear_beat(tree: ast.Module, stage_vars: set[str], issues: l
                     if attr == "clear_beat":
                         if last_action is None or node.lineno >= last_action[1]:
                             last_action = ("clear_beat", node.lineno)
-                    elif attr in {"present", "hold", "hold_until", "spotlight"} and (
+                    elif attr in _STAGE_ACTION_METHODS and (
                         last_action is None or node.lineno >= last_action[1]
                     ):
                         last_action = (attr, node.lineno)
@@ -305,11 +331,11 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
     if "load_scene_workspace" not in aliases.values():
         return issues
     string_vars, stage_vars = _collect_bindings(tree, aliases)
-    # Check whether BeatStage is instantiated anywhere to guard duplicate footers.
+    # Check whether BeatStage/CameraStage is instantiated anywhere to guard duplicate footers.
     uses_beat_stage = bool(stage_vars) or any(
         isinstance(n, ast.Call)
         and isinstance(n.func, ast.Name)
-        and aliases.get(n.func.id) == "BeatStage"
+        and aliases.get(n.func.id) in _STAGE_CLASSES
         for n in ast.walk(tree)
     )
 
@@ -360,6 +386,22 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
                         issues.append(
                             f"[L{node.lineno}] Hardcoded UI string {txt_arg.value!r} in "
                             "safe_text(...); use strings.get('<key>')."
+                        )
+                elif canon == "markup_highlight":
+                    txt_arg = _call_arg(node, 0, "markup_text")
+                    if _is_hardcoded_prose(txt_arg):
+                        assert isinstance(txt_arg, ast.Constant)
+                        issues.append(
+                            f"[L{node.lineno}] Hardcoded UI string {txt_arg.value!r} in "
+                            "markup_highlight(...); use strings.get('<key>')."
+                        )
+                elif canon == "callout_pointer":
+                    lbl_arg = _call_arg(node, 1, "label")
+                    if _is_hardcoded_prose(lbl_arg):
+                        assert isinstance(lbl_arg, ast.Constant)
+                        issues.append(
+                            f"[L{node.lineno}] Hardcoded UI string {lbl_arg.value!r} in "
+                            "callout_pointer(...); use strings.get('<key>')."
                         )
                 elif canon in {"feature_cards", "architecture_dag"}:
                     kw = "cards" if canon == "feature_cards" else "nodes"

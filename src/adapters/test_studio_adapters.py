@@ -981,8 +981,10 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
             think: bool | None = None,
+            thinking_token_budget: int | None = None,
         ) -> ChatResponse:
             """Inspect declared tool names and emit matching valid tool call or JSON."""
+            del thinking_token_budget
             recorded.append(
                 {
                     "endpoint": endpoint,

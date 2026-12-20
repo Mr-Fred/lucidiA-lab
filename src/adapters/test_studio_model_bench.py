@@ -97,9 +97,10 @@ def test_run_model_bench_summary_provider_guard_and_cli() -> None:
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
             think: bool | None = None,
+            thinking_token_budget: int | None = None,
         ) -> ChatResponse:
             """Return valid tool/code responses for `'good'` and prose for `'bad'`."""
-            del json_mode, think
+            del json_mode, think, thinking_token_budget
             seen_models.append(endpoint.model_name)
             names = {t.name for t in tools}
             user_txt = next(m.content for m in messages if m.role == "user")
@@ -221,9 +222,10 @@ def test_run_model_bench_unloads_previous_model_once_per_transition() -> None:
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
             think: bool | None = None,
+            thinking_token_budget: int | None = None,
         ) -> ChatResponse:
             """Return plain prose so each model completes in one fast blueprint attempt."""
-            del endpoint, messages, tools, json_mode, think
+            del endpoint, messages, tools, json_mode, think, thinking_token_budget
             return ChatResponse(text="No tool call.", stop_reason=StopReason.END_TURN)
 
     brief = build_smoke_brief(["en-US"])

@@ -38,8 +38,19 @@ _SCENE_SELF_ATTRS = _ws(
 _KIT_CALLS = {
     n: v for n in lucidia_manim_kit.__all__ if callable(v := getattr(lucidia_manim_kit, n))
 }
+_KIT_SYMBOLS_V28 = _ws(
+    "CameraStage EDITORIAL_LIGHT LucidiaPalette STUDIO_DARK callout_pointer "
+    "lucide_icon markup_highlight resolve_palette"
+)
+_ALLOWED_SCENE_BASES = frozenset({"Scene", "MovingCameraScene"})
+_FORBIDDEN_MOTION_SYMBOLS = frozenset({"ThreeDScene", "MultiCamera", "always_redraw"})
+_FORBIDDEN_MOTION_MSG = (
+    "Raw ThreeDScene, MultiCamera, and freehand always_redraw lambdas are forbidden; "
+    "use MovingCameraScene + CameraStage."
+)
 _GROUP_BUILDERS = _ws(
-    "Group code_card architecture_dag dim_and_reveal_tex feature_cards attribution_footer"
+    "Group code_card architecture_dag dim_and_reveal_tex feature_cards "
+    "attribution_footer callout_pointer"
 )
 _LAYOUT_ATTRS = _ws(
     "aspect_profile pixel_width pixel_height frame_width frame_height safe_margin "
@@ -256,7 +267,8 @@ class _SceneAstChecker:
         """Bind `ImportFrom` names cleanly and validate `lucidia_manim_kit` exports."""
         mod = node.module or ""
         is_kit = mod == "lucidia_manim_kit" or mod.startswith("lucidia_manim_kit.")
-        valid_kit = set(lucidia_manim_kit.__all__)
+        is_manim = mod == "manim" or mod.startswith("manim.")
+        valid_kit = set(lucidia_manim_kit.__all__) | _KIT_SYMBOLS_V28
         for a in node.names:
             if a.name == "*":
                 self._err(node.lineno, "Wildcard import '*' is forbidden.")
@@ -265,6 +277,8 @@ class _SceneAstChecker:
             scope.add(local)
             # Importing `annotations` defers type-hint resolution without binding `__future__`.
             self.future_ann = self.future_ann or (mod == "__future__" and a.name == "annotations")
+            if is_manim and a.name in _FORBIDDEN_MOTION_SYMBOLS:
+                self._err(node.lineno, _FORBIDDEN_MOTION_MSG)
             if is_kit and a.name not in valid_kit:
                 self._err(node.lineno, f"Unknown kit export {a.name!r}; valid={sorted(valid_kit)}")
             elif is_kit:
@@ -274,8 +288,13 @@ class _SceneAstChecker:
         """Inspect class inheritance, method names, and `self.<attr>` assignments."""
         for b in cls.bases:
             self._expr(b, scope)
+            base_name = getattr(b, "id", getattr(b, "attr", None))
+            if base_name in _FORBIDDEN_MOTION_SYMBOLS:
+                self._err(cls.lineno, _FORBIDDEN_MOTION_MSG)
         scope.add(cls.name)
-        is_scene = any(getattr(b, "id", getattr(b, "attr", None)) == "Scene" for b in cls.bases)
+        is_scene = any(
+            getattr(b, "id", getattr(b, "attr", None)) in _ALLOWED_SCENE_BASES for b in cls.bases
+        )
         methods = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
         cls_attrs = {m.name for m in methods}
         self.has_construct = self.has_construct or (is_scene and "construct" in cls_attrs)
@@ -318,10 +337,15 @@ class _SceneAstChecker:
     def _expr(self, expr: ast.AST, scope: set[str]) -> None:
         """Verify identifiers, `self.*` attributes, calls, lambdas, and comprehensions."""
         if isinstance(expr, ast.Name):
-            if isinstance(expr.ctx, ast.Load) and expr.id not in scope:
-                self._err(expr.lineno, f"Undefined name '{expr.id}' (import/define first).")
+            if isinstance(expr.ctx, ast.Load):
+                if expr.id in _FORBIDDEN_MOTION_SYMBOLS:
+                    self._err(expr.lineno, _FORBIDDEN_MOTION_MSG)
+                elif expr.id not in scope:
+                    self._err(expr.lineno, f"Undefined name '{expr.id}' (import/define first).")
         elif isinstance(expr, ast.Attribute):
             self._expr(expr.value, scope)
+            if expr.attr in _FORBIDDEN_MOTION_SYMBOLS:
+                self._err(expr.lineno, _FORBIDDEN_MOTION_MSG)
             # Reject hallucinated Scene/CanvasLayout attrs like self.mobject or layout.center.
             attr = _self_attr(expr, ast.Load) if self._in_scene else None
             val_id = expr.value.id if isinstance(expr.value, ast.Name) else ""
