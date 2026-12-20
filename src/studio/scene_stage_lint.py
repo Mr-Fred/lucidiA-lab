@@ -9,6 +9,8 @@ from __future__ import annotations
 import ast
 import re
 
+from lucidia_manim_kit.palettes import SUPPORTED_LUCIDE_ICONS
+
 # Pictograph/emoji Unicode ranges dropped silently by Noto Sans.
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 _ARROW_CALLS = frozenset({"Arrow", "CurvedArrow", "DoubleArrow"})
@@ -338,6 +340,33 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
     # Run universal emoji and arrow-anchor checks even without load_scene_workspace.
     _check_emoji_and_arrows(tree, issues)
     aliases = _collect_kit_aliases(tree)
+    # Statically reject invented lucide_icon("...") names before Manim launches.
+    valid_icons_csv = ", ".join(sorted(SUPPORTED_LUCIDE_ICONS))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            canon = aliases.get(node.func.id)
+            if canon == "lucide_icon":
+                name_arg = _call_arg(node, 0, "name")
+                if isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str):
+                    icon_key = name_arg.value.strip().lower().replace("-", "_")
+                    if icon_key not in SUPPORTED_LUCIDE_ICONS:
+                        issues.append(
+                            f"[L{node.lineno}] Unknown Lucide icon {name_arg.value!r}; "
+                            f"valid icons are: {valid_icons_csv}."
+                        )
+            elif canon in _STAGE_CLASSES:
+                attr_arg = next(
+                    (kw.value for kw in node.keywords if kw.arg == "attribution_text"), None
+                )
+                if (
+                    isinstance(attr_arg, ast.Name)
+                    and aliases.get(attr_arg.id) == "attribution_footer"
+                ):
+                    issues.append(
+                        f"[L{node.lineno}] Do NOT pass the attribution_footer function object "
+                        "to attribution_text=...; pass the exact string from the prompt JSON "
+                        "'attribution_footer' field instead."
+                    )
     if "load_scene_workspace" not in aliases.values():
         return issues
     string_vars, stage_vars = _collect_bindings(tree, aliases)

@@ -233,7 +233,7 @@ class RescueDecision(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    decision: Literal["retry_with_guidance", "abort"]
+    decision: Literal["retry_with_guidance", "approve", "abort"]
     guidance: str = ""
 
 

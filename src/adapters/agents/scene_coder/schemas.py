@@ -9,7 +9,19 @@ from src.studio import models as sm
 from src.studio.locale_pack import LocalizedScriptPack
 
 _MAX_FEEDBACK_ITEM_CHARS = 400
+_MAX_ICON_OR_RENDER_ITEM_CHARS = 800
+_MAX_HUMAN_GUIDANCE_CHARS = 1200
 _HUMAN_GUIDANCE_PREFIX = "Human guidance:"
+
+
+# Pick per-category truncation cap so human guidance and icon lists stay intact.
+def _feedback_item_cap(text: str) -> int:
+    """Return max character limit for a single repair feedback entry."""
+    if text.startswith(_HUMAN_GUIDANCE_PREFIX):
+        return _MAX_HUMAN_GUIDANCE_CHARS
+    if text.startswith("RenderError:") or "Unknown Lucide icon" in text:
+        return _MAX_ICON_OR_RENDER_ITEM_CHARS
+    return _MAX_FEEDBACK_ITEM_CHARS
 
 
 # Bound and deduplicate repair_feedback lines across SceneCoder drafts and retries.
@@ -19,7 +31,7 @@ def cap_repair_feedback(
     max_items: int = 10,
     max_chars: int = 3200,
 ) -> list[str]:
-    """Deduplicate and bound `repair_feedback` while preserving human guidance.
+    """Deduplicate and bound `repair_feedback` while preserving latest human guidance.
 
     Args:
         feedback: Diagnostic or guidance strings passed to `scene_coder`.
@@ -31,14 +43,15 @@ def cap_repair_feedback(
     """
     if max_items <= 0 or max_chars <= 0:
         return []
-    # Normalize whitespace and truncate individual entries to <= 400 characters.
+    # Normalize whitespace and apply category-aware per-item character caps.
     cleaned: list[str] = []
     for raw in feedback:
         text = str(raw).strip()
         if not text:
             continue
-        if len(text) > _MAX_FEEDBACK_ITEM_CHARS:
-            text = f"{text[: _MAX_FEEDBACK_ITEM_CHARS - 3]}..."
+        cap = _feedback_item_cap(text)
+        if len(text) > cap:
+            text = f"{text[: cap - 3]}..."
         cleaned.append(text)
     # Deduplicate keeping the latest occurrence of each diagnostic string.
     seen: set[str] = set()
@@ -51,25 +64,24 @@ def cap_repair_feedback(
 
     selected_by_idx: dict[int, str] = {}
     used_chars = 0
-    # Preserve Human guidance entries before allocating remaining budget to diagnostics.
+    # Retain ONLY the latest Human guidance entry so stale rounds never conflict.
     for idx in range(len(deduped) - 1, -1, -1):
         item = deduped[idx]
         if not item.startswith(_HUMAN_GUIDANCE_PREFIX):
             continue
-        if len(selected_by_idx) >= max_items:
-            break
         fitted = item[:max_chars] if len(item) > max_chars else item
-        if used_chars + len(fitted) > max_chars:
-            continue
         selected_by_idx[idx] = fitted
         used_chars += len(fitted)
-    # Retain newest diagnostic items within remaining item and character caps.
+        break
+    # Retain newest non-guidance diagnostic items within remaining item and char caps.
     for idx in range(len(deduped) - 1, -1, -1):
         if idx in selected_by_idx:
             continue
+        item = deduped[idx]
+        if item.startswith(_HUMAN_GUIDANCE_PREFIX):
+            continue
         if len(selected_by_idx) >= max_items:
             break
-        item = deduped[idx]
         if used_chars + len(item) > max_chars:
             if not selected_by_idx and used_chars == 0:
                 selected_by_idx[idx] = item[:max_chars]

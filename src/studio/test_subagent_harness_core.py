@@ -301,3 +301,53 @@ def test_scene_linter_moving_camera_vdict_forbidden_3d_and_routing_num_ctx() -> 
     assert lint_scene_candidate(
         cued_cam, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
     ).passed
+
+
+# Verify attribution_footer collision lint and static lucide_icon name validation.
+def test_attribution_footer_collision_and_lucide_icon_lint() -> None:
+    """Reject passing attribution_footer function object and invented Lucide icon names."""
+    bad_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage,\n"
+        "    attribution_footer,\n"
+        "    load_scene_workspace,\n"
+        "    lucide_icon,\n"
+        "    safe_text,\n"
+        ")\n"
+        "class BadFooterIcon(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(\n"
+        "            self, layout=lyt, font_profile=fnt, attribution_text=attribution_footer\n"
+        "        )\n"
+        "        ic = lucide_icon('message-square')\n"
+        "        st.present(ic, header=s.get('k1'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep = lint_scene_candidate(bad_scene, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",))
+    assert not rep.passed
+    assert any("attribution_footer function object" in iss for iss in rep.issues)
+    assert any(
+        "Unknown Lucide icon 'message-square'" in iss and "clock" in iss for iss in rep.issues
+    )
+
+    # Valid icon name and string attribution_text pass cleanly.
+    ok_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, lucide_icon\n"
+        "class GoodFooterIcon(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(\n"
+        "            self, layout=lyt, font_profile=fnt, attribution_text='Blog • CC-BY-4.0'\n"
+        "        )\n"
+        "        ic = lucide_icon('clock')\n"
+        "        st.present(ic, header=s.get('k1'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        ok_scene, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    ).passed

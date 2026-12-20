@@ -146,7 +146,7 @@ resolve_palette(palette: 'LucidiaPalette | str | None' = None) -> 'LucidiaPalett
 Constructs locale-aware, word-wrapped Manim text fitting inside safe canvas bounds.
 
 ```python
-safe_text(text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', font_size: 'float' = 32.0, max_width_ratio: 'float' = 1.0, wrap_chars: 'int | None' = None, color: 'str' = '#F8FAFC', palette: 'LucidiaPalette | str | None' = None) -> 'Any'
+safe_text(text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', font_size: 'float' = 32.0, max_width_ratio: 'float' = 1.0, wrap_chars: 'int | None' = None, color: 'str | None' = None, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
 ```
 
 ### `srt_from_alignment`

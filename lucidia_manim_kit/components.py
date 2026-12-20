@@ -14,7 +14,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from lucidia_manim_kit.layout import CanvasLayout, wrap_localized_text
-from lucidia_manim_kit.palettes import LucidiaPalette, resolve_palette
+from lucidia_manim_kit.palettes import (
+    STUDIO_DARK,
+    LucidiaPalette,
+    get_active_palette,
+    resolve_palette,
+)
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.exceptions import RenderError
@@ -91,7 +96,7 @@ def safe_text(
     font_size: float = 32.0,
     max_width_ratio: float = 1.0,
     wrap_chars: int | None = None,
-    color: str = "#F8FAFC",
+    color: str | None = None,
     palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Create a locale-aware Manim `Text` mobject auto-fitted inside `layout` safe bounds.
@@ -103,8 +108,8 @@ def safe_text(
         font_size: Initial Manim font point size (`> 0.0`).
         max_width_ratio: Fraction of `layout.safe_width` available (`(0.0, 1.0]`).
         wrap_chars: Optional line-wrap column limit preserving NFC diacritics/RTL.
-        color: Hex foreground color string.
-        palette: Optional `LucidiaPalette` or preset name overriding default text color.
+        color: Optional explicit hex foreground color string overriding palette defaults.
+        palette: Optional `LucidiaPalette` or preset name overriding active stage palette.
 
     Returns:
         Configured and safe-zone-fitted Manim `Text` mobject.
@@ -118,11 +123,14 @@ def safe_text(
     cleaned = normalize_unicode_nfc(text).strip()
     if not cleaned:
         raise RenderError("safe_text requires non-blank localized text.")
-    resolved_color = (
-        resolve_palette(palette).text_primary
-        if (palette is not None and color == "#F8FAFC")
-        else color
-    )
+    if color is not None:
+        resolved_color = color
+    elif palette is not None:
+        resolved_color = resolve_palette(palette).text_primary
+    elif (active_pal := get_active_palette()) is not None:
+        resolved_color = active_pal.text_primary
+    else:
+        resolved_color = STUDIO_DARK.text_primary
     # Apply optional line wrapping preserving French diacritics and RTL word order.
     if wrap_chars is not None:
         cleaned = wrap_localized_text(cleaned, wrap_chars, direction=font_profile.direction)

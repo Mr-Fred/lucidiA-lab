@@ -1000,7 +1000,8 @@ def test_graph_state_contracts_and_json_roundtrip() -> None:
         ClarificationResponse.model_validate({"skip_unclear_items": 1})
     # Verify extra="forbid", StrictBool, Literal checks, and JSON state roundtrip.
     with pytest.raises(ValidationError):
-        RescueDecision.model_validate({"decision": "approve"})
+        RescueDecision.model_validate({"decision": "invalid_choice"})
+    assert RescueDecision.model_validate({"decision": "approve"}).decision == "approve"
 
     assert hitl_kind_for_interrupt("clarify:b1:r1") == "clarification"
     assert hitl_kind_for_interrupt("gate2:b1:r1") == "gate2"
@@ -1296,4 +1297,114 @@ def test_r3_prior_source_escalation_no_short_circuit_and_bounded_feedback(tmp_pa
     assert not any(item.startswith("Offending lines:") for item in bounded)
     assert "[L99] New line issue" in bounded
     assert "Gate A overlap" in bounded
-    assert all(len(item) <= 400 for item in bounded)
+    assert all(
+        len(item) <= (1200 if item.startswith("Human guidance:") else 400) for item in bounded
+    )
+
+
+# Verify visual-only rescue approve promotes straight to -qh and fails closed on audio/compile.
+def test_rescue_visual_approve_promotes_and_fails_closed(tmp_path: Path) -> None:
+    """Allow --decision approve on visual-only Stage C rescue; reject audio/compile rescues."""
+    brief = _make_brief(("fr-FR",))
+    fp_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="[fr-FR] Explain",
+            alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+        )
+    ]
+    revise = VisualCritiqueVerdict(
+        verdict="REVISE",
+        issues=("nitpick",),
+        suggested_fixes=("tweak padding",),
+        confidence=0.9,
+    )
+    renderer = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="ql-1"),
+            _make_render_result("fr-FR", scene_id="ql-2"),
+            _make_render_result("fr-FR", scene_id="ql-3"),
+            _make_render_result("fr-FR", scene_id="qh-approved"),
+        ]
+    )
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=FakeScriptSynthesisPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=FakeAudioTranscriptionPort(outcomes=fp_asr),
+        coder_port=FakeSceneCoderPort(),
+        renderer_port=renderer,
+        vision_port=FakeVisionCriticPort(outcomes=[revise, revise, revise]),
+        promote_final=True,
+    )
+    bundle = _StudioBundle(
+        orch,
+        FakeScriptSynthesisPort(),
+        FakeTtsPort(),
+        FakeAudioTranscriptionPort(outcomes=fp_asr),
+        FakeSceneCoderPort(),
+        renderer,
+        FakeVisionCriticPort(outcomes=[revise, revise, revise]),
+    )
+    rescue = _approve(bundle, brief, tmp_path / "vis_rescue")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    assert rescue.pending_interrupt.payload["compile_tries"] == 0
+    assert rescue.pending_interrupt.payload["visual_tries"] == 3
+    assert rescue.pending_interrupt.payload["can_approve_visual"] is True
+
+    # Human visual approval promotes straight to -qh without invoking SceneCoder again.
+    approved = asyncio.run(
+        orch.resume(
+            session_id=rescue.session_id,
+            interrupt_id=rescue.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "guidance": "2x4 sheet looks clean"},
+        )
+    )
+    assert approved.status is StudioGraphStatus.COMPLETED
+    assert approved.locale_results["fr-FR"].status == "APPROVED"
+    assert approved.locale_results["fr-FR"].artifact is not None
+    assert approved.locale_results["fr-FR"].artifact.scene_id == "qh-approved"
+    assert [(c.locale, c.preview_quality) for c in renderer.calls] == [
+        ("fr-FR", True),
+        ("fr-FR", True),
+        ("fr-FR", True),
+        ("fr-FR", False),
+    ]
+
+    # Compile-failure rescue (compile_tries > 0) must fail closed on decision="approve".
+    comp_bundle = _make_orchestrator(
+        ("fr-FR",), coder_outcomes=[StudioError("c1"), StudioError("c2"), StudioError("c3")]
+    )
+    comp_rescue = _approve(comp_bundle, brief, tmp_path / "comp_rescue")
+    assert comp_rescue.pending_interrupt is not None
+    assert comp_rescue.pending_interrupt.payload.get("can_approve_visual") is None
+    with pytest.raises(StudioError, match="visual-only Stage C"):
+        asyncio.run(
+            comp_bundle.orchestrator.resume(
+                session_id=comp_rescue.session_id,
+                interrupt_id=comp_rescue.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "guidance": ""},
+            )
+        )
+
+    # Audio rescue (phase="audio") must also fail closed on decision="approve".
+    bad_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="unrelated garbage audio",
+            alignment=_make_alignment("fr-FR", ("unrelated", "garbage", "audio")),
+        )
+        for _ in range(3)
+    ]
+    aud_bundle = _make_orchestrator(("fr-FR",), asr_outcomes_override=bad_asr)
+    aud_rescue = _approve(aud_bundle, brief, tmp_path / "aud_rescue")
+    assert aud_rescue.pending_interrupt is not None
+    with pytest.raises(StudioError, match="visual-only Stage C"):
+        asyncio.run(
+            aud_bundle.orchestrator.resume(
+                session_id=aud_rescue.session_id,
+                interrupt_id=aud_rescue.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "guidance": ""},
+            )
+        )

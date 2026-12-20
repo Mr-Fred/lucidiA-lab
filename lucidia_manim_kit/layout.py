@@ -561,6 +561,10 @@ def load_scene_workspace(
         StudioError: If localized string keys are invalid or duplicate.
     """
     base = Path(work_dir).resolve() if work_dir is not None else Path.cwd().resolve()
+    # Reset any previous scene palette so each workspace load starts isolated.
+    from lucidia_manim_kit.palettes import set_active_palette
+
+    set_active_palette(None)
     # Validate explicit locale upfront so traversal tags fail before filesystem reads.
     explicit_locale = validate_bcp47_locale(locale) if locale is not None else None
 

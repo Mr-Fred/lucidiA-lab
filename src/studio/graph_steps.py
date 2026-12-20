@@ -27,15 +27,23 @@ logger = logging.getLogger(__name__)
 _ESTIMATED_PAID_CALL_USD = 0.002
 _LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
 _MAX_FEEDBACK_ITEM_CHARS = 400
+_MAX_ICON_OR_RENDER_ITEM_CHARS = 800
+_MAX_HUMAN_GUIDANCE_CHARS = 1200
 _HUMAN_GUIDANCE_PREFIX = "Human guidance:"
 
 
-# Normalize and truncate a single repair feedback diagnostic to bounded length.
+# Normalize and truncate a single repair feedback diagnostic by category.
 def _normalize_feedback_item(raw: str) -> str:
-    """Strip whitespace and cap an individual feedback line to 400 characters."""
+    """Strip whitespace and cap an individual feedback line by category."""
     text = str(raw).strip()
-    if len(text) > _MAX_FEEDBACK_ITEM_CHARS:
-        return f"{text[: _MAX_FEEDBACK_ITEM_CHARS - 3]}..."
+    if text.startswith(_HUMAN_GUIDANCE_PREFIX):
+        cap = _MAX_HUMAN_GUIDANCE_CHARS
+    elif text.startswith("RenderError:") or "Unknown Lucide icon" in text:
+        cap = _MAX_ICON_OR_RENDER_ITEM_CHARS
+    else:
+        cap = _MAX_FEEDBACK_ITEM_CHARS
+    if len(text) > cap:
+        return f"{text[: cap - 3]}..."
     return text
 
 
@@ -81,21 +89,21 @@ def _bound_repair_feedback(
 
     selected_by_idx: dict[int, str] = {}
     used_chars = 0
-    # Preserve Human guidance entries first so retries never evict operator instructions.
+    # Retain ONLY the latest Human guidance entry so stale rounds never conflict.
     for idx in range(len(deduped) - 1, -1, -1):
         item = deduped[idx]
         if not item.startswith(_HUMAN_GUIDANCE_PREFIX):
             continue
-        if len(selected_by_idx) >= max_items:
-            break
         fitted = item[:max_chars] if len(item) > max_chars else item
-        if used_chars + len(fitted) > max_chars:
-            continue
         selected_by_idx[idx] = fitted
         used_chars += len(fitted)
-    # Fill remaining capacity from newest to oldest diagnostic entries.
+        break
+    # Fill remaining capacity from newest to oldest non-guidance diagnostic entries.
     for idx in range(len(deduped) - 1, -1, -1):
         if idx in selected_by_idx:
+            continue
+        item = deduped[idx]
+        if item.startswith(_HUMAN_GUIDANCE_PREFIX):
             continue
         if len(selected_by_idx) >= max_items:
             break
@@ -479,7 +487,11 @@ class StudioStageSteps:
                 # Feed only visual issues and suggested fixes back to SceneCoder.
                 self.record_failure(run, [*verdict.issues, *verdict.suggested_fixes], visual=True)
                 return
-        # Promote approved scene from -ql preview to final -qh (1080p) artifact when enabled.
+        await self._promote_and_approve(run, active)
+
+    async def _promote_and_approve(self, run: gs.StudioRunState, active: gs.LocaleBuffer) -> bool:
+        """Promote `-ql` preview to final `-qh` when enabled and persist `APPROVED` result."""
+        bp = _require(run.blueprint, "blueprint")
         if self._promote_final:
             pack = _require(run.locale_packs.get(active.locale), "locale_pack")
             try:
@@ -495,7 +507,7 @@ class StudioStageSteps:
             except exceptions.RenderError as err:
                 # Route -qh promotion failures through stage_c_router bounded retries.
                 self.record_failure(run, (str(err),))
-                return
+                return False
             active.render_artifact = promoted.artifact
             active.render_frames = list(promoted.frame_telemetry)
             active.render_duration = promoted.scene_duration_seconds
@@ -505,6 +517,7 @@ class StudioStageSteps:
         if run.master_source_code is None:
             run.master_source_code = active.current_source
         active.outcome = "approved"
+        return True
 
     def interrupt_spec(
         self, run: gs.StudioRunState, kind: gs.HitlKind
@@ -542,17 +555,24 @@ class StudioStageSteps:
             loc, phase = buf.locale, "scene"
         rnd = run.rescue_rounds.get(loc, 0) + 1
         run.rescue_locale, run.rescue_phase = loc, phase
+        can_approve = (
+            phase == "scene" and buf.compile_tries == 0 and buf.render_artifact is not None
+        )
+        choices = "retry_with_guidance, approve, or abort" if can_approve else "retry or abort"
+        payload: dict[str, Any] = {
+            "locale": loc,
+            "phase": phase,
+            "compile_tries": buf.compile_tries,
+            "visual_tries": buf.visual_tries,
+            "audio_tries": buf.audio_tries,
+            "reasons": list(buf.repair_feedback[-5:]),
+        }
+        if can_approve:
+            payload["can_approve_visual"] = True
         return (
             f"rescue:{bid}:{loc}:r{rnd}",
-            f"Bounded retries exhausted for {loc} ({phase}); retry with guidance or abort.",
-            {
-                "locale": loc,
-                "phase": phase,
-                "compile_tries": buf.compile_tries,
-                "visual_tries": buf.visual_tries,
-                "audio_tries": buf.audio_tries,
-                "reasons": list(buf.repair_feedback[-5:]),
-            },
+            f"Bounded retries exhausted for {loc} ({phase}); {choices}.",
+            payload,
         )
 
     def apply_hitl_response(
@@ -648,6 +668,11 @@ class StudioStageSteps:
             raise exceptions.StudioError("Missing rescue decision state.")
         run.rescue_decision = run.rescue_locale = run.rescue_phase = None
         if phase == "audio":
+            if dec.decision == "approve":
+                raise exceptions.StudioError(
+                    "Rescue decision 'approve' is only allowed on visual-only Stage C "
+                    "rescues with compile_tries == 0 and a Gate-A-clean render artifact."
+                )
             # Pop audio buffer and either re-queue locale into Stage B or abort it.
             buf = run.audio_failed.pop(loc, None)
             if buf is None:
@@ -660,14 +685,45 @@ class StudioStageSteps:
                 run.locale_results[loc] = buf.to_result("ABORTED_AT_RESCUE")
             return "stage_b"
         active = _require(run.active, "active")
+        if dec.decision == "approve":
+            # Only allow manual approval for visual-only rescues with a Gate-A-clean render.
+            if (
+                phase != "scene"
+                or active.compile_tries > 0
+                or active.render_artifact is None
+                or not (active.current_source or "").strip()
+            ):
+                raise exceptions.StudioError(
+                    "Rescue decision 'approve' is only allowed on visual-only Stage C "
+                    "rescues with compile_tries == 0 and a Gate-A-clean render artifact."
+                )
+            if dec.guidance.strip():
+                run.human_notes.append(
+                    f"Rescue visual approve ({active.locale}): {dec.guidance.strip()}"
+                )
+            active.compile_tries = 0
+            active.exhausted, active.outcome = False, "pending"
+            promoted = await self._promote_and_approve(run, active)
+            if promoted:
+                run.active = None
+                return "approve"
+            return "retry"
         if dec.decision == "retry_with_guidance":
             # Reset bounded Stage C retry counters for guided human retry (0 Stage A/B calls).
             active.compile_tries = active.visual_tries = 0
             active.exhausted, active.outcome, active.reused_master_code = False, "pending", False
-            new_guidance = (
-                (f"Human guidance: {dec.guidance.strip()}",) if dec.guidance.strip() else ()
-            )
-            active.repair_feedback = _bound_repair_feedback(active.repair_feedback, new_guidance)
+            if dec.guidance.strip():
+                # Strip stale Human guidance entries so newer operator instructions win cleanly.
+                cleaned_existing = [
+                    item
+                    for item in active.repair_feedback
+                    if not item.strip().startswith(_HUMAN_GUIDANCE_PREFIX)
+                ]
+                new_guidance: tuple[str, ...] = (f"Human guidance: {dec.guidance.strip()}",)
+            else:
+                cleaned_existing = list(active.repair_feedback)
+                new_guidance = ()
+            active.repair_feedback = _bound_repair_feedback(cleaned_existing, new_guidance)
             return "retry"
         run.locale_results[active.locale] = active.to_result("ABORTED_AT_RESCUE")
         run.active = None

@@ -225,7 +225,7 @@ def build_studio_workflow(orchestrator: StudioGraphOrchestrator) -> Workflow:
         (n_r, ((n_qa, "gate_a"), (n_scr, "failed"))),
         (n_qa, ((n_vc, "gate_b"), (n_scr, "failed"))),
         (n_scr, ((n_c, "retry"), (n_hr, "rescue"), (n_d, "next_locale"))),
-        (n_rr, ((n_c, "retry"), (n_d, "abort"), (n_b, "stage_b"))),
+        (n_rr, ((n_c, "retry"), (n_d, "approve"), (n_d, "abort"), (n_b, "stage_b"))),
     )
     # Unconditional forward edges into routers.
     direct: tuple[tuple[Node, Node], ...] = (

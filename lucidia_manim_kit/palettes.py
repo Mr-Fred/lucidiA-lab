@@ -80,6 +80,21 @@ _ICON_SEGMENTS: dict[str, str] = {
     "database": "-.36,.3,-.36,-.3 .36,.3,.36,-.3 -.36,0,.36,0 -.36,-.3,.36,-.3",
 }
 _SUPPORTED_ICONS = frozenset(_ICON_SEGMENTS) | {"layers"}
+SUPPORTED_LUCIDE_ICONS: frozenset[str] = _SUPPORTED_ICONS
+_ACTIVE_PALETTE: LucidiaPalette | None = None
+
+
+# Track the active stage palette so standalone safe_text() matches light/dark ink.
+def set_active_palette(palette: LucidiaPalette | str | None) -> None:
+    """Set or clear the active scene `LucidiaPalette` for palette-aware defaults."""
+    global _ACTIVE_PALETTE
+    _ACTIVE_PALETTE = None if palette is None else resolve_palette(palette)
+
+
+# Read the active scene palette if a BeatStage/CameraStage initialized one.
+def get_active_palette() -> LucidiaPalette | None:
+    """Return the active scene `LucidiaPalette`, or `None` when unset."""
+    return _ACTIVE_PALETTE
 
 
 # Resolve preset string aliases or passthrough LucidiaPalette instances.
@@ -216,4 +231,13 @@ def lucide_icon(name: str, *, color: str = "#38BDF8", size: float = 0.36) -> Any
     return icon
 
 
-__all__ = ["EDITORIAL_LIGHT", "STUDIO_DARK", "LucidiaPalette", "lucide_icon", "resolve_palette"]
+__all__ = [
+    "EDITORIAL_LIGHT",
+    "STUDIO_DARK",
+    "SUPPORTED_LUCIDE_ICONS",
+    "LucidiaPalette",
+    "get_active_palette",
+    "lucide_icon",
+    "resolve_palette",
+    "set_active_palette",
+]

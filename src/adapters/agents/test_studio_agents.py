@@ -1730,3 +1730,24 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
         description="Desc",
     )
     assert r_decimal["ok"] is True
+
+
+# Verify cap_repair_feedback retains only latest Human guidance and full icon lists.
+def test_cap_repair_feedback_category_caps_and_latest_human_guidance() -> None:
+    """Ensure latest Human guidance wins (<=1200) and Lucide icon lists are not clipped at 400."""
+    from src.adapters.agents.scene_coder.schemas import cap_repair_feedback
+
+    icon_err = (
+        "RenderError: Unknown Lucide icon 'calendar'; expected "
+        "['alert', 'arrow_right', 'check', 'clock', 'code', 'cpu', 'database', 'layers']. "
+        + ("d" * 420)
+    )
+    old_g = "Human guidance: Keep every other line identical."
+    new_g = "Human guidance: Override old rule. " + ("g" * 520)
+    out = cap_repair_feedback([old_g, icon_err, new_g])
+    assert old_g not in out
+    assert new_g in out
+    assert len(new_g) > 400 and len(new_g) <= 1200
+    assert icon_err in out
+    assert len(icon_err) > 400 and len(icon_err) <= 800
+    assert sum(len(item) for item in out) <= 3200

@@ -1704,3 +1704,47 @@ def test_phase2b_leaf_text_submobjects_dock_spotlight_and_seen_ids_dedup(
     dup_boxes = extract_scene_bounding_boxes(dup_scene, ly)
     assert [b.label for b in dup_boxes].count("text:Shared Child") == 1
     assert [b.label for b in dup_boxes].count("text:Sibling") == 1
+
+
+# Verify safe_text inherits active stage palette ink and resets cleanly on workspace load.
+def test_safe_text_inherits_active_stage_palette_and_resets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Ensure safe_text defaults to EDITORIAL_LIGHT ink after CameraStage and resets cleanly."""
+    from lucidia_manim_kit.palettes import EDITORIAL_LIGHT, STUDIO_DARK, set_active_palette
+
+    mod = _install_camera_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    set_active_palette(None)
+    # Without an active stage palette, standalone safe_text defaults to STUDIO_DARK.text_primary.
+    dark_txt = safe_text("Dark Default", layout=ly, font_profile=en)
+    assert dark_txt.kwargs["color"] == STUDIO_DARK.text_primary
+
+    # Initializing CameraStage(palette=EDITORIAL_LIGHT) sets light-mode ink automatically.
+    scene = mod.MovingCameraScene(ly)
+    CameraStage(scene, layout=ly, font_profile=en, palette=EDITORIAL_LIGHT, total_duration=4.0)
+    light_txt = safe_text("Editorial Ink", layout=ly, font_profile=en)
+    assert light_txt.kwargs["color"] == EDITORIAL_LIGHT.text_primary
+
+    # Explicit color override still wins over the active stage palette.
+    override_txt = safe_text("Custom", layout=ly, font_profile=en, color="#DC2626")
+    assert override_txt.kwargs["color"] == "#DC2626"
+
+    # load_scene_workspace resets the active palette so the next scene starts clean.
+    (tmp_path / "locales").mkdir()
+    (tmp_path / "alignment.json").write_text(
+        json.dumps(
+            {
+                "locale": "en-US",
+                "total_duration_seconds": 2.0,
+                "words": [{"word": "Hi", "start": 0.0, "end": 0.5}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "locales" / "en-US.json").write_text(json.dumps({"k1": "Hi"}), encoding="utf-8")
+    load_scene_workspace(aspect="LANDSCAPE_16X9", work_dir=tmp_path)
+    reset_txt = safe_text("Reset", layout=ly, font_profile=en)
+    assert reset_txt.kwargs["color"] == STUDIO_DARK.text_primary
