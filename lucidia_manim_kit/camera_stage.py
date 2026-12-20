@@ -13,6 +13,13 @@ from typing import Any, Literal
 
 from lucidia_manim_kit.components import _load_manim, safe_text
 from lucidia_manim_kit.layout import CanvasLayout
+from lucidia_manim_kit.motion import (
+    animate_flow,
+    highlight_code_lines,
+    morph_beat,
+    resolve_cue_times,
+    spotlight_sequence,
+)
 from lucidia_manim_kit.palettes import LucidiaPalette
 from lucidia_manim_kit.stage import BeatStage, _mob_dim
 from lucidia_manim_kit.telemetry import record_scene_snapshot
@@ -58,23 +65,18 @@ def _progressive_subitems(mob: Any, manim: Any | None = None) -> tuple[Any, ...]
     cls_name = type(mob).__name__
     if cls_name in _LEAF_TEXT_CLASSES or cls_name == "VDict":
         return ()
-    group_types = (
-        tuple(
-            cls
-            for cls in (getattr(manim, "Group", None), getattr(manim, "VGroup", None))
-            if isinstance(cls, type)
-        )
-        if manim is not None
-        else ()
-    )
-    is_composite = cls_name in _COMPOSITE_GROUP_CLASSES or (
+    g_raw = (getattr(manim, "Group", None), getattr(manim, "VGroup", None)) if manim else ()
+    group_types = tuple(c for c in g_raw if isinstance(c, type))
+    is_comp = cls_name in _COMPOSITE_GROUP_CLASSES or (
         bool(group_types) and isinstance(mob, group_types)
     )
     # Restrict untagged fallback to composite Group/VGroup (never leaf Text/MathTex glyphs).
-    if is_composite and not getattr(mob, "_lucidia_atomic_box", False):
-        children = _children_of(mob)
-        if len(children) >= 2:
-            return tuple(children)
+    if (
+        is_comp
+        and not getattr(mob, "_lucidia_atomic_box", False)
+        and len(ch := _children_of(mob)) >= 2
+    ):
+        return tuple(ch)
     return ()
 
 
@@ -239,15 +241,13 @@ class CameraStage(BeatStage):
                 pos = [target_cx + ox * hud_ratio, target_cy + oy * hud_ratio, 0.0]
             hud_targets.append((mob, rel, pos))
 
-        # Animate camera.frame + HUD simultaneously or mutate stub geometry directly.
+        # Scale pinned HUD items around camera center when zoomed/panned.
         if hasattr(frame, "animate") and callable(play_fn := getattr(self._scene, "play", None)):
-            anims = [frame.animate.scale(rel_frame).move_to([target_cx, target_cy, 0.0])]
-            anims.extend(
-                mob.animate.scale(r).move_to(p)
-                for mob, r, p in hud_targets
-                if hasattr(mob, "animate")
-            )
-            play_fn(*anims, run_time=dt)
+            h_anims = [
+                m.animate.scale(r).move_to(p) for m, r, p in hud_targets if hasattr(m, "animate")
+            ]
+            cam_anim = frame.animate.scale(rel_frame).move_to([target_cx, target_cy, 0.0])
+            play_fn(cam_anim, *h_anims, run_time=dt)
         else:
             _apply_geom(frame, rel_frame, [target_cx, target_cy, 0.0])
             for mob, rel, pos in hud_targets:
@@ -343,6 +343,47 @@ class CameraStage(BeatStage):
         hdr.move_to([0.0, hdr_y, 0.0])
         return hdr, hdr_y - hdr_h / 2.0 - 0.18
 
+    def _reveal_hdr(self, fade_in: Any, hdr: Any | None, dt: float) -> None:
+        """Register and reveal optional beat header mobject."""
+        if hdr is not None:
+            self._register_active((hdr,))
+            self._play_reveal([fade_in(hdr)] if callable(fade_in) else [], hdr, dt)
+
+    def _reveal_items(
+        self, manim: Any, items: Sequence[Any], cue_times: Sequence[float] | None, dt: float
+    ) -> None:
+        """Reveal progressive primary items via `step_reveal` or staggered `FadeIn`."""
+        if cue_times is not None:
+            self.step_reveal(items, cue_times, reveal_style="fade")
+            return
+        self._register_active(items)
+        self._elapsed += self._play_staggered(manim, items, "FadeIn", dt)
+
+    def _present_chart_bars(
+        self, manim: Any, fade_in: Any, content: Any, bar_groups: Sequence[Any], dt: float
+    ) -> list[Any]:
+        """Animate `mini_bar_chart` bars growing upward with category/value labels."""
+        rects = tuple(getattr(content, "_lucidia_bar_rects", ()) or ())
+        lbls = tuple(getattr(content, "_lucidia_bar_labels", ()) or ())
+        grow, down = getattr(manim, "GrowFromEdge", None), getattr(manim, "DOWN", None)
+        pfn = getattr(self._scene, "play", None)
+        if (
+            callable(grow)
+            and down is not None
+            and callable(fade_in)
+            and callable(pfn)
+            and len(rects) == len(bar_groups) == len(lbls)
+        ):
+            # Grow each bar upward from its baseline paired with label/value fades.
+            per_dt = max(0.12, dt / max(1, len(bar_groups)))
+            for rect, (lm, vm) in zip(rects, lbls, strict=True):
+                self._register_active((rect, lm, vm))
+                pfn(grow(rect, down), fade_in(lm), fade_in(vm), run_time=per_dt)
+                self._elapsed += per_dt
+        else:
+            self._reveal_items(manim, bar_groups, None, dt)
+        return [*rects, *(m for p in lbls for m in p)]
+
     def present(
         self,
         content: Any,
@@ -359,8 +400,8 @@ class CameraStage(BeatStage):
             header: Optional short section headline pinned above `content`.
             enter_time: Entry animation duration in seconds (`> 0.0`).
             cue_times: Optional cumulative word timestamps synced 1-to-1 with progressive parts.
-            progressive: When True, stagger DAG nodes/edges, `feature_cards`, or composite
-                non-atomic `Group` children instead of popping the whole group at once.
+            progressive: When True, stagger DAG nodes/edges, `feature_cards`, `barrier_split`,
+                `mini_bar_chart`, or composite non-atomic `Group` children.
 
         Returns:
             The positioned `content` mobject added to the active scene beat.
@@ -368,78 +409,63 @@ class CameraStage(BeatStage):
         Raises:
             RenderError: If `cue_times` length mismatches progressive sub-parts or DAG nodes.
         """
-        dt = max(0.15, float(enter_time))
-        manim = _load_manim()
+        dt, manim = max(0.15, float(enter_time)), _load_manim()
         dag_nodes = tuple(getattr(content, "_lucidia_dag_nodes", ()) or ())
         dag_edges = tuple(getattr(content, "_lucidia_dag_edges", ()) or ())
+        b_div = getattr(content, "_lucidia_barrier_divider", None) if progressive else None
+        b_zones = tuple(getattr(content, "_lucidia_barrier_zones", ()) or ()) if progressive else ()
         is_dag = bool(progressive and dag_nodes and (dag_edges or len(dag_nodes) >= 2))
-        parts: tuple[Any, ...] = (
-            _progressive_subitems(content, manim) if (progressive and not is_dag) else ()
-        )
-
+        is_barrier = bool(b_div is not None and b_zones)
+        is_chart = bool(progressive and getattr(content, "_lucidia_bar_chart", False))
+        bar_groups = tuple(getattr(content, "_lucidia_progressive_parts", ()) or ())
+        skip_sub = not progressive or is_dag or is_barrier or is_chart
+        parts = () if skip_sub else _progressive_subitems(content, manim)
         # Fail closed on cue_times length mismatch before mutating stage state or clearing beats.
-        if is_dag and cue_times is not None and len(cue_times) != len(dag_nodes):
-            raise RenderError(
-                f"present cue_times ({len(cue_times)}) != DAG nodes ({len(dag_nodes)})."
-            )
-        if not is_dag and parts and cue_times is not None and len(cue_times) != len(parts):
-            raise RenderError(
-                f"present cue_times ({len(cue_times)}) != progressive parts ({len(parts)})."
-            )
+        primary = (
+            dag_nodes
+            if is_dag
+            else (b_zones if is_barrier else (bar_groups if is_chart else parts))
+        )
+        if primary and cue_times is not None and len(cue_times) != len(primary):
+            raise RenderError(f"present cue_times ({len(cue_times)}) != parts ({len(primary)}).")
 
         self.clear_beat(fade_time=min(0.22, max(0.10, float(enter_time) * 0.5)))
         # Keep top_limit aligned with BeatStage.present so drawtext badges never overlap headers.
-        top_limit = self._layout.y_max_safe - 0.26
-        bottom_limit = self._content_y_min + 0.18
+        top_limit, bottom_limit = self._layout.y_max_safe - 0.26, self._content_y_min + 0.18
         hdr, top_limit = self._build_header_mob(header, top_limit)
         self._fit_content(content, top_limit, bottom_limit)
         fade_in = getattr(manim, "FadeIn", None)
+        hdr_dt = min(0.25, dt) if cue_times is not None else max(0.15, dt * 0.45)
 
-        # 1. Progressive architecture_dag: stagger nodes (or step_reveal), then Create edges.
-        if is_dag:
-            if cue_times is not None:
-                if hdr is not None:
-                    self._register_active((hdr,))
-                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
-                    self._play_reveal(hdr_anims, hdr, min(0.25, dt))
-                self.step_reveal(dag_nodes, cue_times, reveal_style="fade")
+        # Reveal header, primary parts (or GrowFromEdge chart bars), then optional DAG edges.
+        if is_dag or is_barrier or is_chart or parts:
+            self._reveal_hdr(fade_in, hdr, hdr_dt)
+            to_consolidate: list[Any] = list(primary)
+            if is_barrier:
+                # Animate vertical barrier divider before revealing left/right comparison zones.
+                self._register_active((b_div,))
+                div_anim = _build_item_anim(manim, b_div, "Create")
+                self._play_reveal([div_anim] if div_anim else [], b_div, max(0.18, dt * 0.55))
+                to_consolidate.insert(0, b_div)
+            if is_chart and cue_times is None:
+                to_consolidate.extend(
+                    self._present_chart_bars(manim, fade_in, content, bar_groups, dt)
+                )
             else:
-                self._register_active((*([] if hdr is None else [hdr]), *dag_nodes))
-                if hdr is not None:
-                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
-                    self._play_reveal(hdr_anims, hdr, max(0.15, dt * 0.45))
-                self._elapsed += self._play_staggered(manim, dag_nodes, "FadeIn", dt)
-            if dag_edges:
+                self._reveal_items(manim, primary, cue_times, dt)
+            if is_dag and dag_edges:
                 self._register_active(dag_edges)
                 # Use Create (with FadeIn fallback) to avoid Manim CE v0.20+ CurvedArrow issues.
                 self._elapsed += self._play_staggered(
                     manim, dag_edges, "Create", max(0.20, dt * 0.7)
                 )
+                to_consolidate.extend(dag_edges)
             # Consolidate sub-items into `content` so dock_and_zoom/spotlight see live `content`.
-            self._consolidate_progressive(content, (*dag_nodes, *dag_edges))
+            self._consolidate_progressive(content, to_consolidate)
             record_scene_snapshot(self._scene, self._layout)
             return content
 
-        # 2. Progressive feature_cards or untagged non-atomic composite Group.
-        if parts:
-            if cue_times is not None:
-                if hdr is not None:
-                    self._register_active((hdr,))
-                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
-                    self._play_reveal(hdr_anims, hdr, min(0.25, dt))
-                self.step_reveal(parts, cue_times, reveal_style="fade")
-            else:
-                self._register_active((*([] if hdr is None else [hdr]), *parts))
-                if hdr is not None:
-                    hdr_anims = [fade_in(hdr)] if callable(fade_in) else []
-                    self._play_reveal(hdr_anims, hdr, max(0.15, dt * 0.45))
-                self._elapsed += self._play_staggered(manim, parts, "FadeIn", dt)
-            # Consolidate sub-items into `content` so dock_and_zoom/spotlight see live `content`.
-            self._consolidate_progressive(content, parts)
-            record_scene_snapshot(self._scene, self._layout)
-            return content
-
-        # 3. Single mobject, atomic card, or progressive=False: standard beat FadeIn fallback.
+        # Single mobject, atomic card, or progressive=False: standard beat FadeIn fallback.
         new_items = [hdr, content] if hdr is not None else [content]
         self._register_active(new_items)
         if callable(fade_in) and callable(getattr(self._scene, "play", None)):
@@ -495,38 +521,192 @@ class CameraStage(BeatStage):
     def step_reveal(
         self,
         items: Sequence[Any],
-        cue_times: Sequence[float],
+        cue_times: Sequence[float] | None = None,
         *,
         reveal_style: Literal["fade", "create", "write"] = "fade",
         run_time: float = 0.35,
+        end_time: float | None = None,
+        beat_span: tuple[float, float] | None = None,
     ) -> None:
         """Reveal `items` sequentially at `cue_times` synced via `hold_until()`.
 
         Args:
             items: Mobjects (or `VDict` sub-parts) to reveal in order.
-            cue_times: Cumulative timestamps matching `items` 1-to-1.
+            cue_times: Optional cumulative timestamps matching `items` 1-to-1. When
+                omitted, timestamps are spread across `[elapsed, end_time]` or
+                `beat_span` using `resolve_cue_times()`.
             reveal_style: Animation style (`"fade"`, `"create"`, or `"write"`).
             run_time: Per-item reveal duration in seconds (`> 0.0`).
+            end_time: Optional window end timestamp when `cue_times` is omitted.
+            beat_span: Optional `(start, end)` beat window bounds when `cue_times` is omitted.
 
         Raises:
-            RenderError: If `len(items) != len(cue_times)`.
+            RenderError: If explicit `cue_times` is provided and `len(items) != len(cue_times)`.
             ValueError: If `reveal_style` is unsupported.
         """
-        if len(items) != len(cue_times):
+        if cue_times is not None and len(items) != len(cue_times):
             raise RenderError(f"step_reveal items ({len(items)}) != cue_times ({len(cue_times)}).")
         if reveal_style not in {"fade", "create", "write"}:
             raise ValueError(f"Unsupported reveal_style {reveal_style!r}.")
         if not items:
             return
+        # Auto-spread item cues across beat_span or [elapsed, end_time] when cue_times is None.
+        cues = (
+            tuple(float(t) for t in cue_times)
+            if cue_times is not None
+            else resolve_cue_times(
+                len(items),
+                beat_span=beat_span,
+                start_time=self._elapsed,
+                end_time=end_time,
+                min_step=max(0.35, float(run_time)),
+            )
+        )
         manim, dt = _load_manim(), max(0.10, float(run_time))
         # Hold until each spoken word cue before revealing its paired visual item.
-        for item, cue_t in zip(items, cue_times, strict=True):
+        for item, cue_t in zip(items, cues, strict=True):
             self.hold_until(float(cue_t))
             if item is None:
                 continue
             if item not in self._active_beat and id(item) not in self._persistent_ids:
                 self._active_beat.append(item)
             self._play_reveal(_build_reveal_anims(manim, item, reveal_style), item, dt)
+
+    # Thin stage delegate for traveling data-packet flow across DAG edges.
+    def animate_flow(
+        self,
+        dag: Any,
+        edges: Sequence[tuple[int, int]] | None = None,
+        *,
+        cue_times: Sequence[float] | None = None,
+        end_time: float | None = None,
+        beat_span: tuple[float, float] | None = None,
+        run_time: float = 0.65,
+        packet_color: str | None = None,
+        pulse_scale: float = 1.06,
+    ) -> None:
+        """Delegate to `lucidia_manim_kit.motion.animate_flow` on this stage.
+
+        Args:
+            dag: Built `architecture_dag` mobject.
+            edges: Optional `(src_idx, dst_idx)` edge index pairs.
+            cue_times: Optional cumulative cue timestamps.
+            end_time: Optional end timestamp for auto-spreading cues.
+            beat_span: Optional `(start, end)` beat window bounds.
+            run_time: Packet traversal duration per edge in seconds.
+            packet_color: Optional hex color overriding `accent_color`.
+            pulse_scale: Active node pulse scale multiplier.
+        """
+        animate_flow(
+            self,
+            dag,
+            edges,
+            cue_times=cue_times,
+            end_time=end_time,
+            beat_span=beat_span,
+            run_time=run_time,
+            packet_color=packet_color,
+            pulse_scale=pulse_scale,
+        )
+
+    # Thin stage delegate for cue-synced translucent code line spotlighting.
+    def highlight_code_lines(
+        self,
+        code_mob: Any,
+        line_ranges: Sequence[tuple[int, int]],
+        *,
+        cue_times: Sequence[float] | None = None,
+        end_time: float | None = None,
+        beat_span: tuple[float, float] | None = None,
+        run_time: float = 0.45,
+        hold_per_step: float = 0.35,
+        highlight_color: str | None = None,
+    ) -> None:
+        """Delegate to `lucidia_manim_kit.motion.highlight_code_lines` on this stage.
+
+        Args:
+            code_mob: Built `code_card` or `Code` mobject.
+            line_ranges: Sequence of 1-based `(start_line, end_line)` tuples.
+            cue_times: Optional cumulative cue timestamps.
+            end_time: Optional end timestamp for auto-spreading cues.
+            beat_span: Optional `(start, end)` beat window bounds.
+            run_time: Bar glide duration in seconds.
+            hold_per_step: Hold duration per step when cues are omitted.
+            highlight_color: Optional hex color overriding `accent_color`.
+        """
+        highlight_code_lines(
+            self,
+            code_mob,
+            line_ranges,
+            cue_times=cue_times,
+            end_time=end_time,
+            beat_span=beat_span,
+            run_time=run_time,
+            hold_per_step=hold_per_step,
+            highlight_color=highlight_color,
+        )
+
+    # Thin stage delegate for sequential item dimming and active spotlighting.
+    def spotlight_sequence(
+        self,
+        items: Any,
+        cue_times: Sequence[float] | None = None,
+        *,
+        end_time: float | None = None,
+        beat_span: tuple[float, float] | None = None,
+        dim_opacity: float = 0.28,
+        active_scale: float = 1.04,
+        step_duration: float = 0.55,
+        accent_color: str | None = None,
+        restore: bool = True,
+    ) -> None:
+        """Delegate to `lucidia_manim_kit.motion.spotlight_sequence` on this stage.
+
+        Args:
+            items: Sequence of mobjects or composite kit Group.
+            cue_times: Optional cumulative cue timestamps.
+            end_time: Optional end timestamp for auto-spreading cues.
+            beat_span: Optional `(start, end)` beat window bounds.
+            dim_opacity: Opacity applied to inactive siblings.
+            active_scale: Scale multiplier applied to active item.
+            step_duration: Nominal step duration in seconds.
+            accent_color: Optional hex border highlight color.
+            restore: When True, restores opacity, scale, and strokes at end.
+        """
+        spotlight_sequence(
+            self,
+            items,
+            cue_times,
+            end_time=end_time,
+            beat_span=beat_span,
+            dim_opacity=dim_opacity,
+            active_scale=active_scale,
+            step_duration=step_duration,
+            accent_color=accent_color,
+            restore=restore,
+        )
+
+    # Thin stage delegate for smooth beat-to-beat visual morph transitions.
+    def morph_beat(
+        self,
+        outgoing: Any,
+        incoming: Any,
+        *,
+        header: str | None = None,
+        run_time: float = 0.6,
+    ) -> Any:
+        """Delegate to `lucidia_manim_kit.motion.morph_beat` on this stage.
+
+        Args:
+            outgoing: Existing beat mobject to morph out (or `None`).
+            incoming: New beat mobject to fit and reveal.
+            header: Optional short section headline above `incoming`.
+            run_time: Morph transition duration in seconds.
+
+        Returns:
+            Positioned `incoming` mobject registered in `self._active_beat`.
+        """
+        return morph_beat(self, outgoing, incoming, header=header, run_time=run_time)
 
     def dock_and_zoom(
         self,
@@ -562,33 +742,25 @@ class CameraStage(BeatStage):
         if bad_scale or not (0.1 <= dock_scale <= 0.9):
             raise ValueError(f"dock_scale must be in [0.1, 0.9], got {dock_scale!r}.")
         # Reuse already-live primary mobjects (or their progressive sub-items) without clearing.
-        manim = _load_manim()
+        manim, scene_mobs = _load_manim(), getattr(self._scene, "mobjects", ())
         sub_items = _progressive_subitems(primary, manim)
-        scene_mobs = getattr(self._scene, "mobjects", ())
         live_primary = primary in self._active_beat or primary in scene_mobs
         live_subs = any(it in self._active_beat or it in scene_mobs for it in sub_items)
-        live = live_primary or live_subs
-        dt = max(0.15, float(enter_time))
+        live, dt = (live_primary or live_subs), max(0.15, float(enter_time))
         if not live:
             self.clear_beat(fade_time=min(0.22, max(0.10, dt * 0.5)))
-        elif live_subs and not live_primary:
+        elif not live_primary:
             self._consolidate_progressive(primary, sub_items)
 
         top, bot = self._layout.y_max_safe - 0.10, self._content_y_min + 0.18
-        avail_h, cy, safe_w, gap = (
-            max(0.8, top - bot),
-            (top + bot) / 2.0,
-            self._layout.safe_width * 0.94,
-            0.36,
-        )
+        avail_h, cy = max(0.8, top - bot), (top + bot) / 2.0
+        safe_w, gap = self._layout.safe_width * 0.94, 0.36
         # Partition safe content area into disjoint dock and focus rectangles.
         if dock_side == "left":
             dw = max(1.2, safe_w * (float(dock_scale) * 0.72))
             fw = max(1.2, safe_w - dw - gap)
-            dock_pos, focus_pos = (
-                [-safe_w / 2.0 + dw / 2.0, cy, 0.0],
-                [safe_w / 2.0 - fw / 2.0, cy, 0.0],
-            )
+            dock_pos = [-safe_w / 2.0 + dw / 2.0, cy, 0.0]
+            focus_pos = [safe_w / 2.0 - fw / 2.0, cy, 0.0]
             d_box, f_box = (dw, avail_h * 0.85), (fw, avail_h * 0.92)
         else:
             dh = max(0.8, avail_h * (float(dock_scale) * 0.62))

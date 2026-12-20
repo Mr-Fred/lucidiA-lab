@@ -35,7 +35,7 @@ Extends `BeatStage` with `MovingCameraScene` focus zooms, camera-pinned HUD, wor
 CameraStage(scene: 'Any', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', attribution_text: 'str' = '', total_duration: 'float | None' = None, accent_color: 'str' = '#38BDF8', palette: 'LucidiaPalette | str | None' = None) -> 'None'
 ```
 
-Methods: `present(content, *, header=None, enter_time=0.4, cue_times=None, progressive=True)`, `focus_zoom(target, *, scale_factor=0.65, duration=0.8, hold_duration=0.0, restore=True)`, `step_reveal(items, cue_times, *, reveal_style='fade', run_time=0.35)`, `dock_and_zoom(primary, detail, *, dock_side='left', dock_scale=0.55, enter_time=0.45)`, `reveal_vdict_part(vdict, key, *, anim='create', run_time=0.4)`, plus all `BeatStage` methods.
+Methods: `present(content, *, header=None, enter_time=0.4, cue_times=None, progressive=True)`, `focus_zoom(target, *, scale_factor=0.65, duration=0.8, hold_duration=0.0, restore=True)`, `step_reveal(items, cue_times=None, *, reveal_style='fade', run_time=0.35, end_time=None, beat_span=None)`, `dock_and_zoom(primary, detail, *, dock_side='left', dock_scale=0.55, enter_time=0.45)`, `reveal_vdict_part(vdict, key, *, anim='create', run_time=0.4)`, `animate_flow(dag, edges=None, *, cue_times=None, end_time=None, beat_span=None, run_time=0.65, packet_color=None, pulse_scale=1.06)`, `highlight_code_lines(code_mob, line_ranges, *, cue_times=None, end_time=None, beat_span=None, run_time=0.45, hold_per_step=0.35, highlight_color=None)`, `spotlight_sequence(items, cue_times=None, *, end_time=None, beat_span=None, dim_opacity=0.28, active_scale=1.04, step_duration=0.55, accent_color=None, restore=True)`, `morph_beat(outgoing, incoming, *, header=None, run_time=0.6)`, plus all `BeatStage` methods.
 
 ### `CanvasLayout`
 
@@ -61,6 +61,14 @@ Immutable visual theme token bundle for Lucidia editorial light and dark studio 
 LucidiaPalette(name: 'str', background: 'str', surface: 'str', surface_alt: 'str', border: 'str', text_primary: 'str', text_secondary: 'str', accent_primary: 'str', accent_secondary: 'str', accent_positive: 'str', accent_warning: 'str', code_formatter_style: 'str', footer_bg: 'str', footer_text: 'str') -> None
 ```
 
+### `animate_flow`
+
+Sends a glowing packet dot along `architecture_dag` edges while pulsing connected nodes across cues.
+
+```python
+animate_flow(stage: 'Any', dag: 'Any', edges: 'Sequence[tuple[int, int]] | None' = None, *, cue_times: 'Sequence[float] | None' = None, end_time: 'float | None' = None, beat_span: 'tuple[float, float] | None' = None, run_time: 'float' = 0.65, packet_color: 'str | None' = None, pulse_scale: 'float' = 1.06) -> 'None'
+```
+
 ### `architecture_dag`
 
 Builds a clean-room Manim `Group` node-and-edge diagram within safe canvas bounds.
@@ -75,6 +83,14 @@ Builds the persistent CC-BY-4.0 bottom attribution overlay for rendered frames.
 
 ```python
 attribution_footer(attribution_text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', font_size: 'float' = 18.0, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
+```
+
+### `barrier_split`
+
+Builds a clean two-zone comparison or isolation panel with a vertical dashed divider inside `CanvasLayout`.
+
+```python
+barrier_split(left_title: 'str', left_items: 'Sequence[str]', right_title: 'str', right_items: 'Sequence[str]', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', left_icon: 'str | None' = None, right_icon: 'str | None' = None, divider_color: 'str | None' = None, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
 ```
 
 ### `callout_pointer`
@@ -109,6 +125,14 @@ Arranges comparison or pillar cards in a 2D grid (`cols`) cleanly inside safe ca
 feature_cards(cards: 'Sequence[tuple[str, str]]', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', accent_color: 'str' = '#38BDF8', cols: 'int | None' = None, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
 ```
 
+### `highlight_code_lines`
+
+Glides a translucent highlight bar across 1-based line ranges of a `code_card` synced to cue timestamps.
+
+```python
+highlight_code_lines(stage: 'Any', code_mob: 'Any', line_ranges: 'Sequence[tuple[int, int]]', *, cue_times: 'Sequence[float] | None' = None, end_time: 'float | None' = None, beat_span: 'tuple[float, float] | None' = None, run_time: 'float' = 0.45, hold_per_step: 'float' = 0.35, highlight_color: 'str | None' = None) -> 'None'
+```
+
 ### `load_scene_workspace`
 
 Loads `(layout, clock, strings, font_profile)` from the active render workspace directory.
@@ -133,6 +157,30 @@ Renders palette-aware `MarkupText` with inline `<span foreground="...">` highlig
 markup_highlight(markup_text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', font_size: 'float' = 30.0, max_width_ratio: 'float' = 0.92, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
 ```
 
+### `mini_bar_chart`
+
+Builds a clean vertical bar chart group with category/value labels bounded inside `CanvasLayout`.
+
+```python
+mini_bar_chart(bars: 'Sequence[tuple[str, float]]', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', max_value: 'float | None' = None, accent_color: 'str | None' = None, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
+```
+
+### `morph_beat`
+
+Smoothly transitions from an outgoing beat mobject to an incoming mobject with an optional header.
+
+```python
+morph_beat(stage: 'Any', outgoing: 'Any', incoming: 'Any', *, header: 'str | None' = None, run_time: 'float' = 0.6) -> 'Any'
+```
+
+### `resolve_cue_times`
+
+Computes deterministic, monotonically non-decreasing cue timestamps from explicit cues, `word_timings`, or `beat_span`.
+
+```python
+resolve_cue_times(item_count: 'int', *, cue_times: 'Sequence[float] | None' = None, word_timings: 'Sequence[Any] | None' = None, beat_span: 'tuple[float, float] | None' = None, start_time: 'float' = 0.0, end_time: 'float | None' = None, min_step: 'float' = 0.35) -> 'tuple[float, ...]'
+```
+
 ### `resolve_palette`
 
 Resolves a `LucidiaPalette` preset (`EDITORIAL_LIGHT` or `STUDIO_DARK`) from a palette object or name.
@@ -147,6 +195,14 @@ Constructs locale-aware, word-wrapped Manim text fitting inside safe canvas boun
 
 ```python
 safe_text(text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', font_size: 'float' = 32.0, max_width_ratio: 'float' = 1.0, wrap_chars: 'int | None' = None, color: 'str | None' = None, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
+```
+
+### `spotlight_sequence`
+
+Dims inactive sibling items while popping and accent-highlighting each active item across cue timestamps.
+
+```python
+spotlight_sequence(stage: 'Any', items: 'Any', cue_times: 'Sequence[float] | None' = None, *, end_time: 'float | None' = None, beat_span: 'tuple[float, float] | None' = None, dim_opacity: 'float' = 0.28, active_scale: 'float' = 1.04, step_duration: 'float' = 0.55, accent_color: 'str | None' = None, restore: 'bool' = True) -> 'None'
 ```
 
 ### `srt_from_alignment`

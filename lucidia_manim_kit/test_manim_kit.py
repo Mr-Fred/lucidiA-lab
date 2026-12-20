@@ -26,17 +26,24 @@ from lucidia_manim_kit import (
     CanvasLayout,
     LocaleStringTable,
     LucidiaPalette,
+    animate_flow,
     architecture_dag,
     attribution_footer,
+    barrier_split,
     callout_pointer,
     code_card,
     dim_and_reveal_tex,
     feature_cards,
+    highlight_code_lines,
     load_scene_workspace,
     lucide_icon,
     markup_highlight,
+    mini_bar_chart,
+    morph_beat,
+    resolve_cue_times,
     resolve_palette,
     safe_text,
+    spotlight_sequence,
     srt_from_alignment,
     wrap_localized_text,
 )
@@ -1748,3 +1755,563 @@ def test_safe_text_inherits_active_stage_palette_and_resets(
     load_scene_workspace(aspect="LANDSCAPE_16X9", work_dir=tmp_path)
     reset_txt = safe_text("Reset", layout=ly, font_profile=en)
     assert reset_txt.kwargs["color"] == STUDIO_DARK.text_primary
+
+
+# Install Living Beat Manim stubs supporting Dot, DashedLine, GrowFromEdge, ReplacementTransform.
+def _install_living_manim(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """Extend `_install_camera_manim` with Living Beat motion/diagram stubs."""
+    mod = _install_camera_manim(monkeypatch)
+    base_mob = mod.Text("x").__class__.__mro__[1]
+    base_anim = mod.FadeIn(None).__class__.__mro__[1]
+    base_circle: Any = mod.Circle
+    base_line: Any = mod.Line
+
+    class _LivingChainAnim:
+        def __init__(self, mob: Any) -> None:
+            self._mob = mob
+
+        def scale(self, factor: float) -> _LivingChainAnim:
+            self._mob.scale(factor)
+            return self
+
+        def move_to(self, pos: list[float]) -> _LivingChainAnim:
+            self._mob.move_to(pos)
+            return self
+
+        def set_opacity(self, value: float) -> _LivingChainAnim:
+            self._mob.set_opacity(value)
+            return self
+
+    base_mob.animate = property(lambda self: _LivingChainAnim(self))
+
+    class _Dot(base_circle):  # type: ignore[misc]
+        pass
+
+    class _DashedLine(base_line):  # type: ignore[misc]
+        pass
+
+    class _MoveAlongPath(base_anim):  # type: ignore[misc,valid-type]
+        pass
+
+    class _GrowFromEdge(base_anim):  # type: ignore[misc,valid-type]
+        pass
+
+    class _ReplacementTransform(base_anim):  # type: ignore[misc,valid-type]
+        pass
+
+    _Dot.__name__ = "Dot"
+    _DashedLine.__name__ = "DashedLine"
+    _MoveAlongPath.__name__ = "MoveAlongPath"
+    _GrowFromEdge.__name__ = "GrowFromEdge"
+    _ReplacementTransform.__name__ = "ReplacementTransform"
+    mod.Dot = _Dot  # type: ignore[attr-defined]
+    mod.DashedLine = _DashedLine  # type: ignore[attr-defined]
+    mod.MoveAlongPath = _MoveAlongPath  # type: ignore[attr-defined]
+    mod.GrowFromEdge = _GrowFromEdge  # type: ignore[attr-defined]
+    mod.ReplacementTransform = _ReplacementTransform  # type: ignore[attr-defined]
+
+    orig_play = mod.MovingCameraScene.play
+
+    def _living_play(self: Any, *anims: Any, **kwargs: Any) -> None:
+        orig_play(self, *anims, **kwargs)
+        for anim in anims:
+            if isinstance(anim, _GrowFromEdge) and anim.target is not None:
+                if anim.target not in self.mobjects:
+                    self.mobjects.append(anim.target)
+            elif isinstance(anim, _ReplacementTransform):
+                if anim.target in self.mobjects:
+                    self.mobjects.remove(anim.target)
+                if anim.extra and anim.extra[0] not in self.mobjects:
+                    self.mobjects.append(anim.extra[0])
+
+    mod.MovingCameraScene.play = _living_play
+    return mod
+
+
+# Verify resolve_cue_times across full, sparse, word_timings, beat_span, and invalid inputs.
+def test_m1_resolve_cue_times_contracts() -> None:
+    """Verify `resolve_cue_times` handles full/sparse/word_timings/beat_span and errors."""
+    assert resolve_cue_times(0) == ()
+    assert resolve_cue_times(3, cue_times=[], word_timings=[], beat_span=(1.0, 4.0)) == (
+        1.0,
+        2.0,
+        3.0,
+    )
+    # Full cue_times clamps monotonically to start_time and slices to item_count.
+    assert resolve_cue_times(2, cue_times=[0.2, 0.1, 2.5], start_time=0.5) == pytest.approx(
+        (0.5, 0.5)
+    )
+    # Sparse cue_times anchors initial points and evenly fills missing tail.
+    sparse = resolve_cue_times(4, cue_times=[1.0, 2.0], beat_span=(0.0, 5.0))
+    assert sparse == pytest.approx((1.0, 2.0, 3.5, 5.0))
+    # word_timings accepts Mapping, .start attribute objects, and raw numeric timestamps.
+    wt_map = [{"start": 0.4}, {"start": 1.0}, {"start": 2.2}, {"start": 3.4}]
+    wt_obj = [WordTiming(word="a", start=0.5, end=0.8), types.SimpleNamespace(start=2.5)]
+    wt_num = [0.2, 0.9, 1.8, 3.0]
+    for wt in (wt_map, wt_obj, wt_num):
+        res = resolve_cue_times(3, word_timings=wt, beat_span=(0.0, 4.0))
+        assert len(res) == 3 and all(res[i] <= res[i + 1] for i in range(2))
+    # Empty window filter falls back to all extracted word_timings starts and clamps to win_start.
+    assert resolve_cue_times(2, word_timings=[0.1, 0.2], beat_span=(5.0, 6.0)) == pytest.approx(
+        (5.0, 5.0)
+    )
+    assert resolve_cue_times(3, word_timings=[0.1, 0.2], beat_span=(0.0, 2.0)) == pytest.approx(
+        (0.1, 0.2, 2.0)
+    )
+    # Degenerate beat_span (end == start) steps monotonically by min_step.
+    assert resolve_cue_times(3, beat_span=(2.0, 2.0), min_step=0.4) == pytest.approx(
+        (2.0, 2.4, 2.8)
+    )
+    # Validation errors fail closed with ValueError.
+    for bad_call in (
+        lambda: resolve_cue_times(-1),
+        lambda: resolve_cue_times(True),
+        lambda: resolve_cue_times(2, min_step=0.0),
+        lambda: resolve_cue_times(2, beat_span=(3.0, 1.0)),
+        lambda: resolve_cue_times(2, beat_span=(1.0,)),  # type: ignore[arg-type]
+        lambda: resolve_cue_times(2, start_time=float("nan")),
+        lambda: resolve_cue_times(2, word_timings=["bad"]),
+        lambda: resolve_cue_times(2, word_timings=[-0.1]),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()  # type: ignore[no-untyped-call]
+
+
+# Verify animate_flow DAG edges, node pulse restoration, packet cleanup, and error cases.
+def test_m1_animate_flow_packets_pulse_cleanup_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `animate_flow` edge resolution, node scale restoration, and packet cleanup."""
+    mod = _install_living_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(scene, layout=ly, font_profile=en, total_duration=12.0)
+
+    dag = architecture_dag(
+        [("n1", "Ingest"), ("n2", "Encode"), ("n3", "Serve")],
+        [("n1", "n2"), ("n2", "n3")],
+        layout=ly,
+        font_profile=en,
+    )
+    assert getattr(dag, "_lucidia_dag_edge_pairs", None) == ((0, 1), (1, 2))
+    stage.present(dag, header="Pipeline")
+    nodes = dag._lucidia_dag_nodes
+    orig_ws = [n.width for n in nodes]
+
+    # Animate explicit edge subset + full DAG with Circle fallback when Dot is absent.
+    t_before = stage._elapsed
+    stage.animate_flow(dag, edges=[(0, 2)], cue_times=[t_before + 0.2], run_time=0.4)
+    assert [n.width for n in nodes] == pytest.approx(orig_ws, rel=1e-6)
+    assert not any(type(m).__name__ in {"Dot", "Circle"} for m in scene.mobjects)
+    assert any(isinstance(a, mod.MoveAlongPath) for anims, _ in scene.plays for a in anims) is False
+
+    delattr(mod, "Dot")
+    animate_flow(stage, dag, beat_span=(stage._elapsed, stage._elapsed + 2.0), run_time=0.5)
+    assert [n.width for n in nodes] == pytest.approx(orig_ws, rel=1e-6)
+    assert not any(type(m).__name__ in {"Dot", "Circle"} for m in scene.mobjects)
+    assert any(isinstance(a, mod.MoveAlongPath) for anims, _ in scene.plays for a in anims)
+
+    # Zero-edge DAG returns gracefully without error; hand-built DAG without pairs uses fallback.
+    empty_dag = architecture_dag([("a", "One"), ("b", "Two")], [], layout=ly, font_profile=en)
+    animate_flow(stage, empty_dag)
+
+    hand_edge = mod.Arrow([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    hand_edge.get_start_and_end = lambda: ([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    hand_dag = types.SimpleNamespace(
+        _lucidia_dag_nodes=(nodes[0], nodes[1]), _lucidia_dag_edges=(hand_edge,)
+    )
+    animate_flow(stage, hand_dag, run_time=0.3)
+
+    # Invalid DAG, out-of-range edge index, and bad run_time/pulse_scale raise expected errors.
+    with pytest.raises(RenderError):
+        animate_flow(stage, None)
+    with pytest.raises(RenderError):
+        animate_flow(stage, dag, edges=[(0, 99)])
+    with pytest.raises(ValueError):
+        animate_flow(stage, dag, run_time=0.0)
+    with pytest.raises(ValueError):
+        animate_flow(stage, dag, pulse_scale=0.0)
+
+
+# Verify highlight_code_lines geometry (.code_lines & code_string), cue sync, and cleanup.
+def test_m1_highlight_code_lines_geometry_sync_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `highlight_code_lines` full-width bar geometry, cue sync, and finally cleanup."""
+    mod = _install_living_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. code_card wrapping inner Code with .code_lines (short line still gets full card width).
+    base_code: Any = mod.Code
+
+    class _LineCode(base_code):  # type: ignore[misc]
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.width = 6.0
+            self.height = 2.0
+            self.pos = [0.2, -0.1, 0.0]
+            self.code_lines = [
+                mod.Text("def f(x):").move_to([0.2, 0.5, 0.0]),
+                mod.Text("    return x").move_to([-2.0, -0.3, 0.0]),
+            ]
+            for ln in self.code_lines:
+                ln.width = 0.8
+                ln.height = 0.3
+
+    setattr(mod, "Code", _LineCode)  # noqa: B010
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(scene, layout=ly, font_profile=en, total_duration=10.0)
+    card = code_card("def f(x):\n    return x", layout=ly, font_profile=en)
+    stage.present(card, header="Code")
+    scene.plays.clear()
+    stage.highlight_code_lines(card, [(1, 1), (2, 2)], beat_span=(stage._elapsed, 4.0))
+
+    # Highlight bar spans full inner width (width - 0.16) centered on inner card, never line width.
+    fade_bars = [
+        a.target
+        for anims, _ in scene.plays
+        for a in anims
+        if isinstance(a, mod.FadeIn) and getattr(a.target, "_lucidia_ignore_telemetry", False)
+    ]
+    assert len(fade_bars) == 1
+    bar = fade_bars[0]
+    inner = card.children[0]
+    assert bar.width == pytest.approx(inner.width - 0.16, abs=1e-5)
+    assert bar.pos[0] == pytest.approx(inner.pos[0], abs=1e-5)
+    # Bar is faded out and removed after highlight finishes.
+    assert bar not in scene.mobjects
+    assert any(isinstance(a, mod.Transform) for anims, _ in scene.plays for a in anims)
+
+    # 2. Fallback code_string subdivision when .code_lines is absent + cleanup on mid-step error.
+    fallback_code = mod.Text("a\nb\nc\nd")
+    fallback_code.width = 5.0
+    fallback_code.height = 2.4
+    fallback_code.kwargs["code_string"] = "a\nb\nc\nd"
+    highlight_code_lines(stage, fallback_code, [(1, 2), (3, 4)], hold_per_step=0.1)
+    highlight_code_lines(stage, fallback_code, [])
+
+    orig_play = scene.play
+
+    def _boom_on_transform(*anims: Any, **kwargs: Any) -> None:
+        if any(isinstance(a, mod.Transform) for a in anims):
+            raise RuntimeError("mid-glide failure")
+        orig_play(*anims, **kwargs)
+
+    scene.plays.clear()
+    scene.play = _boom_on_transform
+    with pytest.raises(RuntimeError, match="mid-glide failure"):
+        highlight_code_lines(stage, fallback_code, [(1, 1), (2, 2)])
+    err_bars = [
+        a.target
+        for anims, _ in scene.plays
+        for a in anims
+        if isinstance(a, mod.FadeIn) and getattr(a.target, "_lucidia_ignore_telemetry", False)
+    ]
+    assert len(err_bars) == 1 and err_bars[0] not in scene.mobjects
+
+    # Validation errors.
+    with pytest.raises(RenderError):
+        highlight_code_lines(stage, None, [(1, 1)])
+    for bad_r in ([(0, 1)], [(3, 2)], [(True, 2)]):
+        with pytest.raises(ValueError):
+            highlight_code_lines(stage, fallback_code, bad_r)
+    with pytest.raises(ValueError):
+        highlight_code_lines(stage, fallback_code, [(1, 1)], run_time=0.0)
+
+
+# Verify spotlight_sequence unwrapping, barrier divider exclusion, Group stroke guard, and restore.
+def test_m1_spotlight_sequence_composite_and_stroke_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `spotlight_sequence` handles composites, barrier dividers, and strict Groups."""
+    mod = _install_living_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(scene, layout=ly, font_profile=en, total_duration=12.0)
+
+    # 1. Strict Manim-like Group lacking set_opacity/stroke methods while children expose them.
+    base_rrect: Any = mod.RoundedRectangle
+
+    class _StrictFrame(base_rrect):  # type: ignore[misc]
+        def __init__(self) -> None:
+            super().__init__(width=2.0, height=1.0, stroke_color="#2563EB")
+            self.stroke_color = "#2563EB"
+
+        def get_stroke_color(self) -> str:
+            return str(self.stroke_color)
+
+        def set_stroke(self, color: str | None = None) -> None:
+            if color is not None:
+                self.stroke_color = color
+
+    _StrictFrame.__name__ = "RoundedRectangle"
+
+    class _StrictGroupAnim:
+        def __init__(self, grp: Any) -> None:
+            self._grp = grp
+
+        def scale(self, factor: float) -> _StrictGroupAnim:
+            self._grp.scale(factor)
+            return self
+
+        def move_to(self, pos: list[float]) -> _StrictGroupAnim:
+            self._grp.move_to(pos)
+            return self
+
+    class _StrictGroup:
+        """Strict Manim CE v0.20+ Group double without `set_opacity` or stroke methods."""
+
+        def __init__(self, *children: Any) -> None:
+            self.submobjects = list(children)
+            self.children = self.submobjects
+            self.pos = [0.0, 0.0, 0.0]
+            self.width = max((c.width for c in self.submobjects), default=1.0)
+            self.height = max((c.height for c in self.submobjects), default=0.5)
+
+        @property
+        def animate(self) -> _StrictGroupAnim:
+            return _StrictGroupAnim(self)
+
+        def scale(self, factor: float) -> _StrictGroup:
+            self.width *= factor
+            self.height *= factor
+            for ch in self.submobjects:
+                ch.scale(factor)
+            return self
+
+        def move_to(self, pos: list[float]) -> _StrictGroup:
+            self.pos = list(pos)
+            return self
+
+    item1 = _StrictGroup(_StrictFrame(), mod.Text("First"))
+    item2 = _StrictGroup(_StrictFrame(), mod.Text("Second"))
+    assert not hasattr(item1, "set_opacity") and not hasattr(item1.animate, "set_opacity")
+    assert not hasattr(item1, "get_stroke_color") and not hasattr(item1, "set_stroke")
+    w1_orig, w2_orig = item1.width, item2.width
+
+    # Dim inactive Group children even when outer Group exposes no set_opacity().
+    stage.spotlight_sequence(
+        [item1, item2],
+        cue_times=[0.2, 0.8],
+        dim_opacity=0.25,
+        active_scale=1.08,
+        accent_color="#F59E0B",
+        restore=False,
+    )
+    assert all(ch.opacity == 0.25 for ch in item1.submobjects)
+    assert all(ch.opacity == 1.0 for ch in item2.submobjects)
+
+    # Restoring restores all children to 1.0 opacity, 1.0x scale, and original frame stroke.
+    stage.spotlight_sequence(
+        [item1, item2],
+        cue_times=[1.4, 2.0],
+        dim_opacity=0.25,
+        active_scale=1.08,
+        accent_color="#F59E0B",
+        restore=True,
+    )
+    assert all(ch.opacity == 1.0 for it in (item1, item2) for ch in it.submobjects)
+    assert item1.width == pytest.approx(w1_orig, rel=1e-6)
+    assert item2.width == pytest.approx(w2_orig, rel=1e-6)
+    assert item1.submobjects[0].get_stroke_color() == "#2563EB"
+    assert item2.submobjects[0].get_stroke_color() == "#2563EB"
+
+    # 2. barrier_split unwraps _lucidia_barrier_zones so divider is NEVER dimmed or scaled.
+    split = barrier_split("Visible", ["Rule A"], "Hidden", ["Rule B"], layout=ly, font_profile=en)
+    div = split._lucidia_barrier_divider
+    div_h_before = div.height
+    spotlight_sequence(stage, split, dim_opacity=0.28, active_scale=1.05, restore=False)
+    assert div.opacity == 1.0 and div.height == pytest.approx(div_h_before, rel=1e-6)
+    # With restore=False, last zone remains active (1.0) and first zone remains dimmed (0.28).
+    z_left, z_right = split._lucidia_barrier_zones
+    assert z_left.opacity == 0.28 and z_right.opacity == 1.0
+
+    # 3. feature_cards, architecture_dag, empty list, and invalid parameter checks.
+    cards = feature_cards([("A", "One"), ("B", "Two")], layout=ly, font_profile=en)
+    spotlight_sequence(stage, cards)
+    assert all(c.opacity == 1.0 for c in cards._lucidia_progressive_parts)
+    spotlight_sequence(stage, [])
+    with pytest.raises(ValueError):
+        spotlight_sequence(stage, [item1], dim_opacity=0.01)
+    with pytest.raises(ValueError):
+        spotlight_sequence(stage, [item1], active_scale=0.0)
+
+
+# Verify barrier_split 16:9/9:16 layout, mini_bar_chart zero-clamping/GrowFromEdge, and morph_beat.
+def test_m1_barrier_split_mini_bar_chart_and_morph_beat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `barrier_split`, `mini_bar_chart`, `morph_beat`, and `step_reveal` contracts."""
+    mod = _install_living_manim(monkeypatch)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. barrier_split across both 16:9 and 9:16: zero overlap, zero clipping, divider in gap.
+    for aspect in (AspectProfile.LANDSCAPE_16X9, AspectProfile.PORTRAIT_9X16):
+        ly = CanvasLayout.for_aspect(aspect)
+        scene = mod.MovingCameraScene(ly)
+        stage = CameraStage(scene, layout=ly, font_profile=en, total_duration=10.0)
+        split = barrier_split(
+            "Visible State",
+            ["Current token", "Prompt text"],
+            "Hidden State",
+            ["Latent KV", "Cached head"],
+            layout=ly,
+            font_profile=en,
+            left_icon="check",
+            right_icon="alert",
+            palette="light",
+        )
+        stage.present(split, header="Isolation")
+        assert any(isinstance(a, mod.Create) for anims, _ in scene.plays for a in anims)
+        lz, rz = split._lucidia_barrier_zones
+        div = split._lucidia_barrier_divider
+        assert lz.get_right()[0] < div.get_center()[0] < rz.get_left()[0]
+        boxes = extract_scene_bounding_boxes(scene, ly)
+        assert all(not b.clips_margin(ly.safe_margin) for b in boxes)
+        frame = FrameTelemetry(frame_index=0, timestamp_seconds=1.0, boxes=boxes, frame_hash="bs")
+        assert (
+            evaluate_gate_a(
+                (frame,), scene_duration_seconds=2.0, alignment_duration_seconds=2.0
+            ).passed
+            is True
+        )
+
+    with pytest.raises(RenderError):
+        barrier_split("  ", ["a"], "Right", ["b"], layout=ly, font_profile=en)
+    with pytest.raises(RenderError):
+        barrier_split("Left", [], "Right", ["b"], layout=ly, font_profile=en)
+
+    # 2. mini_bar_chart: 0.0 bar clamped >= 0.08, _lucidia_atomic_box=True, GrowFromEdge + Gate A.
+    ly16 = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    c_scene = mod.MovingCameraScene(ly16)
+    c_stage = CameraStage(c_scene, layout=ly16, font_profile=en, total_duration=10.0)
+    chart = mini_bar_chart(
+        [("Zero", 0.0), ("Mid", 4.5), ("Peak", 9.0)], layout=ly16, font_profile=en
+    )
+    assert getattr(chart, "_lucidia_bar_chart", False) is True
+    assert all(getattr(g, "_lucidia_atomic_box", False) for g in chart._lucidia_progressive_parts)
+    assert chart._lucidia_bar_rects[0].height >= 0.08
+    c_stage.present(chart, header="Metrics")
+    assert any(isinstance(a, mod.GrowFromEdge) for anims, _ in c_scene.plays for a in anims)
+    ch_boxes = extract_scene_bounding_boxes(c_scene, ly16)
+    assert all("empty_container" not in b.label for b in ch_boxes)
+    ch_frame = FrameTelemetry(frame_index=0, timestamp_seconds=1.0, boxes=ch_boxes, frame_hash="mc")
+    assert (
+        evaluate_gate_a(
+            (ch_frame,), scene_duration_seconds=2.0, alignment_duration_seconds=2.0
+        ).passed
+        is True
+    )
+
+    with pytest.raises(RenderError):
+        mini_bar_chart([], layout=ly16, font_profile=en)
+    with pytest.raises(ValueError):
+        mini_bar_chart([("Neg", -1.0)], layout=ly16, font_profile=en)
+
+    # 3. morph_beat: single VMobject ReplacementTransform + composite Group FadeOut+FadeIn.
+    vm_a = mod.RoundedRectangle(width=2.0, height=1.0)
+    vm_b = mod.RoundedRectangle(width=3.0, height=1.5)
+    c_stage.present(vm_a, header="Old Header")
+    c_scene.plays.clear()
+    ret = c_stage.morph_beat(vm_a, vm_b, header="Morphed Header")
+    assert ret is vm_b
+    assert any(isinstance(a, mod.ReplacementTransform) for anims, _ in c_scene.plays for a in anims)
+    assert vm_a not in c_scene.mobjects and vm_b in c_scene.mobjects
+    # Stale "Old Header" must be cleaned up when morphing to the new beat.
+    assert not any(
+        type(m).__name__ == "Text" and m.kwargs.get("text") == "Old Header"
+        for m in c_scene.mobjects
+    )
+
+    # Composite Group fallback on BeatStage uses FadeOut + FadeIn.
+    plain_scene = mod.Scene()
+    b_stage = BeatStage(plain_scene, layout=ly16, font_profile=en, total_duration=12.0)
+    g1 = feature_cards([("A", "1")], layout=ly16, font_profile=en)
+    g2 = feature_cards([("B", "2")], layout=ly16, font_profile=en)
+    b_stage.present(g1, header="Beat 1")
+    plain_scene.plays.clear()
+    morph_beat(b_stage, g1, g2, header="Beat 2")
+    assert any(isinstance(a, mod.FadeOut) for anims, _ in plain_scene.plays for a in anims)
+    assert any(isinstance(a, mod.FadeIn) for anims, _ in plain_scene.plays for a in anims)
+    assert g1 not in plain_scene.mobjects and g2 in plain_scene.mobjects
+    with pytest.raises(RenderError):
+        morph_beat(b_stage, g2, None)
+
+    # 4. CameraStage.step_reveal(cue_times=None) spreads over beat window, never _total_duration.
+    sr_scene = mod.MovingCameraScene(ly16)
+    sr_stage = CameraStage(sr_scene, layout=ly16, font_profile=en, total_duration=60.0)
+    sr_items = [mod.Text("One"), mod.Text("Two"), mod.Text("Three")]
+    sr_stage.step_reveal(sr_items, cue_times=None, beat_span=(0.0, 2.4))
+    assert sr_stage._elapsed < 10.0
+    with pytest.raises(RenderError):
+        sr_stage.step_reveal(sr_items, cue_times=[0.5])
+
+
+# Verify zero top-level manim imports across lucidia_manim_kit/*.py and banned symbols absent.
+def test_m1_kit_lazy_manim_imports_and_banned_exports() -> None:
+    """Confirm every non-test kit module avoids top-level `manim` imports and banned exports."""
+    import lucidia_manim_kit as kit
+
+    for py_file in sorted(_KIT_DIR.glob("*.py")):
+        if py_file.name.startswith("test_"):
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(alias.name.split(".")[0] != "manim" for alias in node.names), (
+                    f"{py_file.name} imports manim"
+                )
+            elif isinstance(node, ast.ImportFrom):
+                assert (node.module or "").split(".")[0] != "manim", (
+                    f"{py_file.name} imports from manim"
+                )
+
+    for banned in ("ThreeDScene", "MultiCamera", "always_redraw"):
+        assert banned not in kit.__all__
+        assert not hasattr(kit, banned)
+
+
+# Regression test: mini_bar_chart GrowFromEdge on 9:16 must not trigger empty_container Gate A.
+def test_gate2_mini_bar_chart_portrait_grow_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure `mini_bar_chart` intermediate `GrowFromEdge` frames pass Gate A on 9:16."""
+    from lucidia_manim_kit.telemetry import (
+        install_manim_telemetry_hook,
+        uninstall_manim_telemetry_hook,
+    )
+
+    mod = _install_living_manim(monkeypatch)
+    # Mirror real Manim MovingCameraScene inheriting Scene.play so telemetry hook fires per play().
+    mod.Scene.play = mod.MovingCameraScene.play
+    delattr(mod.MovingCameraScene, "play")
+    ly9 = CanvasLayout.for_aspect(AspectProfile.PORTRAIT_9X16)
+    en = resolve_locale_font_profile("en-US")
+    install_manim_telemetry_hook(layout=ly9, work_dir=tmp_path)
+    try:
+        scene = mod.MovingCameraScene(ly9)
+        stage = CameraStage(scene, layout=ly9, font_profile=en, total_duration=5.0)
+        chart = mini_bar_chart(
+            [("Alpha", 0.0), ("Beta", 5.0), ("Gamma", 10.0)],
+            layout=ly9,
+            font_profile=en,
+        )
+        stage.present(chart, header="Metrics")
+        stage.hold_until(3.0)
+        snaps = getattr(scene, "_lucidia_snapshots", [])
+        frames = [
+            FrameTelemetry(
+                frame_index=i,
+                timestamp_seconds=float(s["timestamp_seconds"]),
+                boxes=tuple(s["boxes"]),
+                frame_hash=f"h{i}",
+            )
+            for i, s in enumerate(snaps)
+        ]
+        report = evaluate_gate_a(frames, scene_duration_seconds=3.0, alignment_duration_seconds=3.0)
+        assert report.passed is True, f"Gate A failed on 9:16 mini_bar_chart: {report.violations}"
+    finally:
+        uninstall_manim_telemetry_hook()

@@ -414,9 +414,10 @@ def architecture_dag(
         arrows.append(_build_dag_arrow(manim, src_t, dst_t, vertical=vertical, color=edge_color))
     dag = manim.Group(*ordered_nodes, *arrows)
     fitted = _fit_to_safe_zone(dag, layout, max_width_ratio=0.94, max_height_ratio=0.72)
-    # Tag DAG nodes and edges for progressive CameraStage.present() animation.
+    # Tag DAG nodes, edges, and index pairs for progressive CameraStage & animate_flow.
     fitted._lucidia_dag_nodes = tuple(ordered_nodes)
     fitted._lucidia_dag_edges = tuple(arrows)
+    fitted._lucidia_dag_edge_pairs = tuple((idx_by_id[s], idx_by_id[d]) for s, d in edges)
     return fitted
 
 

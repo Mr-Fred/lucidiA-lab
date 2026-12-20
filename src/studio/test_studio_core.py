@@ -1711,16 +1711,21 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
-        "        d = architecture_dag([('n1', s.get('k1'))], [], layout=lyt, font_profile=fnt)\n"
-        "        c = feature_cards([(s.get('k1'), s.get('k2'))], layout=lyt, font_profile=fnt)\n"
-        "        st.present(d, header=s.get('k1'))\n"
+        "        d = architecture_dag(\n"
+        "            [('n1', s.get('b1_node'))], [], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        c = feature_cards(\n"
+        "            [(s.get('b2_card_h'), s.get('b2_card_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        st.present(d, header=s.get('b1_title'))\n"
         "        st.spotlight(d)\n"
         "        st.hold(clk.spend_beat('z_intro'))\n"
-        "        st.present(c, header=safe_text(s.get('k2'), layout=lyt, font_profile=fnt))\n"
+        "        st.present(c, header=safe_text(s.get('b2_title'), layout=lyt, font_profile=fnt))\n"
         "        st.hold(clk.spend_remaining())\n"
     )
+    ok_keys = ("b1_title", "b1_node", "b2_title", "b2_card_h", "b2_card_b")
     assert lint_scene_candidate(
-        clean_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+        clean_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=ok_keys
     ).passed
     # Multi-beat BeatStage with >= 2 present() + hold/hold_until() and 0 motion fails with [L<n>].
     static_slides = (
@@ -1731,15 +1736,17 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
-        "        c1 = feature_cards([(s.get('k1'), s.get('k2'))], layout=lyt, font_profile=fnt)\n"
-        "        c2 = feature_cards([(s.get('k2'), s.get('k1'))], layout=lyt, font_profile=fnt)\n"
-        "        st.present(c1, header=s.get('k1'))\n"
+        "        c1 = feature_cards([(s.get('a1'), s.get('b1'))], layout=lyt, font_profile=fnt)\n"
+        "        c2 = feature_cards([(s.get('a2'), s.get('b2'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(c1, header=s.get('t1'))\n"
         "        st.hold(clk.spend_beat('z_intro'))\n"
-        "        st.present(c2, header=s.get('k2'))\n"
+        "        st.present(c2, header=s.get('t2'))\n"
         "        st.hold_until(clk.total_duration)\n"
     )
     rep_static = lint_scene_candidate(
-        static_slides, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+        static_slides,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("t1", "a1", "b1", "t2", "a2", "b2"),
     )
     assert not rep_static.passed
     assert any(
@@ -1751,7 +1758,7 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         clean_stage + "        st.clear_beat()\n        st.hold_until(clk.total_duration)\n"
     )
     assert lint_scene_candidate(
-        clear_then_hold, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+        clear_then_hold, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=ok_keys
     ).passed
 
     bad_stage = (
@@ -2048,3 +2055,194 @@ def test_pr26_1_core_integrity_and_escalation() -> None:
         alignment_duration_seconds=5.0,
     )
     assert divider_edge_ok.passed is True
+
+
+# Verify R3 Check A (header-vs-body), Check B (cross-beat recycling), and false-positive guards.
+def test_r3_duplicate_header_body_recycling_and_false_positive_guards() -> None:
+    """Confirm `lint_stage_and_i18n` rejects R3 duplicates/recycling without false positives."""
+    from src.studio.scene_stage_lint import lint_stage_and_i18n
+
+    hdr_imports = (
+        "from __future__ import annotations\n"
+        "from manim import Circle, FadeIn, Group, MovingCameraScene, VDict\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, animate_flow, architecture_dag, barrier_split, code_card,\n"
+        "    feature_cards, highlight_code_lines, load_scene_workspace, lucide_icon,\n"
+        "    mini_bar_chart, morph_beat, safe_text, spotlight_sequence,\n"
+        ")\n"
+    )
+
+    # 1. Check A: direct, literal, aliased, and builder-label header-vs-body duplication.
+    dup_cases = [
+        (
+            "direct_key",
+            "        c = feature_cards(\n"
+            "            [(s.get('k_hdr'), s.get('k_b'))], layout=lyt, font_profile=fnt\n"
+            "        )\n"
+            "        st.present(c, header=s.get('k_hdr'))\n",
+        ),
+        (
+            "aliased_safe_text",
+            "        hdr = safe_text(s.get('k_hdr'), layout=lyt, font_profile=fnt)\n"
+            "        d = architecture_dag(\n"
+            "            [('n1', s.get('k_hdr'))], [], layout=lyt, font_profile=fnt\n"
+            "        )\n"
+            "        st.present(d, header=hdr)\n",
+        ),
+        (
+            "barrier_split_label",
+            "        sp = barrier_split(\n"
+            "            s.get('k_hdr'), [s.get('k_b')], s.get('k_r'), [s.get('k_rb')],\n"
+            "            layout=lyt, font_profile=fnt,\n"
+            "        )\n"
+            "        st.present(sp, header=s.get('k_hdr'))\n",
+        ),
+        (
+            "mini_bar_chart_label",
+            "        ch = mini_bar_chart([(s.get('k_hdr'), 1.0)], layout=lyt, font_profile=fnt)\n"
+            "        st.present(ch, header=s.get('k_hdr'))\n",
+        ),
+        (
+            "literal_dup",
+            "        t = safe_text('Shared Title!', layout=lyt, font_profile=fnt)\n"
+            "        st.present(t, header='  shared title  ')\n",
+        ),
+    ]
+    for label, body in dup_cases:
+        src = (
+            hdr_imports
+            + "class DupScene(MovingCameraScene):\n    def construct(self) -> None:\n"
+            + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+            + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+            + body
+            + "        st.hold_until(clk.total_duration)\n"
+        )
+        issues = lint_stage_and_i18n(ast.parse(src))
+        assert any("Duplicate header-vs-body" in iss for iss in issues), (
+            f"{label} missing Duplicate header-vs-body in {issues}"
+        )
+
+    # 2. Check B: cross-beat recycling across Beat 1 -> Beat 2 via present() and morph_beat().
+    recycle_present = (
+        hdr_imports
+        + "class RecyclePresent(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        c1 = feature_cards(\n"
+        + "            [(s.get('b1_h'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        + "        )\n"
+        + "        st.present(c1, header=s.get('b1_t'))\n"
+        + "        st.hold(clk.spend_beat('b1'))\n"
+        + "        c2 = feature_cards(\n"
+        + "            [(s.get('b2_h'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        + "        )\n"
+        + "        st.present(c2, header=s.get('b2_t'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_rec = lint_stage_and_i18n(ast.parse(recycle_present))
+    assert any("Recycled text (strings.get('b1_b')) in Beat 2" in iss for iss in rep_rec)
+
+    recycle_morph = (
+        hdr_imports
+        + "class RecycleMorph(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        m1 = safe_text(s.get('b1_b'), layout=lyt, font_profile=fnt)\n"
+        + "        st.present(m1, header=s.get('b1_t'))\n"
+        + "        m2 = safe_text('Fresh label', layout=lyt, font_profile=fnt)\n"
+        + "        morph_beat(st, m1, m2, header=s.get('b1_t'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_morph = lint_stage_and_i18n(ast.parse(recycle_morph))
+    assert any("Recycled text (strings.get('b1_t')) in Beat 2" in iss for iss in rep_morph)
+
+    # 3. False-positive avoidance: morph_beat outgoing, dock_and_zoom primary, if/else.
+    clean_fp = (
+        hdr_imports
+        + "class CleanFalsePositiveAvoidance(MovingCameraScene):\n"
+        + "    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(\n"
+        + "            self, layout=lyt, font_profile=fnt, attribution_text='b1_title'\n"
+        + "        )\n"
+        + "        if lyt.aspect_profile == 'PORTRAIT_9X16':\n"
+        + "            b1_mob = feature_cards(\n"
+        + "                [(s.get('b1_c'), s.get('b1_d'))], layout=lyt, font_profile=fnt, cols=1\n"
+        + "            )\n"
+        + "        else:\n"
+        + "            b1_mob = feature_cards(\n"
+        + "                [(s.get('b1_c'), s.get('b1_d'))], layout=lyt, font_profile=fnt, cols=2\n"
+        + "            )\n"
+        + "        st.present(b1_mob, header=s.get('b1_title'))\n"
+        + "        st.spotlight_sequence(b1_mob, cue_times=[0.2])\n"
+        + "        st.hold_until(clk.beat_end('b1'))\n"
+        + "        dag = architecture_dag(\n"
+        + "            [('b1_title', s.get('b2_n1')), ('b2_n2_id', s.get('b2_n2'))],\n"
+        + "            [('b1_title', 'b2_n2_id')],\n"
+        + "            layout=lyt,\n"
+        + "            font_profile=fnt,\n"
+        + "        )\n"
+        + "        st.morph_beat(b1_mob, dag, header=s.get('b2_title'))\n"
+        + "        animate_flow(st, dag)\n"
+        + "        detail = code_card('b1_title = 1', layout=lyt, font_profile=fnt)\n"
+        + "        st.dock_and_zoom(dag, detail)\n"
+        + "        highlight_code_lines(st, detail, [(1, 1)])\n"
+        + "        vd = VDict([('b1_title', Circle())])\n"
+        + "        self.play(FadeIn(vd['b1_title']))\n"
+        + "        ic = lucide_icon('clock')\n"
+        + "        self.add(ic)\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_stage_and_i18n(ast.parse(clean_fp)) == []
+
+    # 4. Standalone & stage motion calls satisfy multi-beat motion lint without false [L<n>] fails.
+    for motion_stmt in (
+        "        animate_flow(st, dag)\n",
+        "        st.animate_flow(dag)\n",
+        "        highlight_code_lines(st, cc, [(1, 1)])\n",
+        "        st.highlight_code_lines(cc, [(1, 1)])\n",
+        "        spotlight_sequence(st, cards)\n",
+        "        st.spotlight_sequence(cards)\n",
+    ):
+        multi_src = (
+            hdr_imports
+            + "class MotionRecog(MovingCameraScene):\n    def construct(self) -> None:\n"
+            + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+            + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+            + "        dag = architecture_dag(\n"
+            + "            [('a', s.get('b1_a'))], [], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        cc = code_card('x = 1', layout=lyt, font_profile=fnt)\n"
+            + "        cards = feature_cards(\n"
+            + "            [(s.get('b2_h'), s.get('b2_b'))], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        st.present(dag, header=s.get('b1_t'))\n"
+            + motion_stmt
+            + "        st.hold_until(clk.beat_end('b1'))\n"
+            + "        st.present(cards, header=s.get('b2_t'))\n"
+            + "        st.hold_until(clk.total_duration)\n"
+        )
+        assert lint_stage_and_i18n(ast.parse(multi_src)) == []
+
+    # Standalone & method morph_beat also count as real motion for multi-beat scenes.
+    for morph_stmt in (
+        "        morph_beat(st, dag, cards, header=s.get('b2_t'))\n",
+        "        st.morph_beat(dag, cards, header=s.get('b2_t'))\n",
+    ):
+        morph_multi = (
+            hdr_imports
+            + "class MorphMotion(MovingCameraScene):\n    def construct(self) -> None:\n"
+            + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+            + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+            + "        dag = architecture_dag(\n"
+            + "            [('a', s.get('b1_a'))], [], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        cards = feature_cards(\n"
+            + "            [(s.get('b2_h'), s.get('b2_b'))], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        st.present(dag, header=s.get('b1_t'))\n"
+            + "        st.hold_until(clk.beat_end('b1'))\n"
+            + morph_stmt
+            + "        st.hold_until(clk.total_duration)\n"
+        )
+        assert lint_stage_and_i18n(ast.parse(morph_multi)) == []

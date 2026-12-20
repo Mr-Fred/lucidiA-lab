@@ -103,12 +103,17 @@ def check_scene_source(
             "code_card",
             "architecture_dag",
             "feature_cards",
+            "barrier_split",
+            "mini_bar_chart",
+            "callout_pointer",
+            "markup_highlight",
             "attribution_footer",
         )
         if any(name in issue for issue in rpt.issues for name in kit_names):
             hints.append(
                 "Pass BOTH layout=layout and font_profile=font as keyword arguments to "
-                "safe_text, code_card, architecture_dag, feature_cards, and attribution_footer."
+                "safe_text, code_card, architecture_dag, feature_cards, barrier_split, "
+                "mini_bar_chart, callout_pointer, markup_highlight, and attribution_footer."
             )
         if any("Bad key " in issue for issue in rpt.issues):
             hints.append(
@@ -116,6 +121,13 @@ def check_scene_source(
                 "MUST use an exact key from string_keys (each beat's string_keys list), "
                 "NEVER a beat_id (only for clock.beat_end('<beat_id>')) and NEVER an "
                 "invented sub-label key from visual_intent prose."
+            )
+        if any(
+            "Duplicate header-vs-body" in issue or "Recycled text" in issue for issue in rpt.issues
+        ):
+            hints.append(
+                "Use distinct string_keys for each beat's header and body (never reuse "
+                "Beat 1 keys in later beats or repeat the beat header inside card/DAG labels)."
             )
         return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
     return {"ok": True}

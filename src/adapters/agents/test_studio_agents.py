@@ -1751,3 +1751,128 @@ def test_cap_repair_feedback_category_caps_and_latest_human_guidance() -> None:
     assert icon_err in out
     assert len(icon_err) > 400 and len(icon_err) <= 800
     assert sum(len(item) for item in out) <= 3200
+
+
+# Verify M3 topic-agnostic animation_patterns/SKILL/prompt/signatures and R4 invariants.
+def test_m3_topic_agnostic_skill_docs_and_r4_guardrails() -> None:
+    """Confirm M3 skill/prompt contracts and R4 Ollama/context/modularity/comment invariants."""
+    import ast
+    import tomllib
+
+    from src.adapters.agent_runtime import load_agent_bundle
+    from src.studio.model_routing import context_length_for_profile
+
+    agents_dir = Path(__file__).resolve().parent
+    repo_root = agents_dir.parents[2]
+    sc_dir = agents_dir / "scene_coder"
+    skill_dir = sc_dir / "skills" / "manim-scene-coder"
+    patterns_path = skill_dir / "references" / "animation_patterns.md"
+    sigs_path = skill_dir / "references" / "live_kit_signatures.md"
+    skill_path = skill_dir / "SKILL.md"
+    prompt_path = sc_dir / "prompt.md"
+
+    patterns_txt = patterns_path.read_text(encoding="utf-8")
+    sigs_txt = sigs_path.read_text(encoding="utf-8")
+    skill_txt = skill_path.read_text(encoding="utf-8")
+    prompt_txt = prompt_path.read_text(encoding="utf-8")
+
+    # 1. Zero single-topic demo leakage across animation_patterns, SKILL, prompt, and signatures.
+    banned_topics = (
+        "longitudinal",
+        "student outcome",
+        "student_outcome",
+        "event jumping",
+        "event_jumping",
+        "kv-cache",
+        "kv_cache",
+        "webgpu",
+    )
+    for name, doc in (
+        ("animation_patterns.md", patterns_txt),
+        ("SKILL.md", skill_txt),
+        ("prompt.md", prompt_txt),
+        ("live_kit_signatures.md", sigs_txt),
+    ):
+        low = doc.lower()
+        for bad in banned_topics:
+            assert bad not in low, f"Topic leakage {bad!r} found in {name}"
+
+    # 2. All 7 visual archetypes + motion primitives + density/hook/transition guidance present.
+    for token in (
+        "b1_intro_hook",
+        "(`dag`)",
+        "(`code`)",
+        "(`cards`)",
+        "(`comparison`)",
+        "(`timeline`, `equation`)",
+        "animate_flow",
+        "highlight_code_lines",
+        "spotlight_sequence",
+        "barrier_split",
+        "mini_bar_chart",
+        "morph_beat",
+        "dock_and_zoom",
+        "resolve_cue_times",
+        "word_timings",
+        "beat_spans",
+        "60\u201375%",
+    ):
+        assert token in patterns_txt, f"Missing {token!r} in animation_patterns.md"
+
+    for doc_name, doc_txt in (("SKILL.md", skill_txt), ("prompt.md", prompt_txt)):
+        for req in (
+            "references/animation_patterns.md",
+            "references/live_kit_signatures.md",
+            "animate_flow",
+            "highlight_code_lines",
+            "spotlight_sequence",
+            "barrier_split",
+            "morph_beat",
+            "mini_bar_chart",
+            "60\u201375%",
+            "b1_intro_hook",
+        ):
+            assert req in doc_txt, f"Missing {req!r} in {doc_name}"
+
+    # prompt.md remains lean (<= 38 lines).
+    assert len(prompt_txt.splitlines()) <= 38
+
+    # 3. R4 invariants: scene_coder/config.toml think=false & GPU-tier num_ctx preserved.
+    cfg_raw = tomllib.loads((sc_dir / "config.toml").read_text(encoding="utf-8"))
+    assert cfg_raw["think"] is False
+    assert load_agent_bundle(sc_dir).config.think is False
+    assert context_length_for_profile("local_t4_v2") == 16384
+    assert context_length_for_profile("local_l4_v2") == 24576
+    assert context_length_for_profile("local_a100_v2") == 32768
+
+    # 4. R4 modularity (<= 700 logical LOC hard cap) and >= 5% `#` comment density across kit & src.
+    for root in (repo_root / "lucidia_manim_kit", repo_root / "src"):
+        for py_file in sorted(root.rglob("*.py")):
+            if py_file.name.startswith("test_"):
+                continue
+            text = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=str(py_file))
+            doc_lines: set[int] = set()
+            for node in ast.walk(tree):
+                if (
+                    isinstance(
+                        node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                    )
+                    and node.body
+                    and isinstance(expr := node.body[0], ast.Expr)
+                    and isinstance(expr.value, ast.Constant)
+                    and isinstance(expr.value.value, str)
+                ):
+                    doc_lines.update(range(expr.lineno, (expr.end_lineno or expr.lineno) + 1))
+            lines = text.splitlines()
+            code_loc = sum(
+                1
+                for i, ln in enumerate(lines, 1)
+                if ln.strip() and not ln.lstrip().startswith("#") and i not in doc_lines
+            )
+            non_blank = sum(1 for ln in lines if ln.strip())
+            cmt_lines = sum(1 for ln in lines if ln.lstrip().startswith("#"))
+            assert code_loc <= 700, f"{py_file} exceeds 700 code LOC ({code_loc})"
+            assert non_blank == 0 or (cmt_lines / non_blank) >= 0.05, (
+                f"{py_file} comment density {cmt_lines}/{non_blank} < 5%"
+            )

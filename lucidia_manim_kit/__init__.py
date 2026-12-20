@@ -17,7 +17,12 @@ from lucidia_manim_kit.components import (
     feature_cards,
     safe_text,
 )
-from lucidia_manim_kit.diagrams import callout_pointer, markup_highlight
+from lucidia_manim_kit.diagrams import (
+    barrier_split,
+    callout_pointer,
+    markup_highlight,
+    mini_bar_chart,
+)
 
 # Re-export pure Python layout, BeatClock, BeatStage, localization, and SRT primitives.
 from lucidia_manim_kit.layout import (
@@ -27,6 +32,13 @@ from lucidia_manim_kit.layout import (
     load_scene_workspace,
     srt_from_alignment,
     wrap_localized_text,
+)
+from lucidia_manim_kit.motion import (
+    animate_flow,
+    highlight_code_lines,
+    morph_beat,
+    resolve_cue_times,
+    spotlight_sequence,
 )
 from lucidia_manim_kit.palettes import (
     EDITORIAL_LIGHT,
@@ -49,17 +61,24 @@ __all__ = [
     "CanvasLayout",
     "LocaleStringTable",
     "LucidiaPalette",
+    "animate_flow",
     "architecture_dag",
     "attribution_footer",
+    "barrier_split",
     "callout_pointer",
     "code_card",
     "dim_and_reveal_tex",
     "feature_cards",
+    "highlight_code_lines",
     "load_scene_workspace",
     "lucide_icon",
     "markup_highlight",
+    "mini_bar_chart",
+    "morph_beat",
+    "resolve_cue_times",
     "resolve_palette",
     "safe_text",
+    "spotlight_sequence",
     "srt_from_alignment",
     "wrap_localized_text",
 ]

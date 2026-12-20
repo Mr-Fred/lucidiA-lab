@@ -50,7 +50,7 @@ _FORBIDDEN_MOTION_MSG = (
 )
 _GROUP_BUILDERS = _ws(
     "Group code_card architecture_dag dim_and_reveal_tex feature_cards "
-    "attribution_footer callout_pointer"
+    "attribution_footer callout_pointer barrier_split mini_bar_chart"
 )
 _LAYOUT_ATTRS = _ws(
     "aspect_profile pixel_width pixel_height frame_width frame_height safe_margin "
