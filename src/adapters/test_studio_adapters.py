@@ -1911,3 +1911,139 @@ def test_studio_ollama_transport_disables_think_caps_tokens_and_formats_empty_ti
                 image_png_bytes=_make_png_bytes(),
             )
         )
+
+
+# Verify multi-beat Nx2 contact-sheet plan, drawtext escaping/retry, and box defect checks.
+def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
+    tmp_path: Path,
+) -> None:
+    """Verify `compute_contact_sheet_plan`, 7-beat `tile=2x4` render, and box defect checks."""
+    from src.adapters.ffmpeg_frame_telemetry import (
+        _snapshot_has_box_defect,
+        compute_contact_sheet_plan,
+    )
+    from src.studio.models import BeatSpan
+    from src.studio.pixel_qa import BoundingBox
+
+    # 1. Empty beat_spans preserves legacy 2x2 uniform plan; invalid args raise RenderError.
+    empty_align = AlignmentTrack(locale="en-US", words=(), total_duration_seconds=8.0)
+    legacy_plan = compute_contact_sheet_plan(empty_align, 8.0, AspectProfile.LANDSCAPE_16X9)
+    assert legacy_plan.use_uniform_fps is True
+    assert legacy_plan.tile_layout == "2x2"
+    assert legacy_plan.tile_scale == "640:360"
+    assert len(legacy_plan.sample_times) == 4
+    with pytest.raises(RenderError):
+        compute_contact_sheet_plan(empty_align, 0.0, AspectProfile.LANDSCAPE_16X9)
+    with pytest.raises(RenderError):
+        compute_contact_sheet_plan(empty_align, 8.0, AspectProfile.LANDSCAPE_16X9, max_tile_cols=0)
+
+    # 2. Seven beat_spans map 100% of beat midpoints onto tile=2x4; >8 beats scale down to 480:270.
+    spans_7 = tuple(
+        BeatSpan(
+            beat_id="kv's" if i == 1 else f"b-{i + 1}",
+            start_seconds=float(i * 2),
+            end_seconds=float((i + 1) * 2),
+        )
+        for i in range(7)
+    )
+    align_7 = AlignmentTrack(
+        locale="en-US",
+        words=(WordTiming(word="cache", start=0.0, end=1.0),),
+        total_duration_seconds=14.0,
+        beat_spans=spans_7,
+    )
+    plan_7 = compute_contact_sheet_plan(align_7, 14.0, AspectProfile.LANDSCAPE_16X9)
+    assert plan_7.use_uniform_fps is False
+    assert plan_7.tile_layout == "2x4"
+    assert plan_7.tile_scale == "640:360"
+    assert plan_7.sample_times == (1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0)
+    assert plan_7.beat_labels[1] == "B2:kv's@3.0s"
+
+    spans_10 = tuple(
+        BeatSpan(beat_id=f"b-{i + 1}", start_seconds=float(i), end_seconds=float(i + 1))
+        for i in range(10)
+    )
+    align_10 = AlignmentTrack(
+        locale="en-US", words=(), total_duration_seconds=10.0, beat_spans=spans_10
+    )
+    plan_10_land = compute_contact_sheet_plan(align_10, 10.0, AspectProfile.LANDSCAPE_16X9)
+    plan_10_port = compute_contact_sheet_plan(align_10, 10.0, AspectProfile.PORTRAIT_9X16)
+    assert plan_10_land.tile_layout == "2x5" and plan_10_land.tile_scale == "480:270"
+    assert plan_10_port.tile_layout == "2x5" and plan_10_port.tile_scale == "270:480"
+
+    # 3. Renderer emits select + escaped drawtext + tile=2x4 + 7 gray frames; retries on missing.
+    recorded_cmds: list[list[str]] = []
+    fail_drawtext_once = True
+
+    class _SheetRunner:
+        """Fake SubprocessRunner emitting 7 grayscale frames and simulating missing libfreetype."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            nonlocal fail_drawtext_once
+            cmd = list(argv)
+            recorded_cmds.append(cmd)
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "14.00\n", "")
+            if cmd[0] == "ffmpeg" and any("tile=2x4" in a for a in cmd):
+                if fail_drawtext_once and any("drawtext=" in a for a in cmd):
+                    fail_drawtext_once = False
+                    return SubprocessResult(1, "", "No such filter: 'drawtext'")
+                gray_path = Path(cmd[-1])
+                gray_bytes = b"".join(
+                    bytes([20 + idx * 15]) * (160 * 45) + bytes([220 - idx * 10]) * (160 * 45)
+                    for idx in range(7)
+                )
+                gray_path.write_bytes(gray_bytes)
+            return SubprocessResult(0, "", "")
+
+    bp = _make_blueprint()
+    pack = _make_pack("en-US")
+    audio_file = tmp_path / "narration_7.wav"
+    audio_file.write_bytes(_make_wav_bytes(14.0))
+    renderer = ManimRendererAdapter(
+        runner=_SheetRunner(), default_output_dir=str(tmp_path / "renders"), timeout_seconds=30.0
+    )
+    res = asyncio.run(renderer.render_scene(_CLEAN_MANIM_CODE, bp, pack, align_7, str(audio_file)))
+    assert len(recorded_cmds) == 5
+    first_sheet, retry_sheet = recorded_cmds[3], recorded_cmds[4]
+    first_vf = first_sheet[first_sheet.index("-vf") + 1]
+    retry_vf = retry_sheet[retry_sheet.index("-vf") + 1]
+    assert "select=" in first_vf and "tile=2x4" in first_vf and "fontfile=" not in first_vf
+    assert r"B2\:kv\'s@3.0s" in first_vf
+    assert "drawtext=" not in retry_vf and "tile=2x4" in retry_vf
+    assert "-frames:v" in retry_sheet and "7" in retry_sheet
+    assert len(res.frame_telemetry) == 7
+    assert tuple(f.timestamp_seconds for f in res.frame_telemetry) == plan_7.sample_times
+
+    # 4. _snapshot_has_box_defect catches empty containers & divider-through-text cleanly.
+    empty_rect = BoundingBox(x_min=0.1, y_min=0.1, x_max=0.5, y_max=0.5, label="RoundedRectangle")
+    assert _snapshot_has_box_defect((empty_rect,)) is True
+    assert (
+        _snapshot_has_box_defect(
+            (
+                BoundingBox(
+                    x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="empty_container:Circle"
+                ),
+            )
+        )
+        is True
+    )
+    inner_icon = BoundingBox(x_min=0.2, y_min=0.2, x_max=0.25, y_max=0.25, label="icon:check")
+    assert _snapshot_has_box_defect((empty_rect, inner_icon)) is False
+
+    txt = BoundingBox(x_min=0.2, y_min=0.3, x_max=0.6, y_max=0.45, label="text:KV-Cache")
+    hit_div = BoundingBox(x_min=0.15, y_min=0.37, x_max=0.65, y_max=0.3701, label="divider:Line")
+    clean_div = BoundingBox(
+        x_min=0.15, y_min=0.50, x_max=0.65, y_max=0.5001, label="divider:DashedLine"
+    )
+    assert _snapshot_has_box_defect((txt, hit_div)) is True
+    assert _snapshot_has_box_defect((txt, clean_div)) is False

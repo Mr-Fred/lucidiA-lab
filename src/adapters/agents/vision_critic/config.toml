@@ -5,3 +5,4 @@ max_llm_calls = 1
 include_contents = "none"
 shared_tools = []
 local_tools = []
+think = false

@@ -28,6 +28,14 @@ _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 _BLANK_ACTIVE_RATIO_THRESHOLD = 0.001
 # Flag opaque content pairs when the smaller box is > 35% buried inside the larger box.
 _MAX_OPAQUE_CONTAINMENT = 0.35
+# Bare shape labels checked for empty-container defects when sized >= 0.08 x 0.06.
+_CONTAINER_SHAPE_LABELS: frozenset[str] = frozenset(
+    {"RoundedRectangle", "Rectangle", "Circle", "Square"}
+)
+_MIN_EMPTY_CONTAINER_WIDTH = 0.08
+_MIN_EMPTY_CONTAINER_HEIGHT = 0.06
+# Inward inset applied to text/content boxes when checking divider intersections.
+_DIVIDER_TEXT_INSET = 0.002
 
 
 # Identify solid text/card/code boxes where containment means real visual occlusion.
@@ -42,6 +50,92 @@ def _is_opaque_content_label(label: str) -> bool:
     """
     cleaned = label.strip()
     return cleaned == "code_card" or cleaned.startswith(("text:", "card:"))
+
+
+# Identify divider-line telemetry boxes eligible for text-slicing checks.
+def _is_divider_label(label: str) -> bool:
+    """Return True when `label` identifies a divider stroke box.
+
+    Args:
+        label: Telemetry label attached to a `BoundingBox`.
+
+    Returns:
+        True if the stripped label starts with `"divider:"`.
+    """
+    return label.strip().startswith("divider:")
+
+
+# Identify text/TeX/code boxes that a divider stroke must never slice across.
+def _is_divider_text_target(label: str) -> bool:
+    """Return True for text, TeX, or code-card labels checked against dividers.
+
+    Args:
+        label: Telemetry label attached to a `BoundingBox`.
+
+    Returns:
+        True when `label` is `"code_card"` or starts with `"text:"` or `"tex:"`.
+    """
+    cleaned = label.strip()
+    return cleaned == "code_card" or cleaned.startswith(("text:", "tex:"))
+
+
+# Check strict interior intersection between a divider stroke and an inset text box.
+def _divider_intersects_text(divider: BoundingBox, target: BoundingBox) -> bool:
+    """Return True when `divider` slices through the `0.002`-inset interior of `target`.
+
+    Args:
+        divider: Divider stroke `BoundingBox`.
+        target: Text, TeX, or code-card `BoundingBox`.
+
+    Returns:
+        True when the divider strictly intersects the inset text region.
+    """
+    return max(divider.x_min, target.x_min + _DIVIDER_TEXT_INSET) < min(
+        divider.x_max, target.x_max - _DIVIDER_TEXT_INSET
+    ) and max(divider.y_min, target.y_min + _DIVIDER_TEXT_INSET) < min(
+        divider.y_max, target.y_max - _DIVIDER_TEXT_INSET
+    )
+
+
+# Detect flagged or unpopulated card/container shapes lacking any interior child box.
+def _is_empty_container(boxes: tuple[BoundingBox, ...], idx: int) -> bool:
+    """Return True when `boxes[idx]` is an explicit or unpopulated container shape.
+
+    Args:
+        boxes: All `BoundingBox` entries in a single frame.
+        idx: Index of the candidate container box inside `boxes`.
+
+    Returns:
+        True when `boxes[idx]` is tagged `empty_container:*` or is a container
+        shape (`>= 0.08 x 0.06`) enclosing zero interior child boxes.
+    """
+    box = boxes[idx]
+    lbl = box.label.strip()
+    if lbl.startswith("empty_container:"):
+        return True
+    if lbl not in _CONTAINER_SHAPE_LABELS:
+        return False
+    if (box.x_max - box.x_min) < _MIN_EMPTY_CONTAINER_WIDTH or (
+        box.y_max - box.y_min
+    ) < _MIN_EMPTY_CONTAINER_HEIGHT:
+        return False
+    box_area = (box.x_max - box.x_min) * (box.y_max - box.y_min)
+    # Any strictly smaller child box inside container bounds (0.005 edge tolerance) populates it.
+    for other_idx, other in enumerate(boxes):
+        if other_idx == idx:
+            continue
+        if other.label.strip().startswith("footer:"):
+            continue
+        inside = (
+            box.x_min - 0.005 <= other.x_min
+            and other.x_max <= box.x_max + 0.005
+            and box.y_min - 0.005 <= other.y_min
+            and other.y_max <= box.y_max + 0.005
+        )
+        other_area = (other.x_max - other.x_min) * (other.y_max - other.y_min)
+        if inside and other_area < box_area - 1e-9:
+            return False
+    return True
 
 
 # Normalized [0, 1] frame-space bounding box supporting IoU and safe-margin checks.
@@ -285,22 +379,34 @@ def evaluate_gate_a(
     clipped_details: list[str] = []
     blank: list[int] = []
     chrome_only_frames: list[int] = []
+    empty_containers: list[int] = []
+    empty_container_details: list[str] = []
     frozen: list[int] = []
     overlapping: list[int] = []
+    iou_overlapping: list[int] = []
     overlap_details: list[str] = []
+    divider_overlapping: list[int] = []
+    divider_details: list[str] = []
     max_observed_iou = 0.0
     prev_hash: str | None = None
 
     # Inspect each frame deterministically for clipping, blankness, freeze, and overlap.
     for frame in ordered:
         frame_clipped = False
-        for box in frame.boxes:
+        frame_empty_container = False
+        for idx, box in enumerate(frame.boxes):
             if box.clips_margin(margin):
                 frame_clipped = True
                 if lbl := box.label.strip():
                     clipped_details.append(f"frame {frame.frame_index}:{lbl}")
+            if _is_empty_container(frame.boxes, idx):
+                frame_empty_container = True
+                empty_lbl = box.label.strip() or "shape"
+                empty_container_details.append(f"frame {frame.frame_index}:{empty_lbl}")
         if frame_clipped:
             clipped.append(frame.frame_index)
+        if frame_empty_container:
+            empty_containers.append(frame.frame_index)
         # Treat chrome-only frames (footer:* with no content boxes) as blank stages.
         chrome_only = bool(frame.boxes) and all(
             b.label.strip().startswith("footer:") for b in frame.boxes
@@ -325,8 +431,9 @@ def evaluate_gate_a(
             # Keep prev_hash intact across inserted mobject-only diagnostic snapshots.
             prev_hash = None
 
-        # Evaluate unordered bounding-box pairs within the frame for overlap IoU and burial.
-        frame_overlapped = False
+        # Evaluate unordered box pairs within the frame for overlap IoU, burial, and dividers.
+        frame_iou_overlapped = False
+        frame_divider_hit = False
         for i in range(len(frame.boxes)):
             for j in range(i + 1, len(frame.boxes)):
                 box_a, box_b = frame.boxes[i], frame.boxes[j]
@@ -342,7 +449,7 @@ def evaluate_gate_a(
                     else 0.0
                 )
                 if iou_val > max_iou or cont_val > _MAX_OPAQUE_CONTAINMENT:
-                    frame_overlapped = True
+                    frame_iou_overlapped = True
                     b1 = box_a.label.strip()
                     b2 = box_b.label.strip()
                     if b1 or b2:
@@ -356,7 +463,28 @@ def evaluate_gate_a(
                                 f"frame {frame.frame_index}: {b1 or 'box'} vs {b2 or 'box'} "
                                 f"IoU={iou_val:.2f} (cover={cont_val:.2f})"
                             )
-        if frame_overlapped:
+                # Detect divider strokes slicing through text/TeX/code boxes even when IoU is small.
+                div_box: BoundingBox | None = None
+                txt_box: BoundingBox | None = None
+                if _is_divider_label(box_a.label) and _is_divider_text_target(box_b.label):
+                    div_box, txt_box = box_a, box_b
+                elif _is_divider_label(box_b.label) and _is_divider_text_target(box_a.label):
+                    div_box, txt_box = box_b, box_a
+                if (
+                    div_box is not None
+                    and txt_box is not None
+                    and _divider_intersects_text(div_box, txt_box)
+                ):
+                    frame_divider_hit = True
+                    divider_details.append(
+                        f"frame {frame.frame_index}: {div_box.label.strip()} vs "
+                        f"{txt_box.label.strip()}"
+                    )
+        if frame_iou_overlapped:
+            iou_overlapping.append(frame.frame_index)
+        if frame_divider_hit:
+            divider_overlapping.append(frame.frame_index)
+        if frame_iou_overlapped or frame_divider_hit:
             overlapping.append(frame.frame_index)
 
     # Summarize each defect category into explicit human-readable violations.
@@ -370,15 +498,29 @@ def evaluate_gate_a(
             else ""
         )
         violations.append(f"Blank frames detected: {blank}{chrome_hint}.")
+    if empty_containers:
+        empty_suffix = (
+            f" ({', '.join(dict.fromkeys(empty_container_details))})."
+            if empty_container_details
+            else "."
+        )
+        violations.append(
+            f"Empty container shape(s) detected on frames: {empty_containers}{empty_suffix}"
+        )
     if frozen:
         violations.append(
             f"Frozen consecutive frames detected: {frozen} "
             "(animate continuously across the full duration; avoid long self.wait pauses)."
         )
-    if overlapping:
+    if iou_overlapping:
         ov_suffix = f" ({', '.join(dict.fromkeys(overlap_details))})." if overlap_details else "."
         violations.append(
-            f"Bounding-box overlap (IoU > {max_iou:.2f}) on frames: {overlapping}{ov_suffix}"
+            f"Bounding-box overlap (IoU > {max_iou:.2f}) on frames: {iou_overlapping}{ov_suffix}"
+        )
+    if divider_overlapping:
+        div_suffix = f" ({', '.join(dict.fromkeys(divider_details))})." if divider_details else "."
+        violations.append(
+            f"Divider line intersects text on frames: {divider_overlapping}{div_suffix}"
         )
 
     return GateAReport(

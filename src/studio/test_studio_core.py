@@ -1097,7 +1097,7 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     for v2_profile in (a100, l4, t4):
         assert all(ep.zero_cost_local for ep in v2_profile.routes.values())
         ollama_eps = [ep for ep in v2_profile.routes.values() if ep.provider == "ollama"]
-        assert all(ep.timeout_seconds == 180.0 for ep in ollama_eps)
+        assert all(ep.timeout_seconds >= 180.0 for ep in ollama_eps)
         assert all(v2_profile.resolve(r).temperature == 0.0 for r in det_roles)
         assert all(v2_profile.resolve(r).temperature == 0.2 for r in gen_roles)
         assert v2_profile.resolve(NodeRole.TTS_NARRATOR_DRAFT).provider == "piper"
@@ -1109,7 +1109,8 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert a100.resolve(NodeRole.BLUEPRINT_ARCHITECT).model_name == "qwen3.8:27b"
     assert a100.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:31b"
     assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "qwen3-coder:30b"
-    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "qwen3-coder:30b"
+    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:31b"
+    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).temperature == 0.2
     assert a100.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "gemma4:31b"
 
     assert l4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "gemma4:26b"
@@ -1117,7 +1118,8 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert l4.resolve(NodeRole.BLUEPRINT_ARCHITECT).model_name == "gemma4:26b"
     assert l4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:26b"
     assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "qwen3-coder:30b"
-    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "qwen3-coder:30b"
+    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:26b"
+    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).temperature == 0.2
     assert l4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
 
     assert t4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "gemma4:12b"
@@ -1125,7 +1127,11 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert t4.resolve(NodeRole.BLUEPRINT_ARCHITECT).tier == ModelTier.FRONTIER_FLASH
     assert t4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:12b"
     assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "gemma4:12b"
-    assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:12b"
+    assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).timeout_seconds == 180.0
+    t4_a3 = t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3)
+    assert t4_a3.model_name == "gemma4:12b"
+    assert t4_a3.tier == ModelTier.HEAVY_REASONING_VISION
+    assert t4_a3.timeout_seconds == 240.0
     assert t4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
 
     # Verify list_profile_ollama_models returns deterministic deduplicated pipeline order.
@@ -1816,3 +1822,201 @@ def test_pr24_emoji_and_arrow_center_lint() -> None:
         "        self.add(Arrow(a.get_right(), b.get_left(), buff=0.18))\n"
     )
     assert lint_scene_candidate(ok_src, VisualStyle.MANIM_TECHNICAL).passed
+
+
+# Verify PR #26.1 core integrity fixes: beat order, SequenceMatcher QA, SceneBeatSpec, Gate A.
+def test_pr26_1_core_integrity_and_escalation() -> None:
+    """Confirm Milestone 26.1 contracts across locale_pack, audio_qa, models, and pixel_qa."""
+    # 1. LocalizedScriptPack preserves narration_beats insertion order while keeping strings sorted.
+    profile = resolve_locale_font_profile("en-US")
+    ordered_pack = LocalizedScriptPack(
+        brief_id="brief-order",
+        locale="en-US",
+        script_direction=profile.direction,
+        font_family=profile.font_family,
+        code_font_family=profile.code_font_family,
+        visual_qa_supported=profile.visual_qa_supported,
+        strings={"z.title": "Last Key", "a.title": "First Key"},
+        narration_beats={
+            "z_hook": "First beat spoken.",
+            "a_body": "Second beat spoken.",
+            "m_outro": "Third beat spoken.",
+        },
+        phonetic_glossary=(),
+        title="Ordering Check",
+        description="Checks beat order preservation.",
+        hashtags=("#Lucidia",),
+        cc_by_attribution_footer="CC-BY-4.0",
+    )
+    assert list(ordered_pack.strings.keys()) == ["a.title", "z.title"]
+    assert list(ordered_pack.narration_beats.keys()) == ["z_hook", "a_body", "m_outro"]
+    bp = _make_blueprint()
+    review_md = render_hitl_gate2_review_markdown(ordered_pack, bp)
+    beats_section = review_md.split("## Narration Beats", maxsplit=1)[1].split(
+        "## Storyboard Beats", maxsplit=1
+    )[0]
+    assert beats_section.index("z_hook") < beats_section.index("a_body")
+    assert beats_section.index("a_body") < beats_section.index("m_outro")
+    with pytest.raises(ValidationError):
+        LocalizedScriptPack(
+            brief_id="brief-dup",
+            locale="en-US",
+            script_direction=profile.direction,
+            font_family=profile.font_family,
+            code_font_family=profile.code_font_family,
+            visual_qa_supported=profile.visual_qa_supported,
+            strings={"a": "one"},
+            narration_beats={"beat-1": "first", " beat-1 ": "dup"},
+            phonetic_glossary=(),
+            title="Dup",
+            description="Dup",
+            hashtags=(),
+            cc_by_attribution_footer="CC-BY-4.0",
+        )
+
+    # 2. score_transcript_alignment uses ordered SequenceMatcher alignment, failing scrambled ASR.
+    scrambled = score_transcript_alignment(
+        "one two three four five six",
+        "six five four three two one",
+    )
+    assert scrambled.passed is False
+    assert scrambled.recall < 0.55
+
+    # 3. SceneBeatSpec supports optional visual_archetype and camera_action while forbidding extras.
+    default_beat = SceneBeatSpec(beat_id="b0", string_keys=(), visual_intent="Default")
+    assert default_beat.visual_archetype is None
+    assert default_beat.camera_action is None
+    choreo_beat = SceneBeatSpec(
+        beat_id="b1",
+        string_keys=("a.title",),
+        visual_intent="Zoom into cards",
+        visual_archetype="cards",
+        camera_action="focus_zoom",
+    )
+    assert choreo_beat.visual_archetype == "cards"
+    assert choreo_beat.camera_action == "focus_zoom"
+    with pytest.raises(ValidationError):
+        SceneBeatSpec.model_validate(
+            {
+                "beat_id": "b2",
+                "string_keys": (),
+                "visual_intent": "Bad",
+                "visual_archetype": "unknown_archetype",
+            }
+        )
+
+    # 4. Gate A flags empty containers (explicit or bare large shapes) and allows populated ones.
+    empty_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.10, x_max=0.35, y_max=0.30, label="RoundedRectangle"
+                    ),
+                    BoundingBox(
+                        x_min=0.50,
+                        y_min=0.10,
+                        x_max=0.75,
+                        y_max=0.30,
+                        label="empty_container:Card",
+                    ),
+                    BoundingBox(x_min=0.80, y_min=0.10, x_max=0.85, y_max=0.14, label="Square"),
+                ),
+                frame_hash="e0",
+                active_pixel_ratio=0.25,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert empty_rep.passed is False
+    assert any(
+        "Empty container shape(s) detected on frames: [0]" in v for v in empty_rep.violations
+    )
+    assert "frame 0:RoundedRectangle" in "\n".join(empty_rep.violations)
+    assert "frame 0:empty_container:Card" in "\n".join(empty_rep.violations)
+    assert "Square" not in "\n".join(empty_rep.violations)
+
+    populated_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.10, x_max=0.40, y_max=0.40, label="RoundedRectangle"
+                    ),
+                    BoundingBox(
+                        x_min=0.14, y_min=0.24, x_max=0.36, y_max=0.25, label="divider:Line"
+                    ),
+                ),
+                frame_hash="p0",
+                active_pixel_ratio=0.25,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert populated_rep.passed is True
+
+    # 5. Gate A catches divider lines slicing through text/tex/code_card even at low IoU.
+    divider_hit_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.25, x_max=0.80, y_max=0.255, label="divider:Line"
+                    ),
+                    BoundingBox(
+                        x_min=0.20, y_min=0.20, x_max=0.60, y_max=0.30, label="text:Heading"
+                    ),
+                ),
+                frame_hash="d0",
+                active_pixel_ratio=0.25,
+            ),
+            FrameTelemetry(
+                frame_index=1,
+                timestamp_seconds=2.5,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.40, x_max=0.80, y_max=0.405, label="divider:DashedLine"
+                    ),
+                    BoundingBox(x_min=0.20, y_min=0.35, x_max=0.70, y_max=0.55, label="code_card"),
+                ),
+                frame_hash="d1",
+                active_pixel_ratio=0.30,
+            ),
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert divider_hit_rep.passed is False
+    assert divider_hit_rep.overlapping_frames == (0, 1)
+    assert any(
+        "Divider line intersects text on frames: [0, 1]" in v for v in divider_hit_rep.violations
+    )
+
+    # Touching only within the 0.002 outer border inset does not false-positive.
+    divider_edge_ok = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.20, x_max=0.80, y_max=0.201, label="divider:Line"
+                    ),
+                    BoundingBox(x_min=0.20, y_min=0.20, x_max=0.60, y_max=0.30, label="tex:E=mc^2"),
+                ),
+                frame_hash="ok0",
+                active_pixel_ratio=0.25,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert divider_edge_ok.passed is True

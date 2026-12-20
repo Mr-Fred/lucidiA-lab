@@ -28,13 +28,13 @@ _CONNECTOR_CLASSES = frozenset(
         "Arrow",
         "CubicBezier",
         "CurvedArrow",
-        "DashedLine",
         "DoubleArrow",
         "Elbow",
-        "Line",
         "Vector",
     }
 )
+# Divider line classes emitted as `divider:{cls_name}` boxes unless explicitly ignored.
+_LINE_CLASSES = frozenset({"DashedLine", "Line"})
 _LEAF_TEXT_CLASSES = frozenset(
     {"Code", "MarkupText", "MathTex", "Paragraph", "SingleStringMathTex", "Tex", "Text"}
 )
@@ -58,7 +58,9 @@ def _clamp_span(lo: float, hi: float) -> tuple[float, float]:
 
 
 # Compute `(x_left, x_right, y_bottom, y_top)` in Manim coordinates.
-def _mob_bounds(mob: Any) -> tuple[float, float, float, float] | None:
+def _mob_bounds(
+    mob: Any, *, allow_line_sliver: bool = False
+) -> tuple[float, float, float, float] | None:
     """Resolve axis-aligned Manim world bounds for `mob` across real or stub objects."""
     getters = tuple(
         getattr(mob, name, None) for name in ("get_left", "get_right", "get_bottom", "get_top")
@@ -75,6 +77,16 @@ def _mob_bounds(mob: Any) -> tuple[float, float, float, float] | None:
         pos = center_fn() if callable(center_fn) else getattr(mob, "pos", [0.0, 0.0, 0.0])
         cx, cy = float(pos[0]), float(pos[1])
         xl, xr, yb, yt = cx - w / 2.0, cx + w / 2.0, cy - h / 2.0, cy + h / 2.0
+    if allow_line_sliver and xr == xl and yt == yb:
+        endpoints_fn = getattr(mob, "get_start_and_end", None)
+        if callable(endpoints_fn):
+            start, end = endpoints_fn()
+            xl, xr = min(float(start[0]), float(end[0])), max(float(start[0]), float(end[0]))
+            yb, yt = min(float(start[1]), float(end[1])), max(float(start[1]), float(end[1]))
+    if allow_line_sliver:
+        if xr < xl or yt < yb or (xr == xl and yt == yb):
+            return None
+        return (xl, xr, yb, yt)
     if xr <= xl or yt <= yb:
         return None
     return (xl, xr, yb, yt)
@@ -141,36 +153,98 @@ def _mob_label(mob: Any) -> str:
     return type(mob).__name__
 
 
+# Compute world-coordinate 2D AABB IoU and smaller-box containment ratio.
+def _world_iou_and_containment(
+    box_a: tuple[float, float, float, float],
+    box_b: tuple[float, float, float, float],
+) -> tuple[float, float]:
+    """Return `(iou, smaller_box_containment)` for two world-space AABBs."""
+    axl, axr, ayb, ayt = box_a
+    bxl, bxr, byb, byt = box_b
+    inter_w = max(0.0, min(axr, bxr) - max(axl, bxl))
+    inter_h = max(0.0, min(ayt, byt) - max(ayb, byb))
+    inter_area = inter_w * inter_h
+    if inter_area <= 0.0:
+        return (0.0, 0.0)
+    area_a = max(0.0, (axr - axl) * (ayt - ayb))
+    area_b = max(0.0, (bxr - bxl) * (byt - byb))
+    union_area = area_a + area_b - inter_area
+    iou = inter_area / union_area if union_area > 0.0 else 0.0
+    min_area = min(area_a, area_b)
+    containment = inter_area / min_area if min_area > 0.0 else 0.0
+    return (iou, containment)
+
+
+# Check whether a world-space divider line strictly intersects a text box interior.
+def _world_divider_intersects_text(
+    divider: tuple[float, float, float, float],
+    text_box: tuple[float, float, float, float],
+) -> bool:
+    """Return True when a divider `Line`/`DashedLine` crosses a text box interior."""
+    dxl, dxr, dyb, dyt = divider
+    txl, txr, tyb, tyt = text_box
+    pad_x = min(0.015, max(0.0, (txr - txl) * 0.05))
+    pad_y = min(0.015, max(0.0, (tyt - tyb) * 0.05))
+    ixl, ixr = txl + pad_x, txr - pad_x
+    iyb, iyt = tyb + pad_y, tyt - pad_y
+    if dxr <= dxl:
+        dxl, dxr = dxl - 1e-4, dxr + 1e-4
+    if dyt <= dyb:
+        dyb, dyt = dyb - 1e-4, dyt + 1e-4
+    return max(dxl, ixl) < min(dxr, ixr) and max(dyb, iyb) < min(dyt, iyt)
+
+
 # Detect an untagged single-frame card containing nested text labels inside its border.
 def _framed_card_label(children: list[Any]) -> str | None:
     """Return a merged card label when `children` is one frame enclosing text labels."""
-    # Ignore glyph/line submobjects nested inside leaf text/TeX/code classes.
+    # Ignore glyph/line submobjects nested inside leaf text/TeX/code/dashed-line classes.
     if len(children) < 2 or any(
-        _children_of(ch) for ch in children if type(ch).__name__ not in _LEAF_TEXT_CLASSES
+        _children_of(ch)
+        for ch in children
+        if type(ch).__name__ not in (_LEAF_TEXT_CLASSES | _LINE_CLASSES)
     ):
         return None
     texts: list[tuple[Any, tuple[float, float, float, float]]] = []
     shapes: list[tuple[Any, tuple[float, float, float, float]]] = []
+    dividers: list[tuple[Any, tuple[float, float, float, float]]] = []
     for ch in children:
         if getattr(ch, "_lucidia_ignore_telemetry", False):
             continue
-        if type(ch).__name__ in _CONNECTOR_CLASSES:
+        ch_cls = type(ch).__name__
+        if ch_cls in _CONNECTOR_CLASSES:
             return None
+        if ch_cls in _LINE_CLASSES:
+            d_bounds = _mob_bounds(ch, allow_line_sliver=True)
+            if d_bounds is not None:
+                dividers.append((ch, d_bounds))
+            continue
         bounds = _mob_bounds(ch)
         if bounds is None:
             continue
-        is_text = type(ch).__name__ in _LEAF_TEXT_CLASSES or bool(
+        is_text = ch_cls in _LEAF_TEXT_CLASSES or bool(
             isinstance(getattr(ch, "kwargs", None), dict) and "text" in ch.kwargs
         )
         (texts if is_text else shapes).append((ch, bounds))
     if len(shapes) != 1 or not texts:
         return None
     f_xl, f_xr, f_yb, f_yt = shapes[0][1]
-    # Confirm every text center lies cleanly inside the single enclosing frame.
+    # Confirm full-edge containment of every text child inside the single enclosing frame.
     for _, (txl, txr, tyb, tyt) in texts:
-        cx, cy = (txl + txr) / 2.0, (tyb + tyt) / 2.0
-        if not (f_xl <= cx <= f_xr and f_yb <= cy <= f_yt):
+        if not (
+            txl >= f_xl - 0.02 and txr <= f_xr + 0.02 and tyb >= f_yb - 0.02 and tyt <= f_yt + 0.02
+        ):
             return None
+    # Reject collapsing if intra-Group text pairs collide or bury one another.
+    for i in range(len(texts)):
+        for j in range(i + 1, len(texts)):
+            iou, cont = _world_iou_and_containment(texts[i][1], texts[j][1])
+            if iou > 0.15 or cont > 0.35:
+                return None
+    # Reject collapsing if any divider line inside the Group slices across a text child.
+    for _, d_bounds in dividers:
+        for _, t_bounds in texts:
+            if _world_divider_intersects_text(d_bounds, t_bounds):
+                return None
     snippet = _mob_label(texts[0][0]).removeprefix("text:")
     return f"card:{snippet[:28]}"
 
@@ -182,6 +256,30 @@ def _collect_mob_boxes(mob: Any, layout: CanvasLayout, out: list[BoundingBox]) -
         return
     cls_name = type(mob).__name__
     if cls_name in _CONNECTOR_CLASSES:
+        return
+    # Emit non-ignored Line/DashedLine mobjects as `divider:{cls_name}` sliver boxes.
+    if cls_name in _LINE_CLASSES:
+        if not _is_visible(mob, is_container=False):
+            return
+        line_bounds = _mob_bounds(mob, allow_line_sliver=True)
+        if line_bounds is None:
+            return
+        xl, xr, yb, yt = line_bounds
+        x0, x1 = _clamp_span(
+            (xl + layout.frame_width / 2.0) / layout.frame_width,
+            (xr + layout.frame_width / 2.0) / layout.frame_width,
+        )
+        y0, y1 = _clamp_span(
+            (layout.frame_height / 2.0 - yt) / layout.frame_height,
+            (layout.frame_height / 2.0 - yb) / layout.frame_height,
+        )
+        explicit = getattr(mob, "_lucidia_label", None)
+        label = (
+            explicit.strip()[:48]
+            if isinstance(explicit, str) and explicit.strip()
+            else f"divider:{cls_name}"
+        )
+        out.append(BoundingBox(x_min=x0, y_min=y0, x_max=x1, y_max=y1, label=label))
         return
     children = _children_of(mob)
     atomic = bool(getattr(mob, "_lucidia_atomic_box", False))
@@ -249,12 +347,14 @@ def _scene_timestamp(scene: Any) -> float:
 def _collapse_enclosing_frames(boxes: list[BoundingBox]) -> list[BoundingBox]:
     """Merge clean `RoundedRectangle`/`Rectangle` + interior `text:` into one `card:` box.
 
-    Never collapses empty frames, overflowing text crossing a frame border, or
-    colliding interior text/icon elements (`IoU > 0.15`) so real Gate A bugs surface.
+    Never collapses empty frames, overflowing text crossing a frame border, frames
+    with colliding interior elements (`IoU > 0.15` or text burial `> 0.35`), or
+    frames where a `divider:*` line crosses any interior text box.
     """
     consumed: set[int] = set()
     replaced: dict[int, BoundingBox] = {}
     frames = {"RoundedRectangle", "Rectangle"}
+    dividers = [b for b in boxes if b.label.strip().startswith("divider:")]
     for f_idx, f in enumerate(boxes):
         if f_idx in consumed or f.label not in frames:
             continue
@@ -272,16 +372,31 @@ def _collapse_enclosing_frames(boxes: list[BoundingBox]) -> list[BoundingBox]:
                 elif f.iou(b) > 0.0:
                     overflow = True
                     break
-            elif inside and not b.label.startswith(("card:", "footer:")) and b.label not in frames:
+            elif (
+                inside
+                and not b.label.startswith(("card:", "footer:", "divider:"))
+                and b.label not in frames
+            ):
                 icons.append((i, b))
-        # Refuse to hide colliding text/icon elements inside the same frame.
+        # Refuse to hide colliding or buried text/icon elements inside the same frame.
         members = [*texts, *icons]
         collides = any(
             members[a][1].iou(members[b][1]) > 0.15
+            or (
+                members[a][1].label.startswith("text:")
+                and members[b][1].label.startswith("text:")
+                and members[a][1].containment(members[b][1]) > 0.35
+            )
             for a in range(len(members))
             for b in range(a + 1, len(members))
         )
-        if overflow or not texts or collides:
+        divider_hits_text = any(
+            max(d.x_min, t.x_min + 0.002) < min(d.x_max, t.x_max - 0.002)
+            and max(d.y_min, t.y_min + 0.002) < min(d.y_max, t.y_max - 0.002)
+            for d in dividers
+            for _, t in texts
+        )
+        if overflow or not texts or collides or divider_hits_text:
             continue
         snippet = texts[0][1].label.removeprefix("text:")[:28]
         replaced[f_idx] = f.model_copy(update={"label": f"card:{snippet}"})

@@ -1065,8 +1065,12 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         "locale",
         "direction",
         "font_family",
+        "beat_count",
+        "tile_order",
         "beats",
     }
+    assert critic_meta["beat_count"] == len(bp.beats)
+    assert critic_meta["tile_order"] == "left-to-right, top-to-bottom across 2xN tiles"
     critic_md = (Path(__file__).resolve().parent / "vision_critic" / "prompt.md").read_text(
         encoding="utf-8"
     )
@@ -1228,3 +1232,205 @@ def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() ->
             )
         )
     assert exc_info.value.candidate_source == bad_key_scene.strip()
+
+
+# 8. PR #26.3: agent contracts, length/dedup/anti-leak budgets, strings/word_timings, and rubric.
+def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
+    """Verify PR #26.3 prompt payloads, translator budgets, vision rubric, and MAX_TOKENS msg."""
+    from google.adk.models.llm_request import LlmRequest
+    from google.genai import types
+
+    from src.adapters.agent_runtime import load_agent_bundle
+    from src.adapters.agent_runtime.backends.google_adk.base_llm import StudioAdkBaseLlm
+    from src.adapters.agents.locale_translator.tools import build_translator_tools
+    from src.adapters.agents.scene_coder.schemas import build_scene_coder_prompt
+
+    brief = _make_brief()
+    fp = resolve_locale_font_profile("en-US")
+    multi_bp = SceneBlueprint(
+        brief_id=brief.brief_id,
+        scene_id="kv-multi-beat",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_setup",
+                string_keys=("b1_title", "b1_body"),
+                visual_intent="Introduce KV-Cache reuse.",
+            ),
+            SceneBeatSpec(
+                beat_id="b2_flow",
+                string_keys=("b2_label",),
+                visual_intent="Show WebGPU pipeline flow.",
+            ),
+        ),
+        target_duration_seconds=12.0,
+    )
+    verify_loc, _ = build_translator_tools(
+        brief, multi_bp, fp, {"X1000X": "KV-Cache", "X1001X": "WebGPU"}
+    )
+
+    # Length budget: *_title / *_label > 80 chars and other keys > 120 chars fail cleanly.
+    over_title = verify_loc.handler(
+        strings=[
+            {"key": "b1_title", "text": "A" * 81},
+            {"key": "b1_body", "text": "Compact body text"},
+            {"key": "b2_label", "text": "WebGPU node"},
+        ],
+        narration_beats=[
+            {"beat_id": "b1_setup", "text": "Explain X1000X reuse."},
+            {"beat_id": "b2_flow", "text": "Trace X1001X shaders."},
+        ],
+        title="Guide",
+        description="Desc",
+    )
+    assert over_title["ok"] is False and over_title["error_type"] == "LOCALIZATION_INVALID"
+    assert any("b1_title" in iss for iss in over_title["issues"])
+
+    over_body = verify_loc.handler(
+        strings=[
+            {"key": "b1_title", "text": "KV-Cache Title"},
+            {"key": "b1_body", "text": "B" * 121},
+            {"key": "b2_label", "text": "WebGPU node"},
+        ],
+        narration_beats=[
+            {"beat_id": "b1_setup", "text": "Explain X1000X reuse."},
+            {"beat_id": "b2_flow", "text": "Trace X1001X shaders."},
+        ],
+        title="Guide",
+        description="Desc",
+    )
+    assert over_body["ok"] is False and any("b1_body" in iss for iss in over_body["issues"])
+
+    # Cross-key dedup: identical normalized text (>= 4 chars) across distinct keys is rejected.
+    dup_res = verify_loc.handler(
+        strings=[
+            {"key": "b1_title", "text": "Shared Card Label"},
+            {"key": "b1_body", "text": "  shared card label "},
+            {"key": "b2_label", "text": "Unique label"},
+        ],
+        narration_beats=[
+            {"beat_id": "b1_setup", "text": "Explain X1000X reuse."},
+            {"beat_id": "b2_flow", "text": "Trace X1001X shaders."},
+        ],
+        title="Guide",
+        description="Desc",
+    )
+    assert dup_res["ok"] is False and any("Duplicate" in iss for iss in dup_res["issues"])
+
+    # Anti-card-leak: verbatim >= 3 words and >= 15 chars inside narration_beats is rejected.
+    leak_res = verify_loc.handler(
+        strings=[
+            {"key": "b1_title", "text": "KV-Cache Intro"},
+            {"key": "b1_body", "text": "Reusing cached attention keys"},
+            {"key": "b2_label", "text": "Shader stage"},
+        ],
+        narration_beats=[
+            {"beat_id": "b1_setup", "text": "Today reusing cached attention keys saves X1000X."},
+            {"beat_id": "b2_flow", "text": "Next X1001X runs fast."},
+        ],
+        title="Guide",
+        description="Desc",
+    )
+    assert leak_res["ok"] is False and any("verbatim" in iss for iss in leak_res["issues"])
+
+    # Distinct, concise strings pass even when single tech terms also appear in narration.
+    clean_res = verify_loc.handler(
+        strings=[
+            {"key": "b1_title", "text": "X1000X"},
+            {"key": "b1_body", "text": "Fast attention reuse"},
+            {"key": "b2_label", "text": "X1001X"},
+        ],
+        narration_beats=[
+            {"beat_id": "b1_setup", "text": "X1000X avoids redundant matrix work."},
+            {"beat_id": "b2_flow", "text": "X1001X pipelines keep latency low."},
+        ],
+        title="Guide",
+        description="Desc",
+    )
+    assert clean_res["ok"] is True
+
+    # scene_coder prompt embeds localized strings {text, length} and word_timings.
+    pack = LocalizedScriptPack(
+        brief_id=brief.brief_id,
+        locale="en-US",
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={
+            "b1_body": "Fast attention reuse",
+            "b1_title": "KV-Cache",
+            "b2_label": "WebGPU",
+        },
+        narration_beats={
+            "b1_setup": "KV-Cache avoids redundant work.",
+            "b2_flow": "WebGPU pipelines keep latency low.",
+        },
+        phonetic_glossary=(),
+        title="Guide",
+        description="Desc",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="chrome_blog • CC-BY-4.0 • developer.chrome.com",
+    )
+    align = AlignmentTrack(
+        locale="en-US",
+        words=(
+            WordTiming(word="KV-Cache", start=0.0, end=0.5),
+            WordTiming(word="WebGPU", start=0.6, end=1.1),
+        ),
+        total_duration_seconds=2.0,
+    )
+    sc_payload = json.loads(build_scene_coder_prompt(multi_bp, pack, align))
+    assert sc_payload["string_keys"] == ["b1_body", "b1_title", "b2_label"]
+    assert sc_payload["strings"] == {
+        "b1_body": {"text": "Fast attention reuse", "length": 20},
+        "b1_title": {"text": "KV-Cache", "length": 8},
+        "b2_label": {"text": "WebGPU", "length": 6},
+    }
+    assert sc_payload["word_timings"] == [
+        {"word": "KV-Cache", "start": 0.0, "end": 0.5},
+        {"word": "WebGPU", "start": 0.6, "end": 1.1},
+    ]
+
+    # scene_coder prompt/SKILL drop <= 120 line cap; blueprint_architect teaches slot naming.
+    agents_dir = Path(__file__).resolve().parent
+    sc_prompt = (agents_dir / "scene_coder" / "prompt.md").read_text(encoding="utf-8")
+    sc_skill = (agents_dir / "scene_coder" / "skills" / "manim-scene-coder" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "<= 120" not in sc_prompt and "<= 120" not in sc_skill
+    assert "word_timings" in sc_prompt and "word_timings" in sc_skill
+    bp_prompt = (agents_dir / "blueprint_architect" / "prompt.md").read_text(encoding="utf-8")
+    assert "*_title" in bp_prompt and "*_node_" in bp_prompt and "visual_archetype" in bp_prompt
+
+    # vision_critic enforces think=false and upgraded Nx2 rubric triggers.
+    vc_bundle = load_agent_bundle(agents_dir / "vision_critic")
+    assert vc_bundle.config.think is False
+    assert vc_bundle.config.execution_pattern == "single_pass_json"
+    assert vc_bundle.config.include_contents == "none"
+    assert vc_bundle.config.max_llm_calls == 1
+    assert vc_bundle.config.shared_tools == () and vc_bundle.config.local_tools == ()
+    vc_prompt = (agents_dir / "vision_critic" / "prompt.md").read_text(encoding="utf-8")
+    for needle in ("Nx2", "REVISE", "3` consecutive", "uncompacted URL", "Low-contrast"):
+        assert needle in vc_prompt
+
+    # base_llm.py MAX_TOKENS asks for complete concise code without "shorter code".
+    max_tok_tr = _ScriptedTransport(
+        [ChatResponse(text="partial", stop_reason=StopReason.MAX_TOKENS, raw_stop_reason="length")]
+    )
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    llm = StudioAdkBaseLlm(model=ep.model_name, transport=max_tok_tr, endpoint=ep, think=False)
+    req = LlmRequest(contents=[types.Content(role="user", parts=[types.Part(text="code")])])
+
+    async def _one_turn() -> Any:
+        async for item in llm.generate_content_async(req):
+            return item
+        return None
+
+    max_resp = asyncio.run(_one_turn())
+    assert max_resp is not None and max_resp.error_code == "MAX_TOKENS"
+    assert "shorter code" not in max_resp.error_message
+    assert "keep code complete and concise; omit comments, explanations, and prose." in (
+        max_resp.error_message
+    )

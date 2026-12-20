@@ -23,12 +23,13 @@ def build_scene_coder_prompt(
     Args:
         blueprint: Storyboard blueprint defining beats and visual intent.
         script_pack: Externalized localized strings and typography profile.
-        alignment: Monotonic `AlignmentTrack` defining target scene duration.
+        alignment: Monotonic `AlignmentTrack` defining target scene duration and word cues.
         prior_source: Optional previous scene source on retry attempts.
         repair_feedback: Optional static-guard, Gate A, or Gate B diagnostics.
 
     Returns:
-        UTF-8 JSON string containing scene contracts and optional numbered prior code.
+        UTF-8 JSON string containing scene contracts, localized string payloads,
+        word timings, and optional numbered prior code.
     """
     keys = sorted(script_pack.strings.keys())
     payload: dict[str, object] = {
@@ -36,7 +37,11 @@ def build_scene_coder_prompt(
         "aspect": blueprint.aspect_profile.value,
         "locale": script_pack.locale,
         "string_keys": keys,
+        "strings": {
+            k: {"text": v, "length": len(v)} for k, v in sorted(script_pack.strings.items())
+        },
         "duration_seconds": alignment.total_duration_seconds,
+        "word_timings": [{"word": w.word, "start": w.start, "end": w.end} for w in alignment.words],
         "beats": [b.model_dump(mode="json") for b in blueprint.beats],
         "attribution_footer": script_pack.cc_by_attribution_footer,
         "prior_source": prior_source,

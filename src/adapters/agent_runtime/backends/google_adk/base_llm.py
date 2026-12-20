@@ -234,7 +234,8 @@ class StudioAdkBaseLlm(BaseLlm):
                 error_code="MAX_TOKENS",
                 error_message=(
                     f"Response truncated at the output token limit (raw={resp.raw_stop_reason!r}). "
-                    "Reply again far more concisely: shorter code, no explanations or prose."
+                    "Reply again far more concisely: keep code complete and concise; "
+                    "omit comments, explanations, and prose."
                 ),
                 finish_reason=types.FinishReason.MAX_TOKENS,
                 usage_metadata=usage,

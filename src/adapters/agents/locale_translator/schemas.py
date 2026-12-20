@@ -24,6 +24,22 @@ from src.studio.locale_pack import (
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 # Pictograph/emoji Unicode ranges dropped silently by Noto Sans.
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+_SHORT_SLOT_SUFFIXES = ("_title", "_label", ".title", ".label")
+_TITLE_LABEL_MAX_CHARS = 80
+_CARD_STRING_MAX_CHARS = 120
+_DEDUP_MIN_CHARS = 4
+_CARD_LEAK_MIN_WORDS = 3
+_CARD_LEAK_MIN_CHARS = 15
+
+
+# Restore valid placeholders for budget/dedup validation without mutating submission.
+def _restore_for_validation(text: str, token_map: Mapping[str, str]) -> str:
+    """Restore valid `X1000X` placeholders in `text` for non-mutating QA checks."""
+    sub_map = {tok: term for tok, term in token_map.items() if tok in text}
+    try:
+        return normalize_unicode_nfc(restore_preserved_terms(text, sub_map))
+    except SchemaValidationError:
+        return normalize_unicode_nfc(text)
 
 
 # Strict structured submission schema validated before pack assembly.
@@ -123,6 +139,69 @@ def verify_submission(
         fix_hints.append(
             "Remove Unicode emoji glyphs from on-screen strings "
             "(Noto Sans cannot render them); use plain words only."
+        )
+
+    # Restore placeholders once for non-mutating length, dedup, and anti-card-leak checks.
+    restored_strings = {
+        k: _restore_for_validation(v, token_map) for k, v in submission.strings.items()
+    }
+    restored_beats = {
+        k: _restore_for_validation(v, token_map) for k, v in submission.narration_beats.items()
+    }
+
+    # Enforce per-slot on-screen character budgets (<= 80 title/label, <= 120 other keys).
+    oversized: list[str] = []
+    for key, val in restored_strings.items():
+        limit = (
+            _TITLE_LABEL_MAX_CHARS
+            if key == "title" or key.endswith(_SHORT_SLOT_SUFFIXES)
+            else _CARD_STRING_MAX_CHARS
+        )
+        char_len = len(val.strip())
+        if char_len > limit:
+            oversized.append(f"{key} ({char_len} > {limit})")
+    if oversized:
+        issues.append(f"On-screen `strings` exceed character budget: {oversized}")
+        fix_hints.append(
+            "Shorten oversized on-screen `strings`: keep `*_title`/`*_label` <= 80 chars "
+            "and all other on-screen keys <= 120 chars after term restoration."
+        )
+
+    # Reject distinct string keys sharing identical normalized casefolded text (len >= 4).
+    if len(submission.strings) >= 2:
+        by_norm: dict[str, list[str]] = {}
+        for key, val in restored_strings.items():
+            norm = " ".join(val.split()).casefold()
+            if len(norm) >= _DEDUP_MIN_CHARS:
+                by_norm.setdefault(norm, []).append(key)
+        dup_groups = [keys for keys in by_norm.values() if len(keys) >= 2]
+        if dup_groups:
+            issues.append(f"Duplicate on-screen text across distinct `strings` keys: {dup_groups}")
+            fix_hints.append(
+                "Give each `strings` key distinct, non-repetitive on-screen copy rather than "
+                "repeating identical text across multiple keys."
+            )
+
+    # Reject multi-word on-screen phrases copied verbatim inside narration_beats.
+    norm_beats = [
+        (beat_id, " ".join(beat_text.split()).casefold())
+        for beat_id, beat_text in restored_beats.items()
+    ]
+    leaks: list[str] = []
+    for key, val in restored_strings.items():
+        compact = " ".join(val.split())
+        if len(compact.split()) >= _CARD_LEAK_MIN_WORDS and len(compact) >= _CARD_LEAK_MIN_CHARS:
+            needle = compact.casefold()
+            matched_beats = [bid for bid, btxt in norm_beats if needle in btxt]
+            if matched_beats:
+                leaks.append(f"{key} -> {matched_beats}")
+    if leaks:
+        issues.append(
+            f"Multi-word on-screen `strings` appear verbatim inside `narration_beats`: {leaks}"
+        )
+        fix_hints.append(
+            "Keep on-screen `strings` as concise labels or keywords rather than copying "
+            "multi-word spoken sentences verbatim from `narration_beats`."
         )
 
     return issues, fix_hints

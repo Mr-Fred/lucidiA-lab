@@ -26,7 +26,9 @@ from typing import Protocol, runtime_checkable
 
 from lucidia_manim_kit.layout import srt_from_alignment
 from src.adapters.ffmpeg_frame_telemetry import (
+    ContactSheetPlan,
     collect_gate_a_telemetry,
+    compute_contact_sheet_plan,
     resolve_manim_aspect_args,
     summarize_manim_stderr,
 )
@@ -245,6 +247,86 @@ def _atomic_write_text(path: Path, root: Path, content: str) -> Path:
     return target
 
 
+# Escape colons, apostrophes, backslashes, and percents for FFmpeg drawtext labels.
+def _escape_drawtext_label(label: str) -> str:
+    """Escape `drawtext` control characters (`\\`, `:`, `'`, `%`) safely."""
+    return label.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+
+
+# Construct FFmpeg argv for either legacy 2x2 uniform sheets or multi-beat Nx2 sheets.
+def _build_contact_sheet_cmd(
+    *,
+    ffmpeg_bin: str,
+    final_mp4: Path,
+    sheet_png: Path,
+    telemetry_gray: Path,
+    plan: ContactSheetPlan,
+    effective_dur: float,
+    luma_w: int,
+    luma_h: int,
+    include_drawtext: bool,
+) -> list[str]:
+    """Build FFmpeg args for contact sheet PNG and raw grayscale luma telemetry."""
+    if plan.use_uniform_fps:
+        sample_fps = round(4.0 / effective_dur, 6)
+        return [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(final_mp4),
+            "-vf",
+            f"fps={sample_fps:.6f},scale={plan.tile_scale},tile={plan.tile_layout}",
+            "-frames:v",
+            "1",
+            str(sheet_png),
+            "-vf",
+            f"fps={sample_fps:.6f},scale={luma_w}:{luma_h},format=gray",
+            "-frames:v",
+            "4",
+            "-f",
+            "rawvideo",
+            str(telemetry_gray),
+        ]
+
+    # Select one frame at each beat midpoint timestamp using non-repeating edge triggers.
+    select_terms = [
+        f"(isnan(prev_t)+lt(prev_t,{ts:.3f}))*gte(t,{ts:.3f})" for ts in plan.sample_times
+    ]
+    select_vf = f"select='{'+'.join(select_terms)}'"
+    sheet_chain: list[str] = [select_vf, f"scale={plan.tile_scale}"]
+    if include_drawtext:
+        for idx, label in enumerate(plan.beat_labels):
+            escaped = _escape_drawtext_label(label)
+            sheet_chain.append(
+                f"drawtext=text='{escaped}':enable='eq(n,{idx})'"
+                ":fontcolor=white:fontsize=16:box=1:boxcolor=black@0.72:boxborderw=4:x=8:y=8"
+            )
+    sheet_chain.append(f"tile={plan.tile_layout}")
+    frame_count = str(len(plan.sample_times))
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(final_mp4),
+        "-vf",
+        ",".join(sheet_chain),
+        "-vsync",
+        "vfr",
+        "-frames:v",
+        "1",
+        str(sheet_png),
+        "-vf",
+        f"{select_vf},scale={luma_w}:{luma_h},format=gray",
+        "-vsync",
+        "vfr",
+        "-frames:v",
+        frame_count,
+        "-f",
+        "rawvideo",
+        str(telemetry_gray),
+    ]
+
+
 # Resolve primary Scene class name via AST without executing untrusted source.
 def _extract_scene_class_name(source_code: str) -> str:
     """Extract the primary Manim `Scene` subclass name from validated Python AST.
@@ -371,7 +453,7 @@ class ManimRendererAdapter:
         scene_cls = _extract_scene_class_name(source_code)
         media_dir = work_dir / "media"
         quality_flag = "-ql" if self._preview_quality else "-qh"
-        res_flags, quality_sub, tile_scale, (luma_w, luma_h) = resolve_manim_aspect_args(
+        res_flags, quality_sub, _, (luma_w, luma_h) = resolve_manim_aspect_args(
             blueprint.aspect_profile, preview_quality=self._preview_quality
         )
 
@@ -452,35 +534,52 @@ class ManimRendererAdapter:
         if mux_res.returncode != 0:
             raise RenderError(f"ffmpeg mux failed (rc={mux_res.returncode}): {mux_res.stderr}")
 
-        # 4. Generate 2x2 contact sheet PNG + downsampled grayscale frames for Gate A.
+        # 4. Generate 2x2 or multi-beat Nx2 contact sheet PNG + grayscale frames for Gate A.
         effective_dur = round(target_dur if fitted_overshoot else max(video_dur, target_dur), 6)
-        sample_fps = round(4.0 / effective_dur, 6)
+        plan = compute_contact_sheet_plan(alignment, effective_dur, blueprint.aspect_profile)
         sheet_png = work_dir / f"{blueprint.scene_id}_{locale}_sheet.png"
         telemetry_gray = work_dir / "telemetry.gray"
         telemetry_gray.unlink(missing_ok=True)
-        sheet_res = await self._runner.run(
-            [
-                self._ffmpeg_bin,
-                "-y",
-                "-i",
-                str(final_mp4),
-                "-vf",
-                f"fps={sample_fps:.6f},scale={tile_scale},tile=2x2",
-                "-frames:v",
-                "1",
-                str(sheet_png),
-                "-vf",
-                f"fps={sample_fps:.6f},scale={luma_w}:{luma_h},format=gray",
-                "-frames:v",
-                "4",
-                "-f",
-                "rawvideo",
-                str(telemetry_gray),
-            ],
-            cwd=work_dir,
-            env=env,
-            timeout_seconds=self._timeout_seconds,
+        sheet_cmd = _build_contact_sheet_cmd(
+            ffmpeg_bin=self._ffmpeg_bin,
+            final_mp4=final_mp4,
+            sheet_png=sheet_png,
+            telemetry_gray=telemetry_gray,
+            plan=plan,
+            effective_dur=effective_dur,
+            luma_w=luma_w,
+            luma_h=luma_h,
+            include_drawtext=True,
         )
+        sheet_res = await self._runner.run(
+            sheet_cmd, cwd=work_dir, env=env, timeout_seconds=self._timeout_seconds
+        )
+        # Retry cleanly without drawtext if FFmpeg was compiled without libfreetype.
+        if (
+            sheet_res.returncode != 0
+            and not plan.use_uniform_fps
+            and "drawtext" in (sheet_res.stderr or "").lower()
+        ):
+            _logger.warning(
+                "FFmpeg drawtext unavailable (%s); retrying %s contact sheet without labels.",
+                (sheet_res.stderr or "").strip()[:160],
+                plan.tile_layout,
+            )
+            telemetry_gray.unlink(missing_ok=True)
+            sheet_cmd = _build_contact_sheet_cmd(
+                ffmpeg_bin=self._ffmpeg_bin,
+                final_mp4=final_mp4,
+                sheet_png=sheet_png,
+                telemetry_gray=telemetry_gray,
+                plan=plan,
+                effective_dur=effective_dur,
+                luma_w=luma_w,
+                luma_h=luma_h,
+                include_drawtext=False,
+            )
+            sheet_res = await self._runner.run(
+                sheet_cmd, cwd=work_dir, env=env, timeout_seconds=self._timeout_seconds
+            )
         if sheet_res.returncode != 0:
             telemetry_gray.unlink(missing_ok=True)
             raise RenderError(
@@ -495,6 +594,7 @@ class ManimRendererAdapter:
             luma_w=luma_w,
             luma_h=luma_h,
             duration_seconds=float(effective_dur),
+            sample_times=None if plan.use_uniform_fps else plan.sample_times,
         )
 
         # Build final SceneArtifact descriptor for downstream Gate B and storage.

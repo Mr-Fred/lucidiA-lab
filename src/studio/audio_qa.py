@@ -2,8 +2,8 @@
 
 Tokenizes expected narration scripts and transcribed TTS output across Latin
 diacritics, Arabic, and Ethiopic scripts using Unicode NFC normalization and
-`L`/`M`/`N` character categories, then scores multiset recall, precision, and
-consecutive unknown-word runs.
+`L`/`M`/`N` character categories, then scores ordered `SequenceMatcher` recall,
+precision, and consecutive unknown-word runs.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import difflib
 import math
 import unicodedata
-from collections import Counter
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
 
@@ -109,8 +108,8 @@ def score_transcript_alignment(
     Args:
         expected_text: Reference localized narration script.
         transcribed_text: Speech-to-text transcript of synthesized TTS audio.
-        min_recall: Minimum multiset recall required to pass.
-        min_precision: Minimum multiset precision required to pass.
+        min_recall: Minimum ordered-alignment recall required to pass.
+        min_precision: Minimum ordered-alignment precision required to pass.
         max_unknown_run: Maximum allowed consecutive unknown tokens in transcript.
 
     Returns:
@@ -147,8 +146,9 @@ def score_transcript_alignment(
             reasons=("Empty transcribed audio output.",),
         )
 
-    # Use multiset intersection so hallucinated word repetition lowers precision.
-    matched_count = sum((Counter(expected_tokens) & Counter(transcribed_tokens)).values())
+    # Score ordered monotonic alignment so scrambled/reversed narration fails recall.
+    matcher = difflib.SequenceMatcher(a=expected_tokens, b=transcribed_tokens, autojunk=False)
+    matched_count = sum(block.size for block in matcher.get_matching_blocks())
     recall = round(matched_count / len(expected_tokens), 6)
     precision = round(matched_count / len(transcribed_tokens), 6)
 

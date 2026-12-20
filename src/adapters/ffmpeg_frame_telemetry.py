@@ -12,12 +12,14 @@ import json
 import logging
 import math
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from src.studio.exceptions import RenderError
-from src.studio.models import AspectProfile
+from src.studio.models import AlignmentTrack, AspectProfile
 from src.studio.pixel_qa import BoundingBox, FrameTelemetry
 
 _logger = logging.getLogger(__name__)
@@ -28,6 +30,90 @@ _BLANK_PIXEL_RATIO = 0.001
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _ERROR_LINE_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SyntaxError)\b.*:")
 _RICH_CODE_LINE_RE = re.compile(r"^(?:❱|\d+\s)")
+
+
+_EMPTY_CONTAINER_SHAPES = frozenset({"RoundedRectangle", "Rectangle", "Circle", "Square"})
+
+
+# Deterministic FFmpeg contact-sheet layout and timestamp sampling plan.
+@dataclass(frozen=True)
+class ContactSheetPlan:
+    """Plan describing FFmpeg contact-sheet frame timestamps, grid layout, and scaling."""
+
+    use_uniform_fps: bool
+    tile_layout: str
+    tile_scale: str
+    sample_times: tuple[float, ...]
+    beat_labels: tuple[str, ...]
+
+
+# Compute uniform 2x2 or beat-midpoint Nx2 contact-sheet sampling plan (`<= 5 MB` PNG).
+def compute_contact_sheet_plan(
+    alignment: AlignmentTrack,
+    duration_seconds: float,
+    aspect_profile: AspectProfile,
+    *,
+    max_tile_cols: int = 2,
+) -> ContactSheetPlan:
+    """Compute a contact-sheet sampling plan covering 100% of `alignment.beat_spans`.
+
+    Args:
+        alignment: Monotonic `AlignmentTrack` optionally carrying `beat_spans`.
+        duration_seconds: Effective rendered video duration in seconds (`> 0.0`).
+        aspect_profile: Target `AspectProfile` (`LANDSCAPE_16X9` or `PORTRAIT_9X16`).
+        max_tile_cols: Maximum contact-sheet columns (`>= 1`, default `2`).
+
+    Returns:
+        Frozen `ContactSheetPlan` with exact FFmpeg `tile=WxH`, scale, and sample times.
+
+    Raises:
+        RenderError: If `duration_seconds`, `max_tile_cols`, or `aspect_profile` is invalid.
+    """
+    if (
+        isinstance(duration_seconds, bool)
+        or not math.isfinite(duration_seconds)
+        or duration_seconds <= 0.0
+    ):
+        raise RenderError(f"duration_seconds must be positive finite, got {duration_seconds!r}.")
+    if isinstance(max_tile_cols, bool) or max_tile_cols < 1:
+        raise RenderError(f"max_tile_cols must be an integer >= 1, got {max_tile_cols!r}.")
+    _, _, default_scale, _ = resolve_manim_aspect_args(aspect_profile, preview_quality=True)
+
+    # Preserve exact legacy 4-frame uniform 2x2 contact sheet when no beat_spans exist.
+    if not alignment.beat_spans:
+        uniform_times = tuple(round(float(i) * (duration_seconds / 4.0), 6) for i in range(4))
+        return ContactSheetPlan(
+            use_uniform_fps=True,
+            tile_layout="2x2",
+            tile_scale=default_scale,
+            sample_times=uniform_times,
+            beat_labels=(),
+        )
+
+    # Sample 100% of beat midpoints strictly inside [0.04, duration - 0.08] to avoid black edges.
+    max_ts = max(0.04, duration_seconds - 0.08)
+    times: list[float] = []
+    labels: list[str] = []
+    for idx, span in enumerate(alignment.beat_spans):
+        midpoint = round((span.start_seconds + span.end_seconds) / 2.0, 3)
+        clamped_t = round(min(max_ts, max(0.04, midpoint)), 3)
+        times.append(clamped_t)
+        labels.append(f"B{idx + 1}:{span.beat_id}@{clamped_t:.1f}s")
+
+    cols = int(max_tile_cols)
+    rows = max(2, math.ceil(len(times) / cols))
+    # Shrink tile dimensions when rows > 4 so multi-beat PNGs stay well under the 5 MB cap.
+    if aspect_profile == AspectProfile.LANDSCAPE_16X9:
+        tile_scale = "640:360" if rows <= 4 else "480:270"
+    else:
+        tile_scale = "360:640" if rows <= 4 else "270:480"
+    return ContactSheetPlan(
+        use_uniform_fps=False,
+        tile_layout=f"{cols}x{rows}",
+        tile_scale=tile_scale,
+        sample_times=tuple(times),
+        beat_labels=tuple(labels),
+    )
 
 
 # Map AspectProfile + quality mode to Manim CLI resolution flags and FFmpeg dimensions.
@@ -65,6 +151,7 @@ def analyze_raw_luma_frames(
     height: int,
     duration_seconds: float,
     luma_threshold: int = 16,
+    sample_times: Sequence[float] | None = None,
 ) -> tuple[FrameTelemetry, ...]:
     """Extract real SHA-256 hashes, blank ratios, and bounding boxes from grayscale frames.
 
@@ -74,6 +161,7 @@ def analyze_raw_luma_frames(
         height: Frame height in pixels (`> 0`).
         duration_seconds: Effective scene duration in seconds (`> 0.0`).
         luma_threshold: Minimum luma delta from corner background to count as foreground.
+        sample_times: Optional explicit timestamps in seconds for each emitted frame.
 
     Returns:
         Tuple of `FrameTelemetry` records derived from actual rendered pixel buffers.
@@ -129,10 +217,15 @@ def analyze_raw_luma_frames(
                     label=f"luma-beat-{idx}",
                 ),
             )
+        frame_ts = (
+            round(max(0.0, float(sample_times[idx])), 6)
+            if sample_times is not None and idx < len(sample_times)
+            else round(float(idx) * (duration_seconds / float(frame_count)), 6)
+        )
         results.append(
             FrameTelemetry(
                 frame_index=idx,
-                timestamp_seconds=round(float(idx) * (duration_seconds / float(frame_count)), 6),
+                timestamp_seconds=frame_ts,
                 boxes=boxes,
                 is_blank=ratio <= _BLANK_PIXEL_RATIO,
                 frame_hash=frame_hash,
@@ -144,7 +237,11 @@ def analyze_raw_luma_frames(
 
 # Fallback safe-zone telemetry emitted only when fake runners omit raw luma output.
 def build_fallback_frame_telemetry(
-    scene_id: str, locale: str, duration_seconds: float
+    scene_id: str,
+    locale: str,
+    duration_seconds: float,
+    *,
+    sample_times: Sequence[float] | None = None,
 ) -> tuple[FrameTelemetry, ...]:
     """Build deterministic safe-zone telemetry when no raw luma buffer was emitted.
 
@@ -152,21 +249,27 @@ def build_fallback_frame_telemetry(
         scene_id: Rendered scene identifier.
         locale: Canonical BCP-47 locale tag.
         duration_seconds: Effective scene duration in seconds (`> 0.0`).
+        sample_times: Optional explicit timestamps for multi-beat fallback telemetry.
 
     Returns:
-        Four deterministic `FrameTelemetry` entries spanning `duration_seconds`.
+        Deterministic `FrameTelemetry` entries spanning `duration_seconds`.
     """
     safe_box = BoundingBox(x_min=0.08, y_min=0.08, x_max=0.92, y_max=0.92, label="scene")
+    times = (
+        tuple(round(max(0.0, float(t)), 6) for t in sample_times)
+        if sample_times
+        else tuple(round(float(idx) * (duration_seconds / 4.0), 6) for idx in range(4))
+    )
     return tuple(
         FrameTelemetry(
             frame_index=idx,
-            timestamp_seconds=round(float(idx) * (duration_seconds / 4.0), 6),
+            timestamp_seconds=ts,
             boxes=(safe_box,),
             is_blank=False,
             frame_hash=f"{scene_id}-{locale}-beat-{idx}",
             active_pixel_ratio=0.25,
         )
-        for idx in range(4)
+        for idx, ts in enumerate(times)
     )
 
 
@@ -287,13 +390,31 @@ def _load_mobject_snapshots(
     return parsed
 
 
-# Check whether a mobject snapshot exhibits clipping, IoU overlap, or opaque burial.
+# Check whether a mobject snapshot exhibits clipping, overlap, empty frame, or divider hit.
 def _snapshot_has_box_defect(boxes: tuple[BoundingBox, ...]) -> bool:
-    """Return True if any box clips the 4% safe margin or overlaps another box."""
+    """Return True if any box clips, overlaps, is an empty container, or divider hits text."""
     # Mirror Gate A defaults (safe_margin=0.04, max_iou=0.15, max_cover=0.35).
-    for box in boxes:
+    for idx, box in enumerate(boxes):
         if box.clips_margin(0.04):
             return True
+        lbl = box.label.strip()
+        if lbl.startswith("empty_container:"):
+            return True
+        if (
+            lbl in _EMPTY_CONTAINER_SHAPES
+            and (box.x_max - box.x_min) >= 0.08
+            and (box.y_max - box.y_min) >= 0.06
+        ):
+            has_child = any(
+                j != idx
+                and box.x_min - 0.005 <= other.x_min
+                and other.x_max <= box.x_max + 0.005
+                and box.y_min - 0.005 <= other.y_min
+                and other.y_max <= box.y_max + 0.005
+                for j, other in enumerate(boxes)
+            )
+            if not has_child:
+                return True
     for i in range(len(boxes)):
         b1 = boxes[i]
         lbl1 = b1.label.strip()
@@ -306,6 +427,16 @@ def _snapshot_has_box_defect(boxes: tuple[BoundingBox, ...]) -> bool:
             opaque2 = lbl2 == "code_card" or lbl2.startswith(("text:", "card:"))
             if opaque1 and opaque2 and b1.containment(b2) > 0.35:
                 return True
+            # Flag divider lines slicing across the interior of any text/TeX/code box.
+            is_div1, is_div2 = lbl1.startswith("divider:"), lbl2.startswith("divider:")
+            is_txt1 = lbl1.startswith(("text:", "tex:")) or lbl1 == "code_card"
+            is_txt2 = lbl2.startswith(("text:", "tex:")) or lbl2 == "code_card"
+            if (is_div1 and is_txt2) or (is_div2 and is_txt1):
+                div_b, txt_b = (b1, b2) if is_div1 else (b2, b1)
+                if max(div_b.x_min, txt_b.x_min + 0.002) < min(
+                    div_b.x_max, txt_b.x_max - 0.002
+                ) and max(div_b.y_min, txt_b.y_min + 0.002) < min(div_b.y_max, txt_b.y_max - 0.002):
+                    return True
     return False
 
 
@@ -318,6 +449,7 @@ def collect_gate_a_telemetry(
     luma_w: int,
     luma_h: int,
     duration_seconds: float,
+    sample_times: Sequence[float] | None = None,
 ) -> tuple[FrameTelemetry, ...]:
     """Merge FFmpeg luma/freeze hashes with timestamp-aligned Manim mobject boxes.
 
@@ -328,6 +460,7 @@ def collect_gate_a_telemetry(
         luma_w: Expected raw grayscale width in pixels.
         luma_h: Expected raw grayscale height in pixels.
         duration_seconds: Effective final MP4 duration in seconds.
+        sample_times: Optional explicit sample timestamps for multi-beat frames.
 
     Returns:
         Tuple of `FrameTelemetry` records ready for `evaluate_gate_a`.
@@ -344,11 +477,17 @@ def collect_gate_a_telemetry(
         finally:
             telemetry_gray.unlink(missing_ok=True)
         base_frames = analyze_raw_luma_frames(
-            raw_gray, width=luma_w, height=luma_h, duration_seconds=duration_seconds
+            raw_gray,
+            width=luma_w,
+            height=luma_h,
+            duration_seconds=duration_seconds,
+            sample_times=sample_times,
         )
     else:
         telemetry_gray.unlink(missing_ok=True)
-        base_frames = build_fallback_frame_telemetry(scene_id, locale, duration_seconds)
+        base_frames = build_fallback_frame_telemetry(
+            scene_id, locale, duration_seconds, sample_times=sample_times
+        )
 
     mob_path = work_dir / "mobject_telemetry.json"
     if not mob_path.is_file():
@@ -394,9 +533,11 @@ def collect_gate_a_telemetry(
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
+    "ContactSheetPlan",
     "analyze_raw_luma_frames",
     "build_fallback_frame_telemetry",
     "collect_gate_a_telemetry",
+    "compute_contact_sheet_plan",
     "resolve_manim_aspect_args",
     "summarize_manim_stderr",
 ]

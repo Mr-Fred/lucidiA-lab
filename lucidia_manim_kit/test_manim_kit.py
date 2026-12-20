@@ -867,6 +867,7 @@ def test_beat_clock_spans_and_code_card_centering(monkeypatch: pytest.MonkeyPatc
     en = resolve_locale_font_profile("en-US")
     card = code_card("print('hi')", layout=ly, font_profile=en)
     assert seen_moves == [[0.0, 0.0, 0.0]]
+    assert seen_code_kwargs["formatter_style"] == "monokai"
     assert seen_code_kwargs["background"] == "rectangle"
     assert seen_code_kwargs["background_config"]["stroke_color"] == "#38BDF8"
     assert len(card.children) == 1
@@ -945,3 +946,131 @@ def test_framed_card_collapse_preserves_overlaps_and_overflow(
     s_esc.add(_frame(3.0, 2.0), t_out)
     boxes_esc, rep_esc = _gate_a(s_esc)
     assert len(boxes_esc) == 2 and rep_esc.passed is False
+
+
+# Verify attribution compaction, monokai code_card, Group blind spots, and divider telemetry.
+def test_m26_2_attribution_compaction_group_blind_spots_and_dividers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M26.2 attribution compaction, `Group` blind-spot checks, and `divider:*` boxes."""
+    from lucidia_manim_kit.components import _compact_attribution_text
+
+    # 1. Verbose URL/Source attributions compact cleanly while short labels remain intact.
+    assert (
+        _compact_attribution_text(
+            "Source: Example Org (CC-BY-4.0) — https://developer.chrome.com/blog/how-we-built-it"
+        )
+        == "Example Org • CC-BY-4.0 • developer.chrome.com"
+    )
+    assert _compact_attribution_text("Source: Example Org (CC-BY-4.0)") == "Example Org • CC-BY-4.0"
+    assert _compact_attribution_text("CC-BY-4.0") == "CC-BY-4.0"
+    assert _compact_attribution_text("Source (CC-BY-4.0)") == "Source (CC-BY-4.0)"
+
+    mod = _install_geo_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    footer = attribution_footer(
+        "Source: Example Org (CC-BY-4.0) — https://developer.chrome.com/blog/kv-cache",
+        layout=ly,
+        font_profile=en,
+    )
+    footer_text = next(ch for ch in footer.children if type(ch).__name__ == "Text")
+    assert footer_text.kwargs["text"] == "Example Org • CC-BY-4.0 • developer.chrome.com"
+
+    def _frame(w: float, h: float) -> Any:
+        rect = mod.RoundedRectangle(width=w, height=h).move_to([0.0, 0.0, 0.0])
+        rect.__class__ = type("RoundedRectangle", (rect.__class__,), {})
+        return rect
+
+    class _SliverLine:
+        """Line stub with zero vertical thickness to test horizontal/vertical sliver clamping."""
+
+        def __init__(self, w: float, h: float, pos: list[float], cls_name: str = "Line") -> None:
+            self.width = w
+            self.height = h
+            self.pos = list(pos)
+            self.opacity = 1.0
+            self.__class__ = type(cls_name, (_SliverLine,), {})
+
+        def get_left(self) -> list[float]:
+            return [self.pos[0] - self.width / 2.0, self.pos[1], 0.0]
+
+        def get_right(self) -> list[float]:
+            return [self.pos[0] + self.width / 2.0, self.pos[1], 0.0]
+
+        def get_bottom(self) -> list[float]:
+            return [self.pos[0], self.pos[1] - self.height / 2.0, 0.0]
+
+        def get_top(self) -> list[float]:
+            return [self.pos[0], self.pos[1] + self.height / 2.0, 0.0]
+
+        def move_to(self, pos: list[float]) -> _SliverLine:
+            self.pos = [float(pos[0]), float(pos[1]), 0.0]
+            return self
+
+        def scale(self, factor: float) -> _SliverLine:
+            self.width *= factor
+            self.height *= factor
+            return self
+
+    # 2. Intra-Group center-inside-frame edge overflow -> NOT collapsed.
+    t_wide = mod.Text("Wide Overflow").move_to([0.4, 0.0, 0.0])
+    t_wide.width = 4.0
+    t_wide.height = 0.6
+    s_edge = mod.Scene()
+    s_edge.add(mod.Group(_frame(3.0, 2.0), t_wide))
+    edge_boxes = extract_scene_bounding_boxes(s_edge, ly)
+    assert len(edge_boxes) == 2
+    assert {b.label for b in edge_boxes} == {"RoundedRectangle", "text:Wide Overflow"}
+
+    # 3. Intra-Group smaller text buried inside larger text (containment > 0.35) -> NOT collapsed.
+    t_big = mod.Text("Big Background Header").move_to([0.0, 0.0, 0.0])
+    t_big.width = 4.0
+    t_big.height = 1.5
+    t_small = mod.Text("Tiny").move_to([0.0, 0.0, 0.0])
+    t_small.width = 0.6
+    t_small.height = 0.3
+    s_buried = mod.Scene()
+    s_buried.add(mod.Group(_frame(5.0, 2.4), t_big, t_small))
+    buried_boxes = extract_scene_bounding_boxes(s_buried, ly)
+    assert len(buried_boxes) == 3
+    assert any(b.label == "text:Tiny" for b in buried_boxes)
+
+    # 4. Empty container frame is emitted directly without collapsing.
+    s_empty = mod.Scene()
+    s_empty.add(_frame(3.0, 1.8))
+    empty_boxes = extract_scene_bounding_boxes(s_empty, ly)
+    assert len(empty_boxes) == 1 and empty_boxes[0].label == "RoundedRectangle"
+
+    # 5. Horizontal/vertical Line & DashedLine emit `divider:*`; ignored lines stay excluded.
+    h_line = _SliverLine(4.0, 0.0, [0.0, 0.0, 0.0], "Line")
+    v_dash = _SliverLine(0.0, 2.0, [2.0, 0.0, 0.0], "DashedLine")
+    ignored = _SliverLine(3.0, 0.0, [0.0, -1.0, 0.0], "Line")
+    ignored._lucidia_ignore_telemetry = True  # type: ignore[attr-defined]
+    s_lines = mod.Scene()
+    s_lines.add(h_line, v_dash, ignored)
+    line_boxes = extract_scene_bounding_boxes(s_lines, ly)
+    assert [b.label for b in line_boxes] == ["divider:Line", "divider:DashedLine"]
+
+    # 6. Divider crossing text inside Group blocks collapse; clean separator stays unswallowed.
+    t_cross = mod.Text("Crossed Label").move_to([0.0, 0.0, 0.0])
+    t_cross.width = 2.4
+    t_cross.height = 0.6
+    s_hit = mod.Scene()
+    s_hit.add(mod.Group(_frame(4.0, 2.0), t_cross, _SliverLine(3.0, 0.0, [0.0, 0.0, 0.0])))
+    hit_boxes = extract_scene_bounding_boxes(s_hit, ly)
+    assert {b.label for b in hit_boxes} == {
+        "RoundedRectangle",
+        "text:Crossed Label",
+        "divider:Line",
+    }
+
+    t_top = mod.Text("Clean Header").move_to([0.0, 0.45, 0.0])
+    t_top.width = 2.4
+    t_top.height = 0.4
+    sep = _SliverLine(3.0, 0.0, [0.0, -0.3, 0.0], "Line")
+    s_sep = mod.Scene()
+    s_sep.add(_frame(4.0, 2.0), t_top, sep)
+    sep_boxes = extract_scene_bounding_boxes(s_sep, ly)
+    assert {b.label for b in sep_boxes} == {"card:Clean Header", "divider:Line"}

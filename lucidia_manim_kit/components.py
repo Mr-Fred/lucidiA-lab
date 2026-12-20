@@ -8,14 +8,20 @@ cleanly without requiring Cairo, Pango, or FFmpeg installed.
 from __future__ import annotations
 
 import importlib
+import re
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from lucidia_manim_kit.layout import CanvasLayout, wrap_localized_text
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
+
+_ATTR_URL_RE = re.compile(r"https?://\S+")
+_ATTR_CC_RE = re.compile(r"\(?\s*(CC-BY(?:-\d+(?:\.\d+)?)?)\s*\)?", re.IGNORECASE)
+_ATTR_SOURCE_PREFIX_RE = re.compile(r"^source\s*:\s*", re.IGNORECASE)
 
 
 # Lazy module loader isolating optional `manim` dependency from CI/Context A.
@@ -177,6 +183,7 @@ def code_card(
         "code_string": code,
         "language": language,
         "tab_width": 4,
+        "formatter_style": "monokai",
         "background": "rectangle",
         "background_config": {
             "stroke_color": "#38BDF8",
@@ -473,6 +480,59 @@ def dim_and_reveal_tex(
     return _fit_to_safe_zone(group, layout, max_width_ratio=0.92, max_height_ratio=0.85)
 
 
+# Compact one attribution segment into `<Source> • CC-BY-4.0 • <domain>` when verbose.
+def _compact_attribution_segment(segment: str) -> str:
+    """Compact a single source attribution segment into concise bullet-separated parts.
+
+    Args:
+        segment: Single-source attribution string possibly containing `Source:` or a URL.
+
+    Returns:
+        Compacted attribution segment, or the trimmed original when already concise.
+    """
+    cleaned = " ".join(segment.split())
+    if not cleaned:
+        return ""
+    url_match = _ATTR_URL_RE.search(cleaned)
+    domain = ""
+    if url_match is not None:
+        raw_url = url_match.group(0).rstrip(").,]>;")
+        domain = urlsplit(raw_url).netloc.strip()
+        cleaned = f"{cleaned[: url_match.start()]} {cleaned[url_match.end() :]}"
+    has_source_prefix = _ATTR_SOURCE_PREFIX_RE.match(cleaned) is not None
+    has_em_dash = "\u2014" in cleaned or "\u2013" in cleaned
+    cc_match = _ATTR_CC_RE.search(cleaned)
+    # Preserve concise license-only or already-short non-URL strings verbatim.
+    if not domain and not has_source_prefix and not has_em_dash and len(cleaned) <= 28:
+        return cleaned
+    cc_tag = cc_match.group(1).upper() if cc_match is not None else ""
+    if cc_match is not None:
+        cleaned = f"{cleaned[: cc_match.start()]} {cleaned[cc_match.end() :]}"
+    source_name = _ATTR_SOURCE_PREFIX_RE.sub("", cleaned).strip(" \t\r\n\u2014\u2013-,;|()")
+    source_name = " ".join(source_name.split())
+    parts = [part for part in (source_name, cc_tag, domain) if part]
+    return " • ".join(parts) if parts else cleaned.strip()
+
+
+# Compact verbose URL/Source attribution text before rendering the footer pill.
+def _compact_attribution_text(raw: str) -> str:
+    """Compact verbose CC-BY-4.0 URL attribution text into `<Source> • CC-BY-4.0 • <domain>`.
+
+    Args:
+        raw: Raw attribution string from a scene blueprint or script pack.
+
+    Returns:
+        Normalized and compacted attribution string ready for `safe_text`.
+    """
+    normalized = normalize_unicode_nfc(raw).strip()
+    if not normalized:
+        return ""
+    if " | " in normalized:
+        parts = [_compact_attribution_segment(part) for part in normalized.split(" | ")]
+        return " | ".join(part for part in parts if part)
+    return _compact_attribution_segment(normalized)
+
+
 # Mandatory CC-BY-4.0 source attribution footer pinned inside bottom safe margin.
 def attribution_footer(
     attribution_text: str,
@@ -495,8 +555,9 @@ def attribution_footer(
     Raises:
         RenderError: If `manim` is unavailable or `attribution_text` is blank.
     """
+    compact_text = _compact_attribution_text(attribution_text)
     txt = safe_text(
-        attribution_text,
+        compact_text,
         layout=layout,
         font_profile=font_profile,
         font_size=font_size,

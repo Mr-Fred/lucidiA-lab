@@ -43,8 +43,20 @@ def build_submit_blueprint_tool(
         target_duration_seconds: float,
         beats: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Validate and materialize a `SceneBlueprint`, returning Graceful Tool Failure JSON."""
+        """Validate and materialize a `SceneBlueprint`, returning Graceful Tool Failure JSON.
+
+        Args:
+            scene_id: Lowercase identifier for the storyboard scene.
+            target_duration_seconds: Positive target runtime in seconds.
+            beats: Ordered list of beat dicts with required `beat_id`, `string_keys`,
+                and `visual_intent`, plus optional `code_snippet`, `math_tex`,
+                `visual_archetype`, and `camera_action` fields.
+
+        Returns:
+            Terminal submission payload or Graceful Tool Failure error JSON.
+        """
         try:
+            # Forward optional beat fields (including visual_archetype / camera_action) verbatim.
             sub = BlueprintSubmission.model_validate(
                 {
                     "scene_id": scene_id,
@@ -83,7 +95,8 @@ def build_submit_blueprint_tool(
                 issues or [str(err)],
                 [
                     "Ensure scene_id is non-empty, target_duration_seconds > 0, and each beat "
-                    "includes beat_id, string_keys, and visual_intent with no extra fields."
+                    "includes beat_id, string_keys, and visual_intent (plus optional "
+                    "code_snippet, math_tex, visual_archetype, camera_action) with no extra fields."
                 ],
             )
         # Return terminal submission payload consumed by run_blueprint_architect.
@@ -96,7 +109,10 @@ def build_submit_blueprint_tool(
     # Wrap submission tool so unexpected domain errors also return Graceful Tool Failure JSON.
     return ToolSpec(
         name="submit_blueprint",
-        description="Validate and submit the complete SceneBlueprint JSON.",
+        description=(
+            "Validate and submit the complete SceneBlueprint JSON (beats support optional "
+            "code_snippet, math_tex, visual_archetype, and camera_action)."
+        ),
         handler=wrap_graceful_tool(_submit, catch=(ValueError, StudioError, SchemaValidationError)),
         is_terminal=True,
     )
