@@ -8,11 +8,13 @@ Implements `TtsPort` using Apache 2.0 Kokoro-82M voices (`af_heart` for `en-*`,
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import inspect
 import logging
 import struct
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 from src.adapters.wav_stitcher import (
@@ -94,6 +96,29 @@ def _float_audio_to_pcm16(audio_chunk: Any) -> bytes:
     return struct.pack(f"<{len(int_samples)}h", *int_samples)
 
 
+# Compute traversal-safe SHA-256 WAV cache path keyed by `(locale, voice, beat_spoken)`.
+def _beat_cache_path(cache_root: Path, locale: str, voice: str, beat_spoken: str) -> Path:
+    """Return a containment-verified `.wav` cache file path for one synthesized beat.
+
+    Args:
+        cache_root: Resolved directory holding per-beat cached WAV files.
+        locale: Canonical BCP-47 locale tag.
+        voice: Resolved Kokoro voice identifier.
+        beat_spoken: Final phonetic-glossary-substituted beat narration text.
+
+    Returns:
+        Resolved `.wav` path guaranteed to remain inside `cache_root`.
+
+    Raises:
+        AudioQaError: If the resolved path escapes `cache_root`.
+    """
+    digest = hashlib.sha256(f"{locale}\x00{voice}\x00{beat_spoken}".encode()).hexdigest()
+    target = (cache_root / f"{digest}.wav").resolve()
+    if not target.is_relative_to(cache_root):
+        raise AudioQaError(f"Kokoro cache path {target} escapes cache root {cache_root}.")
+    return target
+
+
 # Local Kokoro-82M TtsPort adapter with per-beat cadence and Piper fallback.
 class KokoroTtsAdapter:
     """Local zero-cost Kokoro-82M `TtsPort` adapter with transparent Piper fallback."""
@@ -107,6 +132,7 @@ class KokoroTtsAdapter:
         locale_voices: Mapping[str, str] | None = None,
         inter_beat_pause_seconds: float = DEFAULT_INTER_BEAT_PAUSE_SECONDS,
         tail_silence_seconds: float = DEFAULT_TAIL_SILENCE_SECONDS,
+        cache_dir: str | Path | None = None,
     ) -> None:
         """Initialize the local Kokoro-82M TTS adapter.
 
@@ -119,6 +145,8 @@ class KokoroTtsAdapter:
             locale_voices: Optional mapping overriding/extending Kokoro voice IDs.
             inter_beat_pause_seconds: Silence inserted between consecutive beats.
             tail_silence_seconds: Silence appended after the final narration beat.
+            cache_dir: Optional directory caching synthesized per-beat RIFF WAV files
+                by SHA-256 of `(locale, voice, beat_spoken)`.
 
         Raises:
             AudioQaError: If cadence durations are invalid.
@@ -134,6 +162,7 @@ class KokoroTtsAdapter:
         self._tail_silence_seconds = validate_cadence_seconds(
             tail_silence_seconds, "tail_silence_seconds"
         )
+        self._cache_dir: Path | None = Path(cache_dir).resolve() if cache_dir is not None else None
         self._pipelines: dict[str, Any] = {}
 
     def _get_piper_fallback(self) -> TtsPort:
@@ -242,9 +271,19 @@ class KokoroTtsAdapter:
             )
 
         beat_chunks: list[tuple[str, str, bytes]] = []
-        # Synthesize each beat in insertion order; fall back transparently if Kokoro fails.
+        # Synthesize each beat in insertion order; reuse valid cached WAVs when enabled.
         try:
             for beat_id, beat_spoken in beats:
+                cache_path = (
+                    _beat_cache_path(self._cache_dir, locale, voice, beat_spoken)
+                    if self._cache_dir is not None
+                    else None
+                )
+                if cache_path is not None and cache_path.is_file():
+                    cached_bytes = cache_path.read_bytes()
+                    if cached_bytes.startswith(b"RIFF") and len(cached_bytes) > 44:
+                        beat_chunks.append((beat_id, beat_spoken, cached_bytes))
+                        continue
                 if self._synth_fn is not None:
                     raw = self._synth_fn(beat_spoken, voice, locale, endpoint)
                     if inspect.isawaitable(raw):
@@ -254,6 +293,8 @@ class KokoroTtsAdapter:
                     beat_wav = pcm16_to_wav_bytes(bytes(raw), sample_rate=_KOKORO_SAMPLE_RATE)
                 else:
                     beat_wav = await self._synthesize_via_kokoro_lib(beat_spoken, voice, locale)
+                if cache_path is not None and self._cache_dir is not None:
+                    atomic_write_bytes(cache_path, self._cache_dir, beat_wav)
                 beat_chunks.append((beat_id, beat_spoken, beat_wav))
         except (ImportError, OSError, RuntimeError, AttributeError) as err:
             _logger.warning("Kokoro TTS failed for %s (%s); falling back to Piper.", locale, err)

@@ -2246,3 +2246,95 @@ def test_r3_duplicate_header_body_recycling_and_false_positive_guards() -> None:
             + "        st.hold_until(clk.total_duration)\n"
         )
         assert lint_stage_and_i18n(ast.parse(morph_multi)) == []
+
+
+# Verify visual richness, Beat 2+ headers, Beat 1 callout safety, and dead-hold static lints.
+def test_visual_richness_header_callout_and_dead_hold_lint() -> None:
+    """Catch bare text beats, omitted headers, Beat 1 callout bugs, and dead static holds."""
+    from src.studio.scene_stage_lint import lint_stage_and_i18n
+
+    imports = (
+        "from manim import DOWN, FadeIn, Group, MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, architecture_dag, barrier_split, callout_pointer,\n"
+        "    feature_cards, load_scene_workspace, lucide_icon, safe_text,\n"
+        ")\n"
+    )
+
+    # 1. Bare text beats, omitted headers, and dead static holds fail on 3-beat scenes.
+    bare_scene = (
+        imports
+        + "class BareScene(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        h1 = safe_text(s.get('b1_title'), layout=lyt, font_profile=fnt)\n"
+        + "        st.present(h1)\n"
+        + "        st.hold_until(clk.beat_end('b1_intro_hook'))\n"
+        + "        b2 = Group(\n"
+        + "            safe_text(s.get('b2_a'), layout=lyt, font_profile=fnt),\n"
+        + "            safe_text(s.get('b2_b'), layout=lyt, font_profile=fnt),\n"
+        + "        ).arrange(DOWN)\n"
+        + "        st.present(b2)\n"
+        + "        st.hold_until(clk.beat_end('b2_cmp'))\n"
+        + "        b3 = safe_text(s.get('b3_only'), layout=lyt, font_profile=fnt)\n"
+        + "        st.present(b3)\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    bare_issues = lint_stage_and_i18n(ast.parse(bare_scene))
+    assert any("Beat 2 omits header=" in iss for iss in bare_issues)
+    assert any("Beat 3 omits header=" in iss for iss in bare_issues)
+    assert any("Beat 2 renders bare unstyled text" in iss for iss in bare_issues)
+    assert any("Beat 3 renders bare unstyled text" in iss for iss in bare_issues)
+    assert any("Dead static hold on Beat(s) 1, 2, 3" in iss for iss in bare_issues)
+
+    # 2. Beat 1 callout_pointer duplicate headline key & default direction='up' icon overlap fail.
+    bad_hook = (
+        imports
+        + "class BadHook(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        ic = lucide_icon('layers')\n"
+        + "        headline = safe_text(s.get('b1_title'), layout=lyt, font_profile=fnt)\n"
+        + "        hero = Group(ic, headline).arrange(DOWN)\n"
+        + "        st.present(hero, cue_times=[0.2, 0.5])\n"
+        + "        note = callout_pointer(\n"
+        + "            headline, s.get('b1_title'), layout=lyt, font_profile=fnt\n"
+        + "        )\n"
+        + "        self.play(FadeIn(note))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    hook_issues = lint_stage_and_i18n(ast.parse(bad_hook))
+    assert any("duplicates Beat 1 string key 'b1_title'" in iss for iss in hook_issues)
+    assert any("defaults to direction='up'" in iss for iss in hook_issues)
+
+    # 3. Clean 3-beat rich scene with headers, framed components, safe Beat 1, and motion passes.
+    rich_scene = (
+        imports
+        + "class RichScene(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        ic = lucide_icon('layers')\n"
+        + "        headline = safe_text(s.get('b1_title'), layout=lyt, font_profile=fnt)\n"
+        + "        hero = Group(ic, headline).arrange(DOWN)\n"
+        + "        st.present(hero, cue_times=[0.2, 0.5])\n"
+        + "        note = callout_pointer(\n"
+        + "            headline, s.get('b1_note'), layout=lyt, font_profile=fnt, direction='down'\n"
+        + "        )\n"
+        + "        self.play(FadeIn(note))\n"
+        + "        st.hold_until(clk.beat_end('b1_intro_hook'))\n"
+        + "        sp = barrier_split(\n"
+        + "            s.get('b2_lt'), [s.get('b2_lb')], s.get('b2_rt'), [s.get('b2_rb')],\n"
+        + "            layout=lyt, font_profile=fnt, left_icon='alert', right_icon='check',\n"
+        + "        )\n"
+        + "        st.present(sp, header=s.get('b2_title'))\n"
+        + "        st.spotlight_sequence(sp, cue_times=[1.2, 2.4])\n"
+        + "        st.hold_until(clk.beat_end('b2_cmp'))\n"
+        + "        dag = architecture_dag(\n"
+        + "            [('n1', s.get('b3_n1')), ('n2', s.get('b3_n2'))],\n"
+        + "            [('n1', 'n2')], layout=lyt, font_profile=fnt,\n"
+        + "        )\n"
+        + "        st.present(dag, header=s.get('b3_title'))\n"
+        + "        st.animate_flow(dag, cue_times=[3.2])\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_stage_and_i18n(ast.parse(rich_scene)) == []

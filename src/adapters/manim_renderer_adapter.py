@@ -22,7 +22,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from lucidia_manim_kit.layout import srt_from_alignment
 from src.adapters.ffmpeg_frame_telemetry import (
@@ -364,6 +364,7 @@ class ManimRendererAdapter:
         runner: SubprocessRunner | None = None,
         default_output_dir: str = "data/studio/renders",
         preview_quality: bool = True,
+        preview_flag: Literal["-ql", "-qm"] = "-ql",
         timeout_seconds: float = 60.0,
         promotion_timeout_seconds: float = _DEFAULT_PROMOTION_TIMEOUT_SECONDS,
         manim_bin: str = "manim",
@@ -377,7 +378,8 @@ class ManimRendererAdapter:
         Args:
             runner: Optional injectable `SubprocessRunner` for hermetic testing.
             default_output_dir: Fallback root directory when `output_dir` is omitted.
-            preview_quality: When True, render `-ql` (`480p15`); else `-qh` (`1080p`).
+            preview_quality: When True, render preview (`preview_flag`); else `-qh` (`1080p`).
+            preview_flag: Preview quality flag (`"-ql"` for 480p15 or `"-qm"` for 720p30).
             timeout_seconds: Per-subprocess timeout cap for `-ql`/`ffprobe`/`ffmpeg` (`<= 60.0`).
             promotion_timeout_seconds: Timeout cap used solely for final `-qh` Manim renders
                 (`(0.0, 300.0]`, default `180.0`).
@@ -388,9 +390,11 @@ class ManimRendererAdapter:
             postprod_config: Optional FFmpeg audio post-production configuration.
 
         Raises:
-            RenderError: If `timeout_seconds` is outside `(0.0, 60.0]` or
-                `promotion_timeout_seconds` is outside `(0.0, 300.0]`.
+            RenderError: If `preview_flag` is invalid, `timeout_seconds` is outside `(0.0, 60.0]`,
+                or `promotion_timeout_seconds` is outside `(0.0, 300.0]`.
         """
+        if preview_flag not in {"-ql", "-qm"}:
+            raise RenderError(f"preview_flag must be '-ql' or '-qm', got {preview_flag!r}.")
         if (
             isinstance(timeout_seconds, bool)
             or not math.isfinite(timeout_seconds)
@@ -408,6 +412,7 @@ class ManimRendererAdapter:
         self._runner: SubprocessRunner = runner or DefaultSubprocessRunner()
         self._default_output_dir = default_output_dir
         self._preview_quality = preview_quality
+        self._preview_flag: Literal["-ql", "-qm"] = preview_flag
         self._timeout_seconds = float(timeout_seconds)
         self._promotion_timeout_seconds = float(promotion_timeout_seconds)
         self._manim_bin = manim_bin
@@ -480,11 +485,13 @@ class ManimRendererAdapter:
         env = build_scrubbed_env(str(self._repo_root))
         scene_cls = _extract_scene_class_name(source_code)
         media_dir = work_dir / "media"
-        # Resolve per-call -ql preview vs -qh production quality and aspect geometry.
+        # Resolve per-call preview (-ql/-qm) vs -qh production quality and aspect geometry.
         use_preview = self._preview_quality if preview_quality is None else preview_quality
-        quality_flag = "-ql" if use_preview else "-qh"
+        quality_flag = self._preview_flag if use_preview else "-qh"
         res_flags, quality_sub, _, (luma_w, luma_h) = resolve_manim_aspect_args(
-            blueprint.aspect_profile, preview_quality=use_preview
+            blueprint.aspect_profile,
+            preview_quality=use_preview,
+            preview_flag=self._preview_flag,
         )
 
         # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.

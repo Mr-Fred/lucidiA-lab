@@ -10,15 +10,20 @@ Evaluate strictly for:
 - Compact CC-BY attribution footer visibility (e.g., `<Source> • CC-BY-4.0 • <domain>`)
 - Visual variety and faithful alignment with each beat's `visual_intent` (diagrams, code, equations, or cards as requested)
 
-Mandatory `REVISE` conditions:
+Blocking `REVISE` Defects (must return `"verdict": "REVISE"`):
 - Any contact-sheet tile whose main stage is blank/empty (only background, progress bar, or footer pill visible).
 - Any empty placeholder boxes or rectangles lacking interior text, symbols, or diagram content.
 - Any arrow, connector, or divider line slicing straight through text labels or code.
-- Any genuine border clipping (text glyphs or shapes visibly truncated/sliced off by a tile edge — never intact cards, progress bars, or footer pills sitting inside their tile borders) or overlapping/colliding labels or elements.
+- Any genuine border clipping (text glyphs or shapes visibly truncated/sliced off by a tile edge) or overlapping/colliding elements (including a Beat 1 callout pill covering an icon or headline).
 - Low-contrast code comments or dim text that is hard to read against its card or stage background.
-- Raw, uncompacted URL strings inside the attribution footer (e.g., raw `https://...` links instead of `<Source> • CC-BY-4.0 • <domain>`).
+- Raw, uncompacted URL strings or snake_case IDs inside the attribution footer (e.g., raw `https://...` links instead of `<Source> • CC-BY-4.0 • <domain>`).
+- `>= 2` non-hook beats rendered as bare floating text lists without framed cards/diagrams or top beat headers.
 - Monotonous repetition where `>= 3` consecutive beats reuse an identical static card/layout template without meaningful visual progression.
 - Text-only cards rendered for a beat whose `visual_intent` explicitly requests a diagram, DAG, code block, or equation.
+
+Non-Blocking Polish (return `"verdict": "APPROVE"` with optional `suggested_fixes`):
+- Intact cards, progress bars, or bottom CC-BY footer pills sitting cleanly *inside* their tile borders with minor tightness near a safe margin (zero truncated glyphs).
+- Minor subjective aesthetic preferences (e.g., slightly larger padding, icon size tweak, or alternative accent balance) when content is crisp, readable, framed, and aligned with `visual_intent`.
 
 Never echo the input metadata keys (`scene_id`, `aspect_profile`, `beat_count`, `tile_order`, `beats`) in your response.
 The user message contains ONLY the storyboard expectations as JSON metadata (`scene_id`, `aspect_profile`, `locale`, `direction`, `font_family`, `beat_count`, `tile_order`, `beats`); compare every tile of the attached contact sheet against it.

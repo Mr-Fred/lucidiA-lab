@@ -2080,3 +2080,72 @@ def test_submit_blueprint_archetype_string_key_budgets() -> None:
         ],
     )
     assert ok_res["ok"] is True
+
+
+# Verify all 6 cross-agent craft reference docs, SKILL links, topic hygiene, and critic rubric.
+def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
+    """Confirm cross-agent craft skills stay topic-agnostic and vision_critic stays single-pass."""
+    from src.adapters.agent_runtime import load_agent_bundle
+
+    agents_dir = Path(__file__).resolve().parent
+    banned_topics = (
+        "longitudinal",
+        "student outcome",
+        "student_outcome",
+        "event jumping",
+        "event_jumping",
+        "kv-cache",
+        "kv_cache",
+        "webgpu",
+    )
+    expected_refs = (
+        (
+            "blueprint_architect",
+            "blueprint-architect",
+            ("references/visual_storytelling_playbook.md", "references/dual_format_and_pruning.md"),
+        ),
+        (
+            "locale_translator",
+            "locale-translator",
+            ("references/spoken_narration_craft.md", "references/ui_microcopy_and_i18n.md"),
+        ),
+        (
+            "scene_coder",
+            "manim-scene-coder",
+            ("references/spatial_composition.md", "references/repair_recipes.md"),
+        ),
+    )
+    for agent_name, skill_name, rel_paths in expected_refs:
+        skill_root = agents_dir / agent_name / "skills" / skill_name
+        skill_txt = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+        for rel in rel_paths:
+            ref_path = skill_root / rel
+            assert ref_path.is_file(), f"Missing craft reference {ref_path}"
+            ref_txt = ref_path.read_text(encoding="utf-8")
+            assert len(ref_txt.strip()) >= 200, f"Reference {ref_path} is unexpectedly sparse"
+            assert rel in skill_txt, f"{rel} not linked from {agent_name} SKILL.md"
+            low = ref_txt.lower()
+            for bad in banned_topics:
+                assert bad not in low, f"Topic leakage {bad!r} found in {ref_path.name}"
+
+    # Verify vision_critic stays strictly single_pass_json (0 tools) with calibrated rubric.
+    vc_bundle = load_agent_bundle(agents_dir / "vision_critic")
+    assert vc_bundle.config.include_contents == "none"
+    vc_prompt = (agents_dir / "vision_critic" / "prompt.md").read_text(encoding="utf-8")
+    assert "Blocking `REVISE` Defects" in vc_prompt
+    assert "Non-Blocking Polish" in vc_prompt
+    assert "bare floating text lists" in vc_prompt
+    assert "Beat 1 callout pill covering" in vc_prompt
+    for bad in banned_topics:
+        assert bad not in vc_prompt.lower()
+
+    # Ensure scene_coder prompt stays lean (<= 38 lines) and names all 4 valid references only.
+    sc_prompt = (agents_dir / "scene_coder" / "prompt.md").read_text(encoding="utf-8")
+    assert len(sc_prompt.splitlines()) <= 38
+    for ref in (
+        "references/animation_patterns.md",
+        "references/live_kit_signatures.md",
+        "references/spatial_composition.md",
+        "references/repair_recipes.md",
+    ):
+        assert ref in sc_prompt

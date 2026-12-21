@@ -2417,3 +2417,115 @@ def test_gemini_tts_bounded_concurrency_preserves_canonical_beat_order(tmp_path:
     assert [s.beat_id for s in spans] == [bid for bid, _, _, _ in beat_specs]
     for span, (_, _, expected_dur, _) in zip(spans, beat_specs, strict=True):
         assert (span.end_seconds - span.start_seconds) == pytest.approx(expected_dur, abs=0.05)
+
+
+# Verify SHA-256 per-beat Kokoro WAV caching skips unchanged beats on repeat runs.
+def test_kokoro_tts_sha256_beat_cache_reuses_unchanged_beats(tmp_path: Path) -> None:
+    """Confirm `KokoroTtsAdapter(..., cache_dir=...)` caches unchanged beats by SHA-256."""
+    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
+
+    synth_calls: list[str] = []
+
+    def _counting_synth(spoken: str, voice: str, locale: str, endpoint: Any) -> bytes:
+        del voice, locale, endpoint
+        synth_calls.append(spoken)
+        return _make_wav_bytes(0.6, sample_rate=24000)
+
+    def _pack_with_beats(beats: dict[str, str]) -> LocalizedScriptPack:
+        return LocalizedScriptPack(
+            brief_id="brief-cache",
+            locale="en-US",
+            script_direction="LTR",
+            font_family="Noto Sans",
+            code_font_family="DejaVu Sans Mono",
+            visual_qa_supported=True,
+            strings={"title": "Cache"},
+            narration_beats=beats,
+            phonetic_glossary=(),
+            title="Cache",
+            description="Test Kokoro SHA-256 beat cache",
+            hashtags=(),
+            cc_by_attribution_footer="Source CC-BY-4.0",
+        )
+
+    kokoro = KokoroTtsAdapter(
+        synth_fn=_counting_synth,
+        cache_dir=tmp_path / "wav_cache",
+        default_output_dir=str(tmp_path / "kokoro_out"),
+        inter_beat_pause_seconds=0.1,
+        tail_silence_seconds=0.1,
+    )
+    ep = get_model_routing_profile("local_l4_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    pack_v1 = _pack_with_beats({"b1": "One", "b2": "Two", "b3": "Three"})
+    res_v1 = asyncio.run(kokoro.synthesize_narration(pack_v1, ep))
+    assert len(synth_calls) == 3
+    assert res_v1.alignment.total_duration_seconds == pytest.approx(2.1, abs=0.05)
+
+    # Modify only beat b2: b1 and b3 must hit the SHA-256 cache cleanly.
+    pack_v2 = _pack_with_beats({"b1": "One", "b2": "Two updated", "b3": "Three"})
+    res_v2 = asyncio.run(kokoro.synthesize_narration(pack_v2, ep))
+    assert synth_calls == ["One", "Two", "Three", "Two updated"]
+    assert res_v2.alignment.total_duration_seconds == pytest.approx(2.1, abs=0.05)
+    assert Path(res_v2.audio_path).is_file()
+
+
+# Verify optional -qm (720p30) preview flag on 16:9 and 9:16 plus invalid-flag rejection.
+def test_manim_renderer_optional_qm_preview_flag(tmp_path: Path) -> None:
+    """Validate `-qm` maps to `720p30` (16:9) and `1280p30` (9:16) with <= 60s timeout."""
+    with pytest.raises(RenderError):
+        ManimRendererAdapter(preview_flag="-qh")  # type: ignore[arg-type]
+
+    recorded: list[tuple[list[str], float]] = []
+
+    class _QmRunner:
+        """Fake SubprocessRunner capturing argv and timeout for `-qm` preview tests."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Record invocation metadata and emit minimal ffprobe/rawvideo outputs."""
+            del cwd, env, input_text
+            cmd = list(argv)
+            recorded.append((cmd, timeout_seconds))
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "2.00\n", "")
+            if cmd[0] == "ffmpeg" and "rawvideo" in cmd:
+                Path(cmd[-1]).write_bytes(bytes([128] * (4 * 8 * 8)))
+            return SubprocessResult(0, "", "")
+
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(_make_wav_bytes(2.0))
+    align = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="Bonjour", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    ren = ManimRendererAdapter(
+        runner=_QmRunner(),
+        default_output_dir=str(tmp_path / "qm_renders"),
+        preview_flag="-qm",
+        timeout_seconds=45.0,
+    )
+    pack = _make_pack("fr-FR")
+
+    # 16:9 landscape -> -qm, <= 60s timeout.
+    bp_169 = _make_blueprint()
+    res_169 = asyncio.run(ren.render_scene(_CLEAN_MANIM_CODE, bp_169, pack, align, str(audio_file)))
+    assert "-qm" in recorded[0][0]
+    assert recorded[0][1] == 45.0
+    assert "720p30" in (res_169.artifact.preview_path or "")
+
+    # 9:16 portrait -> -qm + -r 720,1280, <= 60s timeout.
+    recorded.clear()
+    bp_916 = bp_169.model_copy(update={"aspect_profile": AspectProfile.PORTRAIT_9X16})
+    res_916 = asyncio.run(ren.render_scene(_CLEAN_MANIM_CODE, bp_916, pack, align, str(audio_file)))
+    assert "-qm" in recorded[0][0]
+    assert "-r" in recorded[0][0] and "720,1280" in recorded[0][0]
+    assert recorded[0][1] == 45.0
+    assert "1280p30" in (res_916.artifact.preview_path or "")

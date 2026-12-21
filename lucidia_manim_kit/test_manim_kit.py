@@ -991,6 +991,27 @@ def test_m26_2_attribution_compaction_group_blind_spots_and_dividers(
     assert "• •" not in _compact_attribution_text(
         "Source: Example Org • CC-BY-4.0 — https://example.com/post"
     )
+    # Humanize snake_case source IDs with balanced or unbalanced parenthesized display names.
+    assert (
+        _compact_attribution_text(
+            "Source: google_developers_blog (Google Developers Blog Attribution) "
+            "— https://developers.googleblog.com/en/test (CC-BY-4.0)"
+        )
+        == "Google Developers Blog • CC-BY-4.0 • developers.googleblog.com"
+    )
+    assert (
+        _compact_attribution_text(
+            "google_developers_blog (Google Developers Blog Attribution "
+            "— https://developers.googleblog.com/en/test"
+        )
+        == "Google Developers Blog • developers.googleblog.com"
+    )
+    assert (
+        _compact_attribution_text(
+            "Source: google_developers_blog — https://developers.googleblog.com/en/x (CC-BY-4.0)"
+        )
+        == "Google Developers Blog • CC-BY-4.0 • developers.googleblog.com"
+    )
 
     mod = _install_geo_manim(monkeypatch)
     ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
