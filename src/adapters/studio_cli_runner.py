@@ -13,7 +13,7 @@ import json
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -217,6 +217,9 @@ def _build_studio_orchestrator(
         allow_soft_override=allow_soft,
         framework_name=getattr(args, "agent_framework", None) or "google_adk",
     )
+    preview_flag: Literal["-ql", "-qm"] = (
+        "-qm" if getattr(args, "preview_quality", "low") == "medium" else "-ql"
+    )
     return StudioGraphOrchestrator(
         routing=routing,
         script_port=llm_adapter,
@@ -225,7 +228,7 @@ def _build_studio_orchestrator(
         ),
         transcription_port=LocalFasterWhisperAdapter(),
         coder_port=llm_adapter,
-        renderer_port=ManimRendererAdapter(),
+        renderer_port=ManimRendererAdapter(preview_flag=preview_flag),
         vision_port=llm_adapter,
         budget_guard=budget_guard,
         billing_month_fn=month_fn,

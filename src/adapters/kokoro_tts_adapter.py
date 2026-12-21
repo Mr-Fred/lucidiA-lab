@@ -11,8 +11,10 @@ import asyncio
 import hashlib
 import importlib
 import inspect
+import io
 import logging
 import struct
+import wave
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -94,6 +96,27 @@ def _float_audio_to_pcm16(audio_chunk: Any) -> bytes:
         max(-32767, min(32767, round(max(-1.0, min(1.0, s)) * 32767.0))) for s in samples
     ]
     return struct.pack(f"<{len(int_samples)}h", *int_samples)
+
+
+# Verify cached WAV bytes decode cleanly as mono 16-bit PCM with complete frame payload.
+def _is_valid_cached_wav(raw: bytes) -> bool:
+    """Return True only when `raw` is a complete mono PCM16 RIFF WAV payload.
+
+    Args:
+        raw: Candidate WAV file bytes read from the per-beat Kokoro cache.
+
+    Returns:
+        True when WAV headers and frame payload match mono 16-bit PCM cleanly.
+    """
+    with wave.open(io.BytesIO(raw), "rb") as wf:
+        nframes = wf.getnframes()
+        ok_hdr = (
+            wf.getnchannels() == 1
+            and wf.getsampwidth() == 2
+            and wf.getframerate() > 0
+            and nframes > 0
+        )
+        return ok_hdr and len(wf.readframes(nframes)) == nframes * 2
 
 
 # Compute traversal-safe SHA-256 WAV cache path keyed by `(locale, voice, beat_spoken)`.
@@ -280,10 +303,25 @@ class KokoroTtsAdapter:
                     else None
                 )
                 if cache_path is not None and cache_path.is_file():
-                    cached_bytes = cache_path.read_bytes()
-                    if cached_bytes.startswith(b"RIFF") and len(cached_bytes) > 44:
-                        beat_chunks.append((beat_id, beat_spoken, cached_bytes))
-                        continue
+                    # Validate cached WAV bytes strictly; corrupt entries regenerate via Kokoro.
+                    try:
+                        cached_bytes = cache_path.read_bytes()
+                        cache_valid = _is_valid_cached_wav(cached_bytes)
+                    except (OSError, wave.Error, EOFError) as cache_err:
+                        _logger.warning(
+                            "Ignoring unreadable Kokoro cache %s (%s); regenerating.",
+                            cache_path,
+                            cache_err,
+                        )
+                        cache_valid = False
+                    else:
+                        if cache_valid:
+                            beat_chunks.append((beat_id, beat_spoken, cached_bytes))
+                            continue
+                        _logger.warning(
+                            "Ignoring corrupt Kokoro cache %s; regenerating via Kokoro.",
+                            cache_path,
+                        )
                 if self._synth_fn is not None:
                     raw = self._synth_fn(beat_spoken, voice, locale, endpoint)
                     if inspect.isawaitable(raw):
@@ -294,7 +332,15 @@ class KokoroTtsAdapter:
                 else:
                     beat_wav = await self._synthesize_via_kokoro_lib(beat_spoken, voice, locale)
                 if cache_path is not None and self._cache_dir is not None:
-                    atomic_write_bytes(cache_path, self._cache_dir, beat_wav)
+                    # Cache write failures must never abort valid audio synthesis.
+                    try:
+                        atomic_write_bytes(cache_path, self._cache_dir, beat_wav)
+                    except (OSError, AudioQaError) as cache_err:
+                        _logger.warning(
+                            "Failed writing Kokoro cache %s (%s); continuing without cache.",
+                            cache_path,
+                            cache_err,
+                        )
                 beat_chunks.append((beat_id, beat_spoken, beat_wav))
         except (ImportError, OSError, RuntimeError, AttributeError) as err:
             _logger.warning("Kokoro TTS failed for %s (%s); falling back to Piper.", locale, err)

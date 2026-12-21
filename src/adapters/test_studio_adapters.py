@@ -2529,3 +2529,118 @@ def test_manim_renderer_optional_qm_preview_flag(tmp_path: Path) -> None:
     assert "-r" in recorded[0][0] and "720,1280" in recorded[0][0]
     assert recorded[0][1] == 45.0
     assert "1280p30" in (res_916.artifact.preview_path or "")
+
+
+# Verify corrupt >44-byte RIFF cache files regenerate via Kokoro (not Piper) and default cache_dir.
+def test_kokoro_corrupt_cache_regenerates_without_piper_and_cli_preview_flag_wiring(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Confirm corrupt WAV cache regenerates via Kokoro and `--preview-quality` wires flags."""
+    import lucidia_tool
+    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter, _beat_cache_path
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator
+
+    cache_root = (tmp_path / "corrupt_cache").resolve()
+    cache_root.mkdir(parents=True)
+    # Seed a truncated >44-byte RIFF header masquerading as a valid cached WAV.
+    corrupt_path = _beat_cache_path(cache_root, "en-US", "af_heart", "Corrupt beat")
+    corrupt_path.write_bytes(b"RIFF" + b"\x00" * 60)
+
+    kokoro_calls: list[str] = []
+    piper_calls: list[str] = []
+
+    class _NoCallPiper:
+        """Fail-loud Piper fallback stub ensuring corrupt cache stays on Kokoro."""
+
+        async def synthesize_narration(
+            self, script_pack: LocalizedScriptPack, endpoint: Any, *, output_dir: str | None = None
+        ) -> Any:
+            del script_pack, endpoint, output_dir
+            piper_calls.append("called")
+            raise AssertionError("Piper fallback must NOT run for a corrupt Kokoro cache file.")
+
+    def _synth(spoken: str, voice: str, locale: str, endpoint: Any) -> bytes:
+        del voice, locale, endpoint
+        kokoro_calls.append(spoken)
+        return _make_wav_bytes(0.5, sample_rate=24000)
+
+    pack = LocalizedScriptPack(
+        brief_id="brief-corrupt",
+        locale="en-US",
+        script_direction="LTR",
+        font_family="Noto Sans",
+        code_font_family="DejaVu Sans Mono",
+        visual_qa_supported=True,
+        strings={"title": "Corrupt"},
+        narration_beats={"b1": "Corrupt beat"},
+        phonetic_glossary=(),
+        title="Corrupt",
+        description="Test corrupt cache recovery",
+        hashtags=(),
+        cc_by_attribution_footer="Source CC-BY-4.0",
+    )
+    kokoro = KokoroTtsAdapter(
+        piper_fallback=_NoCallPiper(),
+        synth_fn=_synth,
+        cache_dir=cache_root,
+        default_output_dir=str(tmp_path / "k_out"),
+        inter_beat_pause_seconds=0.1,
+        tail_silence_seconds=0.1,
+    )
+    ep = get_model_routing_profile("local_l4_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    with caplog.at_level("WARNING", logger="src.adapters.kokoro_tts_adapter"):
+        res1 = asyncio.run(kokoro.synthesize_narration(pack, ep))
+    assert kokoro_calls == ["Corrupt beat"]
+    assert piper_calls == []
+    assert any(
+        "corrupt" in r.getMessage().lower() or "unreadable" in r.getMessage().lower()
+        for r in caplog.records
+    )
+    assert Path(res1.audio_path).is_file()
+    # Second call hits the freshly overwritten valid WAV cache without synthesizing again.
+    asyncio.run(kokoro.synthesize_narration(pack, ep))
+    assert kokoro_calls == ["Corrupt beat"]
+
+    # StudioTtsAdapter enables default `.kokoro_cache` while keeping direct Kokoro opt-in.
+    default_dir = tmp_path / "aud_default"
+    studio_tts = StudioTtsAdapter(default_output_dir=str(default_dir))
+    assert isinstance(studio_tts._kokoro, KokoroTtsAdapter)
+    assert studio_tts._kokoro._cache_dir == (default_dir / ".kokoro_cache").resolve()
+
+    # CLI `--preview-quality` defaults to `low` (`-ql`) and forwards `medium` (`-qm`).
+    parser = lucidia_tool.build_parser()
+    repo = FakeStorage()
+    for cli_args, expected_flag in (
+        (["studio-smoke", "--profile", "local_l4_v2"], "-ql"),
+        (["studio-smoke", "--profile", "local_l4_v2", "--preview-quality", "medium"], "-qm"),
+        (
+            [
+                "studio-draft",
+                "brief.json",
+                "--profile",
+                "local_l4_v2",
+                "--preview-quality",
+                "medium",
+            ],
+            "-qm",
+        ),
+        (
+            [
+                "studio-resume",
+                "--session-id",
+                "s1",
+                "--interrupt-id",
+                "i1",
+                "--profile",
+                "local_l4_v2",
+                "--preview-quality",
+                "low",
+            ],
+            "-ql",
+        ),
+    ):
+        parsed = parser.parse_args(cli_args)
+        orch = _build_studio_orchestrator(parsed, repo)  # type: ignore[arg-type]
+        ren = orch._steps._renderer_port
+        assert isinstance(ren, ManimRendererAdapter)
+        assert ren._preview_flag == expected_flag

@@ -468,7 +468,12 @@ class _RichnessWalker:
             self.beats[-1].has_motion = True
 
     def walk(self, stmts: Sequence[ast.stmt], *, in_helper: bool = False) -> None:
-        """Visit statements sequentially to track beat starts, text keys, and motion."""
+        """Visit statements sequentially to track beat starts, text keys, and motion.
+
+        Args:
+            stmts: Ordered AST statements from `construct()` or a helper method.
+            in_helper: True when already walking a single-level `self._helper()` body.
+        """
         for stmt in stmts:
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
                 tgt = stmt.targets[0]
