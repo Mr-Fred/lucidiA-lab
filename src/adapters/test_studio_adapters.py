@@ -2644,3 +2644,50 @@ def test_kokoro_corrupt_cache_regenerates_without_piper_and_cli_preview_flag_wir
         ren = orch._steps._renderer_port
         assert isinstance(ren, ManimRendererAdapter)
         assert ren._preview_flag == expected_flag
+
+
+# Verify `--bgm-path ambient` synthesis, custom volume wiring, default None, and missing error.
+def test_cli_bgm_path_ambient_and_missing_file_wiring(tmp_path: Path) -> None:
+    """Confirm `--bgm-path ambient` creates a loopable WAV and missing paths fail closed."""
+    import lucidia_tool
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator
+
+    parser = lucidia_tool.build_parser()
+    repo = FakeStorage()
+    audio_dir = str(tmp_path / "bgm_audio")
+
+    # Default omitted --bgm-path leaves postprod BGM disabled.
+    default_args = parser.parse_args(["studio-smoke", "--profile", "local_l4_v2"])
+    orch_def = _build_studio_orchestrator(default_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+    assert orch_def._steps._renderer_port._postprod_config.bgm_path is None
+
+    # --bgm-path ambient synthesizes .bgm_ambient.wav and forwards bgm_volume_db.
+    amb_args = parser.parse_args(
+        [
+            "studio-draft",
+            "brief.json",
+            "--profile",
+            "local_l4_v2",
+            "--bgm-path",
+            "ambient",
+            "--bgm-volume-db",
+            "-24.0",
+        ]
+    )
+    orch_amb = _build_studio_orchestrator(amb_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+    cfg_amb = orch_amb._steps._renderer_port._postprod_config
+    assert cfg_amb.bgm_path is not None and Path(cfg_amb.bgm_path).is_file()
+    assert cfg_amb.bgm_volume_db == -24.0
+
+    # Nonexistent custom --bgm-path fails loudly with StudioError.
+    bad_args = parser.parse_args(
+        [
+            "studio-smoke",
+            "--profile",
+            "local_l4_v2",
+            "--bgm-path",
+            str(tmp_path / "does_not_exist.wav"),
+        ]
+    )
+    with pytest.raises(StudioError):
+        _build_studio_orchestrator(bad_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]

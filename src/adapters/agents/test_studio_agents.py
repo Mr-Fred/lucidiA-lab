@@ -2189,3 +2189,41 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
         "references/repair_recipes.md",
     ):
         assert ref in sc_prompt
+
+    # Confirm Track 1 polish additions (French TTS hygiene, variety, closing vitality, barrier fix).
+    spoken_txt = (
+        agents_dir
+        / "locale_translator"
+        / "skills"
+        / "locale-translator"
+        / "references"
+        / "spoken_narration_craft.md"
+    ).read_text(encoding="utf-8")
+    assert "le chat" in spoken_txt and "I. A." in spoken_txt
+    playbook_txt = (
+        agents_dir
+        / "blueprint_architect"
+        / "skills"
+        / "blueprint-architect"
+        / "references"
+        / "visual_storytelling_playbook.md"
+    ).read_text(encoding="utf-8")
+    assert "2-column split" in playbook_txt
+    spatial_txt = (
+        agents_dir
+        / "scene_coder"
+        / "skills"
+        / "manim-scene-coder"
+        / "references"
+        / "spatial_composition.md"
+    ).read_text(encoding="utf-8")
+    assert "Closing Beat Vitality" in spatial_txt
+    recipes_txt = (
+        agents_dir
+        / "scene_coder"
+        / "skills"
+        / "manim-scene-coder"
+        / "references"
+        / "repair_recipes.md"
+    ).read_text(encoding="utf-8")
+    assert "barrier_split left_title/right_title" in recipes_txt

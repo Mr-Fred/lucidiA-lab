@@ -484,18 +484,26 @@ def feature_cards(
 
     built_cards: list[Any] = []
     card_sizes: list[tuple[float, float]] = []
+    is_port = layout.aspect_profile == AspectProfile.PORTRAIT_9X16
+    # Give 1-2 column landscape cards generous editorial proportions and legibility.
+    title_fs = 26.0 if is_port else 30.0
+    body_fs = 20.0 if is_port else 22.0
+    min_w = 3.4 if (not is_port and n_cols <= 2) else 1.8
+    min_h = 1.55 if (not is_port and n_cols <= 2) else 0.95
+    pad_w = 0.50 if is_port else 0.68
+    pad_h = 0.45 if is_port else 0.58
     # Construct each card independently with bounded internal label wrapping.
     card_kw = {"stroke_color": stroke, "fill_color": pal.surface, "fill_opacity": 0.95}
     for title, body in cards:
         clean_title = normalize_unicode_nfc(title).strip()
         if not clean_title:
             raise RenderError("feature_cards requires non-blank card titles.")
-        t_mob = _lbl(clean_title, layout, font_profile, 26.0, card_w_ratio, wrap_chars, stroke)
+        t_mob = _lbl(clean_title, layout, font_profile, title_fs, card_w_ratio, wrap_chars, stroke)
         t_w, t_h = _dim(t_mob, "width", 1.2), _dim(t_mob, "height", 0.4)
         children, inner_w, inner_h = [t_mob], t_w, t_h
         if body.strip():
             b_mob = _lbl(
-                body, layout, font_profile, 20.0, card_w_ratio, wrap_chars, pal.text_secondary
+                body, layout, font_profile, body_fs, card_w_ratio, wrap_chars, pal.text_secondary
             )
             b_w, b_h = _dim(b_mob, "width", 1.2), _dim(b_mob, "height", 0.4)
             inner_w, inner_h = max(t_w, b_w), t_h + 0.18 + b_h
@@ -503,7 +511,7 @@ def feature_cards(
             b_mob.move_to([0.0, -inner_h / 2.0 + b_h / 2.0, 0.0])
             children.append(b_mob)
 
-        req_w, req_h = max(1.8, inner_w + 0.50), max(0.95, inner_h + 0.45)
+        req_w, req_h = max(min_w, inner_w + pad_w), max(min_h, inner_h + pad_h)
         card_grp, actual = _framed_card(
             manim, children, req_w, req_h, f"card:{clean_title[:28]}", **card_kw
         )
@@ -512,7 +520,7 @@ def feature_cards(
 
     _arrange_grid(built_cards, card_sizes, cols=n_cols, h_gap=0.45, v_gap=0.38)
     group = _fit_to_safe_zone(
-        manim.Group(*built_cards), layout, max_width_ratio=0.94, max_height_ratio=0.70
+        manim.Group(*built_cards), layout, max_width_ratio=0.94, max_height_ratio=0.76
     )
     # Tag card sub-parts for progressive CameraStage.present() staggered reveal.
     group._lucidia_progressive_parts = tuple(built_cards)

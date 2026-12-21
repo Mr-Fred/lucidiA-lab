@@ -27,6 +27,7 @@ from src.adapters.fakes.fake_studio_ports import (
     FakeTtsPort,
     FakeVisionCriticPort,
 )
+from src.adapters.ffmpeg_postprod import AudioPostProdConfig, synthesize_ambient_bgm_wav
 from src.adapters.manim_renderer_adapter import ManimRendererAdapter
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
@@ -220,6 +221,21 @@ def _build_studio_orchestrator(
     preview_flag: Literal["-ql", "-qm"] = (
         "-qm" if getattr(args, "preview_quality", "low") == "medium" else "-ql"
     )
+    # Resolve optional ambient/custom BGM bed with sidechain ducking via ffmpeg_postprod.
+    raw_bgm = str(getattr(args, "bgm_path", None) or "").strip()
+    bgm_vol = float(getattr(args, "bgm_volume_db", -22.0))
+    postprod_cfg: AudioPostProdConfig | None = None
+    if raw_bgm.lower() == "ambient":
+        audio_root = Path(audio_dir).resolve()
+        ambient_wav = audio_root / ".bgm_ambient.wav"
+        if not ambient_wav.is_file():
+            synthesize_ambient_bgm_wav(ambient_wav, work_dir=audio_root)
+        postprod_cfg = AudioPostProdConfig(bgm_path=str(ambient_wav), bgm_volume_db=bgm_vol)
+    elif raw_bgm:
+        bgm_file = Path(raw_bgm).resolve()
+        if not bgm_file.is_file():
+            raise StudioError(f"Configured --bgm-path does not exist: {raw_bgm}")
+        postprod_cfg = AudioPostProdConfig(bgm_path=str(bgm_file), bgm_volume_db=bgm_vol)
     return StudioGraphOrchestrator(
         routing=routing,
         script_port=llm_adapter,
@@ -228,7 +244,7 @@ def _build_studio_orchestrator(
         ),
         transcription_port=LocalFasterWhisperAdapter(),
         coder_port=llm_adapter,
-        renderer_port=ManimRendererAdapter(preview_flag=preview_flag),
+        renderer_port=ManimRendererAdapter(preview_flag=preview_flag, postprod_config=postprod_cfg),
         vision_port=llm_adapter,
         budget_guard=budget_guard,
         billing_month_fn=month_fn,

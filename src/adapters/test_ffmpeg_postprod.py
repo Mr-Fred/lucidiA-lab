@@ -374,3 +374,35 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
     assert recorded[3][recorded[3].index("-i", 4) + 1].endswith("pp-scene-1_en-US_postprod.wav")
     assert recorded[3][recorded[3].index("-ar") + 1] == "48000"
     assert "-af" not in recorded[3]
+
+
+# Verify pure-stdlib ambient BGM WAV synthesis, containment, and ducked FFmpeg integration.
+def test_synthesize_ambient_bgm_wav_and_sidechain_ducking(tmp_path: Path) -> None:
+    """Confirm `synthesize_ambient_bgm_wav` emits valid mono PCM16 WAV and ducks cleanly."""
+    import wave
+
+    from src.adapters.ffmpeg_postprod import synthesize_ambient_bgm_wav
+
+    out_wav = tmp_path / "ambient_bed.wav"
+    written = synthesize_ambient_bgm_wav(
+        out_wav, duration_seconds=2.0, sample_rate=24000, work_dir=tmp_path
+    )
+    assert written == out_wav.resolve() and written.is_file()
+    with wave.open(str(written), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() == 48000
+
+    # Escape outside work_dir fails closed with RenderError.
+    with pytest.raises(RenderError):
+        synthesize_ambient_bgm_wav(tmp_path.parent / "escape.wav", work_dir=tmp_path)
+
+    # Generated WAV wires cleanly into sidechain-ducked FFmpeg post-prod args.
+    cfg = AudioPostProdConfig(bgm_path=str(written), bgm_volume_db=-24.0)
+    argv = build_postprod_ffmpeg_args(
+        tmp_path / "voice.wav", tmp_path / "out.wav", cfg, work_dir=tmp_path
+    )
+    fc = argv[argv.index("-filter_complex") + 1]
+    assert "sidechaincompress" in fc
+    assert "volume=-24dB" in fc
