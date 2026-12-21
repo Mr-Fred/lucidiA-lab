@@ -30,8 +30,10 @@ logger = logging.getLogger(__name__)
 
 # Shared strict Pydantic v2 config preventing extra fields, mutation, and NaN/Inf.
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
-# Default loopback Ollama endpoint matching `src/adapters/ollama_transport.py`.
+# Default loopback Ollama and vLLM/OpenAI-compatible base URLs.
 _DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+_DEFAULT_VLLM_BASE_URL = "http://127.0.0.1:8000/v1"
+_DEFAULT_HF_ROUTER_BASE_URL = "https://router.huggingface.co/v1"
 _DEFAULT_CONTEXT_LENGTH = 16384
 
 
@@ -71,7 +73,7 @@ class ModelEndpointSpec(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    provider: Literal["none", "gemini", "ollama", "piper", "kokoro", "agy_sdk"]
+    provider: Literal["none", "gemini", "ollama", "openai_compat", "piper", "kokoro", "agy_sdk"]
     model_name: str
     tier: ModelTier
     zero_cost_local: StrictBool
@@ -203,7 +205,7 @@ class ModelRoutingProfile(BaseModel):
 
 # Helper constructing validated endpoint presets without repeating boilerplate.
 def _ep(
-    provider: Literal["none", "gemini", "ollama", "piper", "kokoro", "agy_sdk"],
+    provider: Literal["none", "gemini", "ollama", "openai_compat", "piper", "kokoro", "agy_sdk"],
     model_name: str,
     tier: ModelTier,
     *,
@@ -259,6 +261,28 @@ def _ollama_ep(
         base_url=_DEFAULT_OLLAMA_BASE_URL,
         timeout_seconds=timeout_seconds,
         num_ctx=num_ctx,
+    )
+
+
+# Helper constructing OpenAI-compatible vLLM/SGLang or HF Router endpoints.
+def _oai_ep(
+    model_name: str,
+    tier: ModelTier,
+    *,
+    base_url: str,
+    zero_cost_local: bool,
+    temperature: float,
+    timeout_seconds: float = 180.0,
+) -> ModelEndpointSpec:
+    """Build an `openai_compat` `ModelEndpointSpec` for vLLM, SGLang, or HF Router."""
+    return _ep(
+        "openai_compat",
+        model_name,
+        tier,
+        zero_cost_local=zero_cost_local,
+        temperature=temperature,
+        base_url=base_url,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -405,6 +429,124 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
         },
         16384,
     ),
+    # Local vLLM / SGLang OpenAI-compatible server ($0.00 loopback).
+    "local_vllm_v1": {
+        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+        NodeRole.STAGE1_BATCH_TRIAGE: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_VLLM_BASE_URL,
+            zero_cost_local=True,
+            temperature=0.0,
+        ),
+        NodeRole.METADATA_PACKAGING: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_VLLM_BASE_URL,
+            zero_cost_local=True,
+            temperature=0.0,
+        ),
+        NodeRole.BLUEPRINT_ARCHITECT: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_VLLM_BASE_URL,
+            zero_cost_local=True,
+            temperature=0.2,
+        ),
+        NodeRole.LOCALE_TRANSLATOR: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_VLLM_BASE_URL,
+            zero_cost_local=True,
+            temperature=0.2,
+        ),
+        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+        NodeRole.SCENE_CODER_INITIAL: _oai_ep(
+            "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            ModelTier.HEAVY_REASONING_VISION,
+            base_url=_DEFAULT_VLLM_BASE_URL,
+            zero_cost_local=True,
+            temperature=0.2,
+        ),
+        # Cross-family Attempt >= 3 repair escalation from Qwen3-Coder to Gemma 4 26B.
+        NodeRole.SCENE_CODER_ESCALATION: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.HEAVY_REASONING_VISION,
+            base_url=_DEFAULT_VLLM_BASE_URL,
+            zero_cost_local=True,
+            temperature=0.2,
+        ),
+        NodeRole.VISION_CRITIC_GATE_B: _oai_ep(
+            "Qwen/Qwen3-VL-8B-Instruct",
+            ModelTier.HEAVY_REASONING_VISION,
+            base_url=_DEFAULT_VLLM_BASE_URL,
+            zero_cost_local=True,
+            temperature=0.0,
+        ),
+    },
+    # Remote Hugging Face Inference Providers router (paid, budget-guarded).
+    "hf_inference_v1": {
+        NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+        NodeRole.STAGE1_BATCH_TRIAGE: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_HF_ROUTER_BASE_URL,
+            zero_cost_local=False,
+            temperature=0.0,
+            timeout_seconds=120.0,
+        ),
+        NodeRole.METADATA_PACKAGING: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_HF_ROUTER_BASE_URL,
+            zero_cost_local=False,
+            temperature=0.0,
+            timeout_seconds=120.0,
+        ),
+        NodeRole.BLUEPRINT_ARCHITECT: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_HF_ROUTER_BASE_URL,
+            zero_cost_local=False,
+            temperature=0.2,
+            timeout_seconds=120.0,
+        ),
+        NodeRole.LOCALE_TRANSLATOR: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.FRONTIER_FLASH,
+            base_url=_DEFAULT_HF_ROUTER_BASE_URL,
+            zero_cost_local=False,
+            temperature=0.2,
+            timeout_seconds=120.0,
+        ),
+        NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+        NodeRole.SCENE_CODER_INITIAL: _oai_ep(
+            "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            ModelTier.HEAVY_REASONING_VISION,
+            base_url=_DEFAULT_HF_ROUTER_BASE_URL,
+            zero_cost_local=False,
+            temperature=0.2,
+            timeout_seconds=120.0,
+        ),
+        NodeRole.SCENE_CODER_ESCALATION: _oai_ep(
+            "google/gemma-4-26B-A4B-it",
+            ModelTier.HEAVY_REASONING_VISION,
+            base_url=_DEFAULT_HF_ROUTER_BASE_URL,
+            zero_cost_local=False,
+            temperature=0.2,
+            timeout_seconds=120.0,
+        ),
+        NodeRole.VISION_CRITIC_GATE_B: _oai_ep(
+            "Qwen/Qwen3-VL-8B-Instruct",
+            ModelTier.HEAVY_REASONING_VISION,
+            base_url=_DEFAULT_HF_ROUTER_BASE_URL,
+            zero_cost_local=False,
+            temperature=0.0,
+            timeout_seconds=120.0,
+        ),
+    },
 }
 
 
@@ -416,7 +558,8 @@ def get_model_routing_profile(
 
     Args:
         profile_id: Built-in profile name (`cloud_gemini_v1`, `local_ollama_gpu_v1`,
-            `hybrid_ultra_v1`, `local_a100_v2`, `local_l4_v2`, or `local_t4_v2`).
+            `hybrid_ultra_v1`, `local_a100_v2`, `local_l4_v2`, `local_t4_v2`,
+            `local_vllm_v1`, or `hf_inference_v1`).
         overrides: Optional mapping of role overrides applied atop the base profile.
 
     Returns:

@@ -1370,3 +1370,327 @@ def test_ollama_tool_call_id_and_skill_resource_guard_plugin() -> None:
         )
     )
     assert normal is None
+
+
+# Verify SSRF validation for loopback HTTP vs allowlisted HTTPS openai_compat endpoints.
+def test_openai_compat_ssrf_url_validation() -> None:
+    """Accept loopback HTTP / allowlisted HTTPS and reject unsafe URLs or private DNS IPs."""
+    from src.adapters.agent_runtime._openai_compat_chat import validate_openai_compat_base_url
+
+    # Valid local loopback HTTP origins.
+    for url in ("http://127.0.0.1:8000/v1/", "http://localhost:8000/v1", "http://[::1]:8000/v1"):
+        norm, is_loop = validate_openai_compat_base_url(url)
+        assert is_loop is True and not norm.endswith("/")
+
+    # Valid allowlisted remote HTTPS origins (router, HF dedicated endpoint, custom host).
+    for url in (
+        "https://router.huggingface.co/v1/",
+        "https://abc123.endpoints.huggingface.cloud/v1",
+    ):
+        norm, is_loop = validate_openai_compat_base_url(url, resolved_ips=("13.225.10.20",))
+        assert is_loop is False and norm.startswith("https://")
+    norm_custom, is_loop_c = validate_openai_compat_base_url(
+        "https://llm.internal-example.org/v1",
+        allowed_remote_hosts={"llm.internal-example.org"},
+        resolved_ips=("13.225.10.20",),
+    )
+    assert is_loop_c is False and norm_custom == "https://llm.internal-example.org/v1"
+
+    # Reject non-loopback HTTP, unallowlisted HTTPS, IP literal, userinfo, traversal, query.
+    for bad in (
+        "http://example.com/v1",
+        "http://169.254.169.254/v1",
+        "https://evil.example/v1",
+        "https://1.2.3.4/v1",
+        "https://user:pass@router.huggingface.co/v1",
+        "https://router.huggingface.co/v1/../admin",
+        "https://router.huggingface.co/v1/%2e%2e/admin",
+        "https://router.huggingface.co/v1?x=1",
+        "https://router.huggingface.co/v1#frag",
+        "https://.endpoints.huggingface.cloud/v1",
+        "ftp://127.0.0.1:8000/v1",
+    ):
+        with pytest.raises(UrlPolicyError):
+            validate_openai_compat_base_url(bad)
+
+    # Reject private, loopback, and cloud-metadata DNS-resolved IPs on remote HTTPS hosts.
+    for bad_ip in ("169.254.169.254", "10.0.0.1", "127.0.0.1"):
+        with pytest.raises(UrlPolicyError):
+            validate_openai_compat_base_url(
+                "https://router.huggingface.co/v1", resolved_ips=(bad_ip,)
+            )
+
+
+# Verify OpenAI-compat local vLLM, HF remote auth/redaction, multimodal vision, and ADK ledger.
+def test_openai_compat_transport_tools_vision_auth_and_adk_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise tools, thinking retry, multimodal JSON, HF auth/redaction, and ADK ledger."""
+    from src.adapters.agent_runtime._openai_compat_chat import call_openai_compat_chat
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_TOKEN", raising=False)
+
+    ep_local = get_model_routing_profile("local_vllm_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    ep_remote = get_model_routing_profile("hf_inference_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    decl = ToolDeclaration(
+        name="lookup_key",
+        description="Look up key",
+        parameters={"type": "object", "properties": {"k": {"type": "string"}}},
+    )
+
+    # 1. Local vLLM: keyless, tools omit response_format, chat_template_kwargs 400 retry, TOOL_USE.
+    seen_reqs: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def _local_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_reqs.append((str(req.url), dict(req.headers), body))
+        if len(seen_reqs) == 1:
+            return httpx.Response(400, text="Unknown parameter: chat_template_kwargs")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "lookup_key", "arguments": '{"k":"a"}'},
+                                },
+                                {
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {"name": "lookup_key", "arguments": '{"k":"b"}'},
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+            },
+        )
+
+    tr_local = DefaultStudioChatTransport(openai_http_transport=httpx.MockTransport(_local_handler))
+    resp = asyncio.run(
+        tr_local.chat(
+            endpoint=ep_local,
+            messages=(ChatMessage(role="user", content="Look up a and b"),),
+            tools=(decl,),
+            json_mode=True,
+            think=False,
+        )
+    )
+    assert resp.stop_reason is StopReason.TOOL_USE
+    assert [tc.call_id for tc in resp.tool_calls] == ["call_1", "call_2"]
+    assert resp.input_tokens == 120 and resp.output_tokens == 30
+    assert seen_reqs[0][0] == "http://127.0.0.1:8000/v1/chat/completions"
+    assert "authorization" not in {k.lower() for k in seen_reqs[0][1]}
+    assert "response_format" not in seen_reqs[0][2]
+    assert seen_reqs[0][2]["tool_choice"] == "auto"
+    assert seen_reqs[0][2]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in seen_reqs[1][2]
+
+    # 2. Malformed args, length -> MAX_TOKENS, content_filter -> SAFETY, tool parse 500.
+    responses = [
+        httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [
+                                {"id": "c1", "function": {"name": "fn", "arguments": "{bad"}}
+                            ]
+                        },
+                    }
+                ]
+            },
+        ),
+        httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "length", "message": {"content": "cut"}}]},
+        ),
+        httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]},
+        ),
+        httpx.Response(500, text="Failed to parse tool call invalid arguments JSON"),
+    ]
+    tr_err = DefaultStudioChatTransport(
+        openai_http_transport=httpx.MockTransport(lambda _r: responses.pop(0))
+    )
+    r_bad_args = asyncio.run(
+        tr_err.chat(
+            endpoint=ep_local, messages=(ChatMessage(role="user", content="x"),), tools=(decl,)
+        )
+    )
+    r_len = asyncio.run(
+        tr_err.chat(endpoint=ep_local, messages=(ChatMessage(role="user", content="x"),))
+    )
+    r_safe = asyncio.run(
+        tr_err.chat(endpoint=ep_local, messages=(ChatMessage(role="user", content="x"),))
+    )
+    r_500 = asyncio.run(
+        tr_err.chat(
+            endpoint=ep_local, messages=(ChatMessage(role="user", content="x"),), tools=(decl,)
+        )
+    )
+    assert r_bad_args.stop_reason is StopReason.MALFORMED_TOOL_CALL
+    assert r_len.stop_reason is StopReason.MAX_TOKENS
+    assert r_safe.stop_reason is StopReason.SAFETY
+    assert r_500.stop_reason is StopReason.MALFORMED_TOOL_CALL
+
+    # 3. Multimodal Gate B PNG message + json_mode -> image_url data URI + response_format.
+    png_bytes = b"\x89PNG\r\n\x1a\nfake"
+    seen_vis: list[dict[str, Any]] = []
+
+    def _vis_handler(req: httpx.Request) -> httpx.Response:
+        seen_vis.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '[{"type":"text","text":"ok"}]'},
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            },
+        )
+
+    tr_vis = DefaultStudioChatTransport(openai_http_transport=httpx.MockTransport(_vis_handler))
+    r_vis = asyncio.run(
+        tr_vis.chat(
+            endpoint=ep_local,
+            messages=(ChatMessage(role="user", content="Audit", images=(png_bytes,)),),
+            json_mode=True,
+        )
+    )
+    assert r_vis.stop_reason is StopReason.END_TURN
+    assert seen_vis[0]["response_format"] == {"type": "json_object"}
+    content_parts = seen_vis[0]["messages"][0]["content"]
+    expected_b64 = base64.b64encode(png_bytes).decode("ascii")
+    assert content_parts[1]["image_url"]["url"] == f"data:image/png;base64,{expected_b64}"
+
+    # 4. Remote HF Inference: requires key, sends Bearer, omits chat_template_kwargs, scrubs errors.
+    with pytest.raises(StudioError, match="Missing API key"):
+        asyncio.run(
+            call_openai_compat_chat(
+                endpoint=ep_remote,
+                messages=(ChatMessage(role="user", content="hi"),),
+                http_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})),
+                dns_resolver=lambda _h: ("13.225.10.20",),
+            )
+        )
+    # Private DNS IP rejected fail-closed even with valid HF token.
+    secret = "hf_super_secret_token_12345"
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(
+            call_openai_compat_chat(
+                endpoint=ep_remote,
+                messages=(ChatMessage(role="user", content="hi"),),
+                api_key=secret,
+                http_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})),
+                dns_resolver=lambda _h: ("169.254.169.254",),
+            )
+        )
+    # Verify Bearer auth sent, chat_template_kwargs omitted, and secret scrubbed on error.
+    hf_seen: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    def _hf_err_handler(req: httpx.Request) -> httpx.Response:
+        hf_seen.append((dict(req.headers), json.loads(req.content.decode("utf-8"))))
+        return httpx.Response(401, text=f"Invalid Authorization: Bearer {secret}")
+
+    with pytest.raises(StudioError) as exc_info:
+        asyncio.run(
+            call_openai_compat_chat(
+                endpoint=ep_remote,
+                messages=(ChatMessage(role="user", content="hi"),),
+                api_key=secret,
+                think=False,
+                http_transport=httpx.MockTransport(_hf_err_handler),
+                dns_resolver=lambda _h: ("13.225.10.20",),
+            )
+        )
+    assert hf_seen[0][0].get("authorization") == f"Bearer {secret}"
+    assert "chat_template_kwargs" not in hf_seen[0][1]
+    assert secret not in str(exc_info.value)
+
+    # 3xx redirect fails closed (follow_redirects=False).
+    tr_redir = DefaultStudioChatTransport(
+        openai_api_key=secret,
+        openai_http_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(302, headers={"location": "https://evil.example/steal"})
+        ),
+    )
+    with pytest.raises(StudioError):
+        asyncio.run(
+            tr_redir.chat(endpoint=ep_remote, messages=(ChatMessage(role="user", content="hi"),))
+        )
+
+    # 5. ADK run_agent_bundle + StudioBudgetLedgerPlugin: $0 local vs paid USD remote.
+    bundle_dir = tmp_path / "oai_agent"
+    bundle_dir.mkdir()
+    (bundle_dir / "config.toml").write_text(
+        'name = "oai_probe"\n'
+        'role = "VISION_CRITIC_GATE_B"\n'
+        'execution_pattern = "single_pass_json"\n'
+        "max_llm_calls = 1\n"
+        'include_contents = "none"\n'
+        "shared_tools = []\n"
+        "local_tools = []\n"
+        "think = false\n",
+        encoding="utf-8",
+    )
+    (bundle_dir / "prompt.md").write_text("Reply with JSON.", encoding="utf-8")
+    bundle = load_agent_bundle(bundle_dir)
+
+    ok_json = httpx.MockTransport(
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200},
+            },
+        )
+    )
+    storage = FakeStorage()
+    guard = MonthlyBudgetGuard(storage)
+    asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="go"),
+            endpoint=ep_local,
+            transport=DefaultStudioChatTransport(openai_http_transport=ok_json),
+            storage=storage,
+            budget_guard=guard,
+            billing_month="2026-12",
+            framework_name="google_adk",
+        )
+    )
+    asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="go"),
+            endpoint=ep_remote,
+            transport=DefaultStudioChatTransport(
+                openai_api_key=secret, openai_http_transport=ok_json
+            ),
+            storage=storage,
+            budget_guard=guard,
+            billing_month="2026-12",
+            framework_name="google_adk",
+        )
+    )
+    rows = storage.budget_entries
+    assert len(rows) == 2
+    assert rows[0].provider == "openai_compat" and rows[0].estimated_usd == 0.0
+    assert rows[1].provider == "openai_compat" and rows[1].estimated_usd > 0.0

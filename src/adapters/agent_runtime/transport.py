@@ -12,6 +12,7 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -19,6 +20,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import httpx
 
 from src.adapters.agent_runtime._gemini_chat import call_gemini_chat
+from src.adapters.agent_runtime._openai_compat_chat import call_openai_compat_chat
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
 from src.studio.exceptions import ModelRoutingError, StudioError
 from src.studio.model_routing import ModelEndpointSpec
@@ -216,22 +218,34 @@ def _normalize_ollama_url(base_url: str | None) -> str:
 
 # Production multi-turn transport routing dynamically by endpoint.provider.
 class DefaultStudioChatTransport:
-    """Multi-turn `StudioChatTransport` dispatching to Gemini or loopback Ollama."""
+    """Multi-turn `StudioChatTransport` dispatching to Gemini, Ollama, or `openai_compat`."""
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
         ollama_http_transport: httpx.AsyncBaseTransport | None = None,
+        openai_api_key: str | None = None,
+        openai_base_url: str | None = None,
+        openai_http_transport: httpx.AsyncBaseTransport | None = None,
+        openai_allowed_hosts: AbstractSet[str] | None = None,
     ) -> None:
-        """Configure optional Gemini API key override and Ollama HTTP test transport.
+        """Configure optional Gemini, Ollama, and OpenAI-compatible transport overrides.
 
         Args:
             api_key: Optional explicit Gemini API key overriding environment variables.
             ollama_http_transport: Optional `httpx.AsyncBaseTransport` for Ollama tests.
+            openai_api_key: Optional Bearer key override for `openai_compat` endpoints.
+            openai_base_url: Optional URL override for `openai_compat` endpoints.
+            openai_http_transport: Optional `httpx.AsyncBaseTransport` for `openai_compat` tests.
+            openai_allowed_hosts: Optional extra HTTPS hostnames permitted for `openai_compat`.
         """
         self._api_key = api_key
         self._ollama_http_transport = ollama_http_transport
+        self._openai_api_key = openai_api_key
+        self._openai_base_url = openai_base_url
+        self._openai_http_transport = openai_http_transport
+        self._openai_allowed_hosts = openai_allowed_hosts
         # Track active (normalized_base_url, model_name) to flush VRAM on switches only.
         self._last_ollama_target: tuple[str, str] | None = None
 
@@ -299,7 +313,7 @@ class DefaultStudioChatTransport:
         think: bool | None = None,
         thinking_token_budget: int | None = None,
     ) -> ChatResponse:
-        """Dispatch a multi-turn completion to Gemini or loopback-validated Ollama.
+        """Dispatch a multi-turn completion to Gemini, Ollama, or `openai_compat`.
 
         Args:
             endpoint: Resolved `ModelEndpointSpec` specifying provider and model.
@@ -315,8 +329,8 @@ class DefaultStudioChatTransport:
             Normalized `ChatResponse`.
 
         Raises:
-            ModelRoutingError: If `endpoint.provider` is neither `"gemini"` nor `"ollama"`.
-            UrlPolicyError: If an Ollama `base_url` fails loopback validation.
+            ModelRoutingError: If `endpoint.provider` is unsupported.
+            UrlPolicyError: If an Ollama or `openai_compat` `base_url` fails validation.
             StudioError: If the provider call fails.
         """
         # Route strictly by endpoint provider; reject unknown providers fail-closed.
@@ -332,6 +346,18 @@ class DefaultStudioChatTransport:
             )
         if endpoint.provider == "ollama":
             return await self._call_ollama(endpoint, messages, tools, json_mode, think=think)
+        if endpoint.provider == "openai_compat":
+            return await call_openai_compat_chat(
+                endpoint=endpoint,
+                messages=messages,
+                tools=tools,
+                json_mode=json_mode,
+                think=think,
+                api_key=self._openai_api_key,
+                base_url_override=self._openai_base_url,
+                http_transport=self._openai_http_transport,
+                allowed_remote_hosts=self._openai_allowed_hosts,
+            )
         raise ModelRoutingError(f"Unsupported Studio chat provider: {endpoint.provider!r}.")
 
     async def _call_ollama(

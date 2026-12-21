@@ -209,8 +209,13 @@ async def run_model_bench(
     base_tr = profile.resolve(NodeRole.LOCALE_TRANSLATOR)
     base_sc = profile.resolve(NodeRole.SCENE_CODER_INITIAL)
     # Fail closed: studio-bench refuses paid remote profiles so local sweeps cost USD 0.0.
-    if any(ep.provider != "ollama" for ep in (base_bp, base_tr, base_sc)):
-        raise StudioError("studio-bench only supports local Ollama profiles ($0).")
+    if any(
+        (ep.provider not in {"ollama", "openai_compat"}) or not ep.zero_cost_local
+        for ep in (base_bp, base_tr, base_sc)
+    ):
+        raise StudioError(
+            "studio-bench only supports local Ollama or local openai_compat profiles ($0)."
+        )
 
     fp = resolve_locale_font_profile(locale)
     raw_transport = transport if transport is not None else DefaultStudioChatTransport()
@@ -226,7 +231,7 @@ async def run_model_bench(
         model = raw_model.strip()
         if not model:
             continue
-        if prev_model is not None and prev_model != model:
+        if base_bp.provider == "ollama" and prev_model is not None and prev_model != model:
             unload_fn = getattr(raw_transport, "unload_ollama_model", None)
             if callable(unload_fn):
                 await unload_fn(prev_model, base_url=bench_base_url)
@@ -360,7 +365,9 @@ async def run_studio_bench(args: argparse.Namespace, repo: SqliteRepository) -> 
     briefs = [_load_verified_brief(p) for p in brief_paths] or [build_smoke_brief([args.locale])]
     style = VisualStyle[str(args.style).strip().upper()]
     # Flush the final benchmarked model from VRAM when the standalone CLI exits.
-    chat_transport = DefaultStudioChatTransport()
+    chat_transport = DefaultStudioChatTransport(
+        openai_base_url=getattr(args, "openai_base_url", None)
+    )
     try:
         rows = await run_model_bench(
             models=models,
