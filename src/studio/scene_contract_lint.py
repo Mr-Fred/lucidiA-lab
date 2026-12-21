@@ -553,6 +553,86 @@ def _check_scene_richness_and_motion(
         walker.emit_findings()
 
 
+# Collect string-table keys (`strings.get`/`strings[...]`) and literals for duplicate checks.
+def _extract_text_tokens(
+    expr: ast.AST | None, str_vars: dict[str, set[tuple[str, str]]]
+) -> set[tuple[str, str]]:
+    """Extract normalized `('key', k)` and `('lit', text)` tokens from `expr`."""
+    tokens: set[tuple[str, str]] = set()
+    if expr is None:
+        return tokens
+    for sub in ast.walk(expr):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "get"
+            and sub.args
+            and isinstance(sub.args[0], ast.Constant)
+            and isinstance(sub.args[0].value, str)
+            and (key := sub.args[0].value.strip())
+        ) or (
+            isinstance(sub, ast.Subscript)
+            and isinstance(sub.slice, ast.Constant)
+            and isinstance(sub.slice.value, str)
+            and (key := sub.slice.value.strip())
+        ):
+            tokens.add(("key", key))
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            norm = " ".join(sub.value.split()).casefold()
+            if len(norm) >= 2 and any(ch.isalnum() for ch in norm):
+                tokens.add(("lit", norm))
+        elif isinstance(sub, ast.Name) and sub.id in str_vars:
+            tokens.update(str_vars[sub.id])
+    return tokens
+
+
+# Reject barrier_split calls where a zone title repeats its own item or the opposite title.
+def _check_barrier_side_duplicates(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: dict[str, str],
+    issues: list[str],
+) -> None:
+    """Detect duplicate keys or literals across `barrier_split` titles and side items."""
+    str_vars: dict[str, set[tuple[str, str]]] = {}
+    for stmt in ast.walk(fn_node):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name):
+                str_vars[tgt.id] = _extract_text_tokens(stmt.value, str_vars)
+    # Inspect every barrier_split call in this function scope.
+    for node in ast.walk(fn_node):
+        if not isinstance(node, ast.Call) or _call_canon(node, aliases) != "barrier_split":
+            continue
+        lt = _extract_text_tokens(_call_arg(node, 0, "left_title"), str_vars)
+        li = _extract_text_tokens(_call_arg(node, 1, "left_items"), str_vars)
+        rt = _extract_text_tokens(_call_arg(node, 2, "right_title"), str_vars)
+        ri = _extract_text_tokens(_call_arg(node, 3, "right_items"), str_vars)
+        checks = (
+            (
+                lt & li,
+                "left_title and left_items repeat identical text/key",
+                "assign distinct string_keys to each side's title and bullet items.",
+            ),
+            (
+                rt & ri,
+                "right_title and right_items repeat identical text/key",
+                "assign distinct string_keys to each side's title and bullet items.",
+            ),
+            (
+                lt & rt,
+                "left_title and right_title repeat identical text/key",
+                "give each side a distinct title.",
+            ),
+        )
+        for overlap, desc, hint in checks:
+            if overlap:
+                dup_fmt = ", ".join(
+                    f"strings.get({v!r})" if kind == "key" else repr(v)
+                    for kind, v in sorted(overlap)
+                )
+                issues.append(f"[L{node.lineno}] barrier_split {desc} ({dup_fmt}); {hint}")
+
+
 # Public entry point invoked by `src.studio.scene_stage_lint.lint_stage_and_i18n`.
 def lint_scene_contracts(
     tree: ast.Module,
@@ -582,6 +662,7 @@ def lint_scene_contracts(
     for fn_node in ast.walk(tree):
         if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_dag_methods_and_step_lengths(fn_node, stage_vars, issues)
+            _check_barrier_side_duplicates(fn_node, aliases, issues)
             if has_ws:
                 _check_prose_vars_in_fn(fn_node, aliases, stage_vars, issues)
     if has_ws:

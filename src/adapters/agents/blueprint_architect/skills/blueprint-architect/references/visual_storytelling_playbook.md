@@ -13,6 +13,7 @@ Pick one arc matched to the source concept:
 ## 2. Variety Audit (Zero Monotony)
 
 - Never place two adjacent beats using the exact same `visual_archetype` **and** layout template.
+- Avoid repeating the same 2-column split silhouette (`comparison`) twice inside a 5–7 beat video unless contrasting two completely separate boundaries; prefer mixing `comparison`, `dag`, `code` (a crisp 4–6 line Markdown/pseudocode/config snippet), and `cards` or `timeline` for strong visual contrast.
 - Rotate accent emphasis across beats (primary -> secondary -> positive/warning) so the viewer immediately senses forward progression.
 - Every non-hook beat must pair its header (`*_title`) with a concrete visual structure (`dag`, `comparison`, `cards`, `code`, `timeline`, `equation`, `diagram`) — never a plain text bullet list.
 

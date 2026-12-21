@@ -8,9 +8,13 @@ containment and `<= 60s` timeout enforcement (`src.adapters.ffmpeg_postprod`).
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import os
+import struct
+import tempfile
+import wave
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -318,6 +322,81 @@ async def postprocess_audio(
     return resolved_out
 
 
+# Synthesize a warm, clean-room loopable ambient editorial pad WAV using pure stdlib.
+def synthesize_ambient_bgm_wav(
+    output_path: Path | str,
+    *,
+    duration_seconds: float = 12.0,
+    sample_rate: int = 24000,
+    work_dir: Path | None = None,
+) -> Path:
+    """Generate a seamless low-peak ambient PCM16 RIFF WAV bed for ducked BGM mixing.
+
+    Args:
+        output_path: Target `.wav` file path.
+        duration_seconds: Loop duration in seconds (`> 0.0`, default `12.0`).
+        sample_rate: Output sample rate in Hz (`>= 8000`, default `24000`).
+        work_dir: Optional bounded directory that `output_path` must stay inside.
+
+    Returns:
+        Resolved written `Path`.
+
+    Raises:
+        RenderError: If parameters are invalid, path escapes `work_dir`, or write fails.
+    """
+    dur = _require_finite(duration_seconds, "duration_seconds", lo=0.0, lo_inc=False)
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate < 8000:
+        raise RenderError(f"sample_rate must be an integer >= 8000, got {sample_rate!r}.")
+    out_str = str(output_path).strip()
+    if not out_str:
+        raise RenderError("output_path must not be blank.")
+    out_path = Path(out_str).resolve()
+    if work_dir is not None and not out_path.is_relative_to(work_dir.resolve()):
+        raise RenderError(f"Ambient BGM path {out_path} escapes workspace {work_dir.resolve()}.")
+
+    n_samples = max(1, round(dur * sample_rate))
+    # Two calm editorial chords (Cmaj9 -> Am9) with raised-cosine crossfade for smooth looping.
+    chord_a = (130.81, 196.00, 246.94, 293.66)
+    chord_b = (110.00, 164.81, 196.00, 246.94)
+    pcm = bytearray(n_samples * 2)
+    two_pi = 2.0 * math.pi
+    inv_sr = 1.0 / sample_rate
+    for i in range(n_samples):
+        t = i * inv_sr
+        phase = t / dur
+        # Smoothly blend chord A and chord B across the loop cycle with gentle breath.
+        blend = 0.5 - 0.5 * math.cos(two_pi * phase)
+        breath = 0.72 + 0.28 * math.sin(two_pi * phase * 2.0)
+        sig_a = sum(math.sin(two_pi * freq * t) for freq in chord_a) / len(chord_a)
+        sig_b = sum(math.sin(two_pi * freq * t) for freq in chord_b) / len(chord_b)
+        sample = max(-0.18, min(0.18, 0.16 * breath * ((1.0 - blend) * sig_a + blend * sig_b)))
+        struct.pack_into("<h", pcm, i * 2, round(sample * 32767.0))
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(pcm))
+    wav_bytes = buf.getvalue()
+
+    tmp_name: str | None = None
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=out_path.parent, prefix=".tmp-bgm-", delete=False
+        ) as tmp:
+            tmp_name = tmp.name
+            tmp.write(wav_bytes)
+            tmp.flush()
+        os.replace(tmp_name, out_path)
+    except OSError as err:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+        raise RenderError(f"Failed writing ambient BGM WAV {out_path}: {err}") from err
+    return out_path
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "AudioPostProdConfig",
@@ -325,4 +404,5 @@ __all__ = [
     "build_loudnorm_filter",
     "build_postprod_ffmpeg_args",
     "postprocess_audio",
+    "synthesize_ambient_bgm_wav",
 ]

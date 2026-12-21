@@ -334,7 +334,8 @@ def _build_zone_spec(
     if any(not it for it in clean_items):
         raise RenderError("barrier_split items must not contain blank strings.")
 
-    t_fs, i_fs = (20.0, 16.0) if is_portrait else (26.0, 20.0)
+    # Give landscape split panels richer editorial typography and breathing room.
+    t_fs, i_fs = (20.0, 16.0) if is_portrait else (30.0, 22.0)
     ratio, wrap_c = (0.38, 16) if is_portrait else (0.42, 26)
     title_mob = _lbl(clean_title, layout, font_profile, t_fs, ratio, wrap_c, accent_color)
     icon_mob = (
@@ -368,7 +369,8 @@ def _build_zone_spec(
     for mob, mh in zip(item_mobs, item_hs, strict=True):
         mob.move_to([0.0, y_cur - mh / 2.0, 0.0])
         y_cur -= mh + 0.16
-    return clean_title, children, inner_w + 0.34, inner_h + 0.40
+    pad_w, pad_h = (0.34, 0.40) if is_portrait else (0.50, 0.56)
+    return clean_title, children, inner_w + pad_w, inner_h + pad_h
 
 
 # Build a 2-zone comparison visual with an animated vertical dashed divider.
@@ -433,7 +435,7 @@ def barrier_split(
         text_color=pal.text_primary,
         is_portrait=is_port,
     )
-    zh = max(1.2, l_rh, r_rh)
+    zh = max(1.2 if is_port else 1.95, l_rh, r_rh)
     # Frame left and right zones with distinct palette accents and surface fills.
     l_st = {"stroke_color": pal.accent_primary, "fill_color": pal.surface, "fill_opacity": 0.95}
     r_st = {
@@ -441,12 +443,9 @@ def barrier_split(
         "fill_color": pal.surface_alt,
         "fill_opacity": 0.95,
     }
-    l_zone, (lw, lh) = _framed_card(
-        manim, lc, max(col_w * 0.85, l_rw), zh, f"zone:{lt[:24]}", **l_st
-    )
-    r_zone, (rw, rh) = _framed_card(
-        manim, rc, max(col_w * 0.85, r_rw), zh, f"zone:{rt[:24]}", **r_st
-    )
+    min_zw = col_w * 0.90
+    l_zone, (lw, lh) = _framed_card(manim, lc, max(min_zw, l_rw), zh, f"zone:{lt[:24]}", **l_st)
+    r_zone, (rw, rh) = _framed_card(manim, rc, max(min_zw, r_rw), zh, f"zone:{rt[:24]}", **r_st)
 
     # Keep divider strictly centered in the gap so it never slices any text box.
     l_zone.move_to([-(gap / 2.0 + lw / 2.0), 0.0, 0.0])
@@ -464,7 +463,7 @@ def barrier_split(
     )
     divider._lucidia_label = "divider:barrier"
     grp = _fit_to_safe_zone(
-        manim.Group(l_zone, divider, r_zone), layout, max_width_ratio=0.94, max_height_ratio=0.72
+        manim.Group(l_zone, divider, r_zone), layout, max_width_ratio=0.94, max_height_ratio=0.76
     )
     grp._lucidia_barrier_divider, grp._lucidia_barrier_zones = divider, (l_zone, r_zone)
     return grp

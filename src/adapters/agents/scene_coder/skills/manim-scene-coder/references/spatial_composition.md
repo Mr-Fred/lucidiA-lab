@@ -34,3 +34,7 @@ Clean-room editorial layout templates for `lucidia_manim_kit` (`CameraStage` + `
 - Do **not** wiggle, bounce, or zoom every single word — keep motion purposeful and tied to spoken anchor words.
 - Leave persistent chrome (top beat header, bottom progress bar, CC-BY attribution pill) calm and steady.
 - Pause briefly (`0.3–0.6s`) after major reveals so viewers finish reading before the camera or spotlight moves.
+
+## 5. Closing Beat Vitality
+
+- Pair the final beat (`Beat N`) with a subtle finishing accent — such as `stage.focus_zoom(...)`, `stage.spotlight_sequence(...)`, or an exterior `callout_pointer(...)` reveal on a distinct takeaway key — rather than holding motionless after entry.

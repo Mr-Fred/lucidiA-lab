@@ -26,3 +26,4 @@ Writing guidelines for crisp, natural TTS narration that locks tightly to visual
 
 - Expand ambiguous symbols in spoken prose (`"->"` -> `"leads to"`, `">="` -> `"at least"`, `"x2"` -> `"twice"`).
 - Put brand names, acronyms, and preserved English terms in `phonetic_glossary` with phonetic `tts_hint` values when native pronunciation risks mangling them.
+- **French (`fr-FR`) Homographs & Acronyms:** Prefer natural French wording over English loanwords whose French homographs mislead TTS (e.g., use `"la conversation"` or `"les échanges"` instead of `"le chat"`). Add spaced phonetic `tts_hint` entries in `phonetic_glossary` for short uppercase acronyms (e.g., `"IA"` -> `"I. A."`, `"API"` -> `"A. P. I."`) so voices articulate every letter clearly instead of slurring them into the preceding word.

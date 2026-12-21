@@ -2338,3 +2338,59 @@ def test_visual_richness_header_callout_and_dead_hold_lint() -> None:
         + "        st.hold_until(clk.total_duration)\n"
     )
     assert lint_stage_and_i18n(ast.parse(rich_scene)) == []
+
+
+# Verify barrier_split side title=body and left_title==right_title duplicate detection.
+def test_barrier_split_side_duplicate_lint() -> None:
+    """Catch `barrier_split` calls repeating a zone title inside its items or across sides."""
+    from src.studio.scene_stage_lint import lint_stage_and_i18n
+
+    imports = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, barrier_split, load_scene_workspace\n"
+    )
+    dup_right_src = (
+        imports
+        + "class DupRight(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        rt = s.get('b4_rt')\n"
+        + "        sp = barrier_split(\n"
+        + "            s.get('b4_lt'), [s.get('b4_lb')], rt, [rt],\n"
+        + "            layout=lyt, font_profile=fnt, left_icon='alert', right_icon='check',\n"
+        + "        )\n"
+        + "        st.present(sp, header=s.get('b4_title'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    dup_r_issues = lint_stage_and_i18n(ast.parse(dup_right_src))
+    assert any("right_title and right_items repeat" in iss for iss in dup_r_issues)
+
+    dup_left_and_sides = (
+        imports
+        + "class DupLeftSides(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        sp = barrier_split(\n"
+        + "            s.get('b2_same'), [s.get('b2_same')], s.get('b2_same'), [s.get('b2_rb')],\n"
+        + "            layout=lyt, font_profile=fnt,\n"
+        + "        )\n"
+        + "        st.present(sp, header=s.get('b2_title'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    dup_ls_issues = lint_stage_and_i18n(ast.parse(dup_left_and_sides))
+    assert any("left_title and left_items repeat" in iss for iss in dup_ls_issues)
+    assert any("left_title and right_title repeat" in iss for iss in dup_ls_issues)
+
+    clean_src = (
+        imports
+        + "class CleanSplit(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        sp = barrier_split(\n"
+        + "            s.get('b2_lt'), [s.get('b2_lb')], s.get('b2_rt'), [s.get('b2_rb')],\n"
+        + "            layout=lyt, font_profile=fnt, left_icon='alert', right_icon='check',\n"
+        + "        )\n"
+        + "        st.present(sp, header=s.get('b2_title'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_stage_and_i18n(ast.parse(clean_src)) == []
