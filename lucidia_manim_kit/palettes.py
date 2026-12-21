@@ -86,7 +86,11 @@ _ACTIVE_PALETTE: LucidiaPalette | None = None
 
 # Track the active stage palette so standalone safe_text() matches light/dark ink.
 def set_active_palette(palette: LucidiaPalette | str | None) -> None:
-    """Set or clear the active scene `LucidiaPalette` for palette-aware defaults."""
+    """Set or clear the active scene `LucidiaPalette` for palette-aware defaults.
+
+    Args:
+        palette: `LucidiaPalette` instance, preset name, or `None` to clear.
+    """
     global _ACTIVE_PALETTE
     _ACTIVE_PALETTE = None if palette is None else resolve_palette(palette)
 

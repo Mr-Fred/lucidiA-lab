@@ -392,11 +392,18 @@ class StudioTtsAdapter:
         if endpoint.provider != "gemini":
             raise ModelRoutingError(f"Unsupported TTS provider: {endpoint.provider!r}.")
 
-        # Synthesize per-beat Gemini audio and stitch with uniform cadence padding.
-        beat_chunks: list[tuple[str, str, bytes]] = []
-        for beat_id, beat_spoken in beats:
-            raw_audio = await self._gemini_tts_fn(beat_spoken, endpoint)
-            beat_chunks.append((beat_id, beat_spoken, pcm16_to_wav_bytes(raw_audio)))
+        # Synthesize per-beat Gemini audio with bounded concurrency preserving beat order.
+        sem = asyncio.Semaphore(4)
+
+        async def _synth_one(beat_id: str, beat_spoken: str) -> tuple[str, str, bytes]:
+            """Synthesize one beat via Gemini TTS under the shared concurrency semaphore."""
+            async with sem:
+                raw_audio = await self._gemini_tts_fn(beat_spoken, endpoint)
+            return (beat_id, beat_spoken, pcm16_to_wav_bytes(raw_audio))
+
+        beat_chunks = list(
+            await asyncio.gather(*(_synth_one(bid, spoken) for bid, spoken in beats))
+        )
 
         stitched_wav, alignment = stitch_beat_wavs(
             beat_chunks,

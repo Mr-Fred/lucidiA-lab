@@ -1360,8 +1360,8 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     )
     assert dup_res["ok"] is False and any("Duplicate" in iss for iss in dup_res["issues"])
 
-    # Anti-card-leak: verbatim >= 3 words and >= 15 chars inside narration_beats is rejected.
-    leak_res = verify_loc.handler(
+    # Anti-card-leak: 4-word / 29-char label is allowed; >= 5 words & >= 30 chars is rejected.
+    short_label_res = verify_loc.handler(
         strings=[
             {"key": "b1_title", "text": "KV-Cache Intro"},
             {"key": "b1_body", "text": "Reusing cached attention keys"},
@@ -1371,6 +1371,24 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             {
                 "beat_id": "b1_intro_hook",
                 "text": "Today reusing cached attention keys saves X1000X.",
+            },
+            {"beat_id": "b2_flow", "text": "Next X1001X runs fast."},
+        ],
+        title="Guide",
+        description="Desc",
+    )
+    assert short_label_res["ok"] is True
+
+    leak_res = verify_loc.handler(
+        strings=[
+            {"key": "b1_title", "text": "KV-Cache Intro"},
+            {"key": "b1_body", "text": "Reusing cached attention keys saves compute"},
+            {"key": "b2_label", "text": "Shader stage"},
+        ],
+        narration_beats=[
+            {
+                "beat_id": "b1_intro_hook",
+                "text": "Today reusing cached attention keys saves compute on X1000X.",
             },
             {"beat_id": "b2_flow", "text": "Next X1001X runs fast."},
         ],

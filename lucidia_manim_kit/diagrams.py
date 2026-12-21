@@ -54,6 +54,7 @@ def _resolve_markup_colors(markup_text: str, pal: LucidiaPalette) -> str:
 
     # Resolve semantic palette roles before validating Pango XML well-formedness.
     def _sub(match: re.Match[str]) -> str:
+        """Replace a matched `<span foreground="...">` value using `role_map`."""
         prefix, quote, raw_val = match.group(1), match.group(2), match.group(3)
         mapped = role_map.get(raw_val.strip().lower(), raw_val)
         return f"{prefix}{quote}{mapped}{quote}"

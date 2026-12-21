@@ -2279,3 +2279,141 @@ def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
     assert g_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
     assert storage.budget_entries[-1].provider == "gemini"
     assert storage.budget_entries[-1].estimated_usd > 0.0
+
+
+# Verify -qh promotion timeout cap, validation, and isolated routing to Manim -qh CLI only.
+def test_manim_promotion_timeout_validation_and_routing(tmp_path: Path) -> None:
+    """Validate `promotion_timeout_seconds` bounds and route it strictly to `manim -qh`."""
+    from src.adapters.manim_renderer_adapter import _validate_subprocess_args
+
+    scrubbed = build_scrubbed_env()
+    # _validate_subprocess_args permits > 60s strictly for manim -qh up to 300s.
+    _, _, ok_to = _validate_subprocess_args(["manim", "-qh", "scene.py", "S"], scrubbed, 180.0)
+    assert ok_to == 180.0
+    for bad_cmd, bad_to in (
+        (["manim", "-qh", "scene.py", "S"], 301.0),
+        (["manim", "-ql", "scene.py", "S"], 61.0),
+        (["ffmpeg", "-i", "in.mp4", "out.mp4"], 61.0),
+    ):
+        with pytest.raises(RenderError):
+            _validate_subprocess_args(bad_cmd, scrubbed, bad_to)
+
+    # Validate ManimRendererAdapter constructor bounds for timeout_seconds & promotion_timeout.
+    for bad_promo in (0.0, -1.0, 301.0, True, float("nan")):
+        with pytest.raises(RenderError):
+            ManimRendererAdapter(promotion_timeout_seconds=bad_promo)
+    with pytest.raises(RenderError):
+        ManimRendererAdapter(timeout_seconds=61.0)
+
+    recorded_timeouts: list[tuple[list[str], float]] = []
+
+    class _TimeoutRunner:
+        """Fake SubprocessRunner recording `(argv, timeout_seconds)` per command."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Record invoked command and timeout, emitting stub ffprobe/telemetry outputs."""
+            del cwd, env, input_text
+            cmd = list(argv)
+            recorded_timeouts.append((cmd, timeout_seconds))
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "2.00\n", "")
+            if cmd[0] == "ffmpeg" and "rawvideo" in cmd:
+                Path(cmd[-1]).write_bytes(bytes([128] * (4 * 8 * 8)))
+            return SubprocessResult(0, "", "")
+
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(_make_wav_bytes(2.0))
+    align = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="Bonjour", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    ren = ManimRendererAdapter(
+        runner=_TimeoutRunner(),
+        default_output_dir=str(tmp_path / "renders"),
+        timeout_seconds=45.0,
+        promotion_timeout_seconds=180.0,
+    )
+    bp = _make_blueprint()
+    pack = _make_pack("fr-FR")
+
+    asyncio.run(
+        ren.render_scene(_CLEAN_MANIM_CODE, bp, pack, align, str(audio_file), preview_quality=True)
+    )
+    assert all(to == 45.0 for _, to in recorded_timeouts)
+    assert "-ql" in recorded_timeouts[0][0]
+
+    recorded_timeouts.clear()
+    asyncio.run(
+        ren.render_scene(_CLEAN_MANIM_CODE, bp, pack, align, str(audio_file), preview_quality=False)
+    )
+    assert "-qh" in recorded_timeouts[0][0]
+    assert recorded_timeouts[0][1] == 180.0
+    assert all(to == 45.0 for _, to in recorded_timeouts[1:])
+
+
+# Verify cloud Gemini per-beat TTS uses bounded concurrency (<= 4) and preserves beat order.
+def test_gemini_tts_bounded_concurrency_preserves_canonical_beat_order(tmp_path: Path) -> None:
+    """Confirm `asyncio.Semaphore(4)` + `gather` runs concurrently and preserves beat order."""
+    # Non-alphabetical beat IDs with distinct WAV durations and inverted completion delays.
+    beat_specs = [
+        ("z_intro", "Alpha intro", 0.5, 0.05),
+        ("m_problem", "Beta problem", 0.8, 0.04),
+        ("b_arch", "Gamma architecture", 1.1, 0.03),
+        ("y_code", "Delta code", 0.6, 0.02),
+        ("a_outro", "Epsilon outro", 0.9, 0.01),
+    ]
+    dur_by_text = {spoken: dur for _, spoken, dur, _ in beat_specs}
+    delay_by_text = {spoken: delay for _, spoken, _, delay in beat_specs}
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def _concurrent_gemini(spoken: str, endpoint: Any) -> bytes:
+        """Fake async Gemini TTS sleeping longer on earlier beats to force out-of-order finish."""
+        nonlocal in_flight, peak_in_flight
+        del endpoint
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay_by_text[spoken])
+            return _make_wav_bytes(dur_by_text[spoken], sample_rate=24000)
+        finally:
+            in_flight -= 1
+
+    pack = LocalizedScriptPack(
+        brief_id="brief-conc",
+        locale="en-US",
+        script_direction="LTR",
+        font_family="Noto Sans",
+        code_font_family="DejaVu Sans Mono",
+        visual_qa_supported=True,
+        strings={"title": "Concurrency"},
+        narration_beats={bid: spoken for bid, spoken, _, _ in beat_specs},
+        phonetic_glossary=(),
+        title="Concurrency",
+        description="Test bounded Gemini TTS concurrency",
+        hashtags=(),
+        cc_by_attribution_footer="Source CC-BY-4.0",
+    )
+    tts = StudioTtsAdapter(
+        gemini_tts_fn=_concurrent_gemini,
+        default_output_dir=str(tmp_path / "conc_tts"),
+        inter_beat_pause_seconds=0.1,
+        tail_silence_seconds=0.1,
+    )
+    gem_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    res = asyncio.run(tts.synthesize_narration(pack, gem_ep))
+
+    assert 1 < peak_in_flight <= 4
+    spans = res.alignment.beat_spans
+    assert [s.beat_id for s in spans] == [bid for bid, _, _, _ in beat_specs]
+    for span, (_, _, expected_dur, _) in zip(spans, beat_specs, strict=True):
+        assert (span.end_seconds - span.start_seconds) == pytest.approx(expected_dur, abs=0.05)

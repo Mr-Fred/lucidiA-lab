@@ -151,6 +151,20 @@ def _lbl(
     chars: int | None,
     color: str,
 ) -> Any:
+    """Invoke `safe_text` with positional arguments for compact internal builder calls.
+
+    Args:
+        text: Localized display text string.
+        layout: Active `CanvasLayout` safe-zone descriptor.
+        fp: Canonical `LocaleFontProfile`.
+        size: Initial font point size.
+        ratio: Maximum safe-width ratio in `(0.0, 1.0]`.
+        chars: Optional line-wrap column limit.
+        color: Hex foreground color override.
+
+    Returns:
+        Safe-zone-fitted Manim `Text` mobject.
+    """
     return safe_text(
         text,
         layout=layout,

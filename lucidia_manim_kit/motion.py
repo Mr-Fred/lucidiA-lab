@@ -220,6 +220,7 @@ def _resolve_dag_edges(
 
     # Fallback for hand-built DAGs lacking _lucidia_dag_edge_pairs metadata.
     def _near(pt: list[float]) -> Any:
+        """Return the DAG node closest to `pt`, or `None` when `nodes` is empty."""
         if not nodes:
             return None
         return min(nodes, key=lambda n: (_xy(n)[0] - pt[0]) ** 2 + (_xy(n)[1] - pt[1]) ** 2)
@@ -442,6 +443,7 @@ def highlight_code_lines(
 
     # Build a telemetry-ignored translucent highlight rectangle for one line band.
     def _bar(yp: float, bh: float) -> Any:
+        """Build a telemetry-ignored highlight bar centered at vertical coordinate `yp`."""
         kw: dict[str, Any] = {
             "width": bar_w,
             "height": bh,
@@ -749,6 +751,10 @@ def morph_beat(
         if callable(rem_fn):
             rem_fn(*stale)
     stage._active_beat = [m for m in stage._active_beat if m is outgoing]
+
+    # Reset zoomed/panned CameraStage framing before transitioning to the incoming beat.
+    if callable(reset_cam := getattr(stage, "_reset_camera_if_moved", None)):
+        reset_cam(min(0.22, max(0.10, dt * 0.35)))
 
     # Build optional header and fit `incoming` inside safe content bounds.
     top_limit, bot_limit = stage._layout.y_max_safe - 0.26, stage._content_y_min + 0.18

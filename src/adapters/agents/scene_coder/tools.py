@@ -34,6 +34,7 @@ def extract_python_block(text: str) -> str | None:
     if candidates:
         # Rank complete Scene blocks ahead of stray 1-line import snippets.
         def _rank(block: str) -> tuple[int, int]:
+            """Rank fenced code blocks by completeness tier and character length."""
             has_construct = "def construct(" in block
             has_class = "class " in block
             tier = 2 if (has_class and has_construct) else (1 if has_construct else 0)

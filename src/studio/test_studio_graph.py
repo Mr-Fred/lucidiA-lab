@@ -1137,8 +1137,10 @@ def test_scene_coder_retry_preserves_candidate_source_from_static_guard_error(
 
 
 # Two-pass -ql -> -qh promotion renders preview for Gate A/B then 1080p after approval.
-def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(tmp_path: Path) -> None:
-    """Verify `promote_final=True` runs `-ql` for Gate A/B then `-qh` after approval."""
+def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify `promote_final=True` runs `-ql` then `-qh` and falls back to `-ql` on error."""
     brief = _make_brief(("fr-FR", "ar-MA"))
     ordered = ("fr-FR", "ar-MA")
     asr_outcomes = [
@@ -1188,7 +1190,7 @@ def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(tmp_path: Path) -
     assert ar_art is not None and ar_art.scene_id == "ar-qh"
     assert res.locale_results["ar-MA"].needs_human_visual_spot_check is True
 
-    # Verify -qh RenderError during promotion routes cleanly through stage_c_router retry.
+    # Verify -qh RenderError during promotion warns and approves the verified -ql artifact.
     brief_fr = _make_brief(("fr-FR",))
     asr_fr = FakeAudioTranscriptionPort(
         outcomes=[
@@ -1203,8 +1205,6 @@ def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(tmp_path: Path) -
         outcomes=[
             _make_render_result("fr-FR", scene_id="fr-ql-1"),
             RenderError("1080p OOM"),
-            _make_render_result("fr-FR", scene_id="fr-ql-2"),
-            _make_render_result("fr-FR", scene_id="fr-qh-2"),
         ]
     )
     coder_err = FakeSceneCoderPort()
@@ -1218,24 +1218,74 @@ def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(tmp_path: Path) -
         vision_port=FakeVisionCriticPort(),
         promote_final=True,
     )
-    err_res = _approve(
-        _StudioBundle(
-            orch_err,
-            FakeScriptSynthesisPort(),
-            FakeTtsPort(),
-            asr_fr,
-            coder_err,
-            ren_err,
-            FakeVisionCriticPort(),
-        ),
-        brief_fr,
-        tmp_path / "promote_retry",
-    )
+    with caplog.at_level("WARNING", logger="src.studio.graph_steps"):
+        err_res = _approve(
+            _StudioBundle(
+                orch_err,
+                FakeScriptSynthesisPort(),
+                FakeTtsPort(),
+                asr_fr,
+                coder_err,
+                ren_err,
+                FakeVisionCriticPort(),
+            ),
+            brief_fr,
+            tmp_path / "promote_fallback",
+        )
     assert err_res.status is StudioGraphStatus.COMPLETED
-    assert err_res.locale_results["fr-FR"].compile_tries == 1
-    assert [c.preview_quality for c in ren_err.calls] == [True, False, True, False]
-    assert coder_err.call_count == 2
-    assert "1080p OOM" in coder_err.calls[1].repair_feedback
+    fr_fallback = err_res.locale_results["fr-FR"]
+    assert fr_fallback.status == "APPROVED"
+    assert fr_fallback.compile_tries == 0
+    assert fr_fallback.artifact is not None and fr_fallback.artifact.scene_id == "fr-ql-1"
+    assert [c.preview_quality for c in ren_err.calls] == [True, False]
+    assert coder_err.call_count == 1
+    assert any("1080p OOM" in r.getMessage() and "-ql" in r.getMessage() for r in caplog.records)
+
+    # Without an existing verified -ql artifact, -qh RenderError records failure and returns False.
+    from src.studio import graph_state as gs
+
+    script_no_ql = FakeScriptSynthesisPort()
+    ep_no_ql = get_model_routing_profile("hybrid_ultra_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    bp_direct = asyncio.run(
+        script_no_ql.synthesize_blueprint(
+            brief_fr, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9, ep_no_ql
+        )
+    )
+    pack_fr = asyncio.run(
+        script_no_ql.localize_script(
+            brief_fr, bp_direct, resolve_locale_font_profile("fr-FR"), ep_no_ql
+        )
+    )
+    empty_buf = gs.LocaleBuffer(
+        locale="fr-FR",
+        current_source=_CLEAN_MANIM_SOURCE,
+        alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+        audio_path=str(tmp_path / "dummy.wav"),
+    )
+    run_no_ql = gs.StudioRunState(
+        session_id="s-no-ql",
+        brief=brief_fr,
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        profile_id="hybrid_ultra_v1",
+        output_dir=str(tmp_path / "no_ql"),
+        reviews_dir=str(tmp_path / "no_ql_reviews"),
+        billing_month="2026-12",
+        blueprint=bp_direct,
+        locale_packs={"fr-FR": pack_fr},
+        active=empty_buf,
+    )
+    no_ql_ren = FakeRendererPort(outcomes=[RenderError("1080p OOM no ql")])
+    steps_no_ql = orch_err._steps
+    orig_ren = steps_no_ql._renderer_port
+    steps_no_ql._renderer_port = no_ql_ren
+    try:
+        ok_no_ql = asyncio.run(steps_no_ql._promote_and_approve(run_no_ql, empty_buf))
+    finally:
+        steps_no_ql._renderer_port = orig_ren
+    assert ok_no_ql is False
+    assert empty_buf.compile_tries == 1
+    assert "1080p OOM no ql" in empty_buf.repair_feedback
 
 
 # Verify R3: prior_source HumanEscalationError advances to Attempt 3, str fixes, bounded feedback.

@@ -2315,3 +2315,45 @@ def test_gate2_mini_bar_chart_portrait_grow_telemetry(
         assert report.passed is True, f"Gate A failed on 9:16 mini_bar_chart: {report.violations}"
     finally:
         uninstall_manim_telemetry_hook()
+
+
+# Verify CameraStage resets zoomed/panned camera.frame automatically on present() and morph_beat().
+def test_camera_stage_auto_resets_camera_on_present_and_morph_beat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure `focus_zoom(..., restore=False)` resets before `present()` and `morph_beat()`."""
+    mod = _install_living_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(
+        scene,
+        layout=ly,
+        font_profile=en,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=10.0,
+    )
+
+    target = mod.RoundedRectangle(width=2.0, height=1.2).move_to([3.0, 1.0, 0.0])
+    other = mod.RoundedRectangle(width=2.0, height=1.2).move_to([-3.0, 1.0, 0.0])
+    stage.present(mod.Group(other, target), enter_time=0.2)
+    expected_x = target.get_center()[0]
+    assert abs(expected_x) > 0.5
+    stage.focus_zoom(target, scale_factor=0.5, duration=0.4, restore=False)
+    assert scene.camera.frame.get_center()[0] == pytest.approx(expected_x, abs=1e-4)
+    assert scene.camera.frame.width == pytest.approx(ly.frame_width * 0.5, abs=1e-4)
+
+    next_mob = mod.RoundedRectangle(width=2.4, height=1.4)
+    stage.present(next_mob, enter_time=0.2)
+    assert scene.camera.frame.get_center()[0] == pytest.approx(0.0, abs=1e-4)
+    assert scene.camera.frame.get_center()[1] == pytest.approx(0.0, abs=1e-4)
+    assert scene.camera.frame.width == pytest.approx(ly.frame_width, abs=1e-4)
+
+    stage.focus_zoom(target, scale_factor=0.6, duration=0.4, restore=False)
+    assert scene.camera.frame.width == pytest.approx(ly.frame_width * 0.6, abs=1e-4)
+
+    third_mob = mod.RoundedRectangle(width=2.4, height=1.4)
+    stage.morph_beat(next_mob, third_mob, header="Beat 3")
+    assert scene.camera.frame.get_center()[0] == pytest.approx(0.0, abs=1e-4)
+    assert scene.camera.frame.get_center()[1] == pytest.approx(0.0, abs=1e-4)
+    assert scene.camera.frame.width == pytest.approx(ly.frame_width, abs=1e-4)

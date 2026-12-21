@@ -50,6 +50,8 @@ SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
     {"PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH"}
 )
 _MAX_SUBPROCESS_TIMEOUT_SECONDS = 60.0
+_MAX_PROMOTION_TIMEOUT_SECONDS = 300.0
+_DEFAULT_PROMOTION_TIMEOUT_SECONDS = 180.0
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 
@@ -120,11 +122,11 @@ def build_scrubbed_env(extra_pythonpath: str | None = None) -> dict[str, str]:
     return scrubbed
 
 
-# Enforce non-empty argv, <= 60s timeout, and allowlisted env keys pre-spawn.
+# Enforce non-empty argv, bounded timeout (<= 60s, or <= 300s for manim -qh), and safe env.
 def _validate_subprocess_args(
     argv: Sequence[str], env: Mapping[str, str], timeout_seconds: float
 ) -> tuple[list[str], dict[str, str], float]:
-    """Validate explicit `argv`, scrubbed `env`, and `<= 60s` timeout before spawn.
+    """Validate explicit `argv`, scrubbed `env`, and bounded timeout before spawn.
 
     Args:
         argv: Command argument sequence.
@@ -135,20 +137,22 @@ def _validate_subprocess_args(
         Tuple of `(argv_list, env_dict, float_timeout)`.
 
     Raises:
-        RenderError: If `argv` is invalid, `timeout_seconds` exceeds `60s`, or
-            `env` contains non-allowlisted keys.
+        RenderError: If `argv` is invalid, `timeout_seconds` exceeds the command's
+            cap (`60s` general, `300s` for `manim -qh`), or `env` contains disallowed keys.
     """
     if isinstance(argv, (str, bytes)) or not argv or any(not str(a) for a in argv):
         raise RenderError("Subprocess argv must be a non-empty sequence of non-blank strings.")
+    # Allow extended timeout strictly for final -qh Manim production renders.
+    is_manim_qh = "-qh" in argv[1:] and any("manim" in Path(str(a)).name.lower() for a in argv[:3])
+    max_timeout = _MAX_PROMOTION_TIMEOUT_SECONDS if is_manim_qh else _MAX_SUBPROCESS_TIMEOUT_SECONDS
     if (
         isinstance(timeout_seconds, bool)
         or not math.isfinite(timeout_seconds)
         or timeout_seconds <= 0.0
-        or timeout_seconds > _MAX_SUBPROCESS_TIMEOUT_SECONDS
+        or timeout_seconds > max_timeout
     ):
         raise RenderError(
-            f"Subprocess timeout must be in (0, {_MAX_SUBPROCESS_TIMEOUT_SECONDS}], "
-            f"got {timeout_seconds!r}."
+            f"Subprocess timeout must be in (0, {max_timeout}], got {timeout_seconds!r}."
         )
     disallowed = set(env.keys()) - SAFE_SUBPROCESS_ENV_KEYS
     if disallowed:
@@ -361,6 +365,7 @@ class ManimRendererAdapter:
         default_output_dir: str = "data/studio/renders",
         preview_quality: bool = True,
         timeout_seconds: float = 60.0,
+        promotion_timeout_seconds: float = _DEFAULT_PROMOTION_TIMEOUT_SECONDS,
         manim_bin: str = "manim",
         ffprobe_bin: str = "ffprobe",
         ffmpeg_bin: str = "ffmpeg",
@@ -373,7 +378,9 @@ class ManimRendererAdapter:
             runner: Optional injectable `SubprocessRunner` for hermetic testing.
             default_output_dir: Fallback root directory when `output_dir` is omitted.
             preview_quality: When True, render `-ql` (`480p15`); else `-qh` (`1080p`).
-            timeout_seconds: Per-subprocess timeout cap (`<= 60.0` seconds).
+            timeout_seconds: Per-subprocess timeout cap for `-ql`/`ffprobe`/`ffmpeg` (`<= 60.0`).
+            promotion_timeout_seconds: Timeout cap used solely for final `-qh` Manim renders
+                (`(0.0, 300.0]`, default `180.0`).
             manim_bin: Executable name/path for Manim CE.
             ffprobe_bin: Executable name/path for FFprobe.
             ffmpeg_bin: Executable name/path for FFmpeg.
@@ -381,7 +388,8 @@ class ManimRendererAdapter:
             postprod_config: Optional FFmpeg audio post-production configuration.
 
         Raises:
-            RenderError: If `timeout_seconds` is outside `(0.0, 60.0]`.
+            RenderError: If `timeout_seconds` is outside `(0.0, 60.0]` or
+                `promotion_timeout_seconds` is outside `(0.0, 300.0]`.
         """
         if (
             isinstance(timeout_seconds, bool)
@@ -389,10 +397,19 @@ class ManimRendererAdapter:
             or not (0.0 < timeout_seconds <= _MAX_SUBPROCESS_TIMEOUT_SECONDS)
         ):
             raise RenderError(f"timeout_seconds must be in (0, 60], got {timeout_seconds!r}.")
+        if (
+            isinstance(promotion_timeout_seconds, bool)
+            or not math.isfinite(promotion_timeout_seconds)
+            or not (0.0 < promotion_timeout_seconds <= _MAX_PROMOTION_TIMEOUT_SECONDS)
+        ):
+            raise RenderError(
+                f"promotion_timeout_seconds must be in (0, 300], got {promotion_timeout_seconds!r}."
+            )
         self._runner: SubprocessRunner = runner or DefaultSubprocessRunner()
         self._default_output_dir = default_output_dir
         self._preview_quality = preview_quality
         self._timeout_seconds = float(timeout_seconds)
+        self._promotion_timeout_seconds = float(promotion_timeout_seconds)
         self._manim_bin = manim_bin
         self._ffprobe_bin = ffprobe_bin
         self._ffmpeg_bin = ffmpeg_bin
@@ -471,6 +488,7 @@ class ManimRendererAdapter:
         )
 
         # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
+        manim_timeout = self._timeout_seconds if use_preview else self._promotion_timeout_seconds
         (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
         manim_res = await self._runner.run(
             [
@@ -484,7 +502,7 @@ class ManimRendererAdapter:
             ],
             cwd=work_dir,
             env=env,
-            timeout_seconds=self._timeout_seconds,
+            timeout_seconds=manim_timeout,
         )
         if manim_res.returncode != 0:
             detail = summarize_manim_stderr(manim_res.stderr or manim_res.stdout)

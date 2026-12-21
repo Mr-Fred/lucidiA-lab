@@ -257,6 +257,38 @@ class CameraStage(BeatStage):
         self._elapsed += dt
         record_scene_snapshot(self._scene, self._layout)
 
+    # Restore default camera framing if a prior beat zoomed or panned camera.frame.
+    def _reset_camera_if_moved(self, dt: float = 0.22) -> None:
+        """Restore default camera framing when `camera.frame` was zoomed or panned.
+
+        Args:
+            dt: Camera reset transition duration in seconds (`>= 0.10`).
+        """
+        if (frame := self._camera_frame()) is None:
+            return
+        cx, cy = _center_xy(frame)
+        cur_w = float(getattr(frame, "width", self._default_cam_width) or self._default_cam_width)
+        moved = (
+            abs(cx - self._default_cam_center[0]) > 1e-4
+            or abs(cy - self._default_cam_center[1]) > 1e-4
+            or abs(cur_w - self._default_cam_width) > 1e-4
+        )
+        # Skip redundant camera animation when framing is already centered at default width.
+        if moved:
+            self._move_camera(
+                *self._default_cam_center, self._default_cam_width, max(0.10, float(dt))
+            )
+
+    # Clear active beat mobjects and reset camera framing before presenting the next beat.
+    def clear_beat(self, *, fade_time: float = 0.22) -> None:
+        """Clear non-persistent beat mobjects and reset any zoomed/panned camera framing.
+
+        Args:
+            fade_time: Fade-out and optional camera reset duration in seconds (`>= 0.0`).
+        """
+        super().clear_beat(fade_time=fade_time)
+        self._reset_camera_if_moved(max(0.10, float(fade_time)))
+
     def _play_reveal(self, anims: list[Any], fallback_mob: Any, dt: float) -> None:
         """Play reveal animations or add fallback mobject and snapshot telemetry."""
         if anims and callable(play_fn := getattr(self._scene, "play", None)):

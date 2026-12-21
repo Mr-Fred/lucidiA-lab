@@ -331,6 +331,12 @@ class _DupTracker:
     """Walk `construct()` chronologically to catch header/body duplication and recycling."""
 
     def __init__(self, aliases: dict[str, str], methods: dict[str, _FnNode]) -> None:
+        """Initialize the duplicate-label tracker for a scene AST.
+
+        Args:
+            aliases: Mapping from local imported names to canonical kit symbols.
+            methods: Mapping from scene method names to parsed AST function nodes.
+        """
         self.aliases, self.methods = aliases, methods
         self.issues: list[str] = []
         self.st = _WalkState()

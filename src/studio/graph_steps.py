@@ -107,7 +107,6 @@ def _bound_repair_feedback(
             continue
         if len(selected_by_idx) >= max_items:
             break
-        item = deduped[idx]
         if used_chars + len(item) > max_chars:
             if not selected_by_idx and used_chars == 0:
                 selected_by_idx[idx] = item[:max_chars]
@@ -511,13 +510,22 @@ class StudioStageSteps:
                     preview_quality=False,
                 )
             except exceptions.RenderError as err:
-                # Route -qh promotion failures through stage_c_router bounded retries.
-                self.record_failure(run, (str(err),))
-                return False
-            active.render_artifact = promoted.artifact
-            active.render_frames = list(promoted.frame_telemetry)
-            active.render_duration = promoted.scene_duration_seconds
-            active.render_raw_duration = promoted.raw_duration_seconds
+                # Preserve an already Gate-A/B-verified -ql artifact if final -qh promotion fails.
+                if active.render_artifact is not None:
+                    logger.warning(
+                        "Stage C -qh promotion failed for %s (%s); "
+                        "approving verified -ql artifact.",
+                        active.locale,
+                        err,
+                    )
+                else:
+                    self.record_failure(run, (str(err),))
+                    return False
+            else:
+                active.render_artifact = promoted.artifact
+                active.render_frames = list(promoted.frame_telemetry)
+                active.render_duration = promoted.scene_duration_seconds
+                active.render_raw_duration = promoted.raw_duration_seconds
         # Persist approved locale outcome and capture first approved scene as master template.
         run.locale_results[active.locale] = active.to_result("APPROVED")
         if run.master_source_code is None:

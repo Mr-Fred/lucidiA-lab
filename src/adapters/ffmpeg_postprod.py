@@ -55,7 +55,18 @@ class PostProdRunner(Protocol):
         timeout_seconds: float,
         input_text: str | None = None,
     ) -> _SubprocessResultLike:
-        """Execute a `shell=False` command inside `cwd` with scrubbed `env`."""
+        """Execute a `shell=False` command inside `cwd` with scrubbed `env`.
+
+        Args:
+            argv: Explicit command and arguments sequence.
+            cwd: Working directory for the child process.
+            env: Allowlisted scrubbed environment mapping.
+            timeout_seconds: Bounded execution timeout in seconds.
+            input_text: Optional UTF-8 stdin payload passed to the process.
+
+        Returns:
+            Subprocess result exposing `returncode` and `stderr`.
+        """
         ...
 
 
