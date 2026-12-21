@@ -527,3 +527,16 @@ def test_video_delivery_burn_captions_and_mobile_data_saver_mux(tmp_path: Path) 
     assert "subtitles='captions.srt':force_style=" in vf
     assert "-tune" in mux_argv and "animation" in mux_argv
     assert "-c:s" in mux_argv and "mov_text" in mux_argv
+
+    # Verify portrait manim.cfg writes 4.5 x 8.0 and landscape removes stale portrait cfg.
+    port_dir = Path(res.artifact.final_mp4_path).parent
+    manim_cfg = port_dir / "manim.cfg"
+    assert manim_cfg.is_file()
+    cfg_text = manim_cfg.read_text(encoding="utf-8")
+    assert "frame_width = 4.5" in cfg_text and "frame_height = 8.0" in cfg_text
+
+    bp_169 = _make_blueprint().model_copy(update={"aspect_profile": AspectProfile.LANDSCAPE_16X9})
+    asyncio.run(
+        ren.render_scene(_CLEAN_MANIM_CODE, bp_169, _make_pack("en-US"), align, str(audio_file))
+    )
+    assert not manim_cfg.exists()

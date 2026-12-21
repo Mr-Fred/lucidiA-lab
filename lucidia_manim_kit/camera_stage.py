@@ -183,6 +183,10 @@ class CameraStage(BeatStage):
         super().__init__(scene, **kw)
         frame = self._camera_frame()
         dcx, dcy = _center_xy(frame) if frame is not None else (0.0, 0.0)
+        # Align camera frame width to CanvasLayout (e.g. 4.5 in 9:16) if run without manim.cfg.
+        cur_fw = float(getattr(frame, "width", 0.0) or 0.0) if frame is not None else 0.0
+        if frame is not None and cur_fw > 0.0 and abs(cur_fw - layout.frame_width) > 0.05:
+            _apply_geom(frame, layout.frame_width / cur_fw, [dcx, dcy, 0.0])
         self._default_cam_center = (dcx, dcy)
         self._default_cam_width = (
             float(getattr(frame, "width", 0.0) or layout.frame_width)

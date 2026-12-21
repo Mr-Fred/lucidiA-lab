@@ -512,7 +512,16 @@ class ManimRendererAdapter:
             preview_flag=self._preview_flag,
         )
 
-        # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
+        # 1. Write portrait manim.cfg (4.5 x 8.0) so Manim matches CanvasLayout, then render.
+        manim_cfg = work_dir / "manim.cfg"
+        if is_portrait:
+            _atomic_write_text(
+                manim_cfg,
+                work_dir,
+                "[CLI]\nframe_width = 4.5\nframe_height = 8.0\n",
+            )
+        else:
+            manim_cfg.unlink(missing_ok=True)
         manim_timeout = self._timeout_seconds if use_preview else self._promotion_timeout_seconds
         (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
         manim_res = await self._runner.run(

@@ -2484,3 +2484,16 @@ def test_portrait_9x16_caption_band_header_wrap_and_auto_top_dock(
         evaluate_gate_a((frame,), scene_duration_seconds=2.0, alignment_duration_seconds=2.0).passed
         is True
     )
+
+    # Standalone portrait MovingCameraScene starting at 14.222 width is rescaled to 4.5.
+    standalone_scene = mod.MovingCameraScene(CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9))
+    assert standalone_scene.camera.frame.width == pytest.approx(14.222, abs=1e-2)
+    standalone_stage = CameraStage(
+        standalone_scene,
+        layout=ly9,
+        font_profile=fr,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=10.0,
+    )
+    assert standalone_scene.camera.frame.width == pytest.approx(4.5, abs=1e-3)
+    assert standalone_stage._default_cam_width == pytest.approx(4.5, abs=1e-3)

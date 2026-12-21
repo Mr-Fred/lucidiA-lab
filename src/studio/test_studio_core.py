@@ -2394,3 +2394,70 @@ def test_barrier_split_side_duplicate_lint() -> None:
         + "        st.hold_until(clk.total_duration)\n"
     )
     assert lint_stage_and_i18n(ast.parse(clean_src)) == []
+
+
+# Verify static AST type guards reject mobjects/strings passed to mismatched kit params.
+def test_kit_arg_type_lint_rejects_mobjects_and_string_bar_values() -> None:
+    """Catch mobjects in `callout_pointer`/`barrier_split` and strings in `mini_bar_chart`."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    header = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, barrier_split, callout_pointer, load_scene_workspace,\n"
+        "    mini_bar_chart, safe_text,\n"
+        ")\n"
+        "class S(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+    )
+    allowed = ("hdr", "a", "b", "c", "d", "lbl", "tip")
+    bad_src = (
+        header
+        + "        tgt = safe_text(s.get('a'), layout=lyt, font_profile=fnt)\n"
+        + "        lbl = safe_text(s.get('lbl'), layout=lyt, font_profile=fnt)\n"
+        + "        callout_pointer(tgt, safe_text(s.get('tip'), layout=lyt, font_profile=fnt),"
+        + " layout=lyt, font_profile=fnt)\n"
+        + "        callout_pointer(tgt, lbl, layout=lyt, font_profile=fnt)\n"
+        + "        sp = barrier_split(s.get('a'), [tgt], s.get('b'), [s.get('c')],"
+        + " layout=lyt, font_profile=fnt)\n"
+        + "        ch1 = mini_bar_chart([(s.get('a'), s.get('b'))], layout=lyt, font_profile=fnt)\n"
+        + "        ch2 = mini_bar_chart([(s.get('c'), '42%')], layout=lyt, font_profile=fnt)\n"
+        + "        st.present(sp, header=s.get('hdr'))\n"
+        + "        st.present(ch1, header=s.get('d'))\n"
+        + "        st.present(ch2, header=s.get('lbl'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    bad_rpt = lint_scene_candidate(
+        bad_src, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=allowed
+    )
+    assert not bad_rpt.passed
+    assert sum("callout_pointer(..., label=...)" in i for i in bad_rpt.issues) == 2
+    assert any("barrier_split left_items/right_items" in i for i in bad_rpt.issues)
+    assert sum("mini_bar_chart(bars=...)" in i for i in bad_rpt.issues) == 2
+
+    good_src = (
+        header
+        + "        sp = barrier_split(s.get('a'), [s.get('b')], s.get('c'), [s.get('d')],"
+        + " layout=lyt, font_profile=fnt)\n"
+        + "        co = callout_pointer(sp, s.get('tip'), layout=lyt, font_profile=fnt)\n"
+        + "        ch = mini_bar_chart([(s.get('lbl'), 4.5)], layout=lyt, font_profile=fnt)\n"
+        + "        st.present(sp, header=s.get('hdr'))\n"
+        + "        st.spotlight(co)\n"
+        + "        st.present(ch, header=s.get('a'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    good_rpt = lint_scene_candidate(
+        good_src, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=allowed
+    )
+    assert not any(
+        k in i
+        for i in good_rpt.issues
+        for k in (
+            "callout_pointer(..., label=...)",
+            "barrier_split titles",
+            "barrier_split left_items",
+            "mini_bar_chart(bars=...)",
+        )
+    )
