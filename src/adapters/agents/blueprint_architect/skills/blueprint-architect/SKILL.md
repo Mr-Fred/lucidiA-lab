@@ -18,7 +18,7 @@ description: Storyboard pacing, beat key naming, and preserved technical term ru
   - `*_caption` for formula/code takeaways
   - `*_node_*` for individual DAG or pipeline node labels
 - **Required choreography:** Set `visual_archetype` (`"cards"`, `"dag"`, `"code"`, `"equation"`, `"timeline"`, `"diagram"`, `"callout"`, `"comparison"`) and non-static `camera_action` (`"focus_zoom"`, `"dock_and_zoom"`, or `"step_reveal"` — NEVER `"static"`) on EVERY beat so scenes animate dynamically without repeating static card templates.
-- **Per-archetype `string_keys` budgets (non-hook beats):** `"dag"` `>= 4` unique keys (1 header + `>= 3` distinct node labels), `"comparison"` `>= 4` (1 header + left/right titles & bodies), `"cards"` / `"timeline"` `>= 3` (1 header + `>= 2` distinct items/steps). On `b1_intro_hook`, provide `>= 2` keys (topic title + hook subtitle).
+- **Per-archetype `string_keys` budgets (non-hook beats) & disjoint keys:** `"cards"` `>= 5` unique keys (1 header + `>= 2` cards × `(title, body)`), `"comparison"` `>= 5` (1 header + left/right titles & bodies), `"dag"` `>= 4` (1 header + `>= 3` distinct node labels), `"timeline"` `>= 3` (1 header + `>= 2` distinct steps). On `b1_intro_hook`, provide `>= 2` keys (topic title + hook subtitle). Every beat MUST declare disjoint `string_keys` (never reuse keys across beats).
 
 ## Technical Term & Code Integrity
 - Every term listed in `preserved_tech_terms` MUST appear verbatim inside at least one beat's `visual_intent` so downstream narration stays grounded.

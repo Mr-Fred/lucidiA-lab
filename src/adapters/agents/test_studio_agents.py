@@ -1986,6 +1986,28 @@ def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery
             )
         )
 
+    # Premature readiness/CameraStage escalation on Try 1 recovers on Turn 2.
+    r_msg = "I have reviewed the skill instructions and will now implement with CameraStage"
+    ready_esc = ChatResponse(
+        text="",
+        tool_calls=(
+            ToolCallRequest("e_r", "escalate_to_human", {"reason": r_msg, "attempted_fixes": []}),
+        ),
+        stop_reason=StopReason.TOOL_USE,
+    )
+    ok_resp = ChatResponse(text=f"```python\n{full_scene}```", stop_reason=StopReason.END_TURN)
+    tr_ready = _ScriptedTransport([ready_esc, ok_resp])
+    res_ready = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            ctx=AgentRunContext(transport=tr_ready),
+        )
+    )
+    assert res_ready == full_scene.strip() and len(tr_ready.calls) == 2
+
     # Genuine non-resource initial escalation still propagates HumanEscalationError immediately.
     real_esc = ChatResponse(
         text="",
@@ -2026,11 +2048,11 @@ def test_submit_blueprint_archetype_string_key_budgets() -> None:
         "visual_archetype": "callout",
         "camera_action": "focus_zoom",
     }
-    # Under-allocated dag (2 keys < 4), comparison (2 < 4), cards (2 < 3), timeline (2 < 3).
+    # Under-allocated dag (2 < 4), comparison (4 < 5), cards (4 < 5), timeline (2 < 3).
     for arch, keys in (
         ("dag", ["b2_h", "b2_n1"]),
-        ("comparison", ["b2_h", "b2_s1"]),
-        ("cards", ["b2_h", "b2_c1"]),
+        ("comparison", ["b2_h", "b2_s1", "b2_s2", "b2_s3"]),
+        ("cards", ["b2_h", "b2_c1", "b2_c2", "b2_c3"]),
         ("timeline", ["b2_h", "b2_t1"]),
     ):
         res = bp_tool.handler(
@@ -2065,14 +2087,14 @@ def test_submit_blueprint_archetype_string_key_budgets() -> None:
             },
             {
                 "beat_id": "b3_cmp",
-                "string_keys": ["b3_h", "b3_lt", "b3_lb", "b3_rt"],
+                "string_keys": ["b3_h", "b3_lt", "b3_lb", "b3_rt", "b3_rb"],
                 "visual_intent": "Split comparison",
                 "visual_archetype": "comparison",
                 "camera_action": "dock_and_zoom",
             },
             {
                 "beat_id": "b4_cards",
-                "string_keys": ["b4_h", "b4_c1", "b4_c2"],
+                "string_keys": ["b4_h", "b4_c1t", "b4_c1b", "b4_c2t", "b4_c2b"],
                 "visual_intent": "Two cards",
                 "visual_archetype": "cards",
                 "camera_action": "step_reveal",
@@ -2080,6 +2102,24 @@ def test_submit_blueprint_archetype_string_key_budgets() -> None:
         ],
     )
     assert ok_res["ok"] is True
+
+    # Cross-beat string_keys reuse is rejected so scene_coder cannot be trapped by recycling lint.
+    dup_res = bp_tool.handler(
+        "budget_dup",
+        20.0,
+        [
+            intro,
+            {
+                "beat_id": "b2_reuse",
+                "string_keys": ["b1_hook", "b2_extra"],
+                "visual_intent": "Reuses Beat 1 key",
+                "visual_archetype": "callout",
+                "camera_action": "focus_zoom",
+            },
+        ],
+    )
+    assert dup_res["ok"] is False and dup_res["error_type"] == "BLUEPRINT_SCHEMA_INVALID"
+    assert any("disjoint string_keys" in iss for iss in dup_res["issues"])
 
 
 # Verify all 6 cross-agent craft reference docs, SKILL links, topic hygiene, and critic rubric.

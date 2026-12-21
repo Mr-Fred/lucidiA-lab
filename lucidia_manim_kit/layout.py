@@ -481,6 +481,11 @@ class LocaleStringTable:
             )
         return self._strings[cleaned_key]
 
+    # Support `strings["key"]` subscript access identically to fail-closed `strings.get("key")`.
+    def __getitem__(self, key: str) -> str:
+        """Delegate subscript `strings[key]` lookup to fail-closed `self.get(key)`."""
+        return self.get(key)
+
 
 # Wrap localized NFC prose cleanly across both LTR and RTL scripts.
 def wrap_localized_text(

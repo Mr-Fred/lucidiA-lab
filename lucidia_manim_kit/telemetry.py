@@ -13,6 +13,7 @@ import logging
 import os
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,40 @@ _LEAF_TEXT_CLASSES = frozenset(
 _MIN_SLIVER = 0.0001
 # Module-level hook registry enabling idempotent installation and clean teardown restore.
 _HOOK_STATE: dict[str, Any] = {}
+# Weak reference to the active stage scene for obstacle-aware callout placement.
+_ACTIVE_SCENE_REF: Any = None
+
+
+# Track the active stage scene weakly so callout builders avoid existing mobjects.
+def set_active_scene(scene: Any | None) -> None:
+    """Register or clear the active Manim scene using a weak reference.
+
+    Args:
+        scene: Active Manim `Scene` instance (or test double), or `None` to clear.
+    """
+    global _ACTIVE_SCENE_REF
+    if scene is None:
+        _ACTIVE_SCENE_REF = None
+        return
+    try:
+        _ACTIVE_SCENE_REF = weakref.ref(scene)
+    except TypeError:
+
+        def _keep() -> Any:
+            """Return strong fallback reference for non-weak-referenceable test doubles."""
+            return scene
+
+        _ACTIVE_SCENE_REF = _keep
+
+
+# Return the currently registered active stage scene, if still alive.
+def get_active_scene() -> Any | None:
+    """Return the active stage scene or `None` if unset or garbage-collected.
+
+    Returns:
+        Active `Scene` object when registered and alive, otherwise `None`.
+    """
+    return _ACTIVE_SCENE_REF() if callable(_ACTIVE_SCENE_REF) else None
 
 
 # Clamp a normalized coordinate span into [0.0, 1.0] while preserving sliver width.
@@ -645,7 +680,9 @@ def install_manim_telemetry_hook(*, layout: CanvasLayout, work_dir: Path) -> Non
 
 __all__ = [
     "extract_scene_bounding_boxes",
+    "get_active_scene",
     "install_manim_telemetry_hook",
     "record_scene_snapshot",
+    "set_active_scene",
     "uninstall_manim_telemetry_hook",
 ]

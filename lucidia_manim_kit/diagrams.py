@@ -24,15 +24,30 @@ from lucidia_manim_kit.components import (
 )
 from lucidia_manim_kit.layout import CanvasLayout
 from lucidia_manim_kit.palettes import LucidiaPalette, lucide_icon, resolve_palette
+from lucidia_manim_kit.telemetry import (
+    _children_of,
+    _normalize_bounds,
+    _resolve_camera_viewport,
+    extract_scene_bounding_boxes,
+    get_active_scene,
+)
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
+from src.studio.pixel_qa import BoundingBox
 
 # Escape bare ampersands while preserving valid XML entities (`&amp;`, `&#123;`, etc.).
 _BARE_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
 _SPAN_FG_RE = re.compile(r"""(<span\b[^>]*?\bforeground\s*=\s*)(["'])([^"']+)\2""", re.IGNORECASE)
 _VALID_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+# Fallback side order when the requested callout direction collides with target or siblings.
+_DIR_PRIORITY: dict[str, tuple[str, ...]] = {
+    "up": ("up", "down", "right", "left"),
+    "down": ("down", "up", "right", "left"),
+    "left": ("left", "right", "down", "up"),
+    "right": ("right", "left", "down", "up"),
+}
 
 
 # Resolve semantic palette role names inside `<span foreground="...">` attributes.
@@ -130,6 +145,74 @@ def _center_xy(mob: Any) -> tuple[float, float]:
     return (float(pos[0]), float(pos[1]))
 
 
+# Return True only when `target` is mounted inside `scene` (top-level or nested child).
+def _scene_has_mob(scene: Any, target: Any) -> bool:
+    """Walk `scene` mobjects and foregrounds to verify whether `target` is mounted."""
+    stack = [*getattr(scene, "mobjects", ()), *getattr(scene, "foreground_mobjects", ())]
+    seen: set[int] = set()
+    while stack:
+        m = stack.pop()
+        if m is not None and id(m) not in seen:
+            if id(m) == id(target):
+                return True
+            seen.add(id(m))
+            stack.extend(_children_of(m))
+    return False
+
+
+# Build a normalized BoundingBox from Manim world coordinates and active viewport.
+def _world_box(
+    b: tuple[float, float, float, float], vp: tuple[float, float, float, float]
+) -> BoundingBox:
+    """Convert `(xl, xr, yb, yt)` world bounds into a clamped normalized `BoundingBox`."""
+    x0, y0, x1, y1 = _normalize_bounds(b, vp)
+    return BoundingBox(x_min=x0, y_min=y0, x_max=x1, y_max=y1)
+
+
+# Resolve non-center target edge anchor and offset pill center along `direction`.
+def _select_callout_placement(
+    target: Any, direction: str, buff: float, pw: float, ph: float, layout: CanvasLayout
+) -> tuple[str, float, float, float, float, str, str, float, float]:
+    """Choose the best collision-free `(dir, cx, cy, fw, fh, t_m, p_m, t_dx, t_dy)`."""
+    tcx, tcy = _center_xy(target)
+    tw, th = _dim(target, "width", 1.0), _dim(target, "height", 0.6)
+    sc = get_active_scene()
+    if sc is not None and _scene_has_mob(sc, target):
+        cam_vp, _ = _resolve_camera_viewport(sc, layout)
+        obstacles = list(extract_scene_bounding_boxes(sc, layout))
+    else:
+        cam_vp, obstacles = (0.0, 0.0, layout.frame_width, layout.frame_height), []
+    t_box = _world_box((tcx - tw / 2, tcx + tw / 2, tcy - th / 2, tcy + th / 2), cam_vp)
+    obstacles = obstacles or [t_box]
+    # Try requested side first, then opposite/perpendicular sides and clearance offsets.
+    best: tuple[tuple[bool, float, float, int], Any] | None = None
+    rank = 0
+    for eb in (float(buff), min(float(buff), 0.16), float(buff) + 0.85, float(buff) + 1.70):
+        dx, dy = tw / 2 + eb + pw / 2, th / 2 + eb + ph / 2
+        specs = {
+            "up": ("get_top", 0.0, th / 2, 0.0, dy, "get_bottom"),
+            "down": ("get_bottom", 0.0, -th / 2, 0.0, -dy, "get_top"),
+            "left": ("get_left", -tw / 2, 0.0, -dx, 0.0, "get_right"),
+            "right": ("get_right", tw / 2, 0.0, dx, 0.0, "get_left"),
+        }
+        for cd in _DIR_PRIORITY[direction]:
+            t_m, t_dx, t_dy, ox, oy, p_m = specs[cd]
+            cx, cy, fw, fh = layout.clamp_box(tcx + ox, tcy + oy, pw, ph)
+            cb = _world_box((cx - fw / 2, cx + fw / 2, cy - fh / 2, cy + fh / 2), cam_vp)
+            m_iou = max((cb.iou(ob) for ob in obstacles), default=0.0)
+            m_cont = max((cb.containment(ob) for ob in obstacles), default=0.0)
+            t_iou = t_box.iou(cb)
+            cand = (cd, cx, cy, fw, fh, t_m, p_m, t_dx, t_dy)
+            if m_iou == 0.0 and m_cont == 0.0 and t_iou == 0.0:
+                return cand
+            sc_t = (m_iou > 0.15 or m_cont > 0.35, round(max(m_iou, m_cont * 0.45), 6), t_iou, rank)
+            if best is None or sc_t < best[0]:
+                best = (sc_t, cand)
+            rank += 1
+    assert best is not None
+    return best[1]  # type: ignore[no-any-return]
+
+
 def callout_pointer(
     target: Any,
     label: str,
@@ -206,29 +289,25 @@ def callout_pointer(
         corner_radius=0.12,
     )
 
-    # Resolve non-center target edge anchor and offset pill center along `direction`.
-    tcx, tcy = _center_xy(target)
-    tw, th = _dim(target, "width", 1.0), _dim(target, "height", 0.6)
-    anchor_map: dict[str, tuple[str, float, float, float, float, str]] = {
-        "up": ("get_top", 0.0, th / 2.0, 0.0, th / 2.0 + buff + pill_h / 2.0, "get_bottom"),
-        "down": ("get_bottom", 0.0, -th / 2.0, 0.0, -(th / 2.0 + buff + pill_h / 2.0), "get_top"),
-        "left": ("get_left", -tw / 2.0, 0.0, -(tw / 2.0 + buff + pill_w / 2.0), 0.0, "get_right"),
-        "right": ("get_right", tw / 2.0, 0.0, tw / 2.0 + buff + pill_w / 2.0, 0.0, "get_left"),
-    }
-    t_method, t_dx, t_dy, off_x, off_y, p_method = anchor_map[direction]
+    # Pick the best collision-free callout side inside CanvasLayout safe bounds.
+    best_dir, cx, cy, fitted_w, fitted_h, t_method, p_method, t_dx, t_dy = (
+        _select_callout_placement(target, direction, buff, pill_w, pill_h, layout)
+    )
     target_anchor = _anchor(target, t_method, t_dx, t_dy)
-
-    # Clamp callout pill center and dimensions strictly inside CanvasLayout safe bounds.
-    cx, cy, fitted_w, fitted_h = layout.clamp_box(tcx + off_x, tcy + off_y, pill_w, pill_h)
     if fitted_w < pill_w and pill_w > 0.0 and callable(getattr(pill, "scale", None)):
         pill.scale(fitted_w / pill_w)
     pill.move_to([cx, cy, 0.0])
 
     # Anchor pointer arrow from facing pill border to target border (excluded from telemetry).
-    p_dx = {"left": fitted_w / 2.0, "right": -fitted_w / 2.0}.get(direction, 0.0)
-    p_dy = {"up": -fitted_h / 2.0, "down": fitted_h / 2.0}.get(direction, 0.0)
+    p_dx = {"left": fitted_w / 2.0, "right": -fitted_w / 2.0}.get(best_dir, 0.0)
+    p_dy = {"up": -fitted_h / 2.0, "down": fitted_h / 2.0}.get(best_dir, 0.0)
     pill_anchor = _anchor(pill, p_method, p_dx, p_dy)
-    arrow = manim.Arrow(pill_anchor, target_anchor, buff=0.08, color=pal.accent_secondary)
+    gap = math.hypot(
+        float(pill_anchor[0]) - float(target_anchor[0]),
+        float(pill_anchor[1]) - float(target_anchor[1]),
+    )
+    arrow_buff = min(0.08, max(0.01, gap * 0.25))
+    arrow = manim.Arrow(pill_anchor, target_anchor, buff=arrow_buff, color=pal.accent_secondary)
     arrow._lucidia_ignore_telemetry = True
     return manim.Group(pill, arrow)
 

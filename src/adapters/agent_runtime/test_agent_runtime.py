@@ -1325,6 +1325,42 @@ def test_ollama_tool_call_id_and_skill_resource_guard_plugin() -> None:
     assert softened["error_type"] == "RESOURCE_NOT_FOUND"
     assert "do NOT call escalate_to_human" in softened["message"]
 
+    # Text-only guard blocks premature post-skill readiness escalations and strips tools.
+    cg, run = SkillResourceGuardPlugin(text_only_completion=True), asyncio.run
+    ls_t, esc_t = SimpleNamespace(name="load_skill"), SimpleNamespace(name="escalate_to_human")
+    assert (
+        run(cg.before_tool_callback(tool=ls_t, tool_args={"name": "s"}, tool_context=None)) is None
+    )
+    ok_a = {"reason": "Contradictory brief constraints", "attempted_fixes": []}
+    assert run(cg.before_tool_callback(tool=esc_t, tool_args=ok_a, tool_context=None)) is None
+    prem = {"reason": "Reviewed CameraStage skill; proceed to scene", "attempted_fixes": []}
+    blk = run(cg.before_tool_callback(tool=esc_t, tool_args=prem, tool_context=None))
+    assert blk is not None and blk["error_type"] == "PREMATURE_ESCALATION_BLOCKED"
+    req_c: Any = SimpleNamespace(config=SimpleNamespace(tools=["a"]))
+    assert run(cg.before_model_callback(callback_context=None, llm_request=req_c)) is None
+    assert req_c.config.tools == []
+    # Default non-text-only guard leaves tools intact.
+    req_d: Any = SimpleNamespace(config=SimpleNamespace(tools=["a"]))
+    assert run(plugin.before_model_callback(callback_context=None, llm_request=req_d)) is None
+    assert req_d.config.tools == ["a"]
+    # Allow SKILL.md + 4 craft references before forcing text-only turn on the 5th unique load.
+    cg5 = SkillResourceGuardPlugin(text_only_completion=True)
+    for i in range(4):
+        assert (
+            run(cg5.before_tool_callback(tool=ls_t, tool_args={"name": f"r{i}"}, tool_context=None))
+            is None
+        )
+    req_4: Any = SimpleNamespace(config=SimpleNamespace(tools=["t"]))
+    assert run(cg5.before_model_callback(callback_context=None, llm_request=req_4)) is None
+    assert req_4.config.tools == ["t"]
+    assert (
+        run(cg5.before_tool_callback(tool=ls_t, tool_args={"name": "r4"}, tool_context=None))
+        is None
+    )
+    req_5: Any = SimpleNamespace(config=SimpleNamespace(tools=["t"]))
+    assert run(cg5.before_model_callback(callback_context=None, llm_request=req_5)) is None
+    assert req_5.config.tools == []
+
     normal = asyncio.run(
         plugin.after_tool_callback(
             tool=lsr_tool,
