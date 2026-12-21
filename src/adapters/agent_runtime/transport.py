@@ -101,6 +101,7 @@ class StudioChatTransport(Protocol):
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
         think: bool | None = None,
+        thinking_token_budget: int | None = None,
     ) -> ChatResponse:
         """Execute one multi-turn chat completion against `endpoint`."""
         ...
@@ -115,14 +116,22 @@ def _to_ollama_messages(messages: Sequence[ChatMessage]) -> list[dict[str, objec
         if msg.images:
             row["images"] = [base64.b64encode(img).decode("ascii") for img in msg.images]
         if msg.role == "assistant" and msg.tool_calls:
-            # Strip leaked thinking/channel text on assistant tool-call turns.
+            # Strip leaked thinking/channel text while preserving call IDs for Ollama renderers.
             row["content"] = ""
-            row["tool_calls"] = [
-                {"function": {"name": tc.name, "arguments": dict(tc.arguments)}}
-                for tc in msg.tool_calls
-            ]
-        if msg.role == "tool" and msg.tool_name:
-            row["tool_name"] = msg.tool_name
+            serialized_calls: list[dict[str, object]] = []
+            for tc in msg.tool_calls:
+                entry: dict[str, object] = {
+                    "function": {"name": tc.name, "arguments": dict(tc.arguments)}
+                }
+                if tc.call_id:
+                    entry["id"] = tc.call_id
+                serialized_calls.append(entry)
+            row["tool_calls"] = serialized_calls
+        if msg.role == "tool":
+            if msg.tool_name:
+                row["tool_name"] = msg.tool_name
+            if msg.tool_call_id:
+                row["tool_call_id"] = msg.tool_call_id
         out.append(row)
     return out
 
@@ -288,6 +297,7 @@ class DefaultStudioChatTransport:
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
         think: bool | None = None,
+        thinking_token_budget: int | None = None,
     ) -> ChatResponse:
         """Dispatch a multi-turn completion to Gemini or loopback-validated Ollama.
 
@@ -296,8 +306,10 @@ class DefaultStudioChatTransport:
             messages: Ordered multi-turn `ChatMessage` sequence.
             tools: Optional tool declarations exposed to the model.
             json_mode: When True and `tools` is empty, request strict JSON formatting.
-            think: Optional Ollama thinking flag (`None` keeps transport default;
-                ignored by the Gemini backend).
+            think: Optional thinking flag (forced `False` on local Ollama when `True`;
+                forwarded to Gemini when enabled).
+            thinking_token_budget: Optional bounded thinking token budget (`0..8192`)
+                applied only on cloud Gemini when `think=True`.
 
         Returns:
             Normalized `ChatResponse`.
@@ -315,6 +327,8 @@ class DefaultStudioChatTransport:
                 messages=messages,
                 tools=tools,
                 json_mode=json_mode,
+                think=think,
+                thinking_token_budget=thinking_token_budget,
             )
         if endpoint.provider == "ollama":
             return await self._call_ollama(endpoint, messages, tools, json_mode, think=think)
@@ -345,14 +359,18 @@ class DefaultStudioChatTransport:
             await self.unload_ollama_model(prev_model, base_url=prev_url)
         # Record target before POST so retries/consecutive turns never trigger unloads.
         self._last_ollama_target = current_target
+        options: dict[str, object] = {
+            "temperature": endpoint.temperature,
+            "num_predict": _DEFAULT_OLLAMA_NUM_PREDICT,
+        }
+        # Scale Ollama context window strictly when GPU-tier profile specifies num_ctx.
+        if endpoint.num_ctx is not None:
+            options["num_ctx"] = endpoint.num_ctx
         payload: dict[str, object] = {
             "model": endpoint.model_name,
             "messages": _to_ollama_messages(messages),
             "stream": False,
-            "options": {
-                "temperature": endpoint.temperature,
-                "num_predict": _DEFAULT_OLLAMA_NUM_PREDICT,
-            },
+            "options": options,
         }
         # Omit format='json' whenever tools are active to preserve tool parsing.
         if tools:
@@ -369,9 +387,12 @@ class DefaultStudioChatTransport:
             ]
         elif json_mode:
             payload["format"] = "json"
-        # Respect explicit per-agent think setting; default to False only when tool-less.
-        if think is not None:
-            payload["think"] = think
+        # Force think=False on local Ollama whenever think=True is requested (R1 guardrail).
+        effective_think = False if think is True else think
+        if think is True:
+            _logger.debug("Forcing think=False on local Ollama endpoint %s", endpoint.model_name)
+        if effective_think is not None:
+            payload["think"] = effective_think
         elif not tools:
             payload["think"] = False
 

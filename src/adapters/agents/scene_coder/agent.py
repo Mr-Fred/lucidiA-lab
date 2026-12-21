@@ -9,7 +9,10 @@ from pathlib import Path
 
 from src.adapters.agent_runtime import AgentBundle, AgentRequest, load_agent_bundle
 from src.adapters.agents import AgentRunContext, raise_on_control, run_slice
-from src.adapters.agents.scene_coder.schemas import build_scene_coder_prompt
+from src.adapters.agents.scene_coder.schemas import (
+    build_scene_coder_prompt,
+    cap_repair_feedback,
+)
 from src.adapters.agents.scene_coder.tools import check_scene_source, extract_python_block
 from src.studio import models as sm
 from src.studio.exceptions import HumanEscalationError, StaticGuardError
@@ -21,6 +24,18 @@ _BUNDLE_DIR = Path(__file__).resolve().parent
 _MAX_DRAFTS = 3
 # Pattern identifying line-numbered AST/lint diagnostics invalidated by a newer draft.
 _LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
+# Markers identifying recoverable skill-resource probing escalations from ADK tool responses.
+_SKILL_RESOURCE_ESCALATION_RE = re.compile(
+    r"resource_not_found|assets/|scripts/|template\.txt|load_skill|skill resource",
+    re.IGNORECASE,
+)
+
+
+# Return True when a Try-1 escalation stems from a missing optional skill resource.
+def _is_recoverable_skill_escalation(err: HumanEscalationError) -> bool:
+    """Detect recoverable missing-skill-resource escalations so retries continue."""
+    combined = " ".join((str(err), *err.attempted_fixes))
+    return _SKILL_RESOURCE_ESCALATION_RE.search(combined) is not None
 
 
 # Strip stale line-numbered lint diagnostics once a newer candidate source replaces prior_source.
@@ -72,14 +87,14 @@ async def run_scene_coder(
         Static-guard and lint-verified Manim scene Python source string.
 
     Raises:
-        HumanEscalationError: If the agent invokes `escalate_to_human`.
+        HumanEscalationError: If the agent invokes `escalate_to_human` with no prior source.
         StaticGuardError: If `_MAX_DRAFTS` consecutive drafts fail static verification.
         StudioError: On transport or fail-closed runtime errors.
     """
     # Bounded draft verification loop lives inside this Layer 2 slice, never Layer 3 facade.
-    cur_src, cur_fb = prior_source, list(repair_feedback)
+    cur_src, cur_fb = prior_source, cap_repair_feedback(repair_feedback)
     allowed_keys = tuple(script_pack.strings)
-    for _ in range(_MAX_DRAFTS):
+    for draft_idx in range(_MAX_DRAFTS):
         prompt = build_scene_coder_prompt(
             blueprint,
             script_pack,
@@ -90,28 +105,44 @@ async def run_scene_coder(
         res = await run_slice(_bundle(), AgentRequest(user_prompt=prompt), endpoint, ctx)
         try:
             raise_on_control(res)
-        except HumanEscalationError as err:
-            # Attach the latest candidate draft when escalating so rescue retries keep source.
-            if cur_src is not None and err.candidate_source is None:
-                raise HumanEscalationError(
-                    err.reason, err.attempted_fixes, candidate_source=cur_src
-                ) from err
-            raise
+        except HumanEscalationError as esc_err:
+            # Recover from Try-1 missing-skill-resource escalations instead of aborting.
+            if cur_src is None and not _is_recoverable_skill_escalation(esc_err):
+                raise
+            if cur_src is None:
+                directive = (
+                    "Do NOT probe missing skill assets or call escalate_to_human; "
+                    "emit one complete ```python Scene block using your prompt and SKILL.md."
+                )
+            else:
+                # Block premature escalation during prior_source repairs and force a code draft.
+                directive = (
+                    "Do NOT call escalate_to_human while repairing prior_source; "
+                    "fix the listed issues directly and reply with one complete ```python block."
+                )
+            cur_fb = cap_repair_feedback([*cur_fb, directive])
+            if draft_idx < _MAX_DRAFTS - 1:
+                continue
+            break
         code = extract_python_block(res.final_text)
         if code is None:
             # Prompt for a clean fenced Python script when only prose was returned.
             base_fb = _filter_non_line_feedback(cur_fb) if cur_src else cur_fb
-            cur_fb = [
-                *base_fb,
-                "Reply with exactly ONE complete ```python fenced block containing "
-                "the full Scene source and nothing else.",
-            ]
+            cur_fb = cap_repair_feedback(
+                [
+                    *base_fb,
+                    "Reply with exactly ONE complete ```python fenced block containing "
+                    "the full Scene source and nothing else.",
+                ]
+            )
             continue
         chk = check_scene_source(code, blueprint.visual_style, allowed_keys)
         if chk.get("ok"):
             return code
         cur_src = code
-        cur_fb = [*_filter_non_line_feedback(repair_feedback), *chk["issues"], *chk["fix_hints"]]
+        cur_fb = cap_repair_feedback(
+            [*_filter_non_line_feedback(cur_fb), *chk["issues"], *chk["fix_hints"]]
+        )
     raise StaticGuardError(
         f"scene_coder produced no verified scene after {_MAX_DRAFTS} drafts: "
         f"{' | '.join(str(x) for x in cur_fb[-5:])}",

@@ -1,40 +1,52 @@
 """Concrete Studio TTS & Whisper ASR adapters (`src.adapters.studio_audio_adapter`).
 
 Implements `TtsPort` (`PiperTtsAdapter` via scrubbed `shell=False` subprocess +
-`StudioTtsAdapter` routing `"piper"` or lazy `google.genai` TTS with phonetic
-glossary substitution and budget logging) and `AudioTranscriptionPort`
-(`LocalFasterWhisperAdapter` with injectable transcriber seam).
+`StudioTtsAdapter` routing `"kokoro"`, `"piper"`, or lazy `google.genai` TTS
+with per-beat stitching, phonetic glossary substitution, and budget logging)
+and `AudioTranscriptionPort` (`LocalFasterWhisperAdapter`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import importlib
-import io
 import logging
 import os
 import re
-import tempfile
 import uuid
-import wave
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
 from src.adapters.manim_renderer_adapter import (
     DefaultSubprocessRunner,
     SubprocessRunner,
     build_scrubbed_env,
 )
 from src.adapters.studio_json_transport import redact_secret
+from src.adapters.wav_stitcher import (
+    DEFAULT_INTER_BEAT_PAUSE_SECONDS,
+    DEFAULT_TAIL_SILENCE_SECONDS,
+    apply_phonetic_glossary,
+    atomic_write_bytes,
+    compose_beat_texts,
+    compose_narration_text,
+    estimate_word_alignment,
+    measure_wav_duration_seconds,
+    pcm16_to_wav_bytes,
+    resolve_audio_output_path,
+    stitch_beat_wavs,
+    validate_cadence_seconds,
+)
 from src.curation.content_models import BudgetUsageEntry
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.curation.locale_policy import validate_bcp47_locale
 from src.ports.storage_port import StoragePort
-from src.ports.studio_port import AudioTranscriptionResult, TtsSynthesisResult
+from src.ports.studio_port import AudioTranscriptionResult, TtsPort, TtsSynthesisResult
 from src.studio.exceptions import AudioQaError, ModelRoutingError
-from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
+from src.studio.locale_pack import LocalizedScriptPack
 from src.studio.model_routing import ModelEndpointSpec
 from src.studio.models import AlignmentTrack, WordTiming
 
@@ -55,193 +67,13 @@ _DEFAULT_PIPER_VOICES: dict[str, str] = {
 type GeminiTtsSynthFn = Callable[[str, ModelEndpointSpec], Awaitable[bytes]]
 type WhisperTranscriberFn = Callable[[str, str], tuple[str, Sequence[WordTiming], float]]
 
-
-# Apply longest-first phonetic substitutions before TTS narration synthesis.
-def apply_phonetic_glossary(text: str, glossary: Sequence[PhoneticEntry]) -> str:
-    """Apply deterministic longest-first phonetic substitutions for TTS clarity.
-
-    Args:
-        text: Localized narration prose normalized to Unicode NFC.
-        glossary: Sequence of `PhoneticEntry(term, display, tts_hint)` entries.
-
-    Returns:
-        NFC-normalized text with matching technical terms replaced by `tts_hint`.
-    """
-    normalized = normalize_unicode_nfc(text)
-    if not glossary or not normalized.strip():
-        return normalized
-    # Map both canonical English `term` and localized `display` longest-first.
-    replacements = {
-        cleaned: entry.tts_hint
-        for entry in glossary
-        for surface in (entry.term, entry.display)
-        if (cleaned := normalize_unicode_nfc(surface).strip())
-    }
-    if not replacements:
-        return normalized
-    # Compile single-pass regex preserving word boundaries around alphanumeric terms.
-    ordered = sorted(replacements, key=lambda s: (-len(s), s))
-    pats = [
-        (r"(?<!\w)" if re.match(r"\w", k[0]) else "")
-        + re.escape(k)
-        + (r"(?!\w)" if re.match(r"\w", k[-1]) else "")
-        for k in ordered
-    ]
-    return re.compile("|".join(pats)).sub(lambda m: replacements[m.group(0)], normalized)
-
-
-# Concatenate ordered localized beats and substitute phonetic glossary entries.
-def _compose_narration_text(script_pack: LocalizedScriptPack) -> str:
-    """Assemble glossary-substituted narration prose across all localized beats.
-
-    Args:
-        script_pack: Validated `LocalizedScriptPack` for one locale.
-
-    Returns:
-        Single narration string ready for TTS synthesis.
-
-    Raises:
-        AudioQaError: If no non-blank narration text is available.
-    """
-    joined = " ".join(v.strip() for v in script_pack.narration_beats.values() if v.strip())
-    if not joined:
-        raise AudioQaError(f"LocalizedScriptPack({script_pack.locale!r}) has no narration beats.")
-    return apply_phonetic_glossary(joined, script_pack.phonetic_glossary)
-
-
-# Read RIFF WAV header without decoding PCM samples or spawning ffprobe.
-def _measure_wav_duration_seconds(wav_path: Path) -> float:
-    """Measure WAV audio duration safely using Python's stdlib `wave` module.
-
-    Args:
-        wav_path: Path to an existing RIFF WAV file.
-
-    Returns:
-        Positive finite duration in seconds.
-
-    Raises:
-        AudioQaError: If the WAV file is missing, unreadable, or has zero duration.
-    """
-    try:
-        with wave.open(str(wav_path), "rb") as wav_file:
-            rate, frames = wav_file.getframerate(), wav_file.getnframes()
-    except (OSError, wave.Error, EOFError) as err:
-        raise AudioQaError(f"Invalid WAV artifact at {wav_path}: {err}") from err
-    if rate <= 0 or frames <= 0:
-        raise AudioQaError(f"WAV artifact {wav_path} has non-positive duration.")
-    return round(float(frames) / float(rate), 6)
-
-
-# Atomically write audio bytes inside `root` after traversal containment verification.
-def _atomic_write_bytes(path: Path, root: Path, payload: bytes) -> Path:
-    """Atomically write binary audio bytes inside `root` with containment checks.
-
-    Args:
-        path: Destination path inside `root`.
-        root: Allowed directory boundary.
-        payload: Non-empty binary audio bytes.
-
-    Returns:
-        Resolved written `Path`.
-
-    Raises:
-        AudioQaError: If `path` escapes `root`, `payload` is empty, or write fails.
-    """
-    # Keep only safe regular files within allowed root boundaries.
-    if not payload:
-        raise AudioQaError("Audio synthesis returned empty audio bytes.")
-    base, target = root.resolve(), path.resolve()
-    if not target.is_relative_to(base):
-        raise AudioQaError(f"Audio output path {target} escapes output_dir {base}.")
-    tmp_name: str | None = None
-    # Write to a closed same-directory temporary file before atomic os.replace.
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "wb", dir=target.parent, prefix=".tmp-", delete=False
-        ) as f:
-            tmp_name = f.name
-            f.write(payload)
-            f.flush()
-        os.replace(tmp_name, target)
-    except OSError as err:
-        if tmp_name is not None:
-            Path(tmp_name).unlink(missing_ok=True)
-        raise AudioQaError(f"Failed writing audio artifact {target}: {err}") from err
-    return target
-
-
-# Wrap raw mono 24 kHz PCM16 bytes only when a RIFF WAV header is absent.
-def _pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 24000) -> bytes:
-    """Wrap raw mono 16-bit PCM bytes into a standard RIFF WAV container.
-
-    Args:
-        pcm_bytes: Raw little-endian PCM16 samples (or an existing RIFF WAV header).
-        sample_rate: Sampling rate in Hz when wrapping raw PCM.
-
-    Returns:
-        Valid RIFF WAV byte payload.
-    """
-    if pcm_bytes.startswith(b"RIFF"):
-        return pcm_bytes
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm_bytes)
-    return buf.getvalue()
-
-
-# Build a uniform monotonic AlignmentTrack across spoken tokens and WAV duration.
-def _estimate_word_alignment(locale: str, spoken_text: str, duration: float) -> AlignmentTrack:
-    """Distribute spoken words uniformly across `duration` into a monotonic track.
-
-    Args:
-        locale: Canonical BCP-47 locale tag.
-        spoken_text: Substituted narration prose.
-        duration: Measured WAV duration in seconds (`> 0.0`).
-
-    Returns:
-        Frozen `AlignmentTrack` bounded by `duration`.
-    """
-    tokens = [tok for tok in spoken_text.split() if tok.strip()] or ["lucidia"]
-    step = float(duration) / float(len(tokens))
-    words: list[WordTiming] = []
-    # Clamp consecutive boundaries so rounding never violates strict monotonic order.
-    for idx, tok in enumerate(tokens):
-        start = round(float(idx) * step, 6)
-        end = float(duration) if idx == len(tokens) - 1 else round(float(idx + 1) * step, 6)
-        words.append(WordTiming(word=tok, start=start, end=max(start, end)))
-    return AlignmentTrack(locale=locale, words=tuple(words), total_duration_seconds=float(duration))
-
-
-# Resolve traversal-safe WAV output paths per locale and brief slug.
-def _resolve_audio_output_path(
-    script_pack: LocalizedScriptPack, output_dir: str | None, default_dir: str
-) -> tuple[Path, Path]:
-    """Resolve and containment-check the destination WAV path for a locale pack.
-
-    Args:
-        script_pack: Source `LocalizedScriptPack` supplying `brief_id` and `locale`.
-        output_dir: Optional caller-supplied directory path.
-        default_dir: Adapter default output directory.
-
-    Returns:
-        Tuple of `(resolved_root_dir, resolved_wav_path)`.
-
-    Raises:
-        AudioQaError: If `brief_id` fails slug safety or path escapes `output_dir`.
-    """
-    # Enforce strict slug safety and root-relative containment for audio files.
-    if _SAFE_SLUG_RE.fullmatch(script_pack.brief_id) is None or ".." in script_pack.brief_id:
-        raise AudioQaError(f"Unsafe brief_id for audio artifact: {script_pack.brief_id!r}")
-    locale = validate_bcp47_locale(script_pack.locale)
-    base_dir = Path((output_dir or default_dir).strip()).resolve()
-    wav_path = (base_dir / locale / f"{script_pack.brief_id}.wav").resolve()
-    if not wav_path.is_relative_to(base_dir):
-        raise AudioQaError(f"Audio output path {wav_path} escapes {base_dir}.")
-    return base_dir, wav_path
+# Legacy private helper aliases preserved for backward compatibility.
+_atomic_write_bytes = atomic_write_bytes
+_compose_narration_text = compose_narration_text
+_estimate_word_alignment = estimate_word_alignment
+_measure_wav_duration_seconds = measure_wav_duration_seconds
+_pcm16_to_wav_bytes = pcm16_to_wav_bytes
+_resolve_audio_output_path = resolve_audio_output_path
 
 
 # Resolve locale-appropriate Piper `.onnx` model path safely within `models_dir`.
@@ -282,7 +114,7 @@ def _resolve_piper_model_arg(
 class PiperTtsAdapter:
     """Local zero-cost Piper TTS adapter invoking `piper` via scrubbed `shell=False`."""
 
-    # Validate timeout bounds and configure optional model directory/voice map.
+    # Validate timeout and cadence bounds; configure optional model directory/voice map.
     def __init__(
         self,
         *,
@@ -292,6 +124,8 @@ class PiperTtsAdapter:
         timeout_seconds: float = 60.0,
         models_dir: str | Path | None = None,
         locale_voices: Mapping[str, str] | None = None,
+        inter_beat_pause_seconds: float = DEFAULT_INTER_BEAT_PAUSE_SECONDS,
+        tail_silence_seconds: float = DEFAULT_TAIL_SILENCE_SECONDS,
     ) -> None:
         """Initialize the sandboxed local Piper TTS adapter.
 
@@ -302,9 +136,11 @@ class PiperTtsAdapter:
             timeout_seconds: Subprocess timeout cap (`<= 60.0` seconds).
             models_dir: Optional directory containing `<voice>.onnx` Piper models.
             locale_voices: Optional locale/language to Piper voice stem overrides.
+            inter_beat_pause_seconds: Silence inserted between consecutive beats.
+            tail_silence_seconds: Silence appended after the final narration beat.
 
         Raises:
-            AudioQaError: If `timeout_seconds` is outside `(0.0, 60.0]`.
+            AudioQaError: If `timeout_seconds` is outside `(0.0, 60.0]` or cadence is invalid.
         """
         # Reject bools, NaN/Inf, and timeouts exceeding the 60s sandbox ceiling.
         if isinstance(timeout_seconds, bool) or not (0.0 < timeout_seconds <= 60.0):
@@ -315,6 +151,12 @@ class PiperTtsAdapter:
         env_dir = os.environ.get("PIPER_MODELS_DIR") or "data/models/piper"
         self._models_dir = Path(models_dir if models_dir is not None else env_dir)
         self._locale_voices = {**_DEFAULT_PIPER_VOICES, **(locale_voices or {})}
+        self._inter_beat_pause_seconds = validate_cadence_seconds(
+            inter_beat_pause_seconds, "inter_beat_pause_seconds"
+        )
+        self._tail_silence_seconds = validate_cadence_seconds(
+            tail_silence_seconds, "tail_silence_seconds"
+        )
 
     async def synthesize_narration(
         self,
@@ -323,7 +165,7 @@ class PiperTtsAdapter:
         *,
         output_dir: str | None = None,
     ) -> TtsSynthesisResult:
-        """Synthesize spoken narration locally using scrubbed `piper` subprocesses.
+        """Synthesize per-beat narration locally using scrubbed `piper` subprocesses.
 
         Args:
             script_pack: Validated `LocalizedScriptPack` with beats and phonetic hints.
@@ -331,47 +173,53 @@ class PiperTtsAdapter:
             output_dir: Optional directory prefix for the generated `.wav` file.
 
         Returns:
-            `TtsSynthesisResult` carrying the WAV path and initial `AlignmentTrack`.
+            `TtsSynthesisResult` carrying the stitched WAV path and `AlignmentTrack`.
 
         Raises:
             AudioQaError: If `piper` exits non-zero or produces an invalid WAV file.
         """
-        # Build localized narration string and resolve traversal-safe WAV path.
-        spoken = _compose_narration_text(script_pack)
-        base_dir, wav_path = _resolve_audio_output_path(
+        # Extract ordered per-beat texts and resolve traversal-safe destination path.
+        beats = compose_beat_texts(script_pack)
+        base_dir, wav_path = resolve_audio_output_path(
             script_pack, output_dir, self._default_output_dir
         )
         wav_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_wav = wav_path.with_name(f".tmp-{uuid.uuid4().hex[:8]}.wav")
         model_arg = _resolve_piper_model_arg(
             script_pack.locale, endpoint.model_name, self._models_dir, self._locale_voices
         )
-        # Spawn Piper with shell=False, <= 60s timeout, and scrubbed child env.
-        try:
-            argv = [self._piper_bin, "--model", model_arg, "--output_file", str(tmp_wav)]
-            res = await self._runner.run(
-                argv,
-                cwd=wav_path.parent,
-                env=build_scrubbed_env(),
-                timeout_seconds=self._timeout_seconds,
-                input_text=spoken,
-            )
-            if res.returncode != 0:
-                raise AudioQaError(f"Piper TTS failed (rc={res.returncode}): {res.stderr}")
-            if not tmp_wav.is_file():
-                raise AudioQaError(f"Piper TTS did not emit output WAV at {tmp_wav}.")
-            os.replace(tmp_wav, wav_path)
-        except OSError as err:
-            raise AudioQaError(f"Failed moving Piper WAV {wav_path}: {err}") from err
-        finally:
-            tmp_wav.unlink(missing_ok=True)
-        if not wav_path.resolve().is_relative_to(base_dir):
-            raise AudioQaError(f"Audio output path {wav_path} escaped {base_dir}.")
-        # Measure emitted WAV duration and synthesize uniform word timings.
-        dur = _measure_wav_duration_seconds(wav_path)
-        return TtsSynthesisResult(
-            str(wav_path), _estimate_word_alignment(script_pack.locale, spoken, dur)
+
+        # Synthesize each beat individually via shell=False subprocesses before stitching.
+        beat_chunks: list[tuple[str, str, bytes]] = []
+        for beat_id, beat_spoken in beats:
+            tmp_wav = wav_path.with_name(f".tmp-{uuid.uuid4().hex[:8]}.wav")
+            try:
+                argv = [self._piper_bin, "--model", model_arg, "--output_file", str(tmp_wav)]
+                res = await self._runner.run(
+                    argv,
+                    cwd=wav_path.parent,
+                    env=build_scrubbed_env(),
+                    timeout_seconds=self._timeout_seconds,
+                    input_text=beat_spoken,
+                )
+                if res.returncode != 0:
+                    raise AudioQaError(f"Piper TTS failed (rc={res.returncode}): {res.stderr}")
+                if not tmp_wav.is_file():
+                    raise AudioQaError(f"Piper TTS did not emit output WAV at {tmp_wav}.")
+                beat_chunks.append((beat_id, beat_spoken, tmp_wav.read_bytes()))
+            except OSError as err:
+                raise AudioQaError(f"Failed reading Piper beat WAV {tmp_wav}: {err}") from err
+            finally:
+                tmp_wav.unlink(missing_ok=True)
+
+        # Stitch beat WAVs with 0.45s pauses + 0.40s tail silence and write atomically.
+        stitched_wav, alignment = stitch_beat_wavs(
+            beat_chunks,
+            locale=script_pack.locale,
+            inter_beat_pause_seconds=self._inter_beat_pause_seconds,
+            tail_silence_seconds=self._tail_silence_seconds,
         )
+        written = atomic_write_bytes(wav_path, base_dir, stitched_wav)
+        return TtsSynthesisResult(str(written), alignment)
 
 
 # Lazy `google.genai` TTS helper with AFC disabled and secret redaction.
@@ -425,33 +273,58 @@ async def _default_gemini_tts_synth(spoken_text: str, endpoint: ModelEndpointSpe
         for part in getattr(content, "parts", ()) or ():
             data = getattr(getattr(part, "inline_data", None), "data", None)
             if isinstance(data, (bytes, bytearray)) and data:
-                return _pcm16_to_wav_bytes(bytes(data))
+                return pcm16_to_wav_bytes(bytes(data))
     raise AudioQaError(f"Gemini TTS {endpoint.model_name} returned no audio bytes.")
 
 
-# Unified TtsPort adapter routing local Piper or cloud Gemini TTS with budget logging.
+# Unified TtsPort adapter routing Kokoro, Piper, or cloud Gemini TTS with budget logging.
 class StudioTtsAdapter:
-    """Unified `TtsPort` routing `"piper"` or `"gemini"` with phonetic glossary and ledger."""
+    """Unified `TtsPort` routing `"kokoro"`, `"piper"`, or `"gemini"` with ledger."""
 
     def __init__(
         self,
         *,
         piper_adapter: PiperTtsAdapter | None = None,
+        kokoro_adapter: TtsPort | None = None,
         gemini_tts_fn: GeminiTtsSynthFn | None = None,
         storage: StoragePort | None = None,
         billing_month_fn: Callable[[], str] | None = None,
         default_output_dir: str = "data/studio/audio",
+        inter_beat_pause_seconds: float = DEFAULT_INTER_BEAT_PAUSE_SECONDS,
+        tail_silence_seconds: float = DEFAULT_TAIL_SILENCE_SECONDS,
     ) -> None:
-        """Configure local Piper delegation, Gemini TTS hook, and budget ledger logging.
+        """Configure local Kokoro/Piper delegation, Gemini TTS hook, and budget ledger.
 
         Args:
-            piper_adapter: Optional `PiperTtsAdapter` instance for local TTS.
+            piper_adapter: Optional `PiperTtsAdapter` instance for local TTS/fallback.
+            kokoro_adapter: Optional `KokoroTtsAdapter` (or `TtsPort`) for final TTS.
             gemini_tts_fn: Optional injectable async TTS synthesis callback.
             storage: Optional `StoragePort` receiving `BudgetUsageEntry` rows.
             billing_month_fn: Optional callable returning `YYYY-MM` billing period.
             default_output_dir: Default root directory for synthesized audio files.
+            inter_beat_pause_seconds: Silence inserted between consecutive beats.
+            tail_silence_seconds: Silence appended after the final narration beat.
+
+        Raises:
+            AudioQaError: If cadence durations are invalid.
         """
-        self._piper = piper_adapter or PiperTtsAdapter(default_output_dir=default_output_dir)
+        self._inter_beat_pause_seconds = validate_cadence_seconds(
+            inter_beat_pause_seconds, "inter_beat_pause_seconds"
+        )
+        self._tail_silence_seconds = validate_cadence_seconds(
+            tail_silence_seconds, "tail_silence_seconds"
+        )
+        self._piper = piper_adapter or PiperTtsAdapter(
+            default_output_dir=default_output_dir,
+            inter_beat_pause_seconds=self._inter_beat_pause_seconds,
+            tail_silence_seconds=self._tail_silence_seconds,
+        )
+        self._kokoro: TtsPort = kokoro_adapter or KokoroTtsAdapter(
+            piper_fallback=self._piper,
+            default_output_dir=default_output_dir,
+            inter_beat_pause_seconds=self._inter_beat_pause_seconds,
+            tail_silence_seconds=self._tail_silence_seconds,
+        )
         self._gemini_tts_fn: GeminiTtsSynthFn = gemini_tts_fn or _default_gemini_tts_synth
         self._storage = storage
         self._billing_month_fn = billing_month_fn or (lambda: datetime.now(UTC).strftime("%Y-%m"))
@@ -466,7 +339,7 @@ class StudioTtsAdapter:
         """
         if self._storage is None:
             return
-        # Record local Piper usage at USD 0.0 or Gemini TTS usage by character count.
+        # Record local Kokoro/Piper usage at USD 0.0 or Gemini usage by character count.
         usd = 0.0 if endpoint.zero_cost_local else round(char_count * _GEMINI_TTS_USD_PER_CHAR, 6)
         now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         entry = BudgetUsageEntry(
@@ -487,43 +360,63 @@ class StudioTtsAdapter:
         *,
         output_dir: str | None = None,
     ) -> TtsSynthesisResult:
-        """Apply `phonetic_glossary` and dispatch TTS synthesis to Piper or Gemini.
+        """Apply `phonetic_glossary` and dispatch per-beat TTS synthesis.
 
         Args:
             script_pack: Validated `LocalizedScriptPack` with narration beats.
-            endpoint: Resolved `ModelEndpointSpec` (`"piper"` or `"gemini"`).
+            endpoint: Resolved `ModelEndpointSpec` (`"kokoro"`, `"piper"`, or `"gemini"`).
             output_dir: Optional directory prefix for output `.wav` files.
 
         Returns:
             `TtsSynthesisResult` containing the `.wav` path and monotonic alignment.
 
         Raises:
-            ModelRoutingError: If `endpoint.provider` is neither `"piper"` nor `"gemini"`.
+            ModelRoutingError: If `endpoint.provider` is not a supported TTS provider.
             AudioQaError: If synthesis or WAV validation fails.
         """
-        # Build localized narration string and resolve traversal-safe WAV path.
-        spoken = _compose_narration_text(script_pack)
-        # Route local Piper synthesis via scrubbed subprocesses or cloud Gemini TTS.
+        beats = compose_beat_texts(script_pack)
+        char_count = sum(len(text) for _, text in beats)
+        # Route local Kokoro/Piper TTS at $0.00 or per-beat cloud Gemini TTS.
+        if endpoint.provider == "kokoro":
+            result = await self._kokoro.synthesize_narration(
+                script_pack, endpoint, output_dir=output_dir
+            )
+            self._record_tts_usage(endpoint, char_count)
+            return result
         if endpoint.provider == "piper":
             result = await self._piper.synthesize_narration(
                 script_pack, endpoint, output_dir=output_dir
             )
-            self._record_tts_usage(endpoint, len(spoken))
+            self._record_tts_usage(endpoint, char_count)
             return result
         if endpoint.provider != "gemini":
             raise ModelRoutingError(f"Unsupported TTS provider: {endpoint.provider!r}.")
 
-        raw_audio = await self._gemini_tts_fn(spoken, endpoint)
-        wav_bytes = _pcm16_to_wav_bytes(raw_audio)
-        base_dir, wav_path = _resolve_audio_output_path(
+        # Synthesize per-beat Gemini audio with bounded concurrency preserving beat order.
+        sem = asyncio.Semaphore(4)
+
+        async def _synth_one(beat_id: str, beat_spoken: str) -> tuple[str, str, bytes]:
+            """Synthesize one beat via Gemini TTS under the shared concurrency semaphore."""
+            async with sem:
+                raw_audio = await self._gemini_tts_fn(beat_spoken, endpoint)
+            return (beat_id, beat_spoken, pcm16_to_wav_bytes(raw_audio))
+
+        beat_chunks = list(
+            await asyncio.gather(*(_synth_one(bid, spoken) for bid, spoken in beats))
+        )
+
+        stitched_wav, alignment = stitch_beat_wavs(
+            beat_chunks,
+            locale=script_pack.locale,
+            inter_beat_pause_seconds=self._inter_beat_pause_seconds,
+            tail_silence_seconds=self._tail_silence_seconds,
+        )
+        base_dir, wav_path = resolve_audio_output_path(
             script_pack, output_dir, self._default_output_dir
         )
-        written = _atomic_write_bytes(wav_path, base_dir, wav_bytes)
-        dur = _measure_wav_duration_seconds(written)
-        self._record_tts_usage(endpoint, len(spoken))
-        return TtsSynthesisResult(
-            str(written), _estimate_word_alignment(script_pack.locale, spoken, dur)
-        )
+        written = atomic_write_bytes(wav_path, base_dir, stitched_wav)
+        self._record_tts_usage(endpoint, char_count)
+        return TtsSynthesisResult(str(written), alignment)
 
 
 # Local CPU forced-alignment adapter using lazy `faster_whisper` or test seam.

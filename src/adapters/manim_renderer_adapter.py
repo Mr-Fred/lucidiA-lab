@@ -26,9 +26,16 @@ from typing import Protocol, runtime_checkable
 
 from lucidia_manim_kit.layout import srt_from_alignment
 from src.adapters.ffmpeg_frame_telemetry import (
+    ContactSheetPlan,
     collect_gate_a_telemetry,
+    compute_contact_sheet_plan,
     resolve_manim_aspect_args,
     summarize_manim_stderr,
+)
+from src.adapters.ffmpeg_postprod import (
+    AudioPostProdConfig,
+    build_loudnorm_filter,
+    postprocess_audio,
 )
 from src.curation.locale_policy import validate_bcp47_locale
 from src.ports.studio_port import RenderResult
@@ -43,6 +50,8 @@ SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
     {"PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH"}
 )
 _MAX_SUBPROCESS_TIMEOUT_SECONDS = 60.0
+_MAX_PROMOTION_TIMEOUT_SECONDS = 300.0
+_DEFAULT_PROMOTION_TIMEOUT_SECONDS = 180.0
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 
@@ -113,11 +122,11 @@ def build_scrubbed_env(extra_pythonpath: str | None = None) -> dict[str, str]:
     return scrubbed
 
 
-# Enforce non-empty argv, <= 60s timeout, and allowlisted env keys pre-spawn.
+# Enforce non-empty argv, bounded timeout (<= 60s, or <= 300s for manim -qh), and safe env.
 def _validate_subprocess_args(
     argv: Sequence[str], env: Mapping[str, str], timeout_seconds: float
 ) -> tuple[list[str], dict[str, str], float]:
-    """Validate explicit `argv`, scrubbed `env`, and `<= 60s` timeout before spawn.
+    """Validate explicit `argv`, scrubbed `env`, and bounded timeout before spawn.
 
     Args:
         argv: Command argument sequence.
@@ -128,20 +137,22 @@ def _validate_subprocess_args(
         Tuple of `(argv_list, env_dict, float_timeout)`.
 
     Raises:
-        RenderError: If `argv` is invalid, `timeout_seconds` exceeds `60s`, or
-            `env` contains non-allowlisted keys.
+        RenderError: If `argv` is invalid, `timeout_seconds` exceeds the command's
+            cap (`60s` general, `300s` for `manim -qh`), or `env` contains disallowed keys.
     """
     if isinstance(argv, (str, bytes)) or not argv or any(not str(a) for a in argv):
         raise RenderError("Subprocess argv must be a non-empty sequence of non-blank strings.")
+    # Allow extended timeout strictly for final -qh Manim production renders.
+    is_manim_qh = "-qh" in argv[1:] and any("manim" in Path(str(a)).name.lower() for a in argv[:3])
+    max_timeout = _MAX_PROMOTION_TIMEOUT_SECONDS if is_manim_qh else _MAX_SUBPROCESS_TIMEOUT_SECONDS
     if (
         isinstance(timeout_seconds, bool)
         or not math.isfinite(timeout_seconds)
         or timeout_seconds <= 0.0
-        or timeout_seconds > _MAX_SUBPROCESS_TIMEOUT_SECONDS
+        or timeout_seconds > max_timeout
     ):
         raise RenderError(
-            f"Subprocess timeout must be in (0, {_MAX_SUBPROCESS_TIMEOUT_SECONDS}], "
-            f"got {timeout_seconds!r}."
+            f"Subprocess timeout must be in (0, {max_timeout}], got {timeout_seconds!r}."
         )
     disallowed = set(env.keys()) - SAFE_SUBPROCESS_ENV_KEYS
     if disallowed:
@@ -245,6 +256,87 @@ def _atomic_write_text(path: Path, root: Path, content: str) -> Path:
     return target
 
 
+# Escape colons, apostrophes, backslashes, and percents for FFmpeg drawtext labels.
+def _escape_drawtext_label(label: str) -> str:
+    """Escape `drawtext` control characters (`\\`, `:`, `'`, `%`) safely."""
+    return label.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+
+
+# Construct FFmpeg argv for either legacy 2x2 uniform sheets or multi-beat Nx2 sheets.
+def _build_contact_sheet_cmd(
+    *,
+    ffmpeg_bin: str,
+    final_mp4: Path,
+    sheet_png: Path,
+    telemetry_gray: Path,
+    plan: ContactSheetPlan,
+    effective_dur: float,
+    luma_w: int,
+    luma_h: int,
+    include_drawtext: bool,
+) -> list[str]:
+    """Build FFmpeg args for contact sheet PNG and raw grayscale luma telemetry."""
+    if plan.use_uniform_fps:
+        sample_fps = round(4.0 / effective_dur, 6)
+        return [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(final_mp4),
+            "-vf",
+            f"fps={sample_fps:.6f},scale={plan.tile_scale},"
+            f"tile={plan.tile_layout}:padding=8:margin=8:color=0x334155",
+            "-frames:v",
+            "1",
+            str(sheet_png),
+            "-vf",
+            f"fps={sample_fps:.6f},scale={luma_w}:{luma_h},format=gray",
+            "-frames:v",
+            "4",
+            "-f",
+            "rawvideo",
+            str(telemetry_gray),
+        ]
+
+    # Select one frame at each beat midpoint timestamp using non-repeating edge triggers.
+    select_terms = [
+        f"(isnan(prev_t)+lt(prev_t,{ts:.3f}))*gte(t,{ts:.3f})" for ts in plan.sample_times
+    ]
+    select_vf = f"select='{'+'.join(select_terms)}'"
+    sheet_chain: list[str] = [select_vf, f"scale={plan.tile_scale}"]
+    if include_drawtext:
+        for idx, label in enumerate(plan.beat_labels):
+            escaped = _escape_drawtext_label(label)
+            sheet_chain.append(
+                f"drawtext=text='{escaped}':enable='eq(n,{idx})'"
+                ":fontcolor=white:fontsize=11:box=1:boxcolor=black@0.72:boxborderw=2:x=4:y=2"
+            )
+    sheet_chain.append(f"tile={plan.tile_layout}:padding=8:margin=8:color=0x334155")
+    frame_count = str(len(plan.sample_times))
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(final_mp4),
+        "-vf",
+        ",".join(sheet_chain),
+        "-vsync",
+        "vfr",
+        "-frames:v",
+        "1",
+        str(sheet_png),
+        "-vf",
+        f"{select_vf},scale={luma_w}:{luma_h},format=gray",
+        "-vsync",
+        "vfr",
+        "-frames:v",
+        frame_count,
+        "-f",
+        "rawvideo",
+        str(telemetry_gray),
+    ]
+
+
 # Resolve primary Scene class name via AST without executing untrusted source.
 def _extract_scene_class_name(source_code: str) -> str:
     """Extract the primary Manim `Scene` subclass name from validated Python AST.
@@ -273,10 +365,12 @@ class ManimRendererAdapter:
         default_output_dir: str = "data/studio/renders",
         preview_quality: bool = True,
         timeout_seconds: float = 60.0,
+        promotion_timeout_seconds: float = _DEFAULT_PROMOTION_TIMEOUT_SECONDS,
         manim_bin: str = "manim",
         ffprobe_bin: str = "ffprobe",
         ffmpeg_bin: str = "ffmpeg",
         repo_root: Path | None = None,
+        postprod_config: AudioPostProdConfig | None = None,
     ) -> None:
         """Initialize the sandboxed Manim + FFmpeg renderer adapter.
 
@@ -284,14 +378,18 @@ class ManimRendererAdapter:
             runner: Optional injectable `SubprocessRunner` for hermetic testing.
             default_output_dir: Fallback root directory when `output_dir` is omitted.
             preview_quality: When True, render `-ql` (`480p15`); else `-qh` (`1080p`).
-            timeout_seconds: Per-subprocess timeout cap (`<= 60.0` seconds).
+            timeout_seconds: Per-subprocess timeout cap for `-ql`/`ffprobe`/`ffmpeg` (`<= 60.0`).
+            promotion_timeout_seconds: Timeout cap used solely for final `-qh` Manim renders
+                (`(0.0, 300.0]`, default `180.0`).
             manim_bin: Executable name/path for Manim CE.
             ffprobe_bin: Executable name/path for FFprobe.
             ffmpeg_bin: Executable name/path for FFmpeg.
             repo_root: Optional repository root added to scrubbed `PYTHONPATH`.
+            postprod_config: Optional FFmpeg audio post-production configuration.
 
         Raises:
-            RenderError: If `timeout_seconds` is outside `(0.0, 60.0]`.
+            RenderError: If `timeout_seconds` is outside `(0.0, 60.0]` or
+                `promotion_timeout_seconds` is outside `(0.0, 300.0]`.
         """
         if (
             isinstance(timeout_seconds, bool)
@@ -299,14 +397,24 @@ class ManimRendererAdapter:
             or not (0.0 < timeout_seconds <= _MAX_SUBPROCESS_TIMEOUT_SECONDS)
         ):
             raise RenderError(f"timeout_seconds must be in (0, 60], got {timeout_seconds!r}.")
+        if (
+            isinstance(promotion_timeout_seconds, bool)
+            or not math.isfinite(promotion_timeout_seconds)
+            or not (0.0 < promotion_timeout_seconds <= _MAX_PROMOTION_TIMEOUT_SECONDS)
+        ):
+            raise RenderError(
+                f"promotion_timeout_seconds must be in (0, 300], got {promotion_timeout_seconds!r}."
+            )
         self._runner: SubprocessRunner = runner or DefaultSubprocessRunner()
         self._default_output_dir = default_output_dir
         self._preview_quality = preview_quality
         self._timeout_seconds = float(timeout_seconds)
+        self._promotion_timeout_seconds = float(promotion_timeout_seconds)
         self._manim_bin = manim_bin
         self._ffprobe_bin = ffprobe_bin
         self._ffmpeg_bin = ffmpeg_bin
         self._repo_root = repo_root or Path(__file__).resolve().parents[2]
+        self._postprod_config = postprod_config or AudioPostProdConfig()
 
     async def render_scene(
         self,
@@ -317,6 +425,7 @@ class ManimRendererAdapter:
         audio_path: str,
         *,
         output_dir: str | None = None,
+        preview_quality: bool | None = None,
     ) -> RenderResult:
         """Validate, render, probe, `tpad`-mux, and contact-sheet a Manim scene (`P2-EC-12`).
 
@@ -327,9 +436,10 @@ class ManimRendererAdapter:
             alignment: Monotonic `AlignmentTrack` synchronized with `audio_path`.
             audio_path: Path to the synthesized narration audio file.
             output_dir: Optional bounded root directory for scene artifacts.
+            preview_quality: Optional per-call quality override (`True` `-ql`, `False` `-qh`).
 
         Returns:
-            `RenderResult` containing `SceneArtifact`, 4 Gate A `FrameTelemetry`
+            `RenderResult` containing `SceneArtifact`, sampled Gate A `FrameTelemetry`
             snapshots, and effective `scene_duration_seconds`.
 
         Raises:
@@ -370,12 +480,15 @@ class ManimRendererAdapter:
         env = build_scrubbed_env(str(self._repo_root))
         scene_cls = _extract_scene_class_name(source_code)
         media_dir = work_dir / "media"
-        quality_flag = "-ql" if self._preview_quality else "-qh"
-        res_flags, quality_sub, tile_scale, (luma_w, luma_h) = resolve_manim_aspect_args(
-            blueprint.aspect_profile, preview_quality=self._preview_quality
+        # Resolve per-call -ql preview vs -qh production quality and aspect geometry.
+        use_preview = self._preview_quality if preview_quality is None else preview_quality
+        quality_flag = "-ql" if use_preview else "-qh"
+        res_flags, quality_sub, _, (luma_w, luma_h) = resolve_manim_aspect_args(
+            blueprint.aspect_profile, preview_quality=use_preview
         )
 
         # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
+        manim_timeout = self._timeout_seconds if use_preview else self._promotion_timeout_seconds
         (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
         manim_res = await self._runner.run(
             [
@@ -389,18 +502,29 @@ class ManimRendererAdapter:
             ],
             cwd=work_dir,
             env=env,
-            timeout_seconds=self._timeout_seconds,
+            timeout_seconds=manim_timeout,
         )
         if manim_res.returncode != 0:
             detail = summarize_manim_stderr(manim_res.stderr or manim_res.stdout)
             raise RenderError(f"Manim render failed (rc={manim_res.returncode}): {detail}")
-        # Locate rendered MP4 deterministically whether real Manim or fake runner ran.
-        found_mp4 = sorted(media_dir.rglob("*.mp4")) if media_dir.exists() else []
-        raw_mp4 = (
-            found_mp4[0]
-            if found_mp4
-            else (media_dir / "videos" / "scene" / quality_sub / f"{scene_cls}.mp4")
-        )
+        # Select quality-specific MP4 first so -ql and -qh artifacts never collide.
+        expected_mp4 = media_dir / "videos" / "scene" / quality_sub / f"{scene_cls}.mp4"
+        quality_dir = expected_mp4.parent
+        # Prefer exact quality-subdir MP4, falling back to non-partial MP4s cleanly.
+        if expected_mp4.is_file():
+            raw_mp4 = expected_mp4
+        elif quality_dir.exists():
+            q_mp4s = sorted(
+                p for p in quality_dir.rglob("*.mp4") if "partial_movie_files" not in p.parts
+            )
+            raw_mp4 = q_mp4s[0] if q_mp4s else expected_mp4
+        else:
+            found_mp4 = (
+                sorted(p for p in media_dir.rglob("*.mp4") if "partial_movie_files" not in p.parts)
+                if media_dir.exists()
+                else []
+            )
+            raw_mp4 = found_mp4[0] if found_mp4 else expected_mp4
 
         # 2. Probe rendered video duration via ffprobe.
         probe_res = await self._runner.run(
@@ -427,9 +551,30 @@ class ManimRendererAdapter:
         if not math.isfinite(video_dur) or video_dur <= 0.0:
             raise RenderError(f"ffprobe duration must be finite and > 0.0, got {video_dur!r}.")
 
-        # 3. Mux video + narration audio + .srt captions, padding or fitting moderate overshoot.
+        # 3. Run optional BGM/SFX post-prod, then mux video + audio (with loudnorm) + .srt.
+        needs_mix = self._postprod_config.bgm_path is not None or bool(
+            self._postprod_config.sfx_events
+        )
+        # Run dedicated BGM/SFX mix pass when configured; otherwise apply inline loudnorm.
+        if needs_mix:
+            postprod_wav = work_dir / f"{blueprint.scene_id}_{locale}_postprod.wav"
+            mux_audio_path = str(
+                await postprocess_audio(
+                    audio_path.strip(),
+                    postprod_wav,
+                    work_dir=work_dir,
+                    config=self._postprod_config,
+                    runner=self._runner,
+                    env=env,
+                    timeout_seconds=self._timeout_seconds,
+                    ffmpeg_bin=self._ffmpeg_bin,
+                )
+            )
+        else:
+            mux_audio_path = audio_path.strip()
+
         final_mp4 = work_dir / f"{blueprint.scene_id}_{locale}.mp4"
-        mux_cmd: list[str] = [self._ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", audio_path.strip()]
+        mux_cmd: list[str] = [self._ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", mux_audio_path]
         if srt_text.strip():
             mux_cmd.extend(["-i", str(srt_path)])
         target_dur = float(alignment.total_duration_seconds)
@@ -442,7 +587,10 @@ class ManimRendererAdapter:
             pts_factor = round(target_dur / video_dur, 6)
             mux_cmd.extend(["-vf", f"setpts={pts_factor:.6f}*PTS"])
             fitted_overshoot = True
-        mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac"])
+        # Apply EBU R128 loudness normalization inline when no BGM/SFX mix ran.
+        if not needs_mix:
+            mux_cmd.extend(["-af", build_loudnorm_filter(self._postprod_config)])
+        mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac", "-ar", "48000"])
         if srt_text.strip():
             mux_cmd.extend(["-c:s", "mov_text"])
         mux_cmd.append(str(final_mp4))
@@ -452,35 +600,52 @@ class ManimRendererAdapter:
         if mux_res.returncode != 0:
             raise RenderError(f"ffmpeg mux failed (rc={mux_res.returncode}): {mux_res.stderr}")
 
-        # 4. Generate 2x2 contact sheet PNG + downsampled grayscale frames for Gate A.
+        # 4. Generate 2x2 or multi-beat Nx2 contact sheet PNG + grayscale frames for Gate A.
         effective_dur = round(target_dur if fitted_overshoot else max(video_dur, target_dur), 6)
-        sample_fps = round(4.0 / effective_dur, 6)
+        plan = compute_contact_sheet_plan(alignment, effective_dur, blueprint.aspect_profile)
         sheet_png = work_dir / f"{blueprint.scene_id}_{locale}_sheet.png"
         telemetry_gray = work_dir / "telemetry.gray"
         telemetry_gray.unlink(missing_ok=True)
-        sheet_res = await self._runner.run(
-            [
-                self._ffmpeg_bin,
-                "-y",
-                "-i",
-                str(final_mp4),
-                "-vf",
-                f"fps={sample_fps:.6f},scale={tile_scale},tile=2x2",
-                "-frames:v",
-                "1",
-                str(sheet_png),
-                "-vf",
-                f"fps={sample_fps:.6f},scale={luma_w}:{luma_h},format=gray",
-                "-frames:v",
-                "4",
-                "-f",
-                "rawvideo",
-                str(telemetry_gray),
-            ],
-            cwd=work_dir,
-            env=env,
-            timeout_seconds=self._timeout_seconds,
+        sheet_cmd = _build_contact_sheet_cmd(
+            ffmpeg_bin=self._ffmpeg_bin,
+            final_mp4=final_mp4,
+            sheet_png=sheet_png,
+            telemetry_gray=telemetry_gray,
+            plan=plan,
+            effective_dur=effective_dur,
+            luma_w=luma_w,
+            luma_h=luma_h,
+            include_drawtext=True,
         )
+        sheet_res = await self._runner.run(
+            sheet_cmd, cwd=work_dir, env=env, timeout_seconds=self._timeout_seconds
+        )
+        # Retry cleanly without drawtext if FFmpeg was compiled without libfreetype.
+        if (
+            sheet_res.returncode != 0
+            and not plan.use_uniform_fps
+            and "drawtext" in (sheet_res.stderr or "").lower()
+        ):
+            _logger.warning(
+                "FFmpeg drawtext unavailable (%s); retrying %s contact sheet without labels.",
+                (sheet_res.stderr or "").strip()[:160],
+                plan.tile_layout,
+            )
+            telemetry_gray.unlink(missing_ok=True)
+            sheet_cmd = _build_contact_sheet_cmd(
+                ffmpeg_bin=self._ffmpeg_bin,
+                final_mp4=final_mp4,
+                sheet_png=sheet_png,
+                telemetry_gray=telemetry_gray,
+                plan=plan,
+                effective_dur=effective_dur,
+                luma_w=luma_w,
+                luma_h=luma_h,
+                include_drawtext=False,
+            )
+            sheet_res = await self._runner.run(
+                sheet_cmd, cwd=work_dir, env=env, timeout_seconds=self._timeout_seconds
+            )
         if sheet_res.returncode != 0:
             telemetry_gray.unlink(missing_ok=True)
             raise RenderError(
@@ -495,6 +660,7 @@ class ManimRendererAdapter:
             luma_w=luma_w,
             luma_h=luma_h,
             duration_seconds=float(effective_dur),
+            sample_times=None if plan.use_uniform_fps else plan.sample_times,
         )
 
         # Build final SceneArtifact descriptor for downstream Gate B and storage.

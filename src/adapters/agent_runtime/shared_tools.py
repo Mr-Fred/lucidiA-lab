@@ -68,7 +68,12 @@ def escalate_to_human(reason: str, attempted_fixes: list[str]) -> dict[str, Any]
             ["reason must not be blank."],
             ["Describe the root cause blocking completion."],
         )
-    cleaned_fixes = [f.strip() for f in attempted_fixes if f.strip()]
+    # Guard against models passing a bare string instead of a list of attempted fixes.
+    if isinstance(attempted_fixes, str):
+        stripped = attempted_fixes.strip()
+        cleaned_fixes = [stripped] if stripped else []
+    else:
+        cleaned_fixes = [str(f).strip() for f in attempted_fixes if str(f).strip()]
     return {
         "ok": True,
         "terminal": "escalation",

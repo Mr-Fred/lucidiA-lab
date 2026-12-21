@@ -284,6 +284,12 @@ class SceneBeatSpec(BaseModel):
     visual_intent: str
     code_snippet: str | None = None
     math_tex: str | None = None
+    # Optional choreography hints preserved backward-compatibly as None by default.
+    visual_archetype: (
+        Literal["cards", "dag", "code", "equation", "timeline", "diagram", "callout", "comparison"]
+        | None
+    ) = None
+    camera_action: Literal["static", "focus_zoom", "dock_and_zoom", "step_reveal"] | None = None
 
     @field_validator("beat_id", "visual_intent")
     @classmethod

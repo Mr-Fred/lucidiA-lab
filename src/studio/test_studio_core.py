@@ -423,9 +423,9 @@ def test_purity_studio_and_ports_zero_forbidden_imports_and_no_graph() -> None:
     graph_files = [path for path in non_test_studio if path.name == "graph.py"]
     pure_studio = [path for path in non_test_studio if path.name != "graph.py"]
     pure_files = [*pure_studio, _STUDIO_PORT_PATH]
-    # Enforce 1 quarantined ADK module (`graph.py`) and 13 pure modules (12 studio + studio_port).
+    # Enforce 1 quarantined ADK module (`graph.py`) and 14 pure modules (13 studio + studio_port).
     assert len(graph_files) == 1
-    assert len(pure_files) == 13
+    assert len(pure_files) == 14
 
     # Walk every AST node across all 12 pure files and 1 quarantined `graph.py`.
     violations: list[str] = []
@@ -1097,11 +1097,14 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     for v2_profile in (a100, l4, t4):
         assert all(ep.zero_cost_local for ep in v2_profile.routes.values())
         ollama_eps = [ep for ep in v2_profile.routes.values() if ep.provider == "ollama"]
-        assert all(ep.timeout_seconds == 180.0 for ep in ollama_eps)
+        assert all(ep.timeout_seconds >= 180.0 for ep in ollama_eps)
         assert all(v2_profile.resolve(r).temperature == 0.0 for r in det_roles)
         assert all(v2_profile.resolve(r).temperature == 0.2 for r in gen_roles)
         assert v2_profile.resolve(NodeRole.TTS_NARRATOR_DRAFT).provider == "piper"
-        assert v2_profile.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "piper"
+        final_ep = v2_profile.resolve(NodeRole.TTS_NARRATOR_FINAL)
+        assert final_ep.provider == "kokoro"
+        assert final_ep.model_name == "kokoro-82m"
+        assert final_ep.zero_cost_local is True
 
     # Verify exact v2 model assignments, tiers, and Attempt-3 escalation tags.
     assert a100.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "qwen3.8:27b"
@@ -1109,7 +1112,8 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert a100.resolve(NodeRole.BLUEPRINT_ARCHITECT).model_name == "qwen3.8:27b"
     assert a100.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:31b"
     assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "qwen3-coder:30b"
-    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "qwen3-coder:30b"
+    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:31b"
+    assert a100.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).temperature == 0.2
     assert a100.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "gemma4:31b"
 
     assert l4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "gemma4:26b"
@@ -1117,7 +1121,8 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert l4.resolve(NodeRole.BLUEPRINT_ARCHITECT).model_name == "gemma4:26b"
     assert l4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:26b"
     assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "qwen3-coder:30b"
-    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "qwen3-coder:30b"
+    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:26b"
+    assert l4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).temperature == 0.2
     assert l4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
 
     assert t4.resolve(NodeRole.STAGE1_BATCH_TRIAGE).model_name == "gemma4:12b"
@@ -1125,7 +1130,11 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
     assert t4.resolve(NodeRole.BLUEPRINT_ARCHITECT).tier == ModelTier.FRONTIER_FLASH
     assert t4.resolve(NodeRole.LOCALE_TRANSLATOR).model_name == "gemma4:12b"
     assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).model_name == "gemma4:12b"
-    assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == "gemma4:12b"
+    assert t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1).timeout_seconds == 180.0
+    t4_a3 = t4.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3)
+    assert t4_a3.model_name == "gemma4:12b"
+    assert t4_a3.tier == ModelTier.HEAVY_REASONING_VISION
+    assert t4_a3.timeout_seconds == 240.0
     assert t4.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "qwen3-vl:8b-instruct"
 
     # Verify list_profile_ollama_models returns deterministic deduplicated pipeline order.
@@ -1702,22 +1711,54 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
-        "        d = architecture_dag([('n1', s.get('k1'))], [], layout=lyt, font_profile=fnt)\n"
-        "        c = feature_cards([(s.get('k1'), s.get('k2'))], layout=lyt, font_profile=fnt)\n"
-        "        st.present(d, header=s.get('k1'))\n"
+        "        d = architecture_dag(\n"
+        "            [('n1', s.get('b1_node'))], [], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        c = feature_cards(\n"
+        "            [(s.get('b2_card_h'), s.get('b2_card_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        st.present(d, header=s.get('b1_title'))\n"
+        "        st.spotlight(d)\n"
         "        st.hold(clk.spend_beat('z_intro'))\n"
-        "        st.present(c, header=safe_text(s.get('k2'), layout=lyt, font_profile=fnt))\n"
+        "        st.present(c, header=safe_text(s.get('b2_title'), layout=lyt, font_profile=fnt))\n"
         "        st.hold(clk.spend_remaining())\n"
     )
+    ok_keys = ("b1_title", "b1_node", "b2_title", "b2_card_h", "b2_card_b")
     assert lint_scene_candidate(
-        clean_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+        clean_stage, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=ok_keys
     ).passed
+    # Multi-beat BeatStage with >= 2 present() + hold/hold_until() and 0 motion fails with [L<n>].
+    static_slides = (
+        "from __future__ import annotations\n"
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import BeatStage, feature_cards, load_scene_workspace\n"
+        "class StaticSlides(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards([(s.get('a1'), s.get('b1'))], layout=lyt, font_profile=fnt)\n"
+        "        c2 = feature_cards([(s.get('a2'), s.get('b2'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(c1, header=s.get('t1'))\n"
+        "        st.hold(clk.spend_beat('z_intro'))\n"
+        "        st.present(c2, header=s.get('t2'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_static = lint_scene_candidate(
+        static_slides,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("t1", "a1", "b1", "t2", "a2", "b2"),
+    )
+    assert not rep_static.passed
+    assert any(
+        iss.startswith("[L12]") and "static present() + hold/hold_until() slides" in iss
+        for iss in rep_static.issues
+    )
     # Non-trailing clear_beat followed by hold_until(clock.total_duration) passes lint.
     clear_then_hold = (
         clean_stage + "        st.clear_beat()\n        st.hold_until(clk.total_duration)\n"
     )
     assert lint_scene_candidate(
-        clear_then_hold, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+        clear_then_hold, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=ok_keys
     ).passed
 
     bad_stage = (
@@ -1816,3 +1857,392 @@ def test_pr24_emoji_and_arrow_center_lint() -> None:
         "        self.add(Arrow(a.get_right(), b.get_left(), buff=0.18))\n"
     )
     assert lint_scene_candidate(ok_src, VisualStyle.MANIM_TECHNICAL).passed
+
+
+# Verify PR #26.1 core integrity fixes: beat order, SequenceMatcher QA, SceneBeatSpec, Gate A.
+def test_pr26_1_core_integrity_and_escalation() -> None:
+    """Confirm Milestone 26.1 contracts across locale_pack, audio_qa, models, and pixel_qa."""
+    # 1. LocalizedScriptPack preserves narration_beats insertion order while keeping strings sorted.
+    profile = resolve_locale_font_profile("en-US")
+    ordered_pack = LocalizedScriptPack(
+        brief_id="brief-order",
+        locale="en-US",
+        script_direction=profile.direction,
+        font_family=profile.font_family,
+        code_font_family=profile.code_font_family,
+        visual_qa_supported=profile.visual_qa_supported,
+        strings={"z.title": "Last Key", "a.title": "First Key"},
+        narration_beats={
+            "z_hook": "First beat spoken.",
+            "a_body": "Second beat spoken.",
+            "m_outro": "Third beat spoken.",
+        },
+        phonetic_glossary=(),
+        title="Ordering Check",
+        description="Checks beat order preservation.",
+        hashtags=("#Lucidia",),
+        cc_by_attribution_footer="CC-BY-4.0",
+    )
+    assert list(ordered_pack.strings.keys()) == ["a.title", "z.title"]
+    assert list(ordered_pack.narration_beats.keys()) == ["z_hook", "a_body", "m_outro"]
+    bp = _make_blueprint()
+    review_md = render_hitl_gate2_review_markdown(ordered_pack, bp)
+    beats_section = review_md.split("## Narration Beats", maxsplit=1)[1].split(
+        "## Storyboard Beats", maxsplit=1
+    )[0]
+    assert beats_section.index("z_hook") < beats_section.index("a_body")
+    assert beats_section.index("a_body") < beats_section.index("m_outro")
+    with pytest.raises(ValidationError):
+        LocalizedScriptPack(
+            brief_id="brief-dup",
+            locale="en-US",
+            script_direction=profile.direction,
+            font_family=profile.font_family,
+            code_font_family=profile.code_font_family,
+            visual_qa_supported=profile.visual_qa_supported,
+            strings={"a": "one"},
+            narration_beats={"beat-1": "first", " beat-1 ": "dup"},
+            phonetic_glossary=(),
+            title="Dup",
+            description="Dup",
+            hashtags=(),
+            cc_by_attribution_footer="CC-BY-4.0",
+        )
+
+    # 2. score_transcript_alignment uses ordered SequenceMatcher alignment, failing scrambled ASR.
+    scrambled = score_transcript_alignment(
+        "one two three four five six",
+        "six five four three two one",
+    )
+    assert scrambled.passed is False
+    assert scrambled.recall < 0.55
+
+    # 3. SceneBeatSpec supports optional visual_archetype and camera_action while forbidding extras.
+    default_beat = SceneBeatSpec(beat_id="b0", string_keys=(), visual_intent="Default")
+    assert default_beat.visual_archetype is None
+    assert default_beat.camera_action is None
+    choreo_beat = SceneBeatSpec(
+        beat_id="b1",
+        string_keys=("a.title",),
+        visual_intent="Zoom into cards",
+        visual_archetype="cards",
+        camera_action="focus_zoom",
+    )
+    assert choreo_beat.visual_archetype == "cards"
+    assert choreo_beat.camera_action == "focus_zoom"
+    with pytest.raises(ValidationError):
+        SceneBeatSpec.model_validate(
+            {
+                "beat_id": "b2",
+                "string_keys": (),
+                "visual_intent": "Bad",
+                "visual_archetype": "unknown_archetype",
+            }
+        )
+
+    # 4. Gate A flags empty containers (explicit or bare large shapes) and allows populated ones.
+    empty_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.10, x_max=0.35, y_max=0.30, label="RoundedRectangle"
+                    ),
+                    BoundingBox(
+                        x_min=0.50,
+                        y_min=0.10,
+                        x_max=0.75,
+                        y_max=0.30,
+                        label="empty_container:Card",
+                    ),
+                    BoundingBox(x_min=0.80, y_min=0.10, x_max=0.85, y_max=0.14, label="Square"),
+                ),
+                frame_hash="e0",
+                active_pixel_ratio=0.25,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert empty_rep.passed is False
+    assert any(
+        "Empty container shape(s) detected on frames: [0]" in v for v in empty_rep.violations
+    )
+    assert "frame 0:RoundedRectangle" in "\n".join(empty_rep.violations)
+    assert "frame 0:empty_container:Card" in "\n".join(empty_rep.violations)
+    assert "Square" not in "\n".join(empty_rep.violations)
+
+    populated_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.10, x_max=0.40, y_max=0.40, label="RoundedRectangle"
+                    ),
+                    BoundingBox(
+                        x_min=0.14, y_min=0.24, x_max=0.36, y_max=0.25, label="divider:Line"
+                    ),
+                ),
+                frame_hash="p0",
+                active_pixel_ratio=0.25,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert populated_rep.passed is True
+
+    # 5. Gate A catches divider lines slicing through text/tex/code_card even at low IoU.
+    divider_hit_rep = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.25, x_max=0.80, y_max=0.255, label="divider:Line"
+                    ),
+                    BoundingBox(
+                        x_min=0.20, y_min=0.20, x_max=0.60, y_max=0.30, label="text:Heading"
+                    ),
+                ),
+                frame_hash="d0",
+                active_pixel_ratio=0.25,
+            ),
+            FrameTelemetry(
+                frame_index=1,
+                timestamp_seconds=2.5,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.40, x_max=0.80, y_max=0.405, label="divider:DashedLine"
+                    ),
+                    BoundingBox(x_min=0.20, y_min=0.35, x_max=0.70, y_max=0.55, label="code_card"),
+                ),
+                frame_hash="d1",
+                active_pixel_ratio=0.30,
+            ),
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert divider_hit_rep.passed is False
+    assert divider_hit_rep.overlapping_frames == (0, 1)
+    assert any(
+        "Divider line intersects text on frames: [0, 1]" in v for v in divider_hit_rep.violations
+    )
+
+    # Touching only within the 0.002 outer border inset does not false-positive.
+    divider_edge_ok = evaluate_gate_a(
+        [
+            FrameTelemetry(
+                frame_index=0,
+                timestamp_seconds=0.0,
+                boxes=(
+                    BoundingBox(
+                        x_min=0.10, y_min=0.20, x_max=0.80, y_max=0.201, label="divider:Line"
+                    ),
+                    BoundingBox(x_min=0.20, y_min=0.20, x_max=0.60, y_max=0.30, label="tex:E=mc^2"),
+                ),
+                frame_hash="ok0",
+                active_pixel_ratio=0.25,
+            )
+        ],
+        scene_duration_seconds=5.0,
+        alignment_duration_seconds=5.0,
+    )
+    assert divider_edge_ok.passed is True
+
+
+# Verify R3 Check A (header-vs-body), Check B (cross-beat recycling), and false-positive guards.
+def test_r3_duplicate_header_body_recycling_and_false_positive_guards() -> None:
+    """Confirm `lint_stage_and_i18n` rejects R3 duplicates/recycling without false positives."""
+    from src.studio.scene_stage_lint import lint_stage_and_i18n
+
+    hdr_imports = (
+        "from __future__ import annotations\n"
+        "from manim import Circle, FadeIn, Group, MovingCameraScene, VDict\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, animate_flow, architecture_dag, barrier_split, code_card,\n"
+        "    feature_cards, highlight_code_lines, load_scene_workspace, lucide_icon,\n"
+        "    mini_bar_chart, morph_beat, safe_text, spotlight_sequence,\n"
+        ")\n"
+    )
+
+    # 1. Check A: direct, literal, aliased, and builder-label header-vs-body duplication.
+    dup_cases = [
+        (
+            "direct_key",
+            "        c = feature_cards(\n"
+            "            [(s.get('k_hdr'), s.get('k_b'))], layout=lyt, font_profile=fnt\n"
+            "        )\n"
+            "        st.present(c, header=s.get('k_hdr'))\n",
+        ),
+        (
+            "aliased_safe_text",
+            "        hdr = safe_text(s.get('k_hdr'), layout=lyt, font_profile=fnt)\n"
+            "        d = architecture_dag(\n"
+            "            [('n1', s.get('k_hdr'))], [], layout=lyt, font_profile=fnt\n"
+            "        )\n"
+            "        st.present(d, header=hdr)\n",
+        ),
+        (
+            "barrier_split_label",
+            "        sp = barrier_split(\n"
+            "            s.get('k_hdr'), [s.get('k_b')], s.get('k_r'), [s.get('k_rb')],\n"
+            "            layout=lyt, font_profile=fnt,\n"
+            "        )\n"
+            "        st.present(sp, header=s.get('k_hdr'))\n",
+        ),
+        (
+            "mini_bar_chart_label",
+            "        ch = mini_bar_chart([(s.get('k_hdr'), 1.0)], layout=lyt, font_profile=fnt)\n"
+            "        st.present(ch, header=s.get('k_hdr'))\n",
+        ),
+        (
+            "literal_dup",
+            "        t = safe_text('Shared Title!', layout=lyt, font_profile=fnt)\n"
+            "        st.present(t, header='  shared title  ')\n",
+        ),
+    ]
+    for label, body in dup_cases:
+        src = (
+            hdr_imports
+            + "class DupScene(MovingCameraScene):\n    def construct(self) -> None:\n"
+            + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+            + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+            + body
+            + "        st.hold_until(clk.total_duration)\n"
+        )
+        issues = lint_stage_and_i18n(ast.parse(src))
+        assert any("Duplicate header-vs-body" in iss for iss in issues), (
+            f"{label} missing Duplicate header-vs-body in {issues}"
+        )
+
+    # 2. Check B: cross-beat recycling across Beat 1 -> Beat 2 via present() and morph_beat().
+    recycle_present = (
+        hdr_imports
+        + "class RecyclePresent(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        c1 = feature_cards(\n"
+        + "            [(s.get('b1_h'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        + "        )\n"
+        + "        st.present(c1, header=s.get('b1_t'))\n"
+        + "        st.hold(clk.spend_beat('b1'))\n"
+        + "        c2 = feature_cards(\n"
+        + "            [(s.get('b2_h'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        + "        )\n"
+        + "        st.present(c2, header=s.get('b2_t'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_rec = lint_stage_and_i18n(ast.parse(recycle_present))
+    assert any("Recycled text (strings.get('b1_b')) in Beat 2" in iss for iss in rep_rec)
+
+    recycle_morph = (
+        hdr_imports
+        + "class RecycleMorph(MovingCameraScene):\n    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        + "        m1 = safe_text(s.get('b1_b'), layout=lyt, font_profile=fnt)\n"
+        + "        st.present(m1, header=s.get('b1_t'))\n"
+        + "        m2 = safe_text('Fresh label', layout=lyt, font_profile=fnt)\n"
+        + "        morph_beat(st, m1, m2, header=s.get('b1_t'))\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_morph = lint_stage_and_i18n(ast.parse(recycle_morph))
+    assert any("Recycled text (strings.get('b1_t')) in Beat 2" in iss for iss in rep_morph)
+
+    # 3. False-positive avoidance: morph_beat outgoing, dock_and_zoom primary, if/else.
+    clean_fp = (
+        hdr_imports
+        + "class CleanFalsePositiveAvoidance(MovingCameraScene):\n"
+        + "    def construct(self) -> None:\n"
+        + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        + "        st = CameraStage(\n"
+        + "            self, layout=lyt, font_profile=fnt, attribution_text='b1_title'\n"
+        + "        )\n"
+        + "        if lyt.aspect_profile == 'PORTRAIT_9X16':\n"
+        + "            b1_mob = feature_cards(\n"
+        + "                [(s.get('b1_c'), s.get('b1_d'))], layout=lyt, font_profile=fnt, cols=1\n"
+        + "            )\n"
+        + "        else:\n"
+        + "            b1_mob = feature_cards(\n"
+        + "                [(s.get('b1_c'), s.get('b1_d'))], layout=lyt, font_profile=fnt, cols=2\n"
+        + "            )\n"
+        + "        st.present(b1_mob, header=s.get('b1_title'))\n"
+        + "        st.spotlight_sequence(b1_mob, cue_times=[0.2])\n"
+        + "        st.hold_until(clk.beat_end('b1'))\n"
+        + "        dag = architecture_dag(\n"
+        + "            [('b1_title', s.get('b2_n1')), ('b2_n2_id', s.get('b2_n2'))],\n"
+        + "            [('b1_title', 'b2_n2_id')],\n"
+        + "            layout=lyt,\n"
+        + "            font_profile=fnt,\n"
+        + "        )\n"
+        + "        st.morph_beat(b1_mob, dag, header=s.get('b2_title'))\n"
+        + "        animate_flow(st, dag)\n"
+        + "        detail = code_card('b1_title = 1', layout=lyt, font_profile=fnt)\n"
+        + "        st.dock_and_zoom(dag, detail)\n"
+        + "        highlight_code_lines(st, detail, [(1, 1)])\n"
+        + "        vd = VDict([('b1_title', Circle())])\n"
+        + "        self.play(FadeIn(vd['b1_title']))\n"
+        + "        ic = lucide_icon('clock')\n"
+        + "        self.add(ic)\n"
+        + "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_stage_and_i18n(ast.parse(clean_fp)) == []
+
+    # 4. Standalone & stage motion calls satisfy multi-beat motion lint without false [L<n>] fails.
+    for motion_stmt in (
+        "        animate_flow(st, dag)\n",
+        "        st.animate_flow(dag)\n",
+        "        highlight_code_lines(st, cc, [(1, 1)])\n",
+        "        st.highlight_code_lines(cc, [(1, 1)])\n",
+        "        spotlight_sequence(st, cards)\n",
+        "        st.spotlight_sequence(cards)\n",
+    ):
+        multi_src = (
+            hdr_imports
+            + "class MotionRecog(MovingCameraScene):\n    def construct(self) -> None:\n"
+            + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+            + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+            + "        dag = architecture_dag(\n"
+            + "            [('a', s.get('b1_a'))], [], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        cc = code_card('x = 1', layout=lyt, font_profile=fnt)\n"
+            + "        cards = feature_cards(\n"
+            + "            [(s.get('b2_h'), s.get('b2_b'))], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        st.present(dag, header=s.get('b1_t'))\n"
+            + motion_stmt
+            + "        st.hold_until(clk.beat_end('b1'))\n"
+            + "        st.present(cards, header=s.get('b2_t'))\n"
+            + "        st.hold_until(clk.total_duration)\n"
+        )
+        assert lint_stage_and_i18n(ast.parse(multi_src)) == []
+
+    # Standalone & method morph_beat also count as real motion for multi-beat scenes.
+    for morph_stmt in (
+        "        morph_beat(st, dag, cards, header=s.get('b2_t'))\n",
+        "        st.morph_beat(dag, cards, header=s.get('b2_t'))\n",
+    ):
+        morph_multi = (
+            hdr_imports
+            + "class MorphMotion(MovingCameraScene):\n    def construct(self) -> None:\n"
+            + "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+            + "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+            + "        dag = architecture_dag(\n"
+            + "            [('a', s.get('b1_a'))], [], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        cards = feature_cards(\n"
+            + "            [(s.get('b2_h'), s.get('b2_b'))], layout=lyt, font_profile=fnt\n"
+            + "        )\n"
+            + "        st.present(dag, header=s.get('b1_t'))\n"
+            + "        st.hold_until(clk.beat_end('b1'))\n"
+            + morph_stmt
+            + "        st.hold_until(clk.total_duration)\n"
+        )
+        assert lint_stage_and_i18n(ast.parse(morph_multi)) == []

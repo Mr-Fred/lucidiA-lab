@@ -1,0 +1,328 @@
+"""FFmpeg audio post-production (`loudnorm`, BGM ducking, SFX mixing) adapter.
+
+Provides immutable `AudioPostProdConfig`, deterministic `shell=False` FFmpeg
+filtergraph construction (`build_postprod_ffmpeg_args`), and sandboxed
+`SubprocessRunner` execution (`postprocess_audio`) with strict `work_dir`
+containment and `<= 60s` timeout enforcement (`src.adapters.ffmpeg_postprod`).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+from src.studio.exceptions import RenderError
+
+_logger = logging.getLogger(__name__)
+_MAX_TIMEOUT_SECONDS = 60.0
+# Mirror allowlisted child environment keys so post-prod subprocesses never see secrets.
+_SAFE_ENV_KEYS: frozenset[str] = frozenset(
+    {"PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH"}
+)
+
+
+# Structural subprocess result & runner protocols avoiding circular imports.
+@runtime_checkable
+class _SubprocessResultLike(Protocol):
+    """Minimal read-only structural subprocess return contract."""
+
+    @property
+    def returncode(self) -> int:
+        """Exit code returned by subprocess."""
+        ...
+
+    @property
+    def stderr(self) -> str:
+        """Captured standard error."""
+        ...
+
+
+@runtime_checkable
+class PostProdRunner(Protocol):
+    """Minimal async subprocess runner matching `manim_renderer_adapter.SubprocessRunner`."""
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        input_text: str | None = None,
+    ) -> _SubprocessResultLike:
+        """Execute a `shell=False` command inside `cwd` with scrubbed `env`.
+
+        Args:
+            argv: Explicit command and arguments sequence.
+            cwd: Working directory for the child process.
+            env: Allowlisted scrubbed environment mapping.
+            timeout_seconds: Bounded execution timeout in seconds.
+            input_text: Optional UTF-8 stdin payload passed to the process.
+
+        Returns:
+            Subprocess result exposing `returncode` and `stderr`.
+        """
+        ...
+
+
+# Validate finite non-bool numeric parameters and optional inclusive/exclusive bounds.
+def _require_finite(
+    value: float,
+    name: str,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+    lo_inc: bool = True,
+    hi_inc: bool = True,
+) -> float:
+    """Validate that `value` is finite non-bool and within optional `[lo, hi]` bounds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise RenderError(f"{name} must be a finite float, got {value!r}.")
+    num = float(value)
+    if (lo is not None and (num < lo if lo_inc else num <= lo)) or (
+        hi is not None and (num > hi if hi_inc else num >= hi)
+    ):
+        raise RenderError(f"{name} out of bounds, got {num!r}.")
+    return num
+
+
+# Format integer-valued floats without trailing `.0` for crisp FFmpeg filter strings.
+def _fmt_num(value: float) -> str:
+    """Format a finite float cleanly (`-16.0` -> `'-16'`, `-1.5` -> `'-1.5'`)."""
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+# Immutable broadcast audio post-production specification.
+@dataclass(frozen=True)
+class AudioPostProdConfig:
+    """Immutable configuration for EBU R128 `loudnorm`, BGM ducking, and SFX mixing."""
+
+    target_lufs: float = -16.0
+    true_peak_db: float = -1.5
+    lra: float = 11.0
+    bgm_path: str | None = None
+    bgm_volume_db: float = -22.0
+    sfx_events: tuple[tuple[str, float], ...] = ()
+    duck_threshold: float = 0.03
+    duck_ratio: float = 4.0
+
+    def __post_init__(self) -> None:
+        """Validate loudness targets, sidechain ducking ratios, and optional asset paths.
+
+        Raises:
+            RenderError: If any numeric parameter, `bgm_path`, or `sfx_events` is invalid.
+        """
+        # Validate EBU R128 loudness bounds and sidechain compression thresholds.
+        lufs = _require_finite(self.target_lufs, "target_lufs", lo=-70.0, hi=0.0, hi_inc=False)
+        tp = _require_finite(self.true_peak_db, "true_peak_db", lo=-9.0, hi=0.0)
+        lra_val = _require_finite(self.lra, "lra", lo=0.0, hi=50.0, lo_inc=False)
+        bgm_vol = _require_finite(self.bgm_volume_db, "bgm_volume_db")
+        thresh = _require_finite(
+            self.duck_threshold, "duck_threshold", lo=0.0, hi=1.0, lo_inc=False
+        )
+        ratio = _require_finite(self.duck_ratio, "duck_ratio", lo=1.0)
+        # Normalize optional BGM path and validate each (sfx_path, delay_seconds) pair.
+        cleaned_bgm = None if self.bgm_path is None else self.bgm_path.strip()
+        if self.bgm_path is not None and not cleaned_bgm:
+            raise RenderError("bgm_path must not be blank when provided.")
+        cleaned_sfx: list[tuple[str, float]] = []
+        for sfx_path, delay_s in self.sfx_events:
+            cleaned_path = str(sfx_path).strip()
+            if not cleaned_path:
+                raise RenderError("sfx_events paths must not be blank.")
+            cleaned_sfx.append((cleaned_path, _require_finite(delay_s, "sfx_events delay", lo=0.0)))
+        updates = {
+            "target_lufs": lufs,
+            "true_peak_db": tp,
+            "lra": lra_val,
+            "bgm_path": cleaned_bgm,
+            "bgm_volume_db": bgm_vol,
+            "sfx_events": tuple(cleaned_sfx),
+            "duck_threshold": thresh,
+            "duck_ratio": ratio,
+        }
+        for attr, val in updates.items():
+            object.__setattr__(self, attr, val)
+
+
+# Build the canonical EBU R128 loudnorm filter specification string.
+def build_loudnorm_filter(config: AudioPostProdConfig | None = None) -> str:
+    """Return the FFmpeg `loudnorm` filter expression for `config`.
+
+    Args:
+        config: Optional `AudioPostProdConfig` (defaults to `-16 LUFS / -1.5 dBTP / 11 LRA`).
+
+    Returns:
+        FFmpeg `loudnorm=...` audio filter string.
+    """
+    cfg = config or AudioPostProdConfig()
+    return (
+        f"loudnorm=I={_fmt_num(cfg.target_lufs)}"
+        f":TP={_fmt_num(cfg.true_peak_db)}"
+        f":LRA={_fmt_num(cfg.lra)}"
+    )
+
+
+# Construct shell=False FFmpeg argv for loudness normalization, BGM ducking, and SFX mixing.
+def build_postprod_ffmpeg_args(
+    narration_path: Path | str,
+    output_audio_path: Path | str,
+    config: AudioPostProdConfig | None = None,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    work_dir: Path | None = None,
+) -> list[str]:
+    """Build explicit `shell=False` FFmpeg arguments for audio post-production.
+
+    Args:
+        narration_path: Path to primary narration audio track.
+        output_audio_path: Target post-processed audio file path.
+        config: Optional `AudioPostProdConfig` controlling loudness, BGM, and SFX.
+        ffmpeg_bin: FFmpeg executable name or path.
+        work_dir: Optional bounded workspace root enforcing `output_audio_path` containment.
+
+    Returns:
+        Explicit `argv` list suitable for `subprocess.run(..., shell=False)`.
+
+    Raises:
+        RenderError: If paths are blank, `ffmpeg_bin` is blank, or `output_audio_path`
+            escapes `work_dir`.
+    """
+    cfg = config or AudioPostProdConfig()
+    # Enforce non-blank inputs and bounded work_dir containment for output files.
+    narr_str, out_str, bin_str = (
+        str(narration_path).strip(),
+        str(output_audio_path).strip(),
+        ffmpeg_bin.strip(),
+    )
+    if not narr_str or not out_str or not bin_str:
+        raise RenderError("narration_path, output_audio_path, and ffmpeg_bin must not be blank.")
+    out_path = Path(out_str)
+    if work_dir is not None:
+        base, resolved_out = work_dir.resolve(), out_path.resolve()
+        if not resolved_out.is_relative_to(base):
+            raise RenderError(f"Post-prod output path {resolved_out} escapes workspace {base}.")
+        out_path = resolved_out
+
+    argv: list[str] = [bin_str, "-y", "-i", narr_str]
+    loudnorm_expr = build_loudnorm_filter(cfg)
+    # Fast single-input path when neither BGM ducking nor SFX overlays are configured.
+    if cfg.bgm_path is None and not cfg.sfx_events:
+        argv.extend(["-af", loudnorm_expr])
+    else:
+        filters: list[str] = []
+        mix_inputs: list[str] = []
+        next_idx = 1
+        # Sidechain-duck background music under narration voice when BGM is configured.
+        if cfg.bgm_path is not None:
+            argv.extend(["-stream_loop", "-1", "-i", cfg.bgm_path])
+            filters.extend(
+                [
+                    "[0:a]asplit=2[voice][sc]",
+                    f"[{next_idx}:a]volume={_fmt_num(cfg.bgm_volume_db)}dB[bgm_lvl]",
+                    "[bgm_lvl][sc]sidechaincompress="
+                    f"threshold={_fmt_num(cfg.duck_threshold)}"
+                    f":ratio={_fmt_num(cfg.duck_ratio)}:attack=20:release=250[bgm_duck]",
+                ]
+            )
+            mix_inputs.extend(["[voice]", "[bgm_duck]"])
+            next_idx += 1
+        else:
+            mix_inputs.append("[0:a]")
+        # Delay each SFX event to its millisecond offset and mix cleanly with narration.
+        for sfx_i, (sfx_path, delay_s) in enumerate(cfg.sfx_events):
+            argv.extend(["-i", sfx_path])
+            delay_ms = max(0, round(delay_s * 1000.0))
+            filters.append(f"[{next_idx}:a]adelay={delay_ms}|{delay_ms}[sfx{sfx_i}]")
+            mix_inputs.append(f"[sfx{sfx_i}]")
+            next_idx += 1
+        # Mix narration voice, ducked BGM, and delayed SFX streams before loudnorm.
+        filters.append(
+            f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[mixed]"
+        )
+        filters.append(f"[mixed]{loudnorm_expr}[out]")
+        argv.extend(["-filter_complex", ";".join(filters), "-map", "[out]"])
+
+    # Select PCM16 for intermediate WAV staging or AAC for compressed audio targets at 48 kHz.
+    codec_args = (
+        ["-c:a", "pcm_s16le", "-ar", "48000"]
+        if out_path.suffix.lower() == ".wav"
+        else ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+    )
+    return [*argv, *codec_args, str(out_path)]
+
+
+# Execute FFmpeg post-production inside bounded work_dir with scrubbed env and timeout.
+async def postprocess_audio(
+    narration_path: Path | str,
+    output_audio_path: Path | str,
+    *,
+    work_dir: Path,
+    config: AudioPostProdConfig | None = None,
+    runner: PostProdRunner,
+    env: Mapping[str, str] | None = None,
+    timeout_seconds: float = 60.0,
+    ffmpeg_bin: str = "ffmpeg",
+) -> Path:
+    """Run FFmpeg post-production via `runner` within `work_dir` containment.
+
+    Args:
+        narration_path: Path to input narration audio file.
+        output_audio_path: Output path inside `work_dir`.
+        work_dir: Bounded workspace directory containing `output_audio_path`.
+        config: Optional `AudioPostProdConfig`.
+        runner: Sandboxed `SubprocessRunner` executing `shell=False` FFmpeg.
+        env: Optional allowlisted child environment mapping.
+        timeout_seconds: Bounded execution timeout (`0 < timeout <= 60.0`).
+        ffmpeg_bin: FFmpeg executable name or path.
+
+    Returns:
+        Resolved output `Path` inside `work_dir`.
+
+    Raises:
+        RenderError: If timeout, env keys, path containment, or FFmpeg execution fails.
+    """
+    # Reject bool/out-of-range timeouts and unscrubbed child environments pre-spawn.
+    timeout = _require_finite(timeout_seconds, "timeout_seconds", lo=0.0, hi=_MAX_TIMEOUT_SECONDS)
+    if timeout <= 0.0:
+        raise RenderError(
+            f"Post-prod timeout must be in (0, {_MAX_TIMEOUT_SECONDS}], got {timeout!r}."
+        )
+    if env is None:
+        clean_env = {k: v for k in _SAFE_ENV_KEYS if (v := os.environ.get(k)) is not None}
+    else:
+        if disallowed := (set(env.keys()) - _SAFE_ENV_KEYS):
+            raise RenderError(
+                f"Unscrubbed environment keys forbidden in postprod: {sorted(disallowed)}"
+            )
+        clean_env = {str(k): str(v) for k, v in env.items()}
+
+    # Build shell=False argv with work_dir containment, then run via SubprocessRunner.
+    base = work_dir.resolve()
+    argv = build_postprod_ffmpeg_args(
+        narration_path, output_audio_path, config, ffmpeg_bin=ffmpeg_bin, work_dir=base
+    )
+    resolved_out = Path(argv[-1]).resolve()
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    res = await runner.run(argv, cwd=base, env=clean_env, timeout_seconds=timeout)
+    if res.returncode != 0:
+        _logger.warning(
+            "FFmpeg post-production failed (rc=%d): %s", res.returncode, (res.stderr or "")[:200]
+        )
+        raise RenderError(f"ffmpeg postprod failed (rc={res.returncode}): {res.stderr}")
+    return resolved_out
+
+
+# Explicit alphabetically sorted exports required by Ruff RUF022.
+__all__ = [
+    "AudioPostProdConfig",
+    "PostProdRunner",
+    "build_loudnorm_filter",
+    "build_postprod_ffmpeg_args",
+    "postprocess_audio",
+]

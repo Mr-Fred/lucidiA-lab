@@ -24,6 +24,10 @@ media = [
     "faster-whisper>=1.1,<2.0",
     "piper-tts>=1.2,<2.0",
 ]
+kokoro = [
+    "kokoro>=0.9.4",
+    "soundfile>=0.12",
+]
 dev = [
     "google-adk>=2.0,<3.0",
     "mypy>=1.10",

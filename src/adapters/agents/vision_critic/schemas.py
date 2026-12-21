@@ -23,7 +23,7 @@ def read_validated_png(contact_sheet_path: str) -> bytes:
     """Read and validate a local PNG contact sheet within the 5 MB payload cap.
 
     Args:
-        contact_sheet_path: Filesystem path to the rendered 2x2 contact sheet PNG.
+        contact_sheet_path: Filesystem path to the rendered `Nx2` contact sheet PNG.
 
     Returns:
         Raw PNG file bytes.
@@ -72,6 +72,8 @@ def build_critic_prompt(
         "locale": font_profile.locale,
         "direction": font_profile.direction,
         "font_family": font_profile.font_family,
+        "beat_count": len(blueprint.beats),
+        "tile_order": "left-to-right, top-to-bottom across 2xN tiles",
         "beats": beats,
     }
     return json.dumps(meta, ensure_ascii=False)

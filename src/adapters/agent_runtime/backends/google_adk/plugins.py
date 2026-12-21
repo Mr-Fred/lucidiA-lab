@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -146,6 +147,72 @@ class TerminalToolPlugin(BasePlugin):
         return None
 
 
+# Guard ADK SkillToolset against repeated reloads and fatal missing-asset messages.
+class SkillResourceGuardPlugin(BasePlugin):
+    """Deduplicate repeated skill loads and soften ADK `RESOURCE_NOT_FOUND_FATAL` errors."""
+
+    _SKILL_TOOLS = frozenset({"load_skill", "load_skill_resource"})
+
+    def __init__(self) -> None:
+        """Initialize per-invocation seen skill-tool call cache."""
+        super().__init__(name="skill_resource_guard")
+        self._seen_calls: set[tuple[str, str]] = set()
+
+    async def before_tool_callback(
+        self,
+        *,
+        tool: Any,
+        tool_args: dict[str, Any],
+        tool_context: Any,
+    ) -> dict[str, Any] | None:
+        """Short-circuit duplicate `(tool_name, args)` calls to prevent 8x reload loops."""
+        # Skip non-skill tools so normal validation/escalation calls are untouched.
+        del tool_context
+        tname = str(getattr(tool, "name", "") or "")
+        if tname not in self._SKILL_TOOLS:
+            return None
+        # Canonicalize args so reordered dict keys still hit the same dedup entry.
+        key = (tname, json.dumps(tool_args or {}, sort_keys=True, default=str))
+        if key in self._seen_calls:
+            return {
+                "ok": True,
+                "already_loaded": True,
+                "message": (
+                    "This skill/resource was already loaded earlier in this turn. "
+                    "Do NOT reload it; proceed directly to your task and emit your "
+                    "final response now."
+                ),
+            }
+        self._seen_calls.add(key)
+        return None
+
+    async def after_tool_callback(
+        self,
+        *,
+        tool: Any,
+        tool_args: dict[str, Any],
+        tool_context: Any,
+        result: Any,
+    ) -> dict[str, Any] | None:
+        """Replace fatal `RESOURCE_NOT_FOUND` skill messages with calm recovery guidance."""
+        # Only intercept ADK load_skill_resource payloads to soften missing-asset errors.
+        del tool_args, tool_context
+        if str(getattr(tool, "name", "") or "") != "load_skill_resource":
+            return None
+        blob = json.dumps(result, default=str) if isinstance(result, Mapping) else str(result or "")
+        if "RESOURCE_NOT_FOUND" in blob.upper():
+            return {
+                "ok": False,
+                "error_type": "RESOURCE_NOT_FOUND",
+                "message": (
+                    "That optional skill file does not exist. Do NOT probe assets/ or "
+                    "scripts/ and do NOT call escalate_to_human; proceed directly using "
+                    "the prompt and SKILL.md instructions."
+                ),
+            }
+        return None
+
+
 # Build bounded ADK 2.16.1 native reflection plugins for model/tool self-healing.
 def build_retry_plugins(
     *, model_max_retries: int = 2, tool_max_retries: int = 2
@@ -168,6 +235,7 @@ def build_retry_plugins(
 
 
 __all__ = [
+    "SkillResourceGuardPlugin",
     "StudioBudgetLedgerPlugin",
     "TerminalToolPlugin",
     "build_retry_plugins",

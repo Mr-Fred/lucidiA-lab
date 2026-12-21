@@ -8,14 +8,26 @@ cleanly without requiring Cairo, Pango, or FFmpeg installed.
 from __future__ import annotations
 
 import importlib
+import re
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from lucidia_manim_kit.layout import CanvasLayout, wrap_localized_text
+from lucidia_manim_kit.palettes import (
+    STUDIO_DARK,
+    LucidiaPalette,
+    get_active_palette,
+    resolve_palette,
+)
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
+
+_ATTR_URL_RE = re.compile(r"https?://\S+")
+_ATTR_CC_RE = re.compile(r"\(?\s*(CC-BY(?:-\d+(?:\.\d+)?)?)\s*\)?", re.IGNORECASE)
+_ATTR_SOURCE_PREFIX_RE = re.compile(r"^source\s*:\s*", re.IGNORECASE)
 
 
 # Lazy module loader isolating optional `manim` dependency from CI/Context A.
@@ -84,7 +96,8 @@ def safe_text(
     font_size: float = 32.0,
     max_width_ratio: float = 1.0,
     wrap_chars: int | None = None,
-    color: str = "#F8FAFC",
+    color: str | None = None,
+    palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Create a locale-aware Manim `Text` mobject auto-fitted inside `layout` safe bounds.
 
@@ -95,7 +108,8 @@ def safe_text(
         font_size: Initial Manim font point size (`> 0.0`).
         max_width_ratio: Fraction of `layout.safe_width` available (`(0.0, 1.0]`).
         wrap_chars: Optional line-wrap column limit preserving NFC diacritics/RTL.
-        color: Hex foreground color string.
+        color: Optional explicit hex foreground color string overriding palette defaults.
+        palette: Optional `LucidiaPalette` or preset name overriding active stage palette.
 
     Returns:
         Configured and safe-zone-fitted Manim `Text` mobject.
@@ -109,12 +123,57 @@ def safe_text(
     cleaned = normalize_unicode_nfc(text).strip()
     if not cleaned:
         raise RenderError("safe_text requires non-blank localized text.")
+    if color is not None:
+        resolved_color = color
+    elif palette is not None:
+        resolved_color = resolve_palette(palette).text_primary
+    elif (active_pal := get_active_palette()) is not None:
+        resolved_color = active_pal.text_primary
+    else:
+        resolved_color = STUDIO_DARK.text_primary
     # Apply optional line wrapping preserving French diacritics and RTL word order.
     if wrap_chars is not None:
         cleaned = wrap_localized_text(cleaned, wrap_chars, direction=font_profile.direction)
     manim = _load_manim()
-    mob = manim.Text(cleaned, font=font_profile.font_family, font_size=font_size, color=color)
+    mob = manim.Text(
+        cleaned, font=font_profile.font_family, font_size=font_size, color=resolved_color
+    )
     return _fit_to_safe_zone(mob, layout, max_width_ratio=max_width_ratio)
+
+
+# Internal positional wrapper around `safe_text` keeping caller sites compact.
+def _lbl(
+    text: str,
+    layout: CanvasLayout,
+    fp: LocaleFontProfile,
+    size: float,
+    ratio: float,
+    chars: int | None,
+    color: str,
+) -> Any:
+    """Invoke `safe_text` with positional arguments for compact internal builder calls.
+
+    Args:
+        text: Localized display text string.
+        layout: Active `CanvasLayout` safe-zone descriptor.
+        fp: Canonical `LocaleFontProfile`.
+        size: Initial font point size.
+        ratio: Maximum safe-width ratio in `(0.0, 1.0]`.
+        chars: Optional line-wrap column limit.
+        color: Hex foreground color override.
+
+    Returns:
+        Safe-zone-fitted Manim `Text` mobject.
+    """
+    return safe_text(
+        text,
+        layout=layout,
+        font_profile=fp,
+        font_size=size,
+        max_width_ratio=ratio,
+        wrap_chars=chars,
+        color=color,
+    )
 
 
 # Extract a positive numeric dimension attribute with safe fallback.
@@ -153,6 +212,7 @@ def code_card(
     language: str = "python",
     font_profile: LocaleFontProfile | None = None,
     max_width_ratio: float = 0.92,
+    palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Build a framed syntax-highlighted Manim `Code` card fitted inside the safe zone.
 
@@ -162,6 +222,7 @@ def code_card(
         language: Syntax highlighter language name (default `"python"`).
         font_profile: Optional `LocaleFontProfile` supplying `code_font_family`.
         max_width_ratio: Fraction of `layout.safe_width` available (`(0.0, 1.0]`).
+        palette: Optional `LucidiaPalette` or preset name styling card colors.
 
     Returns:
         Manim `Group` containing the rounded card container and `Code` block.
@@ -171,15 +232,17 @@ def code_card(
     """
     if not code.strip():
         raise RenderError("code_card requires non-blank source code.")
+    pal = resolve_palette(palette)
     manim = _load_manim()
     # Style Manim CE v0.20+ Code native background directly to avoid double-border offset.
     code_kwargs: dict[str, Any] = {
         "code_string": code,
         "language": language,
         "tab_width": 4,
+        "formatter_style": pal.code_formatter_style,
         "background": "rectangle",
         "background_config": {
-            "stroke_color": "#38BDF8",
+            "stroke_color": pal.accent_primary,
             "stroke_width": 2.0,
             "fill_color": "#0F172A",
             "fill_opacity": 0.94,
@@ -208,18 +271,31 @@ def _anchor(mob: Any, method_name: str, dx: float, dy: float) -> list[float]:
     return [float(pos[0]) + dx, float(pos[1]) + dy, 0.0]
 
 
-# Position built card/node groups sequentially with deterministic spacing.
-def _arrange_groups(
-    groups: Sequence[Any], sizes: Sequence[tuple[float, float]], *, gap: float, vertical: bool
+# Position built card/node groups in a centered 2D grid without overlapping.
+def _arrange_grid(
+    groups: Sequence[Any],
+    sizes: Sequence[tuple[float, float]],
+    *,
+    cols: int,
+    h_gap: float,
+    v_gap: float,
 ) -> None:
-    """Arrange groups along horizontal or vertical axis without overlapping."""
-    spans = [h if vertical else w for w, h in sizes]
-    total = sum(spans) + gap * (len(groups) - 1)
-    cursor = (total / 2.0) if vertical else (-total / 2.0)
-    for grp, span in zip(groups, spans, strict=True):
-        center = (cursor - span / 2.0) if vertical else (cursor + span / 2.0)
-        grp.move_to([0.0, center, 0.0] if vertical else [center, 0.0, 0.0])
-        cursor += (-span - gap) if vertical else (span + gap)
+    """Arrange groups in rows of at most `cols` centered around the origin."""
+    rows = [
+        list(zip(groups[i : i + cols], sizes[i : i + cols], strict=True))
+        for i in range(0, len(groups), cols)
+    ]
+    row_heights = [max(sz[1] for _, sz in row) for row in rows]
+    total_h = sum(row_heights) + v_gap * max(0, len(rows) - 1)
+    y_cursor = total_h / 2.0
+    for row, row_h in zip(rows, row_heights, strict=True):
+        row_w = sum(sz[0] for _, sz in row) + h_gap * max(0, len(row) - 1)
+        x_cursor = -row_w / 2.0
+        row_y = y_cursor - row_h / 2.0
+        for grp, (w, _) in row:
+            grp.move_to([x_cursor + w / 2.0, row_y, 0.0])
+            x_cursor += w + h_gap
+        y_cursor -= row_h + v_gap
 
 
 # Build one straight or curved non-colliding edge between two positioned DAG nodes.
@@ -229,6 +305,7 @@ def _build_dag_arrow(
     dst: tuple[Any, int, tuple[float, float]],
     *,
     vertical: bool,
+    color: str = "#94A3B8",
 ) -> Any:
     """Create straight adjacent or curved skip/feedback arrow excluded from collision."""
     src_mob, src_idx, (sw, sh) = src
@@ -240,7 +317,7 @@ def _build_dag_arrow(
         d1 = (0.0, -sh / 2.0) if vertical else (sw / 2.0, 0.0)
         d2 = (0.0, dh / 2.0) if vertical else (-dw / 2.0, 0.0)
         edge = manim.Arrow(
-            _anchor(src_mob, m1, *d1), _anchor(dst_mob, m2, *d2), buff=0.12, color="#94A3B8"
+            _anchor(src_mob, m1, *d1), _anchor(dst_mob, m2, *d2), buff=0.12, color=color
         )
     elif dst_idx == src_idx and curved_cls is not None:
         # Self-loop arches tightly above the node's top edge.
@@ -249,7 +326,7 @@ def _build_dag_arrow(
             [top[0] - 0.35, top[1] + 0.06, 0.0],
             [top[0] + 0.35, top[1] + 0.06, 0.0],
             angle=-1.1,
-            color="#94A3B8",
+            color=color,
         )
     elif curved_cls is not None:
         # Route forward skips on one side and feedback loops on the opposite side.
@@ -264,14 +341,14 @@ def _build_dag_arrow(
             [p1[0] + pad[0], p1[1] + pad[1], 0.0],
             [p2[0] + pad[0], p2[1] + pad[1], 0.0],
             angle=-0.55,
-            color="#94A3B8",
+            color=color,
         )
     else:
         edge = manim.Arrow(
             _anchor(src_mob, "get_right", sw / 2.0, 0.0),
             _anchor(dst_mob, "get_left", -dw / 2.0, 0.0),
             buff=0.12,
-            color="#94A3B8",
+            color=color,
         )
     # Tag connector arrows so Gate A telemetry excludes stroke AABBs.
     edge._lucidia_ignore_telemetry = True
@@ -285,6 +362,7 @@ def architecture_dag(
     *,
     layout: CanvasLayout,
     font_profile: LocaleFontProfile,
+    palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Lay out a non-overlapping `Group` diagram of labeled nodes and routed `Arrow`s.
 
@@ -293,6 +371,7 @@ def architecture_dag(
         edges: Sequence of `(source_id, target_id)` pairs referencing `nodes`.
         layout: Active `CanvasLayout` bounding the assembled DAG.
         font_profile: Canonical `LocaleFontProfile` for node label typography.
+        palette: Optional `LucidiaPalette` or preset name styling node cards and edges.
 
     Returns:
         Manim `Group` containing atomic node cards and excluded directed arrows.
@@ -303,39 +382,41 @@ def architecture_dag(
     """
     if not nodes:
         raise RenderError("architecture_dag requires at least one node.")
+    pal = resolve_palette(palette)
     manim = _load_manim()
     vertical = layout.aspect_profile == AspectProfile.PORTRAIT_9X16 and len(nodes) >= 2
     lbl_ratio = 0.78 if vertical else min(0.28, round(0.76 / max(1, len(nodes)), 4))
     wrap_chars = 24 if vertical else max(14, 32 // max(1, len(nodes)))
+    node_fill = pal.surface_alt if palette is not None else "#1E293B"
+    edge_color = pal.text_secondary if palette is not None else "#94A3B8"
 
     node_groups: dict[str, Any] = {}
     idx_by_id: dict[str, int] = {}
     sizes: dict[str, tuple[float, float]] = {}
     ordered_nodes: list[Any] = []
     ordered_sizes: list[tuple[float, float]] = []
-
     # Build bounded node cards first so sequential spacing prevents collisions.
     for idx, (node_id, label) in enumerate(nodes):
-        lbl = safe_text(
-            label,
-            layout=layout,
-            font_profile=font_profile,
-            font_size=24.0,
-            max_width_ratio=lbl_ratio,
-            wrap_chars=wrap_chars,
+        lbl = _lbl(label, layout, font_profile, 24.0, lbl_ratio, wrap_chars, pal.text_primary)
+        req_w, req_h = (
+            max(1.6, _dim(lbl, "width", 1.2) + 0.50),
+            max(0.90, _dim(lbl, "height", 0.5) + 0.40),
         )
-        req_w = max(1.6, _dim(lbl, "width", 1.2) + 0.50)
-        req_h = max(0.90, _dim(lbl, "height", 0.5) + 0.40)
+        kw = {"stroke_color": pal.accent_primary, "fill_color": node_fill}
         node_grp, actual = _framed_card(
-            manim, (lbl,), req_w, req_h, f"dag:{node_id}:{label[:24]}", fill_color="#1E293B"
+            manim, (lbl,), req_w, req_h, f"dag:{node_id}:{label[:24]}", **kw
         )
         node_groups[node_id], idx_by_id[node_id], sizes[node_id] = node_grp, idx, actual
         ordered_nodes.append(node_grp)
         ordered_sizes.append(actual)
 
-    _arrange_groups(ordered_nodes, ordered_sizes, gap=0.55 if vertical else 0.65, vertical=vertical)
-
-    # Pack (mob, index, size) tuples once to keep arrow helper calls compact.
+    _arrange_grid(
+        ordered_nodes,
+        ordered_sizes,
+        cols=1 if vertical else len(ordered_nodes),
+        h_gap=0.65,
+        v_gap=0.55,
+    )
     arrows: list[Any] = []
     for src_id, dst_id in edges:
         if src_id not in node_groups or dst_id not in node_groups:
@@ -344,18 +425,25 @@ def architecture_dag(
             )
         src_t = (node_groups[src_id], idx_by_id[src_id], sizes[src_id])
         dst_t = (node_groups[dst_id], idx_by_id[dst_id], sizes[dst_id])
-        arrows.append(_build_dag_arrow(manim, src_t, dst_t, vertical=vertical))
+        arrows.append(_build_dag_arrow(manim, src_t, dst_t, vertical=vertical, color=edge_color))
     dag = manim.Group(*ordered_nodes, *arrows)
-    return _fit_to_safe_zone(dag, layout, max_width_ratio=0.94, max_height_ratio=0.72)
+    fitted = _fit_to_safe_zone(dag, layout, max_width_ratio=0.94, max_height_ratio=0.72)
+    # Tag DAG nodes, edges, and index pairs for progressive CameraStage & animate_flow.
+    fitted._lucidia_dag_nodes = tuple(ordered_nodes)
+    fitted._lucidia_dag_edges = tuple(arrows)
+    fitted._lucidia_dag_edge_pairs = tuple((idx_by_id[s], idx_by_id[d]) for s, d in edges)
+    return fitted
 
 
-# Multi-card dark-slate layout builder preventing overlapping boxes and concentric stacks.
+# Multi-card 2D grid/stack builder preventing overlapping boxes and concentric stacks.
 def feature_cards(
     cards: Sequence[tuple[str, str]],
     *,
     layout: CanvasLayout,
     font_profile: LocaleFontProfile,
     accent_color: str = "#38BDF8",
+    cols: int | None = None,
+    palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Build cleanly arranged high-contrast cards bounded inside the canvas safe zone.
 
@@ -364,47 +452,50 @@ def feature_cards(
         layout: Active `CanvasLayout` governing safe-zone proportions.
         font_profile: Canonical `LocaleFontProfile` for card typography.
         accent_color: Hex border and title accent color (default `"#38BDF8"`).
+        cols: Optional column count for 2D grid placement (`1` in 9:16, `2` for >= 4
+            cards in 16:9, or horizontal row for < 4 cards when `None`).
+        palette: Optional `LucidiaPalette` or preset name styling card colors.
 
     Returns:
-        Manim `Group` of non-overlapping dark-slate cards fit inside safe margins.
+        Manim `Group` of non-overlapping cards arranged in a safe 2D grid or stack.
 
     Raises:
         RenderError: If `manim` is unavailable, `cards` is empty, or any title is blank.
+        ValueError: If `cols` is bool or `< 1`.
     """
     if not cards:
         raise RenderError("feature_cards requires at least one card.")
+    if cols is not None and (isinstance(cols, bool) or not isinstance(cols, int) or cols < 1):
+        raise ValueError(f"cols must be an integer >= 1, got {cols!r}.")
+    pal = resolve_palette(palette)
+    stroke = (
+        pal.accent_primary if (palette is not None and accent_color == "#38BDF8") else accent_color
+    )
     manim = _load_manim()
-    vertical = layout.aspect_profile == AspectProfile.PORTRAIT_9X16 or len(cards) > 3
-    card_w_ratio = 0.84 if vertical else min(0.42, round(0.82 / max(1, len(cards)), 4))
-    wrap_chars = 30 if vertical else max(16, 42 // max(1, len(cards)))
+    # Map multi-card layouts onto 1 column (portrait) or 2+ columns (landscape 2D grid).
+    if cols is not None:
+        n_cols = min(cols, len(cards))
+    elif layout.aspect_profile == AspectProfile.PORTRAIT_9X16:
+        n_cols = 1
+    else:
+        n_cols = 2 if len(cards) >= 4 else len(cards)
+    card_w_ratio = 0.84 if n_cols == 1 else min(0.44, round(0.84 / n_cols, 4))
+    wrap_chars = 30 if n_cols == 1 else max(16, 42 // n_cols)
 
     built_cards: list[Any] = []
     card_sizes: list[tuple[float, float]] = []
     # Construct each card independently with bounded internal label wrapping.
+    card_kw = {"stroke_color": stroke, "fill_color": pal.surface, "fill_opacity": 0.95}
     for title, body in cards:
         clean_title = normalize_unicode_nfc(title).strip()
         if not clean_title:
             raise RenderError("feature_cards requires non-blank card titles.")
-        t_mob = safe_text(
-            clean_title,
-            layout=layout,
-            font_profile=font_profile,
-            font_size=26.0,
-            max_width_ratio=card_w_ratio,
-            wrap_chars=wrap_chars,
-            color=accent_color,
-        )
+        t_mob = _lbl(clean_title, layout, font_profile, 26.0, card_w_ratio, wrap_chars, stroke)
         t_w, t_h = _dim(t_mob, "width", 1.2), _dim(t_mob, "height", 0.4)
         children, inner_w, inner_h = [t_mob], t_w, t_h
         if body.strip():
-            b_mob = safe_text(
-                body,
-                layout=layout,
-                font_profile=font_profile,
-                font_size=20.0,
-                max_width_ratio=card_w_ratio,
-                wrap_chars=wrap_chars,
-                color="#E2E8F0",
+            b_mob = _lbl(
+                body, layout, font_profile, 20.0, card_w_ratio, wrap_chars, pal.text_secondary
             )
             b_w, b_h = _dim(b_mob, "width", 1.2), _dim(b_mob, "height", 0.4)
             inner_w, inner_h = max(t_w, b_w), t_h + 0.18 + b_h
@@ -414,21 +505,18 @@ def feature_cards(
 
         req_w, req_h = max(1.8, inner_w + 0.50), max(0.95, inner_h + 0.45)
         card_grp, actual = _framed_card(
-            manim,
-            children,
-            req_w,
-            req_h,
-            f"card:{clean_title[:28]}",
-            stroke_color=accent_color,
-            fill_opacity=0.95,
+            manim, children, req_w, req_h, f"card:{clean_title[:28]}", **card_kw
         )
         built_cards.append(card_grp)
         card_sizes.append(actual)
 
-    _arrange_groups(built_cards, card_sizes, gap=0.45, vertical=vertical)
-    return _fit_to_safe_zone(
+    _arrange_grid(built_cards, card_sizes, cols=n_cols, h_gap=0.45, v_gap=0.38)
+    group = _fit_to_safe_zone(
         manim.Group(*built_cards), layout, max_width_ratio=0.94, max_height_ratio=0.70
     )
+    # Tag card sub-parts for progressive CameraStage.present() staggered reveal.
+    group._lucidia_progressive_parts = tuple(built_cards)
+    return group
 
 
 # Vertical MathTex equation stack highlighting active step and dimming others.
@@ -473,6 +561,43 @@ def dim_and_reveal_tex(
     return _fit_to_safe_zone(group, layout, max_width_ratio=0.92, max_height_ratio=0.85)
 
 
+# Compact one attribution segment into `<Source> • CC-BY-4.0 • <domain>` when verbose.
+def _compact_attribution_segment(segment: str) -> str:
+    """Compact one attribution segment into `<Source> • CC-BY-4.0 • <domain>`."""
+    cleaned = " ".join(segment.split())
+    if not cleaned:
+        return ""
+    domain = ""
+    if (url_match := _ATTR_URL_RE.search(cleaned)) is not None:
+        domain = urlsplit(url_match.group(0).rstrip(").,]>;")).netloc.strip()
+        cleaned = f"{cleaned[: url_match.start()]} {cleaned[url_match.end() :]}"
+    has_src = _ATTR_SOURCE_PREFIX_RE.match(cleaned) is not None
+    has_dash = "\u2014" in cleaned or "\u2013" in cleaned
+    cc_match = _ATTR_CC_RE.search(cleaned)
+    # Preserve already-compacted bullet strings or short non-URL labels verbatim.
+    if not domain and not has_src and not has_dash and ("\u2022" in cleaned or len(cleaned) <= 28):
+        return cleaned
+    cc_tag = cc_match.group(1).upper() if cc_match is not None else ""
+    if cc_match is not None:
+        cleaned = f"{cleaned[: cc_match.start()]} {cleaned[cc_match.end() :]}"
+    src = _ATTR_SOURCE_PREFIX_RE.sub("", cleaned).strip(" \t\r\n\u2014\u2013\u2022-,;|()")
+    src = " ".join(part for part in src.split("\u2022") if part.strip())
+    parts = [p for p in (" ".join(src.split()), cc_tag, domain) if p]
+    return " • ".join(parts) if parts else cleaned.strip()
+
+
+# Compact verbose URL/Source attribution text before rendering the footer pill.
+def _compact_attribution_text(raw: str) -> str:
+    """Compact verbose CC-BY-4.0 URL attribution text for `attribution_footer`."""
+    normalized = normalize_unicode_nfc(raw).strip()
+    if not normalized:
+        return ""
+    if " | " in normalized:
+        segs = (_compact_attribution_segment(s) for s in normalized.split(" | "))
+        return " | ".join(p for p in segs if p)
+    return _compact_attribution_segment(normalized)
+
+
 # Mandatory CC-BY-4.0 source attribution footer pinned inside bottom safe margin.
 def attribution_footer(
     attribution_text: str,
@@ -480,6 +605,7 @@ def attribution_footer(
     layout: CanvasLayout,
     font_profile: LocaleFontProfile,
     font_size: float = 18.0,
+    palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Build and pin the mandatory CC-BY-4.0 attribution footer inside bottom safe bounds.
 
@@ -488,6 +614,7 @@ def attribution_footer(
         layout: Active `CanvasLayout` providing bottom safe-margin coordinates.
         font_profile: Canonical `LocaleFontProfile` for footer text rendering.
         font_size: Footer text size in points (default `18.0`).
+        palette: Optional `LucidiaPalette` or preset name styling footer pill colors.
 
     Returns:
         Safe-zone-fitted Manim `Text` mobject positioned above `layout.y_min_safe`.
@@ -495,16 +622,11 @@ def attribution_footer(
     Raises:
         RenderError: If `manim` is unavailable or `attribution_text` is blank.
     """
-    txt = safe_text(
-        attribution_text,
-        layout=layout,
-        font_profile=font_profile,
-        font_size=font_size,
-        max_width_ratio=0.92,
-        color="#E2E8F0",
-    )
+    pal = resolve_palette(palette)
+    compact = _compact_attribution_text(attribution_text)
+    txt = _lbl(compact, layout, font_profile, font_size, 0.92, None, pal.footer_text)
     manim = _load_manim()
-    # Back footer label with a dark-slate pill so CC-BY attribution stays readable.
+    # Back footer label with a high-contrast pill so CC-BY attribution stays readable.
     req_w, req_h = _dim(txt, "width", 3.0) + 0.36, _dim(txt, "height", 0.25) + 0.16
     footer, _ = _framed_card(
         manim,
@@ -512,15 +634,15 @@ def attribution_footer(
         req_w,
         req_h,
         "footer:CC-BY-4.0",
-        stroke_color="#334155",
+        stroke_color=pal.border,
+        fill_color=pal.footer_bg,
         stroke_width=1.2,
         fill_opacity=0.90,
         corner_radius=0.10,
     )
     _fit_to_safe_zone(footer, layout, max_width_ratio=0.96, max_height_ratio=0.12)
-    half_h = _dim(footer, "height", 0.36) / 2.0
     # Pin center above y_min_safe so the bottom edge never clips the 4% safe margin.
-    footer.move_to([0.0, layout.y_min_safe + half_h + 0.05, 0.0])
+    footer.move_to([0.0, layout.y_min_safe + _dim(footer, "height", 0.36) / 2.0 + 0.05, 0.0])
     return footer
 
 

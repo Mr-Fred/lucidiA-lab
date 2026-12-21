@@ -233,7 +233,7 @@ class RescueDecision(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    decision: Literal["retry_with_guidance", "abort"]
+    decision: Literal["retry_with_guidance", "approve", "abort"]
     guidance: str = ""
 
 
@@ -439,6 +439,12 @@ class LocaleBuffer(BaseModel):
     render_frames: list[FrameTelemetry] = Field(default_factory=list)
     render_duration: float | None = None
     render_raw_duration: float | None = None
+    # Preserved snapshot of the most recent Gate-A-clean render across failed repair tries.
+    last_clean_source: str | None = None
+    last_clean_artifact: SceneArtifact | None = None
+    last_clean_frames: list[FrameTelemetry] = Field(default_factory=list)
+    last_clean_duration: float | None = None
+    last_clean_raw_duration: float | None = None
     outcome: Literal["pending", "failed", "approved"] = "pending"
     exhausted: bool = False
 

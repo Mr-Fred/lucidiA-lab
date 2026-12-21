@@ -97,13 +97,13 @@ def test_scene_linter_catches_clock_string_layout_center_and_accepts_beat_stage(
         "    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        st = BeatStage(self, layout=lyt, font_profile=fnt)\n"
-        "        cards = feature_cards([('A', s.get('k1'))], layout=lyt, font_profile=fnt)\n"
-        "        st.present(cards, header=s.get('k1'))\n"
+        "        cards = feature_cards([('A', s.get('b1_body'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(cards, header=s.get('b1_title'))\n"
         "        cards.move_to(ORIGIN)\n"
         "        st.hold(clk.spend(clk.at('cache')))\n"
     )
     assert lint_scene_candidate(
-        stage_ok, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+        stage_ok, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("b1_title", "b1_body")
     ).passed
 
     # Invalid clock.spend("word"), clock.at(1.5), lyt.center, and Create(feature_cards(...)).
@@ -126,3 +126,495 @@ def test_scene_linter_catches_clock_string_layout_center_and_accepts_beat_stage(
     assert "only works on VMobjects" in joined
     assert "BeatClock.spend(t) needs float" in joined
     assert "BeatClock.at(word) requires a spoken word string" in joined
+
+
+# Verify PR #28.2: MovingCameraScene + CameraStage, VDict, forbidden 3D/always_redraw, num_ctx.
+def test_scene_linter_moving_camera_vdict_forbidden_3d_and_routing_num_ctx() -> None:
+    """Confirm PR #28.2 linter guardrails and GPU-tier model_routing `num_ctx` contracts."""
+    import pytest
+    from pydantic import ValidationError
+
+    from src.studio.exceptions import ModelRoutingError
+    from src.studio.model_routing import (
+        ModelEndpointSpec,
+        ModelTier,
+        NodeRole,
+        context_length_for_profile,
+        get_model_routing_profile,
+    )
+
+    # 1. MovingCameraScene + CameraStage + VDict["part"] + new kit symbols pass cleanly.
+    v28_ok = (
+        "from __future__ import annotations\n"
+        "from manim import Circle, Create, MovingCameraScene, Square, VDict, Write\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, EDITORIAL_LIGHT, STUDIO_DARK, callout_pointer,\n"
+        "    feature_cards, load_scene_workspace, lucide_icon, markup_highlight, resolve_palette,\n"
+        ")\n"
+        "class MotionScene(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette(EDITORIAL_LIGHT)\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt, palette=pal)\n"
+        "        cards = feature_cards(\n"
+        "            [('A', s.get('b1_card'))], layout=lyt, font_profile=fnt, cols=2\n"
+        "        )\n"
+        "        st.present(cards, header=s.get('b1_title'))\n"
+        "        vd = VDict([('a', Circle()), ('b', Square())])\n"
+        "        self.play(Create(vd['a']), Write(vd['b']))\n"
+        "        ptr = callout_pointer(vd['a'], s.get('b1_ptr'), layout=lyt, font_profile=fnt)\n"
+        "        lbl = markup_highlight(s.get('b1_lbl'), layout=lyt, font_profile=fnt)\n"
+        "        ico = lucide_icon('cpu')\n"
+        "        st.step_reveal([ptr, lbl, ico], [0.2, 0.4, 0.6])\n"
+        "        st.focus_zoom(vd['a'])\n"
+        "        st.dock_and_zoom(cards, vd)\n"
+        "        st.reveal_vdict_part(vd, 'a')\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        v28_ok,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_title", "b1_card", "b1_ptr", "b1_lbl"),
+    ).passed
+
+    # 2. ThreeDScene, MultiCamera, and always_redraw are strictly forbidden.
+    for bad_src in (
+        (
+            "from manim import ThreeDScene\n"
+            "class Bad3D(ThreeDScene):\n"
+            "    def construct(self) -> None:\n"
+            "        self.wait(0.2)\n"
+        ),
+        (
+            "from manim import MultiCamera\n"
+            "class BadMulti(MultiCamera):\n"
+            "    def construct(self) -> None:\n"
+            "        self.wait(0.2)\n"
+        ),
+        (
+            "from manim import Circle, Scene, always_redraw\n"
+            "class BadRedraw(Scene):\n"
+            "    def construct(self) -> None:\n"
+            "        self.add(always_redraw(lambda: Circle()))\n"
+        ),
+    ):
+        rep = lint_scene_candidate(bad_src, VisualStyle.MANIM_TECHNICAL)
+        joined = "\n".join(rep.issues)
+        assert not rep.passed
+        assert (
+            "Raw ThreeDScene, MultiCamera, and freehand always_redraw lambdas are forbidden; "
+            "use MovingCameraScene + CameraStage."
+        ) in joined
+
+    # 3. Trailing clear_beat after CameraStage focus_zoom / step_reveal is flagged cleanly.
+    trailing_clear = (
+        "from manim import Circle, MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace\n"
+        "class TrailingClear(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c = Circle()\n"
+        "        st.present(c, header=s.get('k1'))\n"
+        "        st.focus_zoom(c)\n"
+        "        st.clear_beat()\n"
+    )
+    trail_rep = lint_scene_candidate(
+        trailing_clear, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    )
+    assert not trail_rep.passed
+    assert any("Do NOT call stage.clear_beat()" in iss for iss in trail_rep.issues)
+
+    # 4. ModelEndpointSpec.num_ctx & context_length_for_profile scale strictly by GPU tier.
+    assert context_length_for_profile("local_a100_v2") == 32768
+    assert context_length_for_profile("local_l4_v2") == 24576
+    assert context_length_for_profile("local_t4_v2") == 16384
+    assert context_length_for_profile("local_ollama_gpu_v1") == 16384
+    for pid, expected_ctx in (
+        ("local_a100_v2", 32768),
+        ("local_l4_v2", 24576),
+        ("local_t4_v2", 16384),
+    ):
+        prof = get_model_routing_profile(pid)
+        for ep in prof.routes.values():
+            if ep.provider == "ollama":
+                assert ep.num_ctx == expected_ctx
+            else:
+                assert ep.num_ctx is None
+    for v1_pid in ("cloud_gemini_v1", "local_ollama_gpu_v1", "hybrid_ultra_v1"):
+        prof = get_model_routing_profile(v1_pid)
+        assert all(ep.num_ctx is None for ep in prof.routes.values())
+    assert (
+        get_model_routing_profile("local_l4_v2").resolve(NodeRole.SCENE_CODER_INITIAL).num_ctx
+        == 24576
+    )
+    with pytest.raises(ValidationError):
+        ModelEndpointSpec(
+            provider="ollama",
+            model_name="gemma4:12b",
+            tier=ModelTier.LITE_FAST,
+            zero_cost_local=True,
+            num_ctx=512,
+        )
+    with pytest.raises(ModelRoutingError):
+        context_length_for_profile("nonexistent_profile")
+
+    # 5. R6 multi-beat motion lint rejects static CameraStage slides and accepts cue_times/motion.
+    static_cam = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class StaticCam(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards([('A', s.get('b1_card'))], layout=lyt, font_profile=fnt)\n"
+        "        c2 = feature_cards([('B', s.get('b2_card'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(c1, header=s.get('b1_title'), cue_times=None)\n"
+        "        st.hold(1.0)\n"
+        "        st.present(c2, header=s.get('b2_title'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_static_cam = lint_scene_candidate(
+        static_cam,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_title", "b1_card", "b2_title", "b2_card"),
+    )
+    assert not rep_static_cam.passed
+    assert any(
+        iss.startswith("[L12]") and "static present() + hold/hold_until() slides" in iss
+        for iss in rep_static_cam.issues
+    )
+
+    # Non-None cue_times on present() counts as real progressive motion and passes cleanly.
+    cued_cam = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class CuedCam(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards([('A', s.get('b1_card'))], layout=lyt, font_profile=fnt)\n"
+        "        c2 = feature_cards([('B', s.get('b2_card'))], layout=lyt, font_profile=fnt)\n"
+        "        st.present(c1, header=s.get('b1_title'), cue_times=[0.4])\n"
+        "        st.hold(1.0)\n"
+        "        st.present(c2, header=s.get('b2_title'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        cued_cam,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_title", "b1_card", "b2_title", "b2_card"),
+    ).passed
+
+
+# Verify attribution_footer collision lint and static lucide_icon name validation.
+def test_attribution_footer_collision_and_lucide_icon_lint() -> None:
+    """Reject passing attribution_footer function object and invented Lucide icon names."""
+    bad_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage,\n"
+        "    attribution_footer,\n"
+        "    load_scene_workspace,\n"
+        "    lucide_icon,\n"
+        "    safe_text,\n"
+        ")\n"
+        "class BadFooterIcon(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(\n"
+        "            self, layout=lyt, font_profile=fnt, attribution_text=attribution_footer\n"
+        "        )\n"
+        "        ic = lucide_icon('message-square')\n"
+        "        st.present(ic, header=s.get('k1'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep = lint_scene_candidate(bad_scene, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",))
+    assert not rep.passed
+    assert any("attribution_footer function object" in iss for iss in rep.issues)
+    assert any(
+        "Unknown Lucide icon 'message-square'" in iss and "clock" in iss for iss in rep.issues
+    )
+
+    # Valid icon name and string attribution_text pass cleanly.
+    ok_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, lucide_icon\n"
+        "class GoodFooterIcon(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(\n"
+        "            self, layout=lyt, font_profile=fnt, attribution_text='Blog • CC-BY-4.0'\n"
+        "        )\n"
+        "        ic = lucide_icon('clock')\n"
+        "        st.present(ic, header=s.get('k1'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        ok_scene, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    ).passed
+
+
+# Verify barrier_split/mini_bar_chart Group recognition, helper tracing, and R3 repair hints.
+def test_living_beat_group_builders_helper_tracing_and_r3_fix_hints() -> None:
+    """Confirm `scene_linter` handles new kit builders and `check_scene_source` emits R3 hints."""
+    from src.adapters.agents.scene_coder.tools import check_scene_source
+
+    # 1. barrier_split and mini_bar_chart are recognized as _GROUP_BUILDERS (rejected by Create).
+    # Passing either builder directly to Create(...) must trigger VMobject lint rejection.
+    group_trap = (
+        "from __future__ import annotations\n"
+        "from manim import Create, MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, barrier_split, load_scene_workspace, mini_bar_chart,\n"
+        ")\n"
+        "class GroupTrap(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        sp = barrier_split(\n"
+        "            s.get('l_t'), [s.get('l_i')], s.get('r_t'), [s.get('r_i')],\n"
+        "            layout=lyt, font_profile=fnt,\n"
+        "        )\n"
+        "        ch = mini_bar_chart([(s.get('b_l'), 4.0)], layout=lyt, font_profile=fnt)\n"
+        "        self.play(Create(sp))\n"
+        "        self.play(Create(ch))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep_grp = lint_scene_candidate(
+        group_trap,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("l_t", "l_i", "r_t", "r_i", "b_l"),
+    )
+    assert not rep_grp.passed
+    assert "\n".join(rep_grp.issues).count("only works on VMobjects; use FadeIn(...)") == 2
+
+    # 2. Clean multi-beat Living Beat scene using helper methods and new kit primitives passes.
+    # Helper _run_split returns `sp` so Beat 2 can morph_beat(sp, ch) and dock_and_zoom(ch, dag).
+    clean_living = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, architecture_dag, barrier_split, load_scene_workspace,\n"
+        "    mini_bar_chart, resolve_cue_times,\n"
+        ")\n"
+        "class LivingScene(MovingCameraScene):\n"
+        "    def _run_split(self, st, lyt, fnt, s, clk) -> object:\n"
+        "        sp = barrier_split(\n"
+        "            s.get('b1_lt'), [s.get('b1_li')], s.get('b1_rt'), [s.get('b1_ri')],\n"
+        "            layout=lyt, font_profile=fnt,\n"
+        "        )\n"
+        "        st.present(sp, header=s.get('b1_t'))\n"
+        "        st.spotlight_sequence(sp, cue_times=resolve_cue_times(2, start_time=0.2))\n"
+        "        st.hold_until(clk.beat_end('b1'))\n"
+        "        return sp\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        sp = self._run_split(st, lyt, fnt, s, clk)\n"
+        "        ch = mini_bar_chart([(s.get('b2_b1'), 3.0), (s.get('b2_b2'), 8.0)],\n"
+        "                            layout=lyt, font_profile=fnt)\n"
+        "        st.morph_beat(sp, ch, header=s.get('b2_t'))\n"
+        "        dag = architecture_dag(\n"
+        "            [('n1', s.get('b2_n1'))], [], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        st.dock_and_zoom(ch, dag)\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    living_keys = (
+        "b1_t",
+        "b1_lt",
+        "b1_li",
+        "b1_rt",
+        "b1_ri",
+        "b2_t",
+        "b2_b1",
+        "b2_b2",
+        "b2_n1",
+    )
+    assert lint_scene_candidate(
+        clean_living, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=living_keys
+    ).passed
+
+    # 3. check_scene_source emits R3 repair fix_hints and missing layout/font hints.
+    # Duplicate header+body in Beat 1 and recycled Beat 1 key in Beat 2 trigger distinct-key hint.
+    dup_src = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class DupHint(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards(\n"
+        "            [(s.get('b1_t'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        st.present(c1, header=s.get('b1_t'), cue_times=[0.2])\n"
+        "        c2 = feature_cards(\n"
+        "            [(s.get('b2_h'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        st.present(c2, header=s.get('b2_t'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    chk = check_scene_source(dup_src, VisualStyle.MANIM_TECHNICAL, ("b1_t", "b1_b", "b2_t", "b2_h"))
+    assert chk["ok"] is False and chk["error_type"] == "LINT_FAILED"
+    assert any("Duplicate header-vs-body" in iss for iss in chk["issues"])
+    assert any("Recycled text" in iss for iss in chk["issues"])
+    assert any(
+        "Use distinct string_keys for each beat's header and body" in h for h in chk["fix_hints"]
+    )
+
+    # Missing layout=layout and font_profile=font on barrier_split triggers kit kwarg fix_hint.
+    missing_kw_barrier = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, barrier_split, load_scene_workspace\n"
+        "class MissingKw(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        sp = barrier_split(s.get('lt'), [s.get('li')], s.get('rt'), [s.get('ri')])\n"
+        "        st.present(sp, header=s.get('ht'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    chk_kw = check_scene_source(
+        missing_kw_barrier, VisualStyle.MANIM_TECHNICAL, ("lt", "li", "rt", "ri", "ht")
+    )
+    assert chk_kw["ok"] is False
+    assert any("BOTH layout=layout and font_profile=font" in h for h in chk_kw["fix_hints"])
+
+
+# Regression test: assigned stage.present/morph_beat/dock_and_zoom must still trigger R3 checks.
+def test_gate2_assigned_stage_calls_r3_duplication_and_recycling() -> None:
+    """Ensure R3 checks fire when `present`, `morph_beat`, or `dock_and_zoom` are assigned."""
+    # 1. `prev = st.present(...)` + `active = st.morph_beat(prev, ...)` (per animation_patterns).
+    assigned_morph = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class AssignedMorphDup(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards(\n"
+        "            [(s.get('b1_t'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        prev = st.present(c1, header=s.get('b1_t'), cue_times=[0.2])\n"
+        "        c2 = feature_cards(\n"
+        "            [(s.get('b2_c'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        active = st.morph_beat(prev, c2, header=s.get('b1_t'))\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep1 = lint_scene_candidate(
+        assigned_morph,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_t", "b1_b", "b2_c"),
+    )
+    assert not rep1.passed
+    assert any("Duplicate header-vs-body" in iss for iss in rep1.issues)
+    assert any("Recycled text" in iss for iss in rep1.issues)
+
+    # 2. Assigned standalone `b2 = morph_beat(...)` and `res = st.dock_and_zoom(...)`.
+    assigned_standalone_and_dock = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, feature_cards, load_scene_workspace, morph_beat, safe_text,\n"
+        ")\n"
+        "class AssignedStandaloneDock(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c1 = feature_cards(\n"
+        "            [(s.get('b1_c'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        b1 = st.present(c1, header=s.get('b1_h'), cue_times=[0.2])\n"
+        "        c2 = feature_cards(\n"
+        "            [(s.get('b2_c'), s.get('b2_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        b2 = morph_beat(st, b1, c2, header=s.get('b2_h'))\n"
+        "        det = safe_text(s.get('b1_b'), layout=lyt, font_profile=fnt)\n"
+        "        res = st.dock_and_zoom(b2, det)\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep2 = lint_scene_candidate(
+        assigned_standalone_and_dock,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_c", "b1_b", "b1_h", "b2_c", "b2_b", "b2_h"),
+    )
+    assert not rep2.passed
+    assert any("Recycled text (strings.get('b1_b'))" in iss for iss in rep2.issues)
+
+
+# Verify barrier_split icon lint, DAG helper bans, step_reveal parity & prose-var detection.
+def test_scene_contract_lint_icons_dag_methods_step_len_and_prose_vars() -> None:
+    """Catch invalid barrier icons, .get_node/.get_edge_center, cue mismatch, and prose vars."""
+    bad_contracts = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, architecture_dag, barrier_split, load_scene_workspace, safe_text,\n"
+        ")\n"
+        "class BadContracts(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        left_title = 'Traditional Eval'\n"
+        "        sp = barrier_split(\n"
+        "            left_title, [s.get('li')], s.get('rt'), [s.get('ri')],\n"
+        "            layout=lyt, font_profile=fnt,\n"
+        "            left_icon='message-square', right_icon='eye-off',\n"
+        "        )\n"
+        "        dag = architecture_dag([('a', s.get('n1'))], [], layout=lyt, font_profile=fnt)\n"
+        "        _ = dag.get_node('a')\n"
+        "        _ = dag.get_edge_center('a', 'b')\n"
+        "        items = [sp, dag, sp, dag]\n"
+        "        cues = [0.5, 1.0, 1.5]\n"
+        "        st.step_reveal(items, cues)\n"
+        "        hdr = 'Hardcoded Header'\n"
+        "        st.present(sp, header=hdr)\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    rep = lint_scene_candidate(
+        bad_contracts,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("li", "rt", "ri", "n1"),
+    )
+    assert not rep.passed
+    joined = "\n".join(rep.issues)
+    assert "Unknown Lucide icon 'message-square' in barrier_split(left_icon=...)" in joined
+    assert "Unknown Lucide icon 'eye-off' in barrier_split(right_icon=...)" in joined
+    assert "Do NOT call .get_node()" in joined
+    assert "Do NOT call .get_edge_center()" in joined
+    assert "step_reveal items count (4) does not match cue_times count (3)" in joined
+    assert "Hardcoded UI string via variable 'left_title'" in joined
+    assert "Hardcoded UI string via variable 'hdr'" in joined
+
+    # Clean barrier_split with valid Lucide icons and matched step_reveal passes cleanly.
+    ok_contracts = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, barrier_split, load_scene_workspace\n"
+        "class OkContracts(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        st = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        sp = barrier_split(\n"
+        "            s.get('lt'), [s.get('li')], s.get('rt'), [s.get('ri')],\n"
+        "            layout=lyt, font_profile=fnt,\n"
+        "            left_icon='code', right_icon='alert',\n"
+        "        )\n"
+        "        st.present(sp, header=s.get('ht'))\n"
+        "        st.step_reveal([sp, sp], [0.5, 1.5])\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        ok_contracts,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("lt", "li", "rt", "ri", "ht"),
+    ).passed

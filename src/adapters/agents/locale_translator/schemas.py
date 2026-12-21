@@ -24,6 +24,26 @@ from src.studio.locale_pack import (
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 # Pictograph/emoji Unicode ranges dropped silently by Noto Sans.
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+_SHORT_SLOT_SUFFIXES = ("_title", "_label", ".title", ".label")
+_TITLE_LABEL_MAX_CHARS = 80
+_CARD_STRING_MAX_CHARS = 120
+_DEDUP_MIN_CHARS = 4
+_CARD_LEAK_MIN_WORDS = 5
+_CARD_LEAK_MIN_CHARS = 30
+_INTRO_HOOK_BEAT_ID = "b1_intro_hook"
+_INTRO_HOOK_MAX_CHARS = 300
+_INTRO_HOOK_MAX_SENTENCES = 2
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+# Restore valid placeholders for budget/dedup validation without mutating submission.
+def _restore_for_validation(text: str, token_map: Mapping[str, str]) -> str:
+    """Restore valid `X1000X` placeholders in `text` for non-mutating QA checks."""
+    sub_map = {tok: term for tok, term in token_map.items() if tok in text}
+    try:
+        return normalize_unicode_nfc(restore_preserved_terms(text, sub_map))
+    except SchemaValidationError:
+        return normalize_unicode_nfc(text)
 
 
 # Strict structured submission schema validated before pack assembly.
@@ -87,6 +107,18 @@ def verify_submission(
     expected_keys = [k for beat in blueprint.beats for k in beat.string_keys]
     expected_beats = [beat.beat_id for beat in blueprint.beats]
 
+    # Enforce mandatory Beat 1 topic intro hook (`b1_intro_hook`) contract.
+    if not blueprint.beats or blueprint.beats[0].beat_id != _INTRO_HOOK_BEAT_ID:
+        actual_first = blueprint.beats[0].beat_id if blueprint.beats else "<empty>"
+        issues.append(
+            f"Blueprint Beat 1 must be '{_INTRO_HOOK_BEAT_ID}' for the topic intro hook "
+            f"(got {actual_first!r})."
+        )
+        fix_hints.append(
+            f"Ensure Beat 1 uses beat_id='{_INTRO_HOOK_BEAT_ID}' with a crisp 1-sentence "
+            "topic introduction before Beat 2's problem statement."
+        )
+
     # Fail loudly inside tool feedback when any blueprint string key or beat ID was omitted.
     missing_keys = [k for k in expected_keys if k not in submission.strings]
     if missing_keys:
@@ -123,6 +155,118 @@ def verify_submission(
         fix_hints.append(
             "Remove Unicode emoji glyphs from on-screen strings "
             "(Noto Sans cannot render them); use plain words only."
+        )
+
+    # Restore placeholders once for non-mutating length, dedup, and anti-card-leak checks.
+    restored_strings = {
+        k: _restore_for_validation(v, token_map) for k, v in submission.strings.items()
+    }
+    restored_beats = {
+        k: _restore_for_validation(v, token_map) for k, v in submission.narration_beats.items()
+    }
+
+    # Validate Beat 1 intro hook (`b1_intro_hook`) spoken length/conciseness and non-blank strings.
+    if _INTRO_HOOK_BEAT_ID in restored_beats:
+        intro_text = restored_beats[_INTRO_HOOK_BEAT_ID].strip()
+        if not intro_text:
+            issues.append(
+                f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') narration_beats entry must not be blank."
+            )
+            fix_hints.append(
+                "Write a crisp 1-sentence topic introduction for "
+                f"narration_beats['{_INTRO_HOOK_BEAT_ID}']."
+            )
+        else:
+            if len(intro_text) > _INTRO_HOOK_MAX_CHARS:
+                issues.append(
+                    f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') narration exceeds {_INTRO_HOOK_MAX_CHARS} "
+                    f"chars ({len(intro_text)} > {_INTRO_HOOK_MAX_CHARS})."
+                )
+                fix_hints.append(
+                    f"Keep narration_beats['{_INTRO_HOOK_BEAT_ID}'] to a crisp 1-sentence topic "
+                    f"introduction (<= {_INTRO_HOOK_MAX_CHARS} chars, "
+                    f"<= {_INTRO_HOOK_MAX_SENTENCES} sentences)."
+                )
+            sentences = [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(intro_text) if seg.strip()]
+            if len(sentences) > _INTRO_HOOK_MAX_SENTENCES:
+                issues.append(
+                    f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') narration exceeds "
+                    f"{_INTRO_HOOK_MAX_SENTENCES} sentences "
+                    f"({len(sentences)} > {_INTRO_HOOK_MAX_SENTENCES})."
+                )
+                fix_hints.append(
+                    f"Shorten narration_beats['{_INTRO_HOOK_BEAT_ID}'] to 1 clear intro sentence "
+                    f"(at most {_INTRO_HOOK_MAX_SENTENCES} sentences) before Beat 2's problem."
+                )
+
+    if blueprint.beats:
+        blank_intro_keys = [
+            k
+            for k in blueprint.beats[0].string_keys
+            if k in restored_strings and not restored_strings[k].strip()
+        ]
+        if blank_intro_keys:
+            issues.append(
+                f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') on-screen strings must not be blank: "
+                f"{blank_intro_keys}"
+            )
+            fix_hints.append(
+                f"Provide concise non-blank title/hook copy for Beat 1 strings: {blank_intro_keys}"
+            )
+
+    # Enforce per-slot on-screen character budgets (<= 80 title/label, <= 120 other keys).
+    oversized: list[str] = []
+    for key, val in restored_strings.items():
+        limit = (
+            _TITLE_LABEL_MAX_CHARS
+            if key == "title" or key.endswith(_SHORT_SLOT_SUFFIXES)
+            else _CARD_STRING_MAX_CHARS
+        )
+        char_len = len(val.strip())
+        if char_len > limit:
+            oversized.append(f"{key} ({char_len} > {limit})")
+    if oversized:
+        issues.append(f"On-screen `strings` exceed character budget: {oversized}")
+        fix_hints.append(
+            "Shorten oversized on-screen `strings`: keep `*_title`/`*_label` <= 80 chars "
+            "and all other on-screen keys <= 120 chars after term restoration."
+        )
+
+    # Reject distinct string keys sharing identical normalized casefolded text (len >= 4).
+    if len(submission.strings) >= 2:
+        by_norm: dict[str, list[str]] = {}
+        for key, val in restored_strings.items():
+            norm = " ".join(val.split()).casefold()
+            if len(norm) >= _DEDUP_MIN_CHARS:
+                by_norm.setdefault(norm, []).append(key)
+        dup_groups = [keys for keys in by_norm.values() if len(keys) >= 2]
+        if dup_groups:
+            issues.append(f"Duplicate on-screen text across distinct `strings` keys: {dup_groups}")
+            fix_hints.append(
+                "Give each `strings` key distinct, non-repetitive on-screen copy rather than "
+                "repeating identical text across multiple keys."
+            )
+
+    # Reject multi-word on-screen phrases copied verbatim inside narration_beats.
+    norm_beats = [
+        (beat_id, " ".join(beat_text.split()).casefold())
+        for beat_id, beat_text in restored_beats.items()
+    ]
+    leaks: list[str] = []
+    for key, val in restored_strings.items():
+        compact = " ".join(val.split())
+        if len(compact.split()) >= _CARD_LEAK_MIN_WORDS and len(compact) >= _CARD_LEAK_MIN_CHARS:
+            needle = compact.casefold()
+            matched_beats = [bid for bid, btxt in norm_beats if needle in btxt]
+            if matched_beats:
+                leaks.append(f"{key} -> {matched_beats}")
+    if leaks:
+        issues.append(
+            f"Multi-word on-screen `strings` appear verbatim inside `narration_beats`: {leaks}"
+        )
+        fix_hints.append(
+            "Keep on-screen `strings` as concise labels or keywords rather than copying "
+            "multi-word spoken sentences verbatim from `narration_beats`."
         )
 
     return issues, fix_hints

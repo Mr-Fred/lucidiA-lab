@@ -55,7 +55,7 @@ from src.ports.studio_port import (
     TtsPort,
     VisionCriticPort,
 )
-from src.studio.exceptions import RenderError, StaticGuardError, StudioError
+from src.studio.exceptions import AudioQaError, RenderError, StaticGuardError, StudioError
 from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
 from src.studio.model_routing import NodeRole, get_model_routing_profile
 from src.studio.models import (
@@ -460,7 +460,10 @@ def test_p2_ec12_sandboxed_manim_and_piper_scrubbed_env_shell_false_timeout(
     mux_argv, sheet_argv = recorded[2][0], recorded[3][0]
     assert any("tpad=stop_mode=clone:stop_duration=2.500000" in arg for arg in mux_argv)
     assert "-c:s" in mux_argv and "mov_text" in mux_argv
-    assert any("scale=640:360,tile=2x2" in arg for arg in sheet_argv)
+    assert mux_argv[mux_argv.index("-ar") + 1] == "48000"
+    assert any(
+        "scale=640:360,tile=2x2:padding=8:margin=8:color=0x334155" in arg for arg in sheet_argv
+    )
     assert result.scene_duration_seconds == 6.0
     assert result.artifact.contact_sheet_path is not None
 
@@ -981,8 +984,10 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
             think: bool | None = None,
+            thinking_token_budget: int | None = None,
         ) -> ChatResponse:
             """Inspect declared tool names and emit matching valid tool call or JSON."""
+            del thinking_token_budget
             recorded.append(
                 {
                     "endpoint": endpoint,
@@ -1005,9 +1010,11 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
                                 "target_duration_seconds": 8.0,
                                 "beats": [
                                     {
-                                        "beat_id": "beat-1",
+                                        "beat_id": "b1_intro_hook",
                                         "string_keys": ["hook.title"],
                                         "visual_intent": "Explain KV-Cache and WebGPU",
+                                        "visual_archetype": "cards",
+                                        "camera_action": "focus_zoom",
                                     }
                                 ],
                             },
@@ -1027,7 +1034,7 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
                             "submit_localized_pack",
                             {
                                 "strings": {"hook.title": f"Titre {tokens}"},
-                                "narration_beats": {"beat-1": f"Explication {tokens}"},
+                                "narration_beats": {"b1_intro_hook": f"Explication {tokens}"},
                                 "title": f"Guide {tokens}",
                                 "description": f"Note {tokens}",
                                 "hashtags": ["#LucidiaLab"],
@@ -1097,8 +1104,8 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
             human_notes=("Use French terms",),
         )
     )
-    assert "KV-Cache" in pack.narration_beats["beat-1"]
-    assert "WebGPU" in pack.narration_beats["beat-1"]
+    assert "KV-Cache" in pack.narration_beats["b1_intro_hook"]
+    assert "WebGPU" in pack.narration_beats["b1_intro_hook"]
     # 3. Verify generate_scene_code delegates through scene_coder and passes static guard.
     align = AlignmentTrack(
         locale="fr-FR",
@@ -1182,7 +1189,9 @@ def test_studio_audio_adapter_phonetic_glossary_tts_and_whisper(tmp_path: Path) 
     tts_res = asyncio.run(tts.synthesize_narration(pack, gemini_tts_ep))
     assert captured_spoken == ["Le ké vi cache accélère web jé pé u."]
     assert Path(tts_res.audio_path).is_file()
-    assert tts_res.alignment.total_duration_seconds == pytest.approx(2.0, abs=1e-4)
+    assert tts_res.alignment.total_duration_seconds == pytest.approx(2.4, abs=1e-4)
+    assert len(tts_res.alignment.beat_spans) == 1
+    assert tts_res.alignment.beat_spans[0].end_seconds == pytest.approx(2.0, abs=1e-4)
     assert len(storage.budget_entries) == 1
     assert storage.budget_entries[0].estimated_usd > 0.0
 
@@ -1911,3 +1920,500 @@ def test_studio_ollama_transport_disables_think_caps_tokens_and_formats_empty_ti
                 image_png_bytes=_make_png_bytes(),
             )
         )
+
+
+# Verify multi-beat Nx2 contact-sheet plan, drawtext escaping/retry, and box defect checks.
+def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
+    tmp_path: Path,
+) -> None:
+    """Verify `compute_contact_sheet_plan`, 7-beat `tile=2x4` render, and box defect checks."""
+    from src.adapters.ffmpeg_frame_telemetry import (
+        _snapshot_has_box_defect,
+        compute_contact_sheet_plan,
+    )
+    from src.studio.models import BeatSpan
+    from src.studio.pixel_qa import BoundingBox
+
+    # 1. Empty beat_spans preserves legacy 2x2 uniform plan; invalid args raise RenderError.
+    empty_align = AlignmentTrack(locale="en-US", words=(), total_duration_seconds=8.0)
+    legacy_plan = compute_contact_sheet_plan(empty_align, 8.0, AspectProfile.LANDSCAPE_16X9)
+    assert legacy_plan.use_uniform_fps is True
+    assert legacy_plan.tile_layout == "2x2"
+    assert legacy_plan.tile_scale == "640:360"
+    assert len(legacy_plan.sample_times) == 4
+    with pytest.raises(RenderError):
+        compute_contact_sheet_plan(empty_align, 0.0, AspectProfile.LANDSCAPE_16X9)
+    with pytest.raises(RenderError):
+        compute_contact_sheet_plan(empty_align, 8.0, AspectProfile.LANDSCAPE_16X9, max_tile_cols=0)
+
+    # 2. Seven beat_spans map 100% of beat midpoints onto tile=2x4; >8 beats scale down to 480:270.
+    spans_7 = tuple(
+        BeatSpan(
+            beat_id="kv's" if i == 1 else f"b-{i + 1}",
+            start_seconds=float(i * 2),
+            end_seconds=float((i + 1) * 2),
+        )
+        for i in range(7)
+    )
+    align_7 = AlignmentTrack(
+        locale="en-US",
+        words=(WordTiming(word="cache", start=0.0, end=1.0),),
+        total_duration_seconds=14.0,
+        beat_spans=spans_7,
+    )
+    plan_7 = compute_contact_sheet_plan(align_7, 14.0, AspectProfile.LANDSCAPE_16X9)
+    assert plan_7.use_uniform_fps is False
+    assert plan_7.tile_layout == "2x4"
+    assert plan_7.tile_scale == "640:360"
+    assert plan_7.sample_times == (1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0)
+    assert plan_7.beat_labels[1] == "B2:kv's@3.0s"
+
+    spans_10 = tuple(
+        BeatSpan(beat_id=f"b-{i + 1}", start_seconds=float(i), end_seconds=float(i + 1))
+        for i in range(10)
+    )
+    align_10 = AlignmentTrack(
+        locale="en-US", words=(), total_duration_seconds=10.0, beat_spans=spans_10
+    )
+    plan_10_land = compute_contact_sheet_plan(align_10, 10.0, AspectProfile.LANDSCAPE_16X9)
+    plan_10_port = compute_contact_sheet_plan(align_10, 10.0, AspectProfile.PORTRAIT_9X16)
+    assert plan_10_land.tile_layout == "2x5" and plan_10_land.tile_scale == "480:270"
+    assert plan_10_port.tile_layout == "2x5" and plan_10_port.tile_scale == "270:480"
+
+    # 3. Renderer emits select + escaped drawtext + tile=2x4 + 7 gray frames; retries on missing.
+    recorded_cmds: list[list[str]] = []
+    fail_drawtext_once = True
+
+    class _SheetRunner:
+        """Fake SubprocessRunner emitting 7 grayscale frames and simulating missing libfreetype."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            nonlocal fail_drawtext_once
+            cmd = list(argv)
+            recorded_cmds.append(cmd)
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "14.00\n", "")
+            if cmd[0] == "ffmpeg" and any("tile=2x4" in a for a in cmd):
+                if fail_drawtext_once and any("drawtext=" in a for a in cmd):
+                    fail_drawtext_once = False
+                    return SubprocessResult(1, "", "No such filter: 'drawtext'")
+                gray_path = Path(cmd[-1])
+                gray_bytes = b"".join(
+                    bytes([20 + idx * 15]) * (160 * 45) + bytes([220 - idx * 10]) * (160 * 45)
+                    for idx in range(7)
+                )
+                gray_path.write_bytes(gray_bytes)
+            return SubprocessResult(0, "", "")
+
+    bp = _make_blueprint()
+    pack = _make_pack("en-US")
+    audio_file = tmp_path / "narration_7.wav"
+    audio_file.write_bytes(_make_wav_bytes(14.0))
+    renderer = ManimRendererAdapter(
+        runner=_SheetRunner(), default_output_dir=str(tmp_path / "renders"), timeout_seconds=30.0
+    )
+    res = asyncio.run(renderer.render_scene(_CLEAN_MANIM_CODE, bp, pack, align_7, str(audio_file)))
+    assert len(recorded_cmds) == 5
+    first_sheet, retry_sheet = recorded_cmds[3], recorded_cmds[4]
+    first_vf = first_sheet[first_sheet.index("-vf") + 1]
+    retry_vf = retry_sheet[retry_sheet.index("-vf") + 1]
+    assert (
+        "select=" in first_vf
+        and "tile=2x4:padding=8:margin=8:color=0x334155" in first_vf
+        and "fontfile=" not in first_vf
+    )
+    assert "fontsize=11:box=1:boxcolor=black@0.72:boxborderw=2:x=4:y=2" in first_vf
+    assert r"B2\:kv\'s@3.0s" in first_vf
+    assert "drawtext=" not in retry_vf and "tile=2x4:padding=8:margin=8:color=0x334155" in retry_vf
+    assert "-frames:v" in retry_sheet and "7" in retry_sheet
+    assert len(res.frame_telemetry) == 7
+    assert tuple(f.timestamp_seconds for f in res.frame_telemetry) == plan_7.sample_times
+
+    # 4. _snapshot_has_box_defect catches empty containers & divider-through-text cleanly.
+    empty_rect = BoundingBox(x_min=0.1, y_min=0.1, x_max=0.5, y_max=0.5, label="RoundedRectangle")
+    assert _snapshot_has_box_defect((empty_rect,)) is True
+    assert (
+        _snapshot_has_box_defect(
+            (
+                BoundingBox(
+                    x_min=0.1, y_min=0.1, x_max=0.4, y_max=0.4, label="empty_container:Circle"
+                ),
+            )
+        )
+        is True
+    )
+    inner_icon = BoundingBox(x_min=0.2, y_min=0.2, x_max=0.25, y_max=0.25, label="icon:check")
+    assert _snapshot_has_box_defect((empty_rect, inner_icon)) is False
+
+    txt = BoundingBox(x_min=0.2, y_min=0.3, x_max=0.6, y_max=0.45, label="text:KV-Cache")
+    hit_div = BoundingBox(x_min=0.15, y_min=0.37, x_max=0.65, y_max=0.3701, label="divider:Line")
+    clean_div = BoundingBox(
+        x_min=0.15, y_min=0.50, x_max=0.65, y_max=0.5001, label="divider:DashedLine"
+    )
+    assert _snapshot_has_box_defect((txt, hit_div)) is True
+    assert _snapshot_has_box_defect((txt, clean_div)) is False
+
+
+# Verify wav_stitcher multi-beat cadence padding, BeatSpans, and fail-closed validation.
+def test_wav_stitcher_multibeat_cadence_and_validation() -> None:
+    """Verify `stitch_beat_wavs` inserts `0.45s` pauses, `0.40s` tail, and validates inputs."""
+    from src.adapters.wav_stitcher import (
+        DEFAULT_INTER_BEAT_PAUSE_SECONDS,
+        DEFAULT_TAIL_SILENCE_SECONDS,
+        stitch_beat_wavs,
+    )
+
+    assert DEFAULT_INTER_BEAT_PAUSE_SECONDS == 0.45
+    assert DEFAULT_TAIL_SILENCE_SECONDS == 0.40
+
+    wav1 = _make_wav_bytes(1.0, sample_rate=24000)
+    wav2 = _make_wav_bytes(1.5, sample_rate=24000)
+    stitched, track = stitch_beat_wavs(
+        [("z_hook", "First beat", wav1), ("a_body", "Second beat text", wav2)],
+        locale="en-us",
+    )
+    assert track.locale == "en-US"
+    # 1.0s + 0.45s pause + 1.5s + 0.40s tail = 3.35s total duration.
+    assert track.total_duration_seconds == pytest.approx(3.35, abs=1e-4)
+    assert [(s.beat_id, s.start_seconds, s.end_seconds) for s in track.beat_spans] == [
+        ("z_hook", 0.0, 1.0),
+        ("a_body", 1.45, 2.95),
+    ]
+    assert [w.word for w in track.words] == ["First", "beat", "Second", "beat", "text"]
+    assert track.at_word("First") == 0.0
+    assert track.at_word("Second") == pytest.approx(1.45, abs=1e-4)
+    with wave.open(io.BytesIO(stitched), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert round(wf.getnframes() / wf.getframerate(), 4) == 3.35
+
+    # Reject empty beats, sample-rate mismatch, stereo WAVs, bad headers, and negative cadence.
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([], locale="en-US")
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs(
+            [("b1", "hi", wav1), ("b2", "yo", _make_wav_bytes(1.0, 16000))], locale="en-US"
+        )
+    stereo_buf = io.BytesIO()
+    with wave.open(stereo_buf, "wb") as swf:
+        swf.setnchannels(2)
+        swf.setsampwidth(2)
+        swf.setframerate(24000)
+        swf.writeframes(b"\x00\x00\x00\x00" * 100)
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", stereo_buf.getvalue())], locale="en-US")
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", b"not-a-wav")], locale="en-US")
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", wav1)], locale="en-US", inter_beat_pause_seconds=-0.1)
+    with pytest.raises(AudioQaError):
+        stitch_beat_wavs([("b1", "hi", wav1)], locale="en-US", tail_silence_seconds=True)
+
+
+# Verify KokoroTtsAdapter voices, lazy KPipeline, Piper fallback, and StudioTtsAdapter routing.
+def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Kokoro-82M `en-US`/`fr-FR` synthesis, Piper fallback, and multi-beat routing."""
+    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
+
+    # Confirm kokoro_tts_adapter.py has zero top-level imports of studio_audio_adapter.
+    kokoro_tree = ast.parse(Path("src/adapters/kokoro_tts_adapter.py").read_text(encoding="utf-8"))
+    for stmt in kokoro_tree.body:
+        if isinstance(stmt, ast.Import):
+            assert all("studio_audio_adapter" not in a.name for a in stmt.names)
+        elif isinstance(stmt, ast.ImportFrom):
+            assert "studio_audio_adapter" not in (stmt.module or "")
+
+    assert isinstance(KokoroTtsAdapter(), TtsPort)
+    kokoro_ep = get_model_routing_profile("local_a100_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    assert kokoro_ep.provider == "kokoro"
+
+    # 1. Synthesize multi-beat en-US (af_heart) and fr-FR (ff_siwis) in insertion order.
+    synth_calls: list[tuple[str, str, str]] = []
+
+    async def _fake_kokoro_synth(spoken: str, voice: str, locale: str, endpoint: Any) -> bytes:
+        del endpoint
+        synth_calls.append((spoken, voice, locale))
+        return _make_wav_bytes(1.0, sample_rate=24000)
+
+    kokoro = KokoroTtsAdapter(
+        synth_fn=_fake_kokoro_synth, default_output_dir=str(tmp_path / "kokoro")
+    )
+    en_base = _make_pack("en-US")
+    en_pack = en_base.model_copy(
+        update={
+            "narration_beats": {
+                "z_hook": "KV-Cache cuts latency.",
+                "a_body": "WebGPU runs locally.",
+            }
+        }
+    )
+    en_res = asyncio.run(kokoro.synthesize_narration(en_pack, kokoro_ep))
+    assert synth_calls == [
+        ("ké vi cache cuts latency.", "af_heart", "en-US"),
+        ("web jé pé u runs locally.", "af_heart", "en-US"),
+    ]
+    assert en_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
+    assert [(s.beat_id, s.start_seconds, s.end_seconds) for s in en_res.alignment.beat_spans] == [
+        ("z_hook", 0.0, 1.0),
+        ("a_body", 1.45, 2.45),
+    ]
+
+    synth_calls.clear()
+    fr_pack = _make_pack("fr-FR")
+    fr_res = asyncio.run(kokoro.synthesize_narration(fr_pack, kokoro_ep))
+    assert synth_calls == [("Le ké vi cache accélère web jé pé u.", "ff_siwis", "fr-FR")]
+    assert fr_res.alignment.total_duration_seconds == pytest.approx(1.40, abs=1e-4)
+
+    # 2. Lazy importlib.import_module("kokoro") works with KPipeline float audio output.
+    pipeline_calls: list[tuple[str, str, str]] = []
+
+    class _FakeKPipeline:
+        """Stub `kokoro.KPipeline` yielding mono 24 kHz float32 audio chunks."""
+
+        def __init__(self, *, lang_code: str) -> None:
+            self._lang_code = lang_code
+
+        def __call__(self, text: str, *, voice: str) -> list[tuple[str, str, list[float]]]:
+            pipeline_calls.append((self._lang_code, voice, text))
+            return [(text, "", [0.1, -0.1] * 12000)]
+
+    fake_kokoro_mod = types.ModuleType("kokoro")
+    fake_kokoro_mod.KPipeline = _FakeKPipeline  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "kokoro", fake_kokoro_mod)
+    lazy_kokoro = KokoroTtsAdapter(default_output_dir=str(tmp_path / "lazy_kokoro"))
+    lazy_res = asyncio.run(lazy_kokoro.synthesize_narration(fr_pack, kokoro_ep))
+    assert pipeline_calls == [("f", "ff_siwis", "Le ké vi cache accélère web jé pé u.")]
+    assert lazy_res.alignment.total_duration_seconds == pytest.approx(1.40, abs=1e-4)
+
+    # 3. Unsupported locale (ar-MA) and missing/failing kokoro fall back transparently to Piper.
+    piper_cmds: list[list[str]] = []
+
+    class _FallbackPiperRunner:
+        """Fake SubprocessRunner recording Piper fallback invocations."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            cmd = list(argv)
+            piper_cmds.append(cmd)
+            Path(cmd[cmd.index("--output_file") + 1]).write_bytes(_make_wav_bytes(1.2, 22050))
+            return SubprocessResult(0, "", "")
+
+    piper_fb = PiperTtsAdapter(
+        runner=_FallbackPiperRunner(), default_output_dir=str(tmp_path / "piper_fb")
+    )
+    fb_kokoro = KokoroTtsAdapter(
+        piper_fallback=piper_fb, default_output_dir=str(tmp_path / "piper_fb")
+    )
+    ar_pack = _make_pack("ar-MA")
+    ar_res = asyncio.run(fb_kokoro.synthesize_narration(ar_pack, kokoro_ep))
+    assert len(piper_cmds) == 1
+    assert "ar_JO-kareem-medium.onnx" in piper_cmds[0][piper_cmds[0].index("--model") + 1]
+    assert ar_res.alignment.total_duration_seconds == pytest.approx(1.60, abs=1e-4)
+
+    # Missing kokoro module (ImportError) triggers Piper fallback cleanly.
+    monkeypatch.setitem(sys.modules, "kokoro", None)
+    en_fb_res = asyncio.run(fb_kokoro.synthesize_narration(en_pack, kokoro_ep))
+    assert len(piper_cmds) == 3  # 2 beats synthesized via Piper fallback
+    assert en_fb_res.alignment.total_duration_seconds == pytest.approx(3.25, abs=1e-4)
+
+    # OSError / RuntimeError / AttributeError during weight load/inference triggers Piper fallback.
+    for err_cls in (OSError, RuntimeError, AttributeError):
+        piper_cmds.clear()
+
+        def _broken_synth(
+            spoken: str, voice: str, locale: str, endpoint: Any, _exc: type[Exception] = err_cls
+        ) -> bytes:
+            del spoken, voice, locale, endpoint
+            raise _exc("weights unavailable")
+
+        err_kokoro = KokoroTtsAdapter(
+            piper_fallback=piper_fb,
+            synth_fn=_broken_synth,
+            default_output_dir=str(tmp_path / "piper_fb"),
+        )
+        err_res = asyncio.run(err_kokoro.synthesize_narration(fr_pack, kokoro_ep))
+        assert len(piper_cmds) == 1
+        assert err_res.alignment.total_duration_seconds == pytest.approx(1.60, abs=1e-4)
+
+    # 4. StudioTtsAdapter routes kokoro at $0.00 and preserves multi-beat Gemini cadence.
+    storage = FakeStorage()
+
+    async def _multi_gemini(spoken: str, endpoint: Any) -> bytes:
+        del spoken, endpoint
+        return _make_wav_bytes(1.0, sample_rate=24000)
+
+    studio_tts = StudioTtsAdapter(
+        kokoro_adapter=kokoro,
+        gemini_tts_fn=_multi_gemini,
+        storage=storage,
+        billing_month_fn=lambda: "2026-12",
+        default_output_dir=str(tmp_path / "studio_tts"),
+    )
+    k_res = asyncio.run(studio_tts.synthesize_narration(en_pack, kokoro_ep))
+    assert k_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
+    assert storage.budget_entries[-1].provider == "kokoro"
+    assert storage.budget_entries[-1].estimated_usd == 0.0
+
+    gem_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    g_res = asyncio.run(studio_tts.synthesize_narration(en_pack, gem_ep))
+    assert g_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
+    assert storage.budget_entries[-1].provider == "gemini"
+    assert storage.budget_entries[-1].estimated_usd > 0.0
+
+
+# Verify -qh promotion timeout cap, validation, and isolated routing to Manim -qh CLI only.
+def test_manim_promotion_timeout_validation_and_routing(tmp_path: Path) -> None:
+    """Validate `promotion_timeout_seconds` bounds and route it strictly to `manim -qh`."""
+    from src.adapters.manim_renderer_adapter import _validate_subprocess_args
+
+    scrubbed = build_scrubbed_env()
+    # _validate_subprocess_args permits > 60s strictly for manim -qh up to 300s.
+    _, _, ok_to = _validate_subprocess_args(["manim", "-qh", "scene.py", "S"], scrubbed, 180.0)
+    assert ok_to == 180.0
+    for bad_cmd, bad_to in (
+        (["manim", "-qh", "scene.py", "S"], 301.0),
+        (["manim", "-ql", "scene.py", "S"], 61.0),
+        (["ffmpeg", "-i", "in.mp4", "out.mp4"], 61.0),
+    ):
+        with pytest.raises(RenderError):
+            _validate_subprocess_args(bad_cmd, scrubbed, bad_to)
+
+    # Validate ManimRendererAdapter constructor bounds for timeout_seconds & promotion_timeout.
+    for bad_promo in (0.0, -1.0, 301.0, True, float("nan")):
+        with pytest.raises(RenderError):
+            ManimRendererAdapter(promotion_timeout_seconds=bad_promo)
+    with pytest.raises(RenderError):
+        ManimRendererAdapter(timeout_seconds=61.0)
+
+    recorded_timeouts: list[tuple[list[str], float]] = []
+
+    class _TimeoutRunner:
+        """Fake SubprocessRunner recording `(argv, timeout_seconds)` per command."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Record invoked command and timeout, emitting stub ffprobe/telemetry outputs."""
+            del cwd, env, input_text
+            cmd = list(argv)
+            recorded_timeouts.append((cmd, timeout_seconds))
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "2.00\n", "")
+            if cmd[0] == "ffmpeg" and "rawvideo" in cmd:
+                Path(cmd[-1]).write_bytes(bytes([128] * (4 * 8 * 8)))
+            return SubprocessResult(0, "", "")
+
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(_make_wav_bytes(2.0))
+    align = AlignmentTrack(
+        locale="fr-FR",
+        words=(WordTiming(word="Bonjour", start=0.0, end=2.0),),
+        total_duration_seconds=2.0,
+    )
+    ren = ManimRendererAdapter(
+        runner=_TimeoutRunner(),
+        default_output_dir=str(tmp_path / "renders"),
+        timeout_seconds=45.0,
+        promotion_timeout_seconds=180.0,
+    )
+    bp = _make_blueprint()
+    pack = _make_pack("fr-FR")
+
+    asyncio.run(
+        ren.render_scene(_CLEAN_MANIM_CODE, bp, pack, align, str(audio_file), preview_quality=True)
+    )
+    assert all(to == 45.0 for _, to in recorded_timeouts)
+    assert "-ql" in recorded_timeouts[0][0]
+
+    recorded_timeouts.clear()
+    asyncio.run(
+        ren.render_scene(_CLEAN_MANIM_CODE, bp, pack, align, str(audio_file), preview_quality=False)
+    )
+    assert "-qh" in recorded_timeouts[0][0]
+    assert recorded_timeouts[0][1] == 180.0
+    assert all(to == 45.0 for _, to in recorded_timeouts[1:])
+
+
+# Verify cloud Gemini per-beat TTS uses bounded concurrency (<= 4) and preserves beat order.
+def test_gemini_tts_bounded_concurrency_preserves_canonical_beat_order(tmp_path: Path) -> None:
+    """Confirm `asyncio.Semaphore(4)` + `gather` runs concurrently and preserves beat order."""
+    # Non-alphabetical beat IDs with distinct WAV durations and inverted completion delays.
+    beat_specs = [
+        ("z_intro", "Alpha intro", 0.5, 0.05),
+        ("m_problem", "Beta problem", 0.8, 0.04),
+        ("b_arch", "Gamma architecture", 1.1, 0.03),
+        ("y_code", "Delta code", 0.6, 0.02),
+        ("a_outro", "Epsilon outro", 0.9, 0.01),
+    ]
+    dur_by_text = {spoken: dur for _, spoken, dur, _ in beat_specs}
+    delay_by_text = {spoken: delay for _, spoken, _, delay in beat_specs}
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def _concurrent_gemini(spoken: str, endpoint: Any) -> bytes:
+        """Fake async Gemini TTS sleeping longer on earlier beats to force out-of-order finish."""
+        nonlocal in_flight, peak_in_flight
+        del endpoint
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay_by_text[spoken])
+            return _make_wav_bytes(dur_by_text[spoken], sample_rate=24000)
+        finally:
+            in_flight -= 1
+
+    pack = LocalizedScriptPack(
+        brief_id="brief-conc",
+        locale="en-US",
+        script_direction="LTR",
+        font_family="Noto Sans",
+        code_font_family="DejaVu Sans Mono",
+        visual_qa_supported=True,
+        strings={"title": "Concurrency"},
+        narration_beats={bid: spoken for bid, spoken, _, _ in beat_specs},
+        phonetic_glossary=(),
+        title="Concurrency",
+        description="Test bounded Gemini TTS concurrency",
+        hashtags=(),
+        cc_by_attribution_footer="Source CC-BY-4.0",
+    )
+    tts = StudioTtsAdapter(
+        gemini_tts_fn=_concurrent_gemini,
+        default_output_dir=str(tmp_path / "conc_tts"),
+        inter_beat_pause_seconds=0.1,
+        tail_silence_seconds=0.1,
+    )
+    gem_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    res = asyncio.run(tts.synthesize_narration(pack, gem_ep))
+
+    assert 1 < peak_in_flight <= 4
+    spans = res.alignment.beat_spans
+    assert [s.beat_id for s in spans] == [bid for bid, _, _, _ in beat_specs]
+    for span, (_, _, expected_dur, _) in zip(spans, beat_specs, strict=True):
+        assert (span.end_seconds - span.start_seconds) == pytest.approx(expected_dur, abs=0.05)

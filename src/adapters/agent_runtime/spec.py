@@ -38,6 +38,8 @@ class AgentConfig(BaseModel):
     framework_override: str | None = None
     # None = transport default; False disables model thinking (Ollama `think`).
     think: bool | None = None
+    # Optional bounded thinking token budget (`0..8192`) for cloud thinking endpoints.
+    thinking_token_budget: StrictInt | None = Field(default=None, ge=0, le=8192)
 
     @model_validator(mode="after")
     def _validate_invariants(self) -> AgentConfig:

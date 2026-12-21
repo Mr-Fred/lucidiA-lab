@@ -9,6 +9,7 @@ repair loop), and HITL interrupt specification/application over JSON-safe
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -24,6 +25,95 @@ from src.studio.model_routing import ModelEndpointSpec, ModelRoutingProfile, Nod
 logger = logging.getLogger(__name__)
 # Conservative per-RPC USD preflight estimate checked against StudioBudgetGuardPort.
 _ESTIMATED_PAID_CALL_USD = 0.002
+_LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
+_MAX_FEEDBACK_ITEM_CHARS = 400
+_MAX_ICON_OR_RENDER_ITEM_CHARS = 800
+_MAX_HUMAN_GUIDANCE_CHARS = 1200
+_HUMAN_GUIDANCE_PREFIX = "Human guidance:"
+
+
+# Normalize and truncate a single repair feedback diagnostic by category.
+def _normalize_feedback_item(raw: str) -> str:
+    """Strip whitespace and cap an individual feedback line by category."""
+    text = str(raw).strip()
+    if text.startswith(_HUMAN_GUIDANCE_PREFIX):
+        cap = _MAX_HUMAN_GUIDANCE_CHARS
+    elif text.startswith("RenderError:") or "Unknown Lucide icon" in text:
+        cap = _MAX_ICON_OR_RENDER_ITEM_CHARS
+    else:
+        cap = _MAX_FEEDBACK_ITEM_CHARS
+    if len(text) > cap:
+        return f"{text[: cap - 3]}..."
+    return text
+
+
+# Bound Stage C repair_feedback across compile/Gate A/Gate B/rescue retries.
+def _bound_repair_feedback(
+    existing: Sequence[str],
+    new_items: Sequence[str],
+    *,
+    max_items: int = 10,
+    max_chars: int = 3200,
+) -> list[str]:
+    """Return bounded, deduplicated repair feedback keeping latest and human guidance.
+
+    Args:
+        existing: Previously accumulated feedback lines on `LocaleBuffer`.
+        new_items: Newly emitted failure diagnostics or human guidance lines.
+        max_items: Maximum number of feedback items retained.
+        max_chars: Maximum total character budget across all retained items.
+
+    Returns:
+        Chronologically ordered bounded feedback list.
+    """
+    if max_items <= 0 or max_chars <= 0:
+        return []
+    new_clean = [t for raw in new_items if (t := _normalize_feedback_item(raw))]
+    existing_clean = [t for raw in existing if (t := _normalize_feedback_item(raw))]
+    # Strip stale line-numbered lint notes only from existing items when new diagnostics arrive.
+    if new_clean:
+        existing_clean = [
+            item
+            for item in existing_clean
+            if item.startswith(_HUMAN_GUIDANCE_PREFIX)
+            or not (item.startswith("Offending lines:") or _LINE_ISSUE_RE.search(item))
+        ]
+    # Deduplicate normalized entries while keeping the latest occurrence of each string.
+    seen: set[str] = set()
+    deduped_rev: list[str] = []
+    for item in reversed([*existing_clean, *new_clean]):
+        if item not in seen:
+            seen.add(item)
+            deduped_rev.append(item)
+    deduped = list(reversed(deduped_rev))
+
+    selected_by_idx: dict[int, str] = {}
+    used_chars = 0
+    # Retain ONLY the latest Human guidance entry so stale rounds never conflict.
+    for idx in range(len(deduped) - 1, -1, -1):
+        item = deduped[idx]
+        if not item.startswith(_HUMAN_GUIDANCE_PREFIX):
+            continue
+        fitted = item[:max_chars] if len(item) > max_chars else item
+        selected_by_idx[idx] = fitted
+        used_chars += len(fitted)
+        break
+    # Fill remaining capacity from newest to oldest non-guidance diagnostic entries.
+    for idx in range(len(deduped) - 1, -1, -1):
+        if idx in selected_by_idx:
+            continue
+        item = deduped[idx]
+        if item.startswith(_HUMAN_GUIDANCE_PREFIX):
+            continue
+        if len(selected_by_idx) >= max_items:
+            break
+        if used_chars + len(item) > max_chars:
+            if not selected_by_idx and used_chars == 0:
+                selected_by_idx[idx] = item[:max_chars]
+            break
+        selected_by_idx[idx] = item
+        used_chars += len(item)
+    return [selected_by_idx[idx] for idx in sorted(selected_by_idx)]
 
 
 # Fail-closed unwrapper replacing repetitive None guards across stage steps.
@@ -61,6 +151,7 @@ class StudioStageSteps:
         vision_port: studio_port.VisionCriticPort,
         budget_guard: studio_port.StudioBudgetGuardPort | None = None,
         allow_soft_override: bool = False,
+        promote_final: bool = False,
     ) -> None:
         """Bind hexagonal ports and budget policy for Studio stage handlers.
 
@@ -74,12 +165,14 @@ class StudioStageSteps:
             vision_port: Zero-History Gate B visual critic port.
             budget_guard: Optional monthly USD spend guard checked before paid RPCs.
             allow_soft_override: Permit paid calls above soft stop up to hard cap.
+            promote_final: When True, render `-ql` for Gate A/B then promote to `-qh`.
         """
         # Store injected ports and budget policy; no ADK or transport state is held here.
         self._routing, self._script_port, self._tts_port = routing, script_port, tts_port
         self._transcription_port, self._coder_port = transcription_port, coder_port
         self._renderer_port, self._vision_port = renderer_port, vision_port
         self._budget_guard, self._allow_soft_override = budget_guard, allow_soft_override
+        self._promote_final = promote_final
 
     def _ep(self, role: NodeRole, run: gs.StudioRunState, attempt: int = 1) -> ModelEndpointSpec:
         """Resolve role endpoint and enforce `StudioBudgetGuardPort` when non-local.
@@ -221,7 +314,7 @@ class StudioStageSteps:
         """
         # Reused master rejections reset to SceneCoder without burning a compile/visual try.
         active = _require(run.active, "active")
-        active.repair_feedback.extend(errs)
+        active.repair_feedback = _bound_repair_feedback(active.repair_feedback, errs)
         reused = active.reused_master_code
         active.reused_master_code = False
         active.visual_tries += int(not reused and visual)
@@ -269,11 +362,15 @@ class StudioStageSteps:
             active.reused_master_code = False
             return "static_guard"
         except exceptions.StudioError as err:
+            # Capture prior-source presence before candidate_source updates active.current_source.
+            had_prior = active.current_source is not None
             # Preserve candidate_source when StaticGuardError/HumanEscalationError carries a draft.
             active.current_source = getattr(err, "candidate_source", None) or active.current_source
             if isinstance(err, exceptions.HumanEscalationError):
                 self.record_failure(run, (str(err), *err.attempted_fixes))
-                active.exhausted = True
+                # Only short-circuit to rescue on initial draft (no prior) or Attempt 3+.
+                if (not had_prior) or tries >= 3:
+                    active.exhausted = True
             else:
                 self.record_failure(run, (str(err),))
             return "failed"
@@ -320,6 +417,7 @@ class StudioStageSteps:
                 _require(active.alignment, "alignment"),
                 _require(active.audio_path, "audio_path"),
                 output_dir=run.output_dir,
+                preview_quality=True if self._promote_final else None,
             )
             active.render_artifact = rr.artifact
             active.render_frames = list(rr.frame_telemetry)
@@ -352,6 +450,12 @@ class StudioStageSteps:
                 raw_video_duration_seconds=active.render_raw_duration,
             )
             if rep.passed:
+                # Snapshot the verified Gate-A-clean render so later failed retries keep it.
+                active.last_clean_source = active.current_source
+                active.last_clean_artifact = active.render_artifact
+                active.last_clean_frames = list(active.render_frames)
+                active.last_clean_duration = active.render_duration
+                active.last_clean_raw_duration = active.render_raw_duration
                 return "gate_b"
             self.record_failure(run, rep.violations)
             return "failed"
@@ -388,11 +492,46 @@ class StudioStageSteps:
                 # Feed only visual issues and suggested fixes back to SceneCoder.
                 self.record_failure(run, [*verdict.issues, *verdict.suggested_fixes], visual=True)
                 return
+        await self._promote_and_approve(run, active)
+
+    async def _promote_and_approve(self, run: gs.StudioRunState, active: gs.LocaleBuffer) -> bool:
+        """Promote `-ql` preview to final `-qh` when enabled and persist `APPROVED` result."""
+        bp = _require(run.blueprint, "blueprint")
+        if self._promote_final:
+            pack = _require(run.locale_packs.get(active.locale), "locale_pack")
+            try:
+                promoted = await self._renderer_port.render_scene(
+                    active.current_source or "",
+                    bp,
+                    pack,
+                    _require(active.alignment, "alignment"),
+                    _require(active.audio_path, "audio_path"),
+                    output_dir=run.output_dir,
+                    preview_quality=False,
+                )
+            except exceptions.RenderError as err:
+                # Preserve an already Gate-A/B-verified -ql artifact if final -qh promotion fails.
+                if active.render_artifact is not None:
+                    logger.warning(
+                        "Stage C -qh promotion failed for %s (%s); "
+                        "approving verified -ql artifact.",
+                        active.locale,
+                        err,
+                    )
+                else:
+                    self.record_failure(run, (str(err),))
+                    return False
+            else:
+                active.render_artifact = promoted.artifact
+                active.render_frames = list(promoted.frame_telemetry)
+                active.render_duration = promoted.scene_duration_seconds
+                active.render_raw_duration = promoted.raw_duration_seconds
         # Persist approved locale outcome and capture first approved scene as master template.
         run.locale_results[active.locale] = active.to_result("APPROVED")
         if run.master_source_code is None:
             run.master_source_code = active.current_source
         active.outcome = "approved"
+        return True
 
     def interrupt_spec(
         self, run: gs.StudioRunState, kind: gs.HitlKind
@@ -430,17 +569,30 @@ class StudioStageSteps:
             loc, phase = buf.locale, "scene"
         rnd = run.rescue_rounds.get(loc, 0) + 1
         run.rescue_locale, run.rescue_phase = loc, phase
+        has_cur_clean = (
+            phase == "scene" and buf.compile_tries == 0 and buf.render_artifact is not None
+        )
+        has_saved_clean = (
+            phase == "scene"
+            and buf.last_clean_artifact is not None
+            and bool((buf.last_clean_source or "").strip())
+        )
+        can_approve = has_cur_clean or has_saved_clean
+        choices = "retry_with_guidance, approve, or abort" if can_approve else "retry or abort"
+        payload: dict[str, Any] = {
+            "locale": loc,
+            "phase": phase,
+            "compile_tries": buf.compile_tries,
+            "visual_tries": buf.visual_tries,
+            "audio_tries": buf.audio_tries,
+            "reasons": list(buf.repair_feedback[-5:]),
+        }
+        if can_approve:
+            payload["can_approve_visual"] = True
         return (
             f"rescue:{bid}:{loc}:r{rnd}",
-            f"Bounded retries exhausted for {loc} ({phase}); retry with guidance or abort.",
-            {
-                "locale": loc,
-                "phase": phase,
-                "compile_tries": buf.compile_tries,
-                "visual_tries": buf.visual_tries,
-                "audio_tries": buf.audio_tries,
-                "reasons": list(buf.repair_feedback[-5:]),
-            },
+            f"Bounded retries exhausted for {loc} ({phase}); {choices}.",
+            payload,
         )
 
     def apply_hitl_response(
@@ -536,6 +688,11 @@ class StudioStageSteps:
             raise exceptions.StudioError("Missing rescue decision state.")
         run.rescue_decision = run.rescue_locale = run.rescue_phase = None
         if phase == "audio":
+            if dec.decision == "approve":
+                raise exceptions.StudioError(
+                    "Rescue decision 'approve' is only allowed on visual-only Stage C "
+                    "rescues with compile_tries == 0 and a Gate-A-clean render artifact."
+                )
             # Pop audio buffer and either re-queue locale into Stage B or abort it.
             buf = run.audio_failed.pop(loc, None)
             if buf is None:
@@ -548,12 +705,58 @@ class StudioStageSteps:
                 run.locale_results[loc] = buf.to_result("ABORTED_AT_RESCUE")
             return "stage_b"
         active = _require(run.active, "active")
+        if dec.decision == "approve":
+            # Only allow manual approval when a current or preserved Gate-A-clean render exists.
+            cur_clean = (
+                phase == "scene"
+                and active.compile_tries == 0
+                and active.render_artifact is not None
+                and bool((active.current_source or "").strip())
+            )
+            saved_clean = (
+                phase == "scene"
+                and active.last_clean_artifact is not None
+                and bool((active.last_clean_source or "").strip())
+            )
+            if not (cur_clean or saved_clean):
+                raise exceptions.StudioError(
+                    "Rescue decision 'approve' is only allowed on visual-only Stage C "
+                    "rescues with compile_tries == 0 and a Gate-A-clean render artifact."
+                )
+            if not cur_clean:
+                # Restore last Gate-A-clean render before promoting straight to -qh 1080p60.
+                active.current_source = active.last_clean_source
+                active.render_artifact = active.last_clean_artifact
+                active.render_frames = list(active.last_clean_frames)
+                active.render_duration = active.last_clean_duration
+                active.render_raw_duration = active.last_clean_raw_duration
+            if dec.guidance.strip():
+                run.human_notes.append(
+                    f"Rescue visual approve ({active.locale}): {dec.guidance.strip()}"
+                )
+            active.compile_tries = 0
+            active.exhausted, active.outcome = False, "pending"
+            promoted = await self._promote_and_approve(run, active)
+            if promoted:
+                run.active = None
+                return "approve"
+            return "retry"
         if dec.decision == "retry_with_guidance":
             # Reset bounded Stage C retry counters for guided human retry (0 Stage A/B calls).
             active.compile_tries = active.visual_tries = 0
             active.exhausted, active.outcome, active.reused_master_code = False, "pending", False
             if dec.guidance.strip():
-                active.repair_feedback.append(f"Human guidance: {dec.guidance.strip()}")
+                # Strip stale Human guidance entries so newer operator instructions win cleanly.
+                cleaned_existing = [
+                    item
+                    for item in active.repair_feedback
+                    if not item.strip().startswith(_HUMAN_GUIDANCE_PREFIX)
+                ]
+                new_guidance: tuple[str, ...] = (f"Human guidance: {dec.guidance.strip()}",)
+            else:
+                cleaned_existing = list(active.repair_feedback)
+                new_guidance = ()
+            active.repair_feedback = _bound_repair_feedback(cleaned_existing, new_guidance)
             return "retry"
         run.locale_results[active.locale] = active.to_result("ABORTED_AT_RESCUE")
         run.active = None

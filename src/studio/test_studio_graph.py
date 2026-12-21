@@ -1000,7 +1000,8 @@ def test_graph_state_contracts_and_json_roundtrip() -> None:
         ClarificationResponse.model_validate({"skip_unclear_items": 1})
     # Verify extra="forbid", StrictBool, Literal checks, and JSON state roundtrip.
     with pytest.raises(ValidationError):
-        RescueDecision.model_validate({"decision": "approve"})
+        RescueDecision.model_validate({"decision": "invalid_choice"})
+    assert RescueDecision.model_validate({"decision": "approve"}).decision == "approve"
 
     assert hitl_kind_for_interrupt("clarify:b1:r1") == "clarification"
     assert hitl_kind_for_interrupt("gate2:b1:r1") == "gate2"
@@ -1133,3 +1134,404 @@ def test_scene_coder_retry_preserves_candidate_source_from_static_guard_error(
     assert bundle.coder.call_count == 2
     assert bundle.coder.calls[0].prior_source is None
     assert bundle.coder.calls[1].prior_source == draft_src
+
+
+# Two-pass -ql -> -qh promotion renders preview for Gate A/B then 1080p after approval.
+def test_two_pass_ql_to_qh_promotion_and_render_error_recovery(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify `promote_final=True` runs `-ql` then `-qh` and falls back to `-ql` on error."""
+    brief = _make_brief(("fr-FR", "ar-MA"))
+    ordered = ("fr-FR", "ar-MA")
+    asr_outcomes = [
+        AudioTranscriptionResult(
+            locale=loc,
+            transcript=f"[{loc}] Explain",
+            alignment=_make_alignment(loc, (loc, "Explain")),
+        )
+        for loc in ordered
+    ]
+    script = FakeScriptSynthesisPort()
+    tts = FakeTtsPort()
+    asr = FakeAudioTranscriptionPort(outcomes=asr_outcomes)
+    coder = FakeSceneCoderPort()
+    renderer = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="fr-ql"),
+            _make_render_result("fr-FR", scene_id="fr-qh"),
+            _make_render_result("ar-MA", scene_id="ar-ql"),
+            _make_render_result("ar-MA", scene_id="ar-qh"),
+        ]
+    )
+    vision = FakeVisionCriticPort()
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=script,
+        tts_port=tts,
+        transcription_port=asr,
+        coder_port=coder,
+        renderer_port=renderer,
+        vision_port=vision,
+        promote_final=True,
+    )
+    bundle = _StudioBundle(orch, script, tts, asr, coder, renderer, vision)
+    res = _approve(bundle, brief, tmp_path / "promote_ok")
+    assert res.status is StudioGraphStatus.COMPLETED
+    # fr-FR uses -ql then -qh; ar-MA skips Vision (not visual_qa_supported) then promotes -qh.
+    assert [(c.locale, c.preview_quality) for c in renderer.calls] == [
+        ("fr-FR", True),
+        ("fr-FR", False),
+        ("ar-MA", True),
+        ("ar-MA", False),
+    ]
+    fr_art = res.locale_results["fr-FR"].artifact
+    ar_art = res.locale_results["ar-MA"].artifact
+    assert fr_art is not None and fr_art.scene_id == "fr-qh"
+    assert ar_art is not None and ar_art.scene_id == "ar-qh"
+    assert res.locale_results["ar-MA"].needs_human_visual_spot_check is True
+
+    # Verify -qh RenderError during promotion warns and approves the verified -ql artifact.
+    brief_fr = _make_brief(("fr-FR",))
+    asr_fr = FakeAudioTranscriptionPort(
+        outcomes=[
+            AudioTranscriptionResult(
+                locale="fr-FR",
+                transcript="[fr-FR] Explain",
+                alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+            )
+        ]
+    )
+    ren_err = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="fr-ql-1"),
+            RenderError("1080p OOM"),
+        ]
+    )
+    coder_err = FakeSceneCoderPort()
+    orch_err = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=FakeScriptSynthesisPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=asr_fr,
+        coder_port=coder_err,
+        renderer_port=ren_err,
+        vision_port=FakeVisionCriticPort(),
+        promote_final=True,
+    )
+    with caplog.at_level("WARNING", logger="src.studio.graph_steps"):
+        err_res = _approve(
+            _StudioBundle(
+                orch_err,
+                FakeScriptSynthesisPort(),
+                FakeTtsPort(),
+                asr_fr,
+                coder_err,
+                ren_err,
+                FakeVisionCriticPort(),
+            ),
+            brief_fr,
+            tmp_path / "promote_fallback",
+        )
+    assert err_res.status is StudioGraphStatus.COMPLETED
+    fr_fallback = err_res.locale_results["fr-FR"]
+    assert fr_fallback.status == "APPROVED"
+    assert fr_fallback.compile_tries == 0
+    assert fr_fallback.artifact is not None and fr_fallback.artifact.scene_id == "fr-ql-1"
+    assert [c.preview_quality for c in ren_err.calls] == [True, False]
+    assert coder_err.call_count == 1
+    assert any("1080p OOM" in r.getMessage() and "-ql" in r.getMessage() for r in caplog.records)
+
+    # Without an existing verified -ql artifact, -qh RenderError records failure and returns False.
+    from src.studio import graph_state as gs
+
+    script_no_ql = FakeScriptSynthesisPort()
+    ep_no_ql = get_model_routing_profile("hybrid_ultra_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    bp_direct = asyncio.run(
+        script_no_ql.synthesize_blueprint(
+            brief_fr, VisualStyle.MANIM_TECHNICAL, AspectProfile.LANDSCAPE_16X9, ep_no_ql
+        )
+    )
+    pack_fr = asyncio.run(
+        script_no_ql.localize_script(
+            brief_fr, bp_direct, resolve_locale_font_profile("fr-FR"), ep_no_ql
+        )
+    )
+    empty_buf = gs.LocaleBuffer(
+        locale="fr-FR",
+        current_source=_CLEAN_MANIM_SOURCE,
+        alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+        audio_path=str(tmp_path / "dummy.wav"),
+    )
+    run_no_ql = gs.StudioRunState(
+        session_id="s-no-ql",
+        brief=brief_fr,
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        profile_id="hybrid_ultra_v1",
+        output_dir=str(tmp_path / "no_ql"),
+        reviews_dir=str(tmp_path / "no_ql_reviews"),
+        billing_month="2026-12",
+        blueprint=bp_direct,
+        locale_packs={"fr-FR": pack_fr},
+        active=empty_buf,
+    )
+    no_ql_ren = FakeRendererPort(outcomes=[RenderError("1080p OOM no ql")])
+    steps_no_ql = orch_err._steps
+    orig_ren = steps_no_ql._renderer_port
+    steps_no_ql._renderer_port = no_ql_ren
+    try:
+        ok_no_ql = asyncio.run(steps_no_ql._promote_and_approve(run_no_ql, empty_buf))
+    finally:
+        steps_no_ql._renderer_port = orig_ren
+    assert ok_no_ql is False
+    assert empty_buf.compile_tries == 1
+    assert "1080p OOM no ql" in empty_buf.repair_feedback
+
+
+# Verify R3: prior_source HumanEscalationError advances to Attempt 3, str fixes, bounded feedback.
+def test_r3_prior_source_escalation_no_short_circuit_and_bounded_feedback(tmp_path: Path) -> None:
+    """Verify R3: `prior_source` escalation advances to Attempt 3 and feedback stays bounded."""
+    from src.studio.exceptions import StaticGuardError
+    from src.studio.graph_steps import _bound_repair_feedback
+
+    draft_src = "from manim import Scene\nclass S(Scene):\n    pass\n"
+    brief = _make_brief(("fr-FR",))
+
+    # 1. Attempt 1 populates prior_source; Attempt 2 HumanEscalationError advances to Attempt 3.
+    bundle_ok = _make_orchestrator(
+        ("fr-FR",),
+        profile_id="hybrid_ultra_v1",
+        coder_outcomes=[
+            StaticGuardError("[L3] Bad key", candidate_source=draft_src),
+            HumanEscalationError("Premature bail", "tried moving card"),
+            _CLEAN_MANIM_SOURCE,
+        ],
+    )
+    res_ok = _approve(bundle_ok, brief, tmp_path / "r3_advance")
+    assert res_ok.status is StudioGraphStatus.COMPLETED
+    assert bundle_ok.coder.call_count == 3
+    assert bundle_ok.coder.calls[1].prior_source == draft_src
+    assert bundle_ok.coder.calls[2].endpoint.model_name == "gemini-3.8-flash"
+    assert "tried moving card" in bundle_ok.coder.calls[2].repair_feedback
+
+    # 2. If Attempt 3 also escalates with raw str attempted_fixes, reasons keep full string.
+    bundle_esc = _make_orchestrator(
+        ("fr-FR",),
+        profile_id="hybrid_ultra_v1",
+        coder_outcomes=[
+            StaticGuardError("[L3] Bad key", candidate_source=draft_src),
+            HumanEscalationError("Draft 2 bail", "single str fix"),
+            HumanEscalationError("Draft 3 bail", "final str fix"),
+        ],
+    )
+    rescue = _approve(bundle_esc, brief, tmp_path / "r3_rescue")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    reasons = rescue.pending_interrupt.payload["reasons"]
+    assert "single str fix" in reasons
+    assert "final str fix" in reasons
+    assert "s" not in reasons and "f" not in reasons
+
+    # 3. _bound_repair_feedback drops stale [L<n>]/Offending lines, keeps guidance & new [L<n>].
+    existing = [
+        "Human guidance: keep cards centered",
+        "[L12] Stale lint error",
+        "Offending lines: old_line()",
+        *[f"Prior issue #{i} " + ("x" * 450) for i in range(12)],
+    ]
+    bounded = _bound_repair_feedback(existing, ["[L99] New line issue", "Gate A overlap"])
+    assert len(bounded) <= 10
+    assert sum(len(item) for item in bounded) <= 3200
+    assert "Human guidance: keep cards centered" in bounded
+    assert "[L12] Stale lint error" not in bounded
+    assert not any(item.startswith("Offending lines:") for item in bounded)
+    assert "[L99] New line issue" in bounded
+    assert "Gate A overlap" in bounded
+    assert all(
+        len(item) <= (1200 if item.startswith("Human guidance:") else 400) for item in bounded
+    )
+
+
+# Verify visual-only rescue approve promotes straight to -qh and fails closed on audio/compile.
+def test_rescue_visual_approve_promotes_and_fails_closed(tmp_path: Path) -> None:
+    """Allow --decision approve on visual-only Stage C rescue; reject audio/compile rescues."""
+    brief = _make_brief(("fr-FR",))
+    fp_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="[fr-FR] Explain",
+            alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+        )
+    ]
+    revise = VisualCritiqueVerdict(
+        verdict="REVISE",
+        issues=("nitpick",),
+        suggested_fixes=("tweak padding",),
+        confidence=0.9,
+    )
+    renderer = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="ql-1"),
+            _make_render_result("fr-FR", scene_id="ql-2"),
+            _make_render_result("fr-FR", scene_id="ql-3"),
+            _make_render_result("fr-FR", scene_id="qh-approved"),
+        ]
+    )
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=FakeScriptSynthesisPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=FakeAudioTranscriptionPort(outcomes=fp_asr),
+        coder_port=FakeSceneCoderPort(),
+        renderer_port=renderer,
+        vision_port=FakeVisionCriticPort(outcomes=[revise, revise, revise]),
+        promote_final=True,
+    )
+    bundle = _StudioBundle(
+        orch,
+        FakeScriptSynthesisPort(),
+        FakeTtsPort(),
+        FakeAudioTranscriptionPort(outcomes=fp_asr),
+        FakeSceneCoderPort(),
+        renderer,
+        FakeVisionCriticPort(outcomes=[revise, revise, revise]),
+    )
+    rescue = _approve(bundle, brief, tmp_path / "vis_rescue")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    assert rescue.pending_interrupt.payload["compile_tries"] == 0
+    assert rescue.pending_interrupt.payload["visual_tries"] == 3
+    assert rescue.pending_interrupt.payload["can_approve_visual"] is True
+
+    # Human visual approval promotes straight to -qh without invoking SceneCoder again.
+    approved = asyncio.run(
+        orch.resume(
+            session_id=rescue.session_id,
+            interrupt_id=rescue.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "guidance": "2x4 sheet looks clean"},
+        )
+    )
+    assert approved.status is StudioGraphStatus.COMPLETED
+    assert approved.locale_results["fr-FR"].status == "APPROVED"
+    assert approved.locale_results["fr-FR"].artifact is not None
+    assert approved.locale_results["fr-FR"].artifact.scene_id == "qh-approved"
+    assert [(c.locale, c.preview_quality) for c in renderer.calls] == [
+        ("fr-FR", True),
+        ("fr-FR", True),
+        ("fr-FR", True),
+        ("fr-FR", False),
+    ]
+
+    # Compile-failure rescue (compile_tries > 0) must fail closed on decision="approve".
+    comp_bundle = _make_orchestrator(
+        ("fr-FR",), coder_outcomes=[StudioError("c1"), StudioError("c2"), StudioError("c3")]
+    )
+    comp_rescue = _approve(comp_bundle, brief, tmp_path / "comp_rescue")
+    assert comp_rescue.pending_interrupt is not None
+    assert comp_rescue.pending_interrupt.payload.get("can_approve_visual") is None
+    with pytest.raises(StudioError, match="visual-only Stage C"):
+        asyncio.run(
+            comp_bundle.orchestrator.resume(
+                session_id=comp_rescue.session_id,
+                interrupt_id=comp_rescue.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "guidance": ""},
+            )
+        )
+
+    # Audio rescue (phase="audio") must also fail closed on decision="approve".
+    bad_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="unrelated garbage audio",
+            alignment=_make_alignment("fr-FR", ("unrelated", "garbage", "audio")),
+        )
+        for _ in range(3)
+    ]
+    aud_bundle = _make_orchestrator(("fr-FR",), asr_outcomes_override=bad_asr)
+    aud_rescue = _approve(aud_bundle, brief, tmp_path / "aud_rescue")
+    assert aud_rescue.pending_interrupt is not None
+    with pytest.raises(StudioError, match="visual-only Stage C"):
+        asyncio.run(
+            aud_bundle.orchestrator.resume(
+                session_id=aud_rescue.session_id,
+                interrupt_id=aud_rescue.pending_interrupt.interrupt_id,
+                response={"decision": "approve", "guidance": ""},
+            )
+        )
+
+
+# Verify last Gate-A-clean render_artifact survives failed post-Gate-B repair tries.
+def test_rescue_preserves_last_clean_artifact_across_failed_repair(tmp_path: Path) -> None:
+    """Keep can_approve_visual=True when visual=3 fails compile after visual=2 passed Gate A."""
+    brief = _make_brief(("fr-FR",))
+    fp_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="[fr-FR] Explain",
+            alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+        )
+    ]
+    revise = VisualCritiqueVerdict(
+        verdict="REVISE",
+        issues=("minor spacing",),
+        suggested_fixes=("adjust padding",),
+        confidence=0.85,
+    )
+    good_v2_source = _CLEAN_MANIM_SOURCE.replace("Clean", "CleanV2")
+    renderer = FakeRendererPort(
+        outcomes=[
+            _make_render_result("fr-FR", scene_id="ql-v1"),
+            _make_render_result("fr-FR", scene_id="ql-v2-clean"),
+            _make_render_result("fr-FR", scene_id="qh-restored-v2"),
+        ]
+    )
+    coder = FakeSceneCoderPort(
+        outcomes=[
+            _CLEAN_MANIM_SOURCE,
+            good_v2_source,
+            StudioError("visual=3 compile syntax error"),
+            StudioError("compile retry 2"),
+            StudioError("compile retry 3"),
+        ]
+    )
+    vision = FakeVisionCriticPort(outcomes=[revise, revise])
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=FakeScriptSynthesisPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=FakeAudioTranscriptionPort(outcomes=fp_asr),
+        coder_port=coder,
+        renderer_port=renderer,
+        vision_port=vision,
+        promote_final=True,
+    )
+    bundle = _StudioBundle(
+        orch,
+        FakeScriptSynthesisPort(),
+        FakeTtsPort(),
+        FakeAudioTranscriptionPort(outcomes=fp_asr),
+        coder,
+        renderer,
+        vision,
+    )
+    rescue = _approve(bundle, brief, tmp_path / "saved_clean_rescue")
+    assert rescue.status is StudioGraphStatus.AWAITING_HITL_RESCUE
+    assert rescue.pending_interrupt is not None
+    assert rescue.pending_interrupt.payload["compile_tries"] == 3
+    assert rescue.pending_interrupt.payload["visual_tries"] == 2
+    assert rescue.pending_interrupt.payload["can_approve_visual"] is True
+
+    # Approving restores ql-v2-clean's exact verified source and promotes straight to -qh.
+    approved = asyncio.run(
+        orch.resume(
+            session_id=rescue.session_id,
+            interrupt_id=rescue.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "guidance": "v2 preview is crisp"},
+        )
+    )
+    assert approved.status is StudioGraphStatus.COMPLETED
+    assert approved.locale_results["fr-FR"].status == "APPROVED"
+    assert approved.locale_results["fr-FR"].artifact is not None
+    assert approved.locale_results["fr-FR"].artifact.scene_id == "qh-restored-v2"
+    assert renderer.calls[-1].preview_quality is False
+    assert renderer.calls[-1].source_code == good_v2_source

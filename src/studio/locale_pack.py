@@ -70,6 +70,35 @@ class PhoneticEntry(BaseModel):
         return cleaned
 
 
+# Normalize and copy string mappings with optional deterministic key sorting.
+def _normalize_text_map(
+    value: Mapping[str, str], field_name: str, *, sort_keys: bool
+) -> dict[str, str]:
+    """Copy, NFC-normalize, and validate non-blank keys in a string mapping.
+
+    Args:
+        value: Input mapping of localization or beat keys to localized text.
+        field_name: Schema field name for contextual validation errors.
+        sort_keys: When True, sort entries lexicographically by raw key.
+
+    Returns:
+        Private `dict[str, str]` copy preserving insertion order unless `sort_keys=True`.
+
+    Raises:
+        ValueError: If any key is blank or collides after NFC stripping.
+    """
+    items = sorted(value.items()) if sort_keys else value.items()
+    cleaned: dict[str, str] = {}
+    for raw_key, raw_text in items:
+        key = normalize_unicode_nfc(raw_key).strip()
+        if not key:
+            raise ValueError(f"LocalizedScriptPack.{field_name} keys must not be blank.")
+        if key in cleaned:
+            raise ValueError(f"Duplicate key after normalization in {field_name}: {key!r}")
+        cleaned[key] = normalize_unicode_nfc(raw_text)
+    return cleaned
+
+
 # Per-locale script bundle consumed by TTS synthesis and scene code generation.
 class LocalizedScriptPack(BaseModel):
     """Per-locale script bundle aligned with `LocaleFontProfile` and CC-BY attribution."""
@@ -138,14 +167,13 @@ class LocalizedScriptPack(BaseModel):
             raise ValueError(f"LocalizedScriptPack.{field_name} must not be blank.")
         return cleaned
 
-    @field_validator("strings", "narration_beats")
+    @field_validator("strings")
     @classmethod
-    def _validate_text_map(cls, value: dict[str, str], info: ValidationInfo) -> dict[str, str]:
-        """Copy, sort, NFC-normalize, and validate non-blank keys in string maps.
+    def _validate_strings_map(cls, value: dict[str, str]) -> dict[str, str]:
+        """Copy, sort, NFC-normalize, and validate non-blank keys in `strings`.
 
         Args:
-            value: Mapping of localization or beat keys to localized text.
-            info: Pydantic field validation metadata.
+            value: Mapping of localization keys to on-screen text.
 
         Returns:
             Sorted private copy with normalized keys and values.
@@ -153,17 +181,25 @@ class LocalizedScriptPack(BaseModel):
         Raises:
             ValueError: If any key is blank or collides after stripping.
         """
-        field_name = info.field_name or "field"
-        # Copy and sort keys so caller mutations cannot affect the frozen pack.
-        cleaned: dict[str, str] = {}
-        for raw_key, raw_text in sorted(value.items()):
-            key = normalize_unicode_nfc(raw_key).strip()
-            if not key:
-                raise ValueError(f"LocalizedScriptPack.{field_name} keys must not be blank.")
-            if key in cleaned:
-                raise ValueError(f"Duplicate key after normalization in {field_name}: {key!r}")
-            cleaned[key] = normalize_unicode_nfc(raw_text)
-        return cleaned
+        # Sort on-screen string keys deterministically for reproducible scene prompts.
+        return _normalize_text_map(value, "strings", sort_keys=True)
+
+    @field_validator("narration_beats")
+    @classmethod
+    def _validate_narration_beats(cls, value: dict[str, str]) -> dict[str, str]:
+        """Copy, NFC-normalize, and validate `narration_beats` in insertion order.
+
+        Args:
+            value: Mapping of beat IDs to spoken narration lines in storyboard order.
+
+        Returns:
+            Private copy preserving `blueprint.beats` insertion order.
+
+        Raises:
+            ValueError: If any key is blank or collides after stripping.
+        """
+        # Preserve chronological beat insertion order so TTS never speaks beats alphabetically.
+        return _normalize_text_map(value, "narration_beats", sort_keys=False)
 
     @field_validator("hashtags")
     @classmethod
@@ -411,11 +447,11 @@ def render_hitl_gate2_review_markdown(pack: LocalizedScriptPack, blueprint: Scen
             "## Strings",
         ]
     )
-    # Sort localization maps so Markdown output is deterministic across runs.
+    # Sort localization string keys, but preserve chronological narration beat order.
     for key, val in sorted(pack.strings.items()):
         lines.append(f"- `{_sanitize_inline(key)}`: {_sanitize_inline(val)}")
     lines.append("\n## Narration Beats")
-    for key, val in sorted(pack.narration_beats.items()):
+    for key, val in pack.narration_beats.items():
         lines.append(f"- `{_sanitize_inline(key)}`: {_sanitize_inline(val)}")
     if pack.phonetic_glossary:
         lines.append("\n## Phonetic Glossary")

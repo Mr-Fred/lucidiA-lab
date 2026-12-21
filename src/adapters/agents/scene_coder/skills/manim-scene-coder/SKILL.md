@@ -1,18 +1,28 @@
 ---
 name: manim-scene-coder
-description: Clean-room Manim CE v0.20+ kit conventions, BeatClock timing, VMobject vs Group animation rules, and keyword-only signatures.
+description: Clean-room Manim CE v0.20+ kit conventions, CameraStage living-beat motion choreography, BeatClock timing, palettes, and keyword-only signatures.
 ---
 
 # Manim Scene Coder Skill
 
 ## Core Authoring Checklist
-- Consult `references/live_kit_signatures.md` before calling any `lucidia_manim_kit` helper so keyword-only parameters match verbatim.
+- Consult `references/live_kit_signatures.md` for exact keyword-only signatures and `references/animation_patterns.md` for topic-agnostic choreography across all 7 visual archetypes.
+- Subclass `Scene` or `MovingCameraScene` ONLY. Raw `ThreeDScene`, `MultiCamera`, and freehand `always_redraw` lambdas are strictly forbidden; all camera and motion synchronization lives inside `CameraStage` and `lucidia_manim_kit`.
 - Unpack `layout, clock, strings, font = load_scene_workspace(aspect=...)` once inside `construct(self)`.
-- Prefer `stage = BeatStage(self, layout=layout, font_profile=font, attribution_text=..., total_duration=clock.total_duration)` so CC-BY-4.0 attribution stays pinned (never also call `attribution_footer(...)`). Clear prior beats strictly via `stage.present(...)` — NEVER call `stage.clear_beat()` at the end of `construct()`.
-- Synchronize beat pacing deterministically with `stage.hold_until(clock.beat_end("<beat_id>"))` for Beats `1..N-1` and `stage.hold_until(clock.total_duration)` (with optional `stage.spotlight(...)`) for the final beat so `present`/`clear_beat` fades are deducted automatically. Never guess word cues for beat endings.
-- Use `feature_cards([(title_str, body_str), ...], ...)` with distinct title/body keys and `architecture_dag([(id_str, label_str), ...], [(src_id, dst_id), ...], ...)` with plain `str` 2-tuples (never mobjects, ints, or hand-drawn vertical arrows slicing through center nodes); use `ORIGIN` instead of `layout.center`, pass an exact key from `string_keys` (`beat.string_keys`) to every `strings.get("<key>")` and `stage.present(..., header=strings.get("<key>"))` — NEVER pass a `beat_id` to `strings.get(...)` (`beat_id` is ONLY for `clock.beat_end("<beat_id>")`) and NEVER invent extra sub-label keys from `visual_intent` prose, never hardcode prose strings, and never pass a string to `clock.spend(...)`.
+- Prefer `stage = CameraStage(self, layout=layout, font_profile=font, attribution_text=..., total_duration=clock.total_duration, palette=EDITORIAL_LIGHT)` (or `STUDIO_DARK` / `BeatStage`) so CC-BY-4.0 attribution and progress chrome stay pinned (never also call `attribution_footer(...)`). `CameraStage.present(...)` progressively animates `architecture_dag(...)`, `feature_cards(...)`, `barrier_split(...)`, `mini_bar_chart(...)`, and multi-part `Group(...)` containers (pass `cue_times=[...]` to sync to `word_timings`). Clear beats via `stage.present(...)` or `stage.morph_beat(...)` — NEVER call `stage.clear_beat()` at the end of `construct()`.
+- **Continuous Living Beat Motion:** Multi-beat scenes (`>= 2` beats) MUST sustain paced motion across the full `beat_spans` window using `word_timings` (`clock.at(...)` or `resolve_cue_times(...)`) — never animate only in the first 1.0s and hold dead static:
+  - `stage.animate_flow(dag, cue_times=...)`: glide glowing packets along `architecture_dag` edges while pulsing active nodes.
+  - `stage.highlight_code_lines(card, line_ranges, cue_times=...)`: glide a translucent highlight bar across `code_card` lines.
+  - `stage.spotlight_sequence(items, cue_times=...)`: keep all cards/zones visible while dimming siblings (`0.28`) and popping each active item.
+  - `stage.step_reveal(items, cue_times, ...)` and `stage.focus_zoom(target)` for cue-synced steps and `MovingCameraScene` focus zooms.
+  - `stage.morph_beat(outgoing, incoming, header=...)` for smooth beat transitions and `stage.dock_and_zoom(primary, detail)` for split-zone context.
+  - `stage.reveal_vdict_part(vdict, "key")` (or `Create(vdict["part"])`) for `VDict` sub-parts.
+- **Engaging Hooks & Visual Density (~60–75%):** Open Beat 1 (`b1_intro_hook`) with a rich anchored composition (headline/`markup_highlight` + `lucide_icon` + `callout_pointer` or `focus_zoom`) rather than bare text on empty space. Build full, balanced layouts (`feature_cards`, `barrier_split`, `mini_bar_chart`, `architecture_dag`) inside `CanvasLayout` safe margins; avoid tiny unlabelled floating icons on huge whitespace.
+- **Strict Label & Timing Hygiene:** Fetch runtime text via `strings.get("<key>")` using exact `string_keys` from the blueprint (never pass a `beat_id` to `strings.get(...)`, never invent extra keys, never hardcode prose, never pass a string to `clock.spend(...)`). Use distinct `string_keys` for `header=...` vs body labels AND distinct `string_keys` per beat (zero header-vs-body duplication and zero cross-beat string recycling).
+- Synchronize beats with `stage.hold_until(clock.beat_end("<beat_id>"))` for Beats `1..N-1` and `stage.hold_until(clock.total_duration)` for the final beat. Inspect the prompt's `"strings"` map (`{key: {"text", "length"}}`) and `"word_timings"` (`[{"word", "start", "end"}]`) to size typography cleanly and schedule cues accurately.
+- Use `resolve_palette(EDITORIAL_LIGHT)` or `resolve_palette(STUDIO_DARK)`, `ORIGIN` instead of `layout.center`, `feature_cards(..., cols=2)` (or `cols=1` in 9:16), `callout_pointer(...)`, `markup_highlight(...)`, and `lucide_icon(...)` (never emojis).
 
 ## Animation, Size & Verification
-- Use `Group(...)` cleanly for layout grouping and animate containers exclusively with `FadeIn(...)`, `FadeOut(...)`, or `stage.present(...)` — NEVER pass containers or kit outputs (`Group`, `code_card`, `architecture_dag`, `feature_cards`, `dim_and_reveal_tex`, `attribution_footer`) to `Create(...)` or `Write(...)`.
-- Never pass unguarded empty splats `self.play(*anims)` or `self.play(run_time=...)` with zero animations, and keep `construct(self)` compact (`<= 120` lines).
-- Reply with exactly one fenced ```python block containing the complete script; the harness verifies static guards and linter rules automatically and reports any issues on retry.
+- Use `Group(...)` for mixed containers and animate builders (`Group`, `code_card`, `architecture_dag`, `feature_cards`, `barrier_split`, `mini_bar_chart`, `callout_pointer`, `dim_and_reveal_tex`, `attribution_footer`) exclusively via `FadeIn(...)`, `FadeOut(...)`, `stage.present(...)`, `stage.morph_beat(...)`, or `stage.step_reveal(...)` — NEVER pass them to `Create(...)` or `Write(...)` (indexed `vdict["part"]` is allowed).
+- Never pass unguarded empty splats `self.play(*anims)` or `self.play(run_time=...)` with zero animations, and keep `construct(self)` modular via concise per-beat helpers.
+- Reply with exactly one fenced ```python block containing the complete script; never call `escalate_to_human` when `numbered_prior_source`, `prior_source`, or `repair_feedback` is present.

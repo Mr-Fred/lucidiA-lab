@@ -18,6 +18,7 @@ from google.genai import types
 
 from src.adapters.agent_runtime.backends.google_adk.base_llm import StudioAdkBaseLlm
 from src.adapters.agent_runtime.backends.google_adk.plugins import (
+    SkillResourceGuardPlugin,
     StudioBudgetLedgerPlugin,
     TerminalToolPlugin,
     build_retry_plugins,
@@ -146,6 +147,7 @@ class GoogleAdkBackend:
             endpoint=endpoint,
             json_mode=single_pass and not adk_tools,
             think=bundle.config.think,
+            thinking_token_budget=bundle.config.thinking_token_budget,
         )
         agent = LlmAgent(
             name=bundle.config.name,
@@ -165,6 +167,7 @@ class GoogleAdkBackend:
                 agent_name=bundle.config.name,
             ),
             TerminalToolPlugin(terminal_names),
+            SkillResourceGuardPlugin(),
             *build_retry_plugins(),
         ]
         user_parts: list[types.Part] = [types.Part(text=request.user_prompt)]

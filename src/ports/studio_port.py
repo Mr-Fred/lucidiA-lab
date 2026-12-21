@@ -239,6 +239,7 @@ class RendererPort(Protocol):
         audio_path: str,
         *,
         output_dir: str | None = None,
+        preview_quality: bool | None = None,
     ) -> RenderResult:
         """Render a statically verified scene script with synchronized narration audio.
 
@@ -249,6 +250,7 @@ class RendererPort(Protocol):
             alignment: Word-level `AlignmentTrack` synchronized with `audio_path`.
             audio_path: Path to the narration audio file to mux or align against.
             output_dir: Optional directory for rendered video and contact-sheet outputs.
+            preview_quality: Optional quality override (`True` for `-ql`, `False` for `-qh`).
 
         Returns:
             `RenderResult` carrying `SceneArtifact`, sampled frames, and duration.

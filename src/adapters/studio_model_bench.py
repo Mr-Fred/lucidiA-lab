@@ -87,6 +87,7 @@ class _MeteredTransport:
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
         think: bool | None = None,
+        thinking_token_budget: int | None = None,
     ) -> ChatResponse:
         """Delegate completion to `inner` and accumulate stage token/latency counters."""
         t0 = time.perf_counter()
@@ -96,6 +97,7 @@ class _MeteredTransport:
             tools=tools,
             json_mode=json_mode,
             think=think,
+            thinking_token_budget=thinking_token_budget,
         )
         # Accumulate wall latency and exact token usage across turns in this stage.
         self.seconds += time.perf_counter() - t0

@@ -225,7 +225,7 @@ def build_studio_workflow(orchestrator: StudioGraphOrchestrator) -> Workflow:
         (n_r, ((n_qa, "gate_a"), (n_scr, "failed"))),
         (n_qa, ((n_vc, "gate_b"), (n_scr, "failed"))),
         (n_scr, ((n_c, "retry"), (n_hr, "rescue"), (n_d, "next_locale"))),
-        (n_rr, ((n_c, "retry"), (n_d, "abort"), (n_b, "stage_b"))),
+        (n_rr, ((n_c, "retry"), (n_d, "approve"), (n_d, "abort"), (n_b, "stage_b"))),
     )
     # Unconditional forward edges into routers.
     direct: tuple[tuple[Node, Node], ...] = (
@@ -290,6 +290,7 @@ class StudioGraphOrchestrator:
         billing_month_fn: Callable[[], str] | None = None,
         allow_soft_override: bool = False,
         session_service: BaseSessionService | None = None,
+        promote_final: bool = False,
     ) -> None:
         """Initialize the Studio orchestrator with ports and an ADK session service.
 
@@ -305,6 +306,7 @@ class StudioGraphOrchestrator:
             billing_month_fn: Optional callable returning `YYYY-MM` billing period.
             allow_soft_override: Permit paid calls above soft stop up to hard cap.
             session_service: Optional ADK `BaseSessionService` (defaults to in-memory).
+            promote_final: When True, render `-ql` for Gate A/B then promote to `-qh`.
         """
         # Default to in-memory sessions for hermetic tests; CLI injects SqliteSessionService.
         self._routing = routing
@@ -320,6 +322,7 @@ class StudioGraphOrchestrator:
             vision_port=vision_port,
             budget_guard=budget_guard,
             allow_soft_override=allow_soft_override,
+            promote_final=promote_final,
         )
 
     async def start(

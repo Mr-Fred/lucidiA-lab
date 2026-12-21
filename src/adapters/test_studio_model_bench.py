@@ -97,9 +97,10 @@ def test_run_model_bench_summary_provider_guard_and_cli() -> None:
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
             think: bool | None = None,
+            thinking_token_budget: int | None = None,
         ) -> ChatResponse:
             """Return valid tool/code responses for `'good'` and prose for `'bad'`."""
-            del json_mode, think
+            del json_mode, think, thinking_token_budget
             seen_models.append(endpoint.model_name)
             names = {t.name for t in tools}
             user_txt = next(m.content for m in messages if m.role == "user")
@@ -118,9 +119,11 @@ def test_run_model_bench_summary_provider_guard_and_cli() -> None:
                                 "target_duration_seconds": 8.0,
                                 "beats": [
                                     {
-                                        "beat_id": "beat-1",
+                                        "beat_id": "b1_intro_hook",
                                         "string_keys": ["beat.1"],
                                         "visual_intent": "Ollama and KV-Cache",
+                                        "visual_archetype": "cards",
+                                        "camera_action": "focus_zoom",
                                     }
                                 ],
                             },
@@ -141,7 +144,7 @@ def test_run_model_bench_summary_provider_guard_and_cli() -> None:
                             "submit_localized_pack",
                             {
                                 "strings": {"beat.1": f"Title {tokens}"},
-                                "narration_beats": {"beat-1": f"Explain {tokens}"},
+                                "narration_beats": {"b1_intro_hook": f"Explain {tokens}"},
                                 "title": f"Guide {tokens}",
                                 "description": f"Note {tokens}",
                                 "hashtags": ["#LucidiaLab"],
@@ -221,9 +224,10 @@ def test_run_model_bench_unloads_previous_model_once_per_transition() -> None:
             tools: Sequence[ToolDeclaration] = (),
             json_mode: bool = False,
             think: bool | None = None,
+            thinking_token_budget: int | None = None,
         ) -> ChatResponse:
             """Return plain prose so each model completes in one fast blueprint attempt."""
-            del endpoint, messages, tools, json_mode, think
+            del endpoint, messages, tools, json_mode, think, thinking_token_budget
             return ChatResponse(text="No tool call.", stop_reason=StopReason.END_TURN)
 
     brief = build_smoke_brief(["en-US"])

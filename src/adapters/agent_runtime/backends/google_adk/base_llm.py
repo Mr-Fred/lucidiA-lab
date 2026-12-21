@@ -155,6 +155,7 @@ class StudioAdkBaseLlm(BaseLlm):
     endpoint: Any
     json_mode: bool = False
     think: bool | None = None
+    thinking_token_budget: int | None = None
     _turns: int = PrivateAttr(default=0)
 
     @property
@@ -189,6 +190,7 @@ class StudioAdkBaseLlm(BaseLlm):
             tools=decls,
             json_mode=self.json_mode and not decls,
             think=self.think,
+            thinking_token_budget=self.thinking_token_budget,
         )
         # Map normalized StopReason onto ADK LlmResponse or fail closed.
         usage = types.GenerateContentResponseUsageMetadata(
@@ -234,7 +236,8 @@ class StudioAdkBaseLlm(BaseLlm):
                 error_code="MAX_TOKENS",
                 error_message=(
                     f"Response truncated at the output token limit (raw={resp.raw_stop_reason!r}). "
-                    "Reply again far more concisely: shorter code, no explanations or prose."
+                    "Reply again far more concisely: keep code complete and concise; "
+                    "omit comments, explanations, and prose."
                 ),
                 finish_reason=types.FinishReason.MAX_TOKENS,
                 usage_metadata=usage,

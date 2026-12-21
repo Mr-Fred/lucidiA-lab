@@ -16,9 +16,13 @@ from src.studio.static_guard import validate_scene_source
 _FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)(?:```|$)", re.DOTALL | re.IGNORECASE)
 
 
-# Extract a single Python Scene draft from fenced Markdown or bare import-prefixed code.
+# Extract a Python Scene draft from Markdown fences, preferring complete Scene blocks.
 def extract_python_block(text: str) -> str | None:
-    """Extract Python source code from a Markdown code fence or raw import block.
+    """Extract Python source code from Markdown code fences or a raw import block.
+
+    When multiple fenced blocks are present (e.g., a brief import snippet followed by
+    the full scene), prefer the longest block containing `class ` and `def construct(`,
+    then the longest containing `def construct(`, then the longest non-empty fence.
 
     Args:
         text: Raw model response text emitted by `scene_coder`.
@@ -26,10 +30,17 @@ def extract_python_block(text: str) -> str | None:
     Returns:
         Stripped Python source string when extractable and non-empty, else `None`.
     """
-    match = _FENCE_RE.search(text)
-    if match is not None:
-        extracted = match.group(1).strip()
-        return extracted or None
+    candidates = [m.group(1).strip() for m in _FENCE_RE.finditer(text) if m.group(1).strip()]
+    if candidates:
+        # Rank complete Scene blocks ahead of stray 1-line import snippets.
+        def _rank(block: str) -> tuple[int, int]:
+            """Rank fenced code blocks by completeness tier and character length."""
+            has_construct = "def construct(" in block
+            has_class = "class " in block
+            tier = 2 if (has_class and has_construct) else (1 if has_construct else 0)
+            return (tier, len(block))
+
+        return max(candidates, key=_rank)
     stripped = text.strip()
     # Accept raw un-fenced Python only when the reply opens directly with imports.
     if stripped.startswith(("from ", "import ")):
@@ -103,12 +114,17 @@ def check_scene_source(
             "code_card",
             "architecture_dag",
             "feature_cards",
+            "barrier_split",
+            "mini_bar_chart",
+            "callout_pointer",
+            "markup_highlight",
             "attribution_footer",
         )
         if any(name in issue for issue in rpt.issues for name in kit_names):
             hints.append(
                 "Pass BOTH layout=layout and font_profile=font as keyword arguments to "
-                "safe_text, code_card, architecture_dag, feature_cards, and attribution_footer."
+                "safe_text, code_card, architecture_dag, feature_cards, barrier_split, "
+                "mini_bar_chart, callout_pointer, markup_highlight, and attribution_footer."
             )
         if any("Bad key " in issue for issue in rpt.issues):
             hints.append(
@@ -116,6 +132,13 @@ def check_scene_source(
                 "MUST use an exact key from string_keys (each beat's string_keys list), "
                 "NEVER a beat_id (only for clock.beat_end('<beat_id>')) and NEVER an "
                 "invented sub-label key from visual_intent prose."
+            )
+        if any(
+            "Duplicate header-vs-body" in issue or "Recycled text" in issue for issue in rpt.issues
+        ):
+            hints.append(
+                "Use distinct string_keys for each beat's header and body (never reuse "
+                "Beat 1 keys in later beats or repeat the beat header inside card/DAG labels)."
             )
         return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
     return {"ok": True}

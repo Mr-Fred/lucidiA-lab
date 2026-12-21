@@ -176,6 +176,7 @@ class _ScriptedTransport:
         tools: Sequence[ToolDeclaration] = (),
         json_mode: bool = False,
         think: bool | None = None,
+        thinking_token_budget: int | None = None,
     ) -> ChatResponse:
         """Record request details and pop the next scripted `ChatResponse`."""
         # Capture endpoint, ordered messages, tool declarations, json_mode, and think per turn.
@@ -187,6 +188,7 @@ class _ScriptedTransport:
                 "tools": list(tools),
                 "json_mode": json_mode,
                 "think": think,
+                "thinking_token_budget": thinking_token_budget,
             }
         )
         return self._responses[idx]
@@ -1067,3 +1069,268 @@ def test_ollama_vram_unload_on_model_transitions_and_resilience() -> None:
     events.clear()
     asyncio.run(idle_tr.flush_active_ollama_model())
     assert events == []
+
+
+# 11. PR #28.2: GPU-tier num_ctx, forced Ollama think=False, and bounded Gemini ThinkingConfig.
+def test_gpu_tier_num_ctx_ollama_think_guard_and_gemini_thinking_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify v2 Ollama num_ctx scaling, forced think=False, and bounded Gemini ThinkingConfig."""
+    from pydantic import ValidationError
+
+    # 1. AgentConfig.thinking_token_budget validates strict 0..8192 integer bounds.
+    cfg_ok = AgentConfig(
+        name="cloud_thinker",
+        role="architect",
+        execution_pattern="tool_loop",
+        max_llm_calls=4,
+        include_contents="default",
+        think=True,
+        thinking_token_budget=2048,
+    )
+    assert cfg_ok.thinking_token_budget == 2048
+    assert (
+        AgentConfig(
+            name="zero_budget",
+            role="architect",
+            execution_pattern="tool_loop",
+            max_llm_calls=2,
+            include_contents="default",
+            thinking_token_budget=0,
+        ).thinking_token_budget
+        == 0
+    )
+    for bad_budget in (-1, 8193, True):
+        with pytest.raises(ValidationError):
+            AgentConfig(
+                name="bad",
+                role="architect",
+                execution_pattern="tool_loop",
+                max_llm_calls=2,
+                include_contents="default",
+                thinking_token_budget=bad_budget,
+            )
+
+    # 2. Ollama options include num_ctx for v2 tiers, omit for v1, and force think=True -> False.
+    ollama_bodies: list[dict[str, Any]] = []
+
+    def _ollama_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/api/chat":
+            ollama_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": "ok"},
+                "done_reason": "stop",
+                "prompt_eval_count": 5,
+                "eval_count": 2,
+            },
+        )
+
+    tr = DefaultStudioChatTransport(ollama_http_transport=httpx.MockTransport(_ollama_handler))
+    msg = [ChatMessage(role="user", content="ping")]
+    tools = [ToolDeclaration(name="fn_a", description="A", parameters={"type": "object"})]
+
+    ep_v1 = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    ep_t4 = get_model_routing_profile("local_t4_v2").resolve(NodeRole.SCENE_CODER_INITIAL)
+    ep_l4 = get_model_routing_profile("local_l4_v2").resolve(NodeRole.SCENE_CODER_INITIAL)
+    ep_a100 = get_model_routing_profile("local_a100_v2").resolve(NodeRole.SCENE_CODER_INITIAL)
+
+    asyncio.run(tr.chat(endpoint=ep_v1, messages=msg, think=True))
+    asyncio.run(tr.chat(endpoint=ep_t4, messages=msg, tools=tools, think=True))
+    asyncio.run(tr.chat(endpoint=ep_l4, messages=msg))
+    asyncio.run(tr.chat(endpoint=ep_a100, messages=msg))
+
+    assert "num_ctx" not in ollama_bodies[0]["options"]
+    assert ollama_bodies[0]["think"] is False
+    assert ollama_bodies[1]["options"]["num_ctx"] == 16384
+    assert ollama_bodies[1]["think"] is False
+    assert ollama_bodies[2]["options"]["num_ctx"] == 24576
+    assert ollama_bodies[3]["options"]["num_ctx"] == 32768
+
+    # 3. Cloud Gemini wires ThinkingConfig(thinking_budget=...) ONLY when think=True + budget set.
+    from google import genai
+
+    gemini_configs: list[Any] = []
+
+    class _FakeModels:
+        async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            del model, contents
+            gemini_configs.append(config)
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        finish_reason="STOP",
+                        content=SimpleNamespace(parts=[SimpleNamespace(text="ok")]),
+                    )
+                ],
+                usage_metadata=SimpleNamespace(prompt_token_count=3, candidates_token_count=1),
+            )
+
+    class _FakeAio:
+        def __init__(self) -> None:
+            self.models = _FakeModels()
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, *, api_key: str) -> None:
+            del api_key
+            self.aio = _FakeAio()
+
+    monkeypatch.setattr(genai, "Client", _FakeClient)
+    gemini_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    gemini_tr = DefaultStudioChatTransport(api_key="fake-test-key")
+
+    asyncio.run(
+        gemini_tr.chat(
+            endpoint=gemini_ep,
+            messages=msg,
+            think=True,
+            thinking_token_budget=2048,
+        )
+    )
+    asyncio.run(
+        gemini_tr.chat(
+            endpoint=gemini_ep,
+            messages=msg,
+            think=False,
+            thinking_token_budget=2048,
+        )
+    )
+    asyncio.run(gemini_tr.chat(endpoint=gemini_ep, messages=msg, think=True))
+
+    assert gemini_configs[0].thinking_config is not None
+    assert gemini_configs[0].thinking_config.thinking_budget == 2048
+    assert gemini_configs[1].thinking_config is None
+    assert gemini_configs[2].thinking_config is None
+
+
+# 12. End-to-end run_agent_bundle forwards AgentConfig.thinking_token_budget to transport.chat.
+def test_run_agent_bundle_forwards_thinking_token_budget_to_transport(tmp_path: Path) -> None:
+    """Verify `run_agent_bundle` forwards `think` and `thinking_token_budget` end-to-end."""
+    bundle = load_agent_bundle(
+        _write_bundle(
+            tmp_path / "cloud_think_agent",
+            config_toml=(
+                'name = "cloud_think_agent"\n'
+                'role = "architect"\n'
+                'execution_pattern = "tool_loop"\n'
+                "max_llm_calls = 3\n"
+                'include_contents = "default"\n'
+                "think = true\n"
+                "thinking_token_budget = 2048\n"
+            ),
+        )
+    )
+    tr = _ScriptedTransport([ChatResponse(text="done", stop_reason=StopReason.END_TURN)])
+    ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    res = asyncio.run(
+        run_agent_bundle(
+            bundle=bundle,
+            request=AgentRequest(user_prompt="think carefully"),
+            endpoint=ep,
+            transport=tr,
+        )
+    )
+    assert res.final_text == "done"
+    assert len(tr.calls) == 1
+    assert tr.calls[0]["think"] is True
+    assert tr.calls[0]["thinking_token_budget"] == 2048
+
+
+# 13. Ollama tool_call_id round-trip & SkillResourceGuardPlugin dedup / non-fatal errors.
+def test_ollama_tool_call_id_and_skill_resource_guard_plugin() -> None:
+    """Verify Ollama tool call IDs round-trip and skill resource loops/fatals are guarded."""
+    from src.adapters.agent_runtime.backends.google_adk.plugins import SkillResourceGuardPlugin
+    from src.adapters.agent_runtime.transport import (
+        _parse_ollama_chat_payload,
+        _to_ollama_messages,
+    )
+
+    # _to_ollama_messages preserves assistant tool_calls[*].id and tool tool_call_id + tool_name.
+    wire = _to_ollama_messages(
+        [
+            ChatMessage(
+                role="assistant",
+                content="thinking",
+                tool_calls=(
+                    ToolCallRequest(
+                        call_id="cid_42",
+                        name="load_skill_resource",
+                        arguments={"skill_name": "manim-scene-coder", "path": "references/a.md"},
+                    ),
+                ),
+            ),
+            ChatMessage(
+                role="tool",
+                content='{"ok": true}',
+                tool_name="load_skill_resource",
+                tool_call_id="cid_42",
+            ),
+        ]
+    )
+    assert wire[0]["content"] == ""
+    assert wire[0]["tool_calls"] == [
+        {
+            "id": "cid_42",
+            "function": {
+                "name": "load_skill_resource",
+                "arguments": {"skill_name": "manim-scene-coder", "path": "references/a.md"},
+            },
+        }
+    ]
+    assert wire[1]["tool_name"] == "load_skill_resource"
+    assert wire[1]["tool_call_id"] == "cid_42"
+
+    # _parse_ollama_chat_payload preserves server-supplied tool_call id.
+    parsed = _parse_ollama_chat_payload(
+        {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "srv_99", "function": {"name": "load_skill", "arguments": {}}}
+                ],
+            },
+            "done_reason": "stop",
+        }
+    )
+    assert parsed.tool_calls[0].call_id == "srv_99"
+
+    # SkillResourceGuardPlugin deduplicates repeated loads and softens RESOURCE_NOT_FOUND_FATAL.
+    plugin = SkillResourceGuardPlugin()
+    lsr_tool = SimpleNamespace(name="load_skill_resource")
+    args = {"skill_name": "manim-scene-coder", "path": "references/live_kit_signatures.md"}
+    first = asyncio.run(
+        plugin.before_tool_callback(tool=lsr_tool, tool_args=args, tool_context=None)
+    )
+    second = asyncio.run(
+        plugin.before_tool_callback(tool=lsr_tool, tool_args=args, tool_context=None)
+    )
+    assert first is None
+    assert second is not None and second["already_loaded"] is True
+
+    softened = asyncio.run(
+        plugin.after_tool_callback(
+            tool=lsr_tool,
+            tool_args={"path": "assets/template.txt"},
+            tool_context=None,
+            result={"error_code": "RESOURCE_NOT_FOUND_FATAL", "message": "Stop and report."},
+        )
+    )
+    assert softened is not None and softened["ok"] is False
+    assert softened["error_type"] == "RESOURCE_NOT_FOUND"
+    assert "do NOT call escalate_to_human" in softened["message"]
+
+    normal = asyncio.run(
+        plugin.after_tool_callback(
+            tool=lsr_tool,
+            tool_args=args,
+            tool_context=None,
+            result={"ok": True, "content": "# Signatures"},
+        )
+    )
+    assert normal is None

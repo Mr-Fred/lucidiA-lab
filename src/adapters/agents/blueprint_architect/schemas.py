@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from src.curation.content_normalizer import (
     fence_untrusted_content,
@@ -19,6 +20,65 @@ from src.studio import models as sm
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
+# Minimum distinct string_keys per non-hook beat archetype so multi-slot visuals stay unique.
+_MIN_KEYS_BY_ARCHETYPE: dict[str, int] = {
+    "dag": 4,
+    "comparison": 4,
+    "cards": 3,
+    "timeline": 3,
+}
+
+
+# Strict beat submission schema enforcing required visual_archetype and non-static camera_action.
+class BlueprintBeatSubmission(BaseModel):
+    """Strict beat schema emitted inside `BlueprintSubmission`."""
+
+    model_config = _STRICT_CONFIG
+
+    beat_id: str
+    string_keys: tuple[str, ...]
+    visual_intent: str
+    code_snippet: str | None = None
+    math_tex: str | None = None
+    visual_archetype: Literal[
+        "cards", "dag", "code", "equation", "timeline", "diagram", "callout", "comparison"
+    ]
+    camera_action: Literal["focus_zoom", "dock_and_zoom", "step_reveal"]
+
+    @field_validator("beat_id", "visual_intent")
+    @classmethod
+    def _validate_non_blank(cls, value: str, info: ValidationInfo) -> str:
+        """Strip and reject blank `beat_id` or `visual_intent` strings."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(f"{info.field_name or 'field'} must not be blank.")
+        return cleaned
+
+    @field_validator("string_keys")
+    @classmethod
+    def _validate_string_keys(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        """Strip and reject blank entries inside `string_keys`."""
+        cleaned: list[str] = []
+        for item in value:
+            tok = item.strip()
+            if not tok:
+                raise ValueError("string_keys[] must not be blank.")
+            cleaned.append(tok)
+        return tuple(cleaned)
+
+    @field_validator("camera_action", mode="before")
+    @classmethod
+    def _reject_static_camera_action(cls, value: object) -> object:
+        """Emit an explicit actionable error when `'static'` is passed for `camera_action`."""
+        # Disallow static camera_action so every beat pairs visual progression with camera motion.
+        if isinstance(value, str) and value.strip().lower() == "static":
+            raise ValueError(
+                "camera_action='static' is disallowed; choose 'focus_zoom', "
+                "'dock_and_zoom', or 'step_reveal'."
+            )
+        return value
+
+
 # Strict structured submission envelope validated inside submit_blueprint.
 class BlueprintSubmission(BaseModel):
     """Strict submission schema emitted by the `blueprint_architect` agent."""
@@ -27,7 +87,39 @@ class BlueprintSubmission(BaseModel):
 
     scene_id: str = Field(min_length=1)
     target_duration_seconds: float = Field(gt=0.0)
-    beats: tuple[sm.SceneBeatSpec, ...] = Field(min_length=1)
+    beats: tuple[BlueprintBeatSubmission, ...] = Field(min_length=1)
+
+    @field_validator("beats")
+    @classmethod
+    def _validate_intro_hook_beat(
+        cls, value: tuple[BlueprintBeatSubmission, ...]
+    ) -> tuple[BlueprintBeatSubmission, ...]:
+        """Enforce mandatory Beat 1 `b1_intro_hook` with at least one `string_key`."""
+        # Require Beat 1 to introduce the topic hook before diving into problem details.
+        first = value[0]
+        if first.beat_id != "b1_intro_hook":
+            raise ValueError(
+                "Beat 1 (beats[0].beat_id) must be 'b1_intro_hook' "
+                f"(displaying topic title + visual hook before Beat 2), got {first.beat_id!r}."
+            )
+        if not first.string_keys:
+            raise ValueError(
+                "Beat 1 ('b1_intro_hook') must declare at least 1 string_key "
+                "(e.g., intro_title or hook_label)."
+            )
+        # Ensure multi-slot non-hook archetypes declare enough distinct keys to avoid repeats.
+        for beat in value[1:]:
+            min_keys = _MIN_KEYS_BY_ARCHETYPE.get(beat.visual_archetype)
+            if min_keys is None:
+                continue
+            unique_count = len(set(beat.string_keys))
+            if unique_count < min_keys:
+                raise ValueError(
+                    f"Beat {beat.beat_id!r} (visual_archetype={beat.visual_archetype!r}) "
+                    f"must declare at least {min_keys} distinct string_keys (got {unique_count}) "
+                    "so every visual node, card side, or timeline step has its own label."
+                )
+        return value
 
 
 # Construct IPI-fenced user prompt incorporating optional HITL human_notes.
@@ -83,14 +175,33 @@ def materialize_blueprint(
     Returns:
         Validated immutable `SceneBlueprint` domain object.
     """
+    # Project agent-strict beat models into backward-compatible domain SceneBeatSpec tuples.
+    domain_beats = tuple(
+        sm.SceneBeatSpec(
+            beat_id=b.beat_id,
+            string_keys=b.string_keys,
+            visual_intent=b.visual_intent,
+            code_snippet=b.code_snippet,
+            math_tex=b.math_tex,
+            visual_archetype=b.visual_archetype,
+            camera_action=b.camera_action,
+        )
+        for b in submission.beats
+    )
     return sm.SceneBlueprint(
         brief_id=brief.brief_id,
         scene_id=submission.scene_id,
         visual_style=visual_style,
         aspect_profile=aspect_profile,
-        beats=submission.beats,
+        beats=domain_beats,
         target_duration_seconds=float(submission.target_duration_seconds),
     )
 
 
-__all__ = ["BlueprintSubmission", "build_blueprint_prompt", "materialize_blueprint"]
+# Explicit sorted exports required by Ruff RUF022.
+__all__ = [
+    "BlueprintBeatSubmission",
+    "BlueprintSubmission",
+    "build_blueprint_prompt",
+    "materialize_blueprint",
+]

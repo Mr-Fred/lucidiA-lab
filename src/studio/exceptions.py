@@ -87,7 +87,13 @@ class HumanEscalationError(StudioError):
             candidate_source: Optional latest unverified scene script for rescue retries.
         """
         self.reason = reason
-        self.attempted_fixes = tuple(str(f) for f in attempted_fixes)
+        # Guard against bare string inputs so characters are never split individually.
+        if isinstance(attempted_fixes, str):
+            self.attempted_fixes: tuple[str, ...] = (
+                (attempted_fixes,) if attempted_fixes.strip() else ()
+            )
+        else:
+            self.attempted_fixes = tuple(str(f) for f in attempted_fixes)
         self.candidate_source = candidate_source
         super().__init__(f"Human escalation requested: {reason}")
 
