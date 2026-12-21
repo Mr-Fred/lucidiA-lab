@@ -344,7 +344,7 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     assert "local_ollama_gpu_v1" not in gate_cell, (
         "Cell 5 must use ACTIVE_PROFILE, not hardcoded local_ollama_gpu_v1"
     )
-    # Verify Cell 1 supports pre-PR fork/branch checkout and STUDIO_PROFILE env override.
+    # Verify Cell 1 supports pre-PR fork/branch checkout, profile, and Track 2 delivery switches.
     assert all(
         tok in code_cells[0]
         for tok in (
@@ -353,6 +353,10 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
             "LIVE_PREFLIGHT_SMOKE",
             "STUDIO_PROFILE",
             "LUCIDIA_STUDIO_PROFILE",
+            "STUDIO_ASPECT",
+            "STUDIO_BGM_PATH",
+            "STUDIO_BURN_CAPTIONS",
+            "STUDIO_ENCODING_PROFILE",
             '"auto"',
         )
     )
@@ -364,12 +368,16 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     assert "ACTIVE_TRIAGE_MODEL" in brief_cell, "Cell 6 triage must wire ACTIVE_TRIAGE_MODEL"
     assert "sys.path.insert" not in brief_cell, "Cell 6 must verify briefs via VENV_PY subprocess"
 
-    # Cells 7 & 9 wire ACTIVE_PROFILE with zero hardcoded legacy profile literals.
+    # Cells 7 & 9 wire ACTIVE_PROFILE and Track 2 delivery flags with zero legacy literals.
     for cell_num, cell_src in ((7, code_cells[6]), (9, code_cells[8])):
         assert "ACTIVE_PROFILE" in cell_src, f"Cell {cell_num} must pass ACTIVE_PROFILE"
+        assert "--encoding-profile" in cell_src, f"Cell {cell_num} must pass --encoding-profile"
+        assert "STUDIO_BGM_PATH" in cell_src, f"Cell {cell_num} must wire STUDIO_BGM_PATH"
+        assert "STUDIO_BURN_CAPTIONS" in cell_src, f"Cell {cell_num} must wire STUDIO_BURN_CAPTIONS"
         assert "local_ollama_gpu_v1" not in cell_src, (
             f"Cell {cell_num} must not hardcode local_ollama_gpu_v1"
         )
+    assert "--aspect" in code_cells[6], "Cell 7 must pass --aspect"
 
     # Cell 2 (index 1) pins Python 3.12 venv packages, Kokoro/espeak-ng, and pkg cleanup.
     setup_cell = code_cells[1]

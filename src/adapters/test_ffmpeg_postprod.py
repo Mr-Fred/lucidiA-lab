@@ -406,3 +406,137 @@ def test_synthesize_ambient_bgm_wav_and_sidechain_ducking(tmp_path: Path) -> Non
     fc = argv[argv.index("-filter_complex") + 1]
     assert "sidechaincompress" in fc
     assert "volume=-24dB" in fc
+
+
+# Verify VideoDeliveryConfig, burned-in captions filter, mobile encoding, and portrait mux.
+def test_video_delivery_burn_captions_and_mobile_data_saver_mux(tmp_path: Path) -> None:
+    """Confirm burned-in captions escaping/containment, data_saver args, and 9:16 muxing."""
+    from src.adapters.ffmpeg_postprod import (
+        VideoDeliveryConfig,
+        build_burn_captions_filter,
+        build_video_encoding_args,
+    )
+
+    with pytest.raises(RenderError):
+        VideoDeliveryConfig(burn_captions="yes")  # type: ignore[arg-type]
+    with pytest.raises(RenderError):
+        VideoDeliveryConfig(encoding_profile="ultra")  # type: ignore[arg-type]
+
+    # Standard vs mobile data-saver H.264/AAC delivery flags.
+    std_args = build_video_encoding_args(VideoDeliveryConfig())
+    assert "-pix_fmt" in std_args and "yuv420p" in std_args
+    assert "-movflags" in std_args and "+faststart" in std_args
+    assert std_args[std_args.index("-ar") + 1] == "48000"
+
+    saver_args = build_video_encoding_args(VideoDeliveryConfig(encoding_profile="data_saver"))
+    assert saver_args[saver_args.index("-tune") + 1] == "animation"
+    assert saver_args[saver_args.index("-crf") + 1] == "28"
+    assert saver_args[saver_args.index("-maxrate") + 1] == "900k"
+    assert saver_args[saver_args.index("-bufsize") + 1] == "1800k"
+    assert saver_args[saver_args.index("-b:a") + 1] == "96k"
+    assert "+faststart" in saver_args
+
+    # Burned-in captions filter for 16:9, 9:16, RTL font, escaping, and work_dir containment.
+    work = tmp_path / "cap_work"
+    work.mkdir()
+    srt_file = work / "captions.srt"
+    srt_file.write_text("1\n00:00:00,000 --> 00:00:01,000\nBonjour\n", encoding="utf-8")
+
+    f16 = build_burn_captions_filter(
+        srt_file, aspect_profile=AspectProfile.LANDSCAPE_16X9, work_dir=work
+    )
+    assert "subtitles='captions.srt'" in f16
+    assert "FontSize=15,MarginV=36" in f16 and "BackColour=&H332A170F" in f16
+
+    f9 = build_burn_captions_filter(
+        srt_file,
+        aspect_profile=AspectProfile.PORTRAIT_9X16,
+        font_family="Noto Naskh Arabic,Bold",
+        work_dir=work,
+    )
+    assert "FontName=Noto Naskh ArabicBold" in f9
+    assert "FontSize=12,MarginV=40" in f9
+
+    f_esc = build_burn_captions_filter(
+        "C:/dir:a/sub'1,[x];y.srt", aspect_profile=AspectProfile.LANDSCAPE_16X9
+    )
+    assert "C\\:/dir\\:a/sub\\'1\\,\\[x\\]\\;y.srt" in f_esc
+
+    with pytest.raises(RenderError):
+        build_burn_captions_filter(
+            tmp_path / "outside.srt", aspect_profile=AspectProfile.PORTRAIT_9X16, work_dir=work
+        )
+
+    # Full ManimRendererAdapter mux with PORTRAIT_9X16, burn_captions=True, and data_saver.
+    recorded: list[list[str]] = []
+
+    class _PortRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            recorded.append(list(argv))
+            if argv[0] == "manim":
+                out_dir = Path(argv[argv.index("--media_dir") + 1]) / "videos" / "scene" / "854p15"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "KvCacheScene.mp4").write_bytes(b"mp4")
+                return SubprocessResult(0, "", "")
+            if argv[0] == "ffprobe":
+                return SubprocessResult(0, "1.5\n", "")
+            return SubprocessResult(0, "", "")
+
+    audio_file = tmp_path / "port_narr.wav"
+    audio_file.write_bytes(_make_wav_bytes(3.0))
+    bp_916 = _make_blueprint().model_copy(update={"aspect_profile": AspectProfile.PORTRAIT_9X16})
+    words = (
+        WordTiming(word="Understanding", start=0.0, end=0.5),
+        WordTiming(word="distributed", start=0.5, end=1.0),
+        WordTiming(word="inference", start=1.0, end=1.5),
+        WordTiming(word="caching", start=1.5, end=2.0),
+        WordTiming(word="patterns", start=2.0, end=2.5),
+        WordTiming(word="locally", start=2.5, end=3.0),
+    )
+    align = AlignmentTrack(locale="en-US", words=words, total_duration_seconds=3.0)
+    ren = ManimRendererAdapter(
+        runner=_PortRunner(),
+        default_output_dir=str(tmp_path / "port_renders"),
+        delivery_config=VideoDeliveryConfig(burn_captions=True, encoding_profile="data_saver"),
+    )
+    res = asyncio.run(
+        ren.render_scene(_CLEAN_MANIM_CODE, bp_916, _make_pack("en-US"), align, str(audio_file))
+    )
+    assert res.artifact.final_mp4_path is not None
+    # Verify compact portrait SRT cues (<= 4 words, <= 28 chars per cue line).
+    srt_lines = (
+        (Path(res.artifact.final_mp4_path).parent / "captions.srt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    cue_lines = [ln for ln in srt_lines if ln and not ln.isdigit() and "-->" not in ln]
+    assert cue_lines and all(len(ln.split()) <= 4 and len(ln) <= 28 for ln in cue_lines)
+    # Verify composed mux -vf carries both tpad and subtitles filter plus data_saver flags.
+    mux_argv = recorded[2]
+    vf = mux_argv[mux_argv.index("-vf") + 1]
+    assert "tpad=stop_mode=clone:stop_duration=1.500000" in vf
+    assert "subtitles='captions.srt':force_style=" in vf
+    assert "-tune" in mux_argv and "animation" in mux_argv
+    assert "-c:s" in mux_argv and "mov_text" in mux_argv
+
+    # Verify portrait manim.cfg writes 4.5 x 8.0 and landscape removes stale portrait cfg.
+    port_dir = Path(res.artifact.final_mp4_path).parent
+    manim_cfg = port_dir / "manim.cfg"
+    assert manim_cfg.is_file()
+    cfg_text = manim_cfg.read_text(encoding="utf-8")
+    assert "frame_width = 4.5" in cfg_text and "frame_height = 8.0" in cfg_text
+
+    bp_169 = _make_blueprint().model_copy(update={"aspect_profile": AspectProfile.LANDSCAPE_16X9})
+    asyncio.run(
+        ren.render_scene(_CLEAN_MANIM_CODE, bp_169, _make_pack("en-US"), align, str(audio_file))
+    )
+    assert not manim_cfg.exists()

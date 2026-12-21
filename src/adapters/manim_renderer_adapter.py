@@ -34,7 +34,10 @@ from src.adapters.ffmpeg_frame_telemetry import (
 )
 from src.adapters.ffmpeg_postprod import (
     AudioPostProdConfig,
+    VideoDeliveryConfig,
+    build_burn_captions_filter,
     build_loudnorm_filter,
+    build_video_encoding_args,
     postprocess_audio,
 )
 from src.curation.locale_policy import validate_bcp47_locale
@@ -42,7 +45,13 @@ from src.ports.studio_port import RenderResult
 from src.studio import static_guard
 from src.studio.exceptions import RenderError
 from src.studio.locale_pack import LocalizedScriptPack
-from src.studio.models import AlignmentTrack, SceneArtifact, SceneBlueprint, VisualStyle
+from src.studio.models import (
+    AlignmentTrack,
+    AspectProfile,
+    SceneArtifact,
+    SceneBlueprint,
+    VisualStyle,
+)
 
 _logger = logging.getLogger(__name__)
 # Strictly allowlisted OS environment keys passed to child media processes (`P2-EC-12`).
@@ -372,6 +381,7 @@ class ManimRendererAdapter:
         ffmpeg_bin: str = "ffmpeg",
         repo_root: Path | None = None,
         postprod_config: AudioPostProdConfig | None = None,
+        delivery_config: VideoDeliveryConfig | None = None,
     ) -> None:
         """Initialize the sandboxed Manim + FFmpeg renderer adapter.
 
@@ -388,6 +398,7 @@ class ManimRendererAdapter:
             ffmpeg_bin: Executable name/path for FFmpeg.
             repo_root: Optional repository root added to scrubbed `PYTHONPATH`.
             postprod_config: Optional FFmpeg audio post-production configuration.
+            delivery_config: Optional FFmpeg burned-in captions and mobile encoding settings.
 
         Raises:
             RenderError: If `preview_flag` is invalid, `timeout_seconds` is outside `(0.0, 60.0]`,
@@ -420,6 +431,7 @@ class ManimRendererAdapter:
         self._ffmpeg_bin = ffmpeg_bin
         self._repo_root = repo_root or Path(__file__).resolve().parents[2]
         self._postprod_config = postprod_config or AudioPostProdConfig()
+        self._delivery_config = delivery_config or VideoDeliveryConfig()
 
     async def render_scene(
         self,
@@ -479,7 +491,13 @@ class ManimRendererAdapter:
             json.dumps({"locale": locale, "strings": script_pack.strings}, ensure_ascii=False),
         )
         _atomic_write_text(work_dir / "alignment.json", work_dir, alignment.model_dump_json())
-        srt_text = srt_from_alignment(alignment)
+        # Use tighter Shorts caption cues on 9:16 portrait renders.
+        is_portrait = blueprint.aspect_profile == AspectProfile.PORTRAIT_9X16
+        srt_text = (
+            srt_from_alignment(alignment, words_per_cue=4, max_chars_per_cue=28)
+            if is_portrait
+            else srt_from_alignment(alignment)
+        )
         srt_path = _atomic_write_text(work_dir / "captions.srt", work_dir, srt_text)
 
         env = build_scrubbed_env(str(self._repo_root))
@@ -494,7 +512,16 @@ class ManimRendererAdapter:
             preview_flag=self._preview_flag,
         )
 
-        # 1. Render scene script via scrubbed Manim CLI with aspect-aware resolution.
+        # 1. Write portrait manim.cfg (4.5 x 8.0) so Manim matches CanvasLayout, then render.
+        manim_cfg = work_dir / "manim.cfg"
+        if is_portrait:
+            _atomic_write_text(
+                manim_cfg,
+                work_dir,
+                "[CLI]\nframe_width = 4.5\nframe_height = 8.0\n",
+            )
+        else:
+            manim_cfg.unlink(missing_ok=True)
         manim_timeout = self._timeout_seconds if use_preview else self._promotion_timeout_seconds
         (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
         manim_res = await self._runner.run(
@@ -587,17 +614,30 @@ class ManimRendererAdapter:
         target_dur = float(alignment.total_duration_seconds)
         pad_delta = round(target_dur - video_dur, 6)
         fitted_overshoot = False
+        vf_filters: list[str] = []
         # Extend final frame via tpad clone if audio overflows; setpts-fit moderate video overshoot.
         if pad_delta > 1e-6:
-            mux_cmd.extend(["-vf", f"tpad=stop_mode=clone:stop_duration={pad_delta:.6f}"])
+            vf_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_delta:.6f}")
         elif pad_delta < -1e-6 and video_dur <= target_dur * 2.0:
             pts_factor = round(target_dur / video_dur, 6)
-            mux_cmd.extend(["-vf", f"setpts={pts_factor:.6f}*PTS"])
+            vf_filters.append(f"setpts={pts_factor:.6f}*PTS")
             fitted_overshoot = True
+        # Optionally burn high-contrast SRT captions after timing pad/scale adjustments.
+        if self._delivery_config.burn_captions and srt_text.strip():
+            vf_filters.append(
+                build_burn_captions_filter(
+                    srt_path,
+                    aspect_profile=blueprint.aspect_profile,
+                    font_family=script_pack.font_family,
+                    work_dir=work_dir,
+                )
+            )
+        if vf_filters:
+            mux_cmd.extend(["-vf", ",".join(vf_filters)])
         # Apply EBU R128 loudness normalization inline when no BGM/SFX mix ran.
         if not needs_mix:
             mux_cmd.extend(["-af", build_loudnorm_filter(self._postprod_config)])
-        mux_cmd.extend(["-c:v", "libx264", "-c:a", "aac", "-ar", "48000"])
+        mux_cmd.extend(build_video_encoding_args(self._delivery_config))
         if srt_text.strip():
             mux_cmd.extend(["-c:s", "mov_text"])
         mux_cmd.append(str(final_mp4))

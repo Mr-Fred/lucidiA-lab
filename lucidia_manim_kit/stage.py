@@ -20,6 +20,7 @@ from lucidia_manim_kit.layout import CanvasLayout
 from lucidia_manim_kit.palettes import LucidiaPalette, resolve_palette, set_active_palette
 from lucidia_manim_kit.telemetry import _scene_timestamp, record_scene_snapshot, set_active_scene
 from src.curation.locale_policy import LocaleFontProfile
+from src.studio.models import AspectProfile
 from src.studio.pixel_qa import BoundingBox
 
 
@@ -200,9 +201,10 @@ class BeatStage:
             The positioned `content` mobject added to the active scene beat.
         """
         self.clear_beat(fade_time=min(0.22, max(0.10, float(enter_time) * 0.5)))
-        # Shift header band below top contact-sheet drawtext badge safe margin.
+        # Shift header band below top drawtext badge and reserve Shorts bottom caption space.
+        is_port = self._layout.aspect_profile == AspectProfile.PORTRAIT_9X16
         top_limit = self._layout.y_max_safe - 0.26
-        bottom_limit = self._content_y_min + 0.18
+        bottom_limit = self._content_y_min + (0.65 if is_port else 0.18)
         new_items: list[Any] = []
 
         # Optionally anchor beat section headline at top safe margin.
@@ -211,9 +213,9 @@ class BeatStage:
                 header,
                 layout=self._layout,
                 font_profile=self._font_profile,
-                font_size=30.0,
+                font_size=26.0 if is_port else 30.0,
                 max_width_ratio=0.92,
-                wrap_chars=52,
+                wrap_chars=24 if is_port else 52,
                 color=self._accent_color,
             )
             hdr_h = _mob_dim(hdr, "height", 0.45)

@@ -2189,7 +2189,10 @@ def test_m1_barrier_split_mini_bar_chart_and_morph_beat(
         assert any(isinstance(a, mod.Create) for anims, _ in scene.plays for a in anims)
         lz, rz = split._lucidia_barrier_zones
         div = split._lucidia_barrier_divider
-        assert lz.get_right()[0] < div.get_center()[0] < rz.get_left()[0]
+        if aspect == AspectProfile.LANDSCAPE_16X9:
+            assert lz.get_right()[0] < div.get_center()[0] < rz.get_left()[0]
+        else:
+            assert rz.get_top()[1] < div.get_center()[1] < lz.get_bottom()[1]
         boxes = extract_scene_bounding_boxes(scene, ly)
         assert all(not b.clips_margin(ly.safe_margin) for b in boxes)
         frame = FrameTelemetry(frame_index=0, timestamp_seconds=1.0, boxes=boxes, frame_hash="bs")
@@ -2425,3 +2428,72 @@ def test_camera_stage_focus_zoom_hides_clipping_header_and_restores(
     assert len(cb := extract_scene_bounding_boxes(ps, ly)) == 2 and cb[0].iou(cb[1]) == 0.0
     assert LocaleStringTable("fr-FR", {"k": "Bonjour"})["k"] == "Bonjour"
     assert EDITORIAL_LIGHT["accent_primary"] == EDITORIAL_LIGHT.accent_primary
+
+
+# Verify 9:16 portrait caption reserve, header wrapping, top/bottom dock_and_zoom, and cards.
+def test_portrait_9x16_caption_band_header_wrap_and_auto_top_dock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure 9:16 portrait reserves bottom caption space, wraps headers, and stacks cleanly."""
+    mod = _install_living_manim(monkeypatch)
+    ly9 = CanvasLayout.for_aspect(AspectProfile.PORTRAIT_9X16)
+    fr = resolve_locale_font_profile("fr-FR")
+    scene = mod.MovingCameraScene(ly9)
+    stage = CameraStage(
+        scene,
+        layout=ly9,
+        font_profile=fr,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=10.0,
+    )
+
+    # Long French header wraps cleanly across lines on portrait without clipping.
+    cards = feature_cards(
+        [("Un", "Premier point"), ("Deux", "Second point")], layout=ly9, font_profile=fr
+    )
+    assert all(getattr(c, "width", 0.0) >= 3.0 for c in cards._lucidia_progressive_parts)
+    long_hdr = "Comprendre le cache distribué sur mobile"
+    stage.present(cards, header=long_hdr, enter_time=0.2)
+    assert stage._active_hdr is not None
+    assert "\n" in stage._active_hdr.kwargs["text"]
+    # Content clears the reserved 0.65 Shorts bottom caption band above the progress bar.
+    assert cards.get_bottom()[1] >= stage._content_y_min + 0.64
+
+    # BeatStage.present also wraps portrait headers and preserves the caption band.
+    b_scene = mod.Scene()
+    b_stage = BeatStage(
+        b_scene,
+        layout=ly9,
+        font_profile=fr,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=10.0,
+    )
+    b_cards = feature_cards([("A", "Alpha")], layout=ly9, font_profile=fr)
+    b_stage.present(b_cards, header=long_hdr, enter_time=0.2)
+    assert b_cards.get_bottom()[1] >= b_stage._content_y_min + 0.64
+
+    # dock_and_zoom(dock_side="left") auto-switches to top/bottom stacking in 9:16 portrait.
+    primary = feature_cards([("Source", "Bloc haut")], layout=ly9, font_profile=fr)
+    detail = feature_cards([("Focus", "Bloc bas")], layout=ly9, font_profile=fr)
+    stage.dock_and_zoom(primary, detail, dock_side="left", dock_scale=0.5, enter_time=0.2)
+    assert detail.get_top()[1] < primary.get_bottom()[1]
+    assert detail.get_bottom()[1] >= stage._content_y_min + 0.64
+    boxes = extract_scene_bounding_boxes(scene, ly9)
+    frame = FrameTelemetry(frame_index=0, timestamp_seconds=1.0, boxes=boxes, frame_hash="p916")
+    assert (
+        evaluate_gate_a((frame,), scene_duration_seconds=2.0, alignment_duration_seconds=2.0).passed
+        is True
+    )
+
+    # Standalone portrait MovingCameraScene starting at 14.222 width is rescaled to 4.5.
+    standalone_scene = mod.MovingCameraScene(CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9))
+    assert standalone_scene.camera.frame.width == pytest.approx(14.222, abs=1e-2)
+    standalone_stage = CameraStage(
+        standalone_scene,
+        layout=ly9,
+        font_profile=fr,
+        attribution_text="CC-BY-4.0 Example",
+        total_duration=10.0,
+    )
+    assert standalone_scene.camera.frame.width == pytest.approx(4.5, abs=1e-3)
+    assert standalone_stage._default_cam_width == pytest.approx(4.5, abs=1e-3)

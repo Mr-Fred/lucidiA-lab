@@ -139,7 +139,12 @@ async def run_scene_coder(
                 ]
             )
             continue
-        chk = check_scene_source(code, blueprint.visual_style, allowed_keys)
+        chk = check_scene_source(
+            code,
+            blueprint.visual_style,
+            allowed_keys,
+            expected_aspect=blueprint.aspect_profile,
+        )
         if chk.get("ok"):
             return code
         cur_src = code

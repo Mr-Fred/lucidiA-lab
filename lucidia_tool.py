@@ -72,7 +72,17 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--session-db", {"default": "data/studio/adk_sessions.db"}),
         ("--draft-audio", {"action": "store_true"}),
         ("--agent-framework", {"default": "google_adk"}),
+        # Video delivery overrides (aspect, burned-in captions, mobile bitrate, optional BGM).
         ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
+        (
+            "--aspect",
+            {
+                "choices": ("auto", "16:9", "9:16", "LANDSCAPE_16X9", "PORTRAIT_9X16"),
+                "default": "auto",
+            },
+        ),
+        ("--burn-captions", {"action": "store_true"}),
+        ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
         ("--bgm-path", {"default": None}),
         ("--bgm-volume-db", {"type": float, "default": -22.0}),
         ("--billing-month", {"default": None}),
@@ -95,6 +105,8 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--profile", {"default": "hybrid_ultra_v1"}),
         ("--agent-framework", {"default": "google_adk"}),
         ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
+        ("--burn-captions", {"action": "store_true"}),
+        ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
         ("--bgm-path", {"default": None}),
         ("--bgm-volume-db", {"type": float, "default": -22.0}),
         ("--billing-month", {"default": None}),
@@ -107,6 +119,15 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--style", {"default": "MANIM_TECHNICAL"}),
         ("--agent-framework", {"default": "google_adk"}),
         ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
+        (
+            "--aspect",
+            {
+                "choices": ("auto", "16:9", "9:16", "LANDSCAPE_16X9", "PORTRAIT_9X16"),
+                "default": "auto",
+            },
+        ),
+        ("--burn-captions", {"action": "store_true"}),
+        ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
         ("--bgm-path", {"default": None}),
         ("--bgm-volume-db", {"type": float, "default": -22.0}),
         ("--billing-month", {"default": None}),

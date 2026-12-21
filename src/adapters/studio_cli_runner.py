@@ -27,7 +27,11 @@ from src.adapters.fakes.fake_studio_ports import (
     FakeTtsPort,
     FakeVisionCriticPort,
 )
-from src.adapters.ffmpeg_postprod import AudioPostProdConfig, synthesize_ambient_bgm_wav
+from src.adapters.ffmpeg_postprod import (
+    AudioPostProdConfig,
+    VideoDeliveryConfig,
+    synthesize_ambient_bgm_wav,
+)
 from src.adapters.manim_renderer_adapter import ManimRendererAdapter
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
@@ -43,7 +47,34 @@ from src.studio.graph_state import (
     load_run_state,
 )
 from src.studio.model_routing import get_model_routing_profile
-from src.studio.models import AlignmentTrack, VisualStyle, WordTiming
+from src.studio.models import AlignmentTrack, AspectProfile, VisualStyle, WordTiming
+
+
+# Normalize optional CLI `--aspect` flag into an `AspectProfile` override or `None` (`auto`).
+def _resolve_aspect_profile(raw: str | None) -> AspectProfile | None:
+    """Map CLI `--aspect` flag values to `AspectProfile` or `None` for auto-selection.
+
+    Args:
+        raw: Optional CLI flag string (`"auto"`, `"16:9"`, `"9:16"`, or enum name).
+
+    Returns:
+        Matching `AspectProfile`, or `None` when `"auto"` or blank.
+
+    Raises:
+        StudioError: If `raw` is not a recognized aspect override token.
+    """
+    cleaned = str(raw or "").strip().upper()
+    if not cleaned or cleaned == "AUTO":
+        return None
+    mapping = {
+        "16:9": AspectProfile.LANDSCAPE_16X9,
+        "LANDSCAPE_16X9": AspectProfile.LANDSCAPE_16X9,
+        "9:16": AspectProfile.PORTRAIT_9X16,
+        "PORTRAIT_9X16": AspectProfile.PORTRAIT_9X16,
+    }
+    if cleaned not in mapping:
+        raise StudioError(f"Unsupported --aspect value: {raw!r}")
+    return mapping[cleaned]
 
 
 # Return a deterministic billing-month clock callback when `--billing-month` is set.
@@ -236,6 +267,10 @@ def _build_studio_orchestrator(
         if not bgm_file.is_file():
             raise StudioError(f"Configured --bgm-path does not exist: {raw_bgm}")
         postprod_cfg = AudioPostProdConfig(bgm_path=str(bgm_file), bgm_volume_db=bgm_vol)
+    delivery_cfg = VideoDeliveryConfig(
+        burn_captions=bool(getattr(args, "burn_captions", False)),
+        encoding_profile=getattr(args, "encoding_profile", "standard") or "standard",
+    )
     return StudioGraphOrchestrator(
         routing=routing,
         script_port=llm_adapter,
@@ -244,7 +279,11 @@ def _build_studio_orchestrator(
         ),
         transcription_port=LocalFasterWhisperAdapter(),
         coder_port=llm_adapter,
-        renderer_port=ManimRendererAdapter(preview_flag=preview_flag, postprod_config=postprod_cfg),
+        renderer_port=ManimRendererAdapter(
+            preview_flag=preview_flag,
+            postprod_config=postprod_cfg,
+            delivery_config=delivery_cfg,
+        ),
         vision_port=llm_adapter,
         budget_guard=budget_guard,
         billing_month_fn=month_fn,
@@ -275,6 +314,7 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
             brief=brief,
             reviews_dir=Path(args.reviews_dir),
             visual_style=style,
+            aspect_profile=_resolve_aspect_profile(getattr(args, "aspect", "auto")),
             draft_audio=bool(args.draft_audio),
             output_dir=args.output_dir,
             billing_month=args.billing_month,
@@ -436,6 +476,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 brief=brief,
                 reviews_dir=tmp / "reviews",
                 visual_style=style,
+                aspect_profile=_resolve_aspect_profile(getattr(args, "aspect", "auto")),
                 output_dir=str(tmp / "renders"),
                 billing_month=args.billing_month,
             )

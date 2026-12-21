@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -48,11 +49,54 @@ def extract_python_block(text: str) -> str | None:
     return None
 
 
+# Validate that load_scene_workspace(...) matches the blueprint's target aspect profile.
+_ASPECT_ALIASES = {"16:9": "LANDSCAPE_16X9", "9:16": "PORTRAIT_9X16"}
+
+
+def _check_workspace_aspect(source_code: str, expected_aspect: sm.AspectProfile) -> list[str]:
+    """Return lint issues when `load_scene_workspace` aspect mismatches `expected_aspect`."""
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError:
+        return []
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name != "load_scene_workspace":
+            continue
+        # Extract literal aspect keyword arg or 2nd positional arg; default is LANDSCAPE_16X9.
+        raw_arg: ast.expr | None = None
+        for kw in node.keywords:
+            if kw.arg == "aspect":
+                raw_arg = kw.value
+                break
+        if raw_arg is None and len(node.args) >= 2:
+            raw_arg = node.args[1]
+        if raw_arg is None:
+            effective = "LANDSCAPE_16X9"
+        elif isinstance(raw_arg, ast.Constant) and isinstance(raw_arg.value, str):
+            norm = raw_arg.value.strip().upper()
+            effective = _ASPECT_ALIASES.get(norm, norm)
+        else:
+            continue
+        if effective != expected_aspect.value:
+            issues.append(
+                f"[L{node.lineno}] load_scene_workspace aspect={effective!r} does not match "
+                f"blueprint aspect {expected_aspect.value!r}."
+            )
+    return issues
+
+
 # Validate SceneCoder Python source against hard security guards and deterministic AST lint.
 def check_scene_source(
     source_code: str,
     visual_style: sm.VisualStyle,
     allowed_string_keys: Sequence[str],
+    *,
+    expected_aspect: sm.AspectProfile | None = None,
 ) -> dict[str, Any]:
     """Run `validate_scene_source` and `lint_scene_candidate` without raising on violations.
 
@@ -60,6 +104,7 @@ def check_scene_source(
         source_code: Extracted candidate Python scene source code.
         visual_style: Target `VisualStyle` selecting static security/lint checks.
         allowed_string_keys: Permitted `strings.get(...)` keys from `LocalizedScriptPack`.
+        expected_aspect: Optional blueprint `AspectProfile` checked against `load_scene_workspace`.
 
     Returns:
         `{"ok": True}` when all static checks pass, else Graceful Tool Failure JSON
@@ -95,11 +140,17 @@ def check_scene_source(
     rpt = lint_scene_candidate(
         source_code, visual_style, allowed_string_keys=tuple(allowed_string_keys)
     )
-    if not rpt.passed:
+    aspect_issues = (
+        _check_workspace_aspect(source_code, expected_aspect)
+        if expected_aspect is not None and visual_style == sm.VisualStyle.MANIM_TECHNICAL
+        else []
+    )
+    all_issues = [*rpt.issues, *aspect_issues]
+    if all_issues:
         # Keep error payload compact by slicing only referenced offending lines.
         src_lines = source_code.splitlines()
         line_nums = sorted(
-            {int(m) for issue in rpt.issues for m in re.findall(r"\[L(\d+)\]", issue)}
+            {int(m) for issue in all_issues for m in re.findall(r"\[L(\d+)\]", issue)}
         )
         snippets = [
             f"L{n}: {src_lines[n - 1].strip()}" for n in line_nums[:12] if 1 <= n <= len(src_lines)
@@ -146,13 +197,18 @@ def check_scene_source(
                 "Create, DOWN, FadeIn, FadeOut, Group, LEFT, Line, MovingCameraScene, ORIGIN, "
                 "Rectangle, RIGHT, RoundedRectangle, Scene, UP, VDict, Write`."
             )
-        if any("card title and body repeat" in issue for issue in rpt.issues):
+        if any("card title and body repeat" in issue for issue in all_issues):
             hints.append(
                 "Never pass (strings.get('k'), strings.get('k')) to feature_cards(...): pair two "
                 "distinct keys [(strings.get('k2'), strings.get('k3'))] alongside a distinct "
                 "header=strings.get('k1'), or use barrier_split(...) with unique side keys."
             )
-        return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
+        if aspect_issues and expected_aspect is not None:
+            hints.append(
+                f'Pass aspect="{expected_aspect.value}" to load_scene_workspace(...) so '
+                "CanvasLayout matches the target render resolution."
+            )
+        return graceful_tool_error("LINT_FAILED", all_issues, hints)
     return {"ok": True}
 
 

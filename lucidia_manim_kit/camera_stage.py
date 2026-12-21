@@ -25,6 +25,7 @@ from lucidia_manim_kit.stage import BeatStage, _mob_dim
 from lucidia_manim_kit.telemetry import record_scene_snapshot
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.exceptions import RenderError
+from src.studio.models import AspectProfile
 
 # Leaf Manim text/tex/code classes whose glyph submobjects must never be split apart.
 _LEAF_TEXT_CLASSES = frozenset(
@@ -182,6 +183,10 @@ class CameraStage(BeatStage):
         super().__init__(scene, **kw)
         frame = self._camera_frame()
         dcx, dcy = _center_xy(frame) if frame is not None else (0.0, 0.0)
+        # Align camera frame width to CanvasLayout (e.g. 4.5 in 9:16) if run without manim.cfg.
+        cur_fw = float(getattr(frame, "width", 0.0) or 0.0) if frame is not None else 0.0
+        if frame is not None and cur_fw > 0.0 and abs(cur_fw - layout.frame_width) > 0.05:
+            _apply_geom(frame, layout.frame_width / cur_fw, [dcx, dcy, 0.0])
         self._default_cam_center = (dcx, dcy)
         self._default_cam_width = (
             float(getattr(frame, "width", 0.0) or layout.frame_width)
@@ -418,8 +423,15 @@ class CameraStage(BeatStage):
             return None, top_limit
         hdr = header
         if isinstance(header, str):
+            is_port = self._layout.aspect_profile == AspectProfile.PORTRAIT_9X16
             kw: dict[str, Any] = {"layout": self._layout, "font_profile": self._font_profile}
-            kw.update({"font_size": 30.0, "max_width_ratio": 0.92, "wrap_chars": 52})
+            kw.update(
+                {
+                    "font_size": 26.0 if is_port else 30.0,
+                    "max_width_ratio": 0.92,
+                    "wrap_chars": 24 if is_port else 52,
+                }
+            )
             hdr = safe_text(header, **kw, color=self._accent_color)
         hdr_h = _mob_dim(hdr, "height", 0.45)
         hdr_y = top_limit - hdr_h / 2.0
@@ -515,8 +527,10 @@ class CameraStage(BeatStage):
             raise RenderError(f"present cue_times ({len(cue_times)}) != parts ({len(primary)}).")
 
         self.clear_beat(fade_time=min(0.22, max(0.10, float(enter_time) * 0.5)))
-        # Keep top_limit aligned with BeatStage.present so drawtext badges never overlap headers.
-        top_limit, bottom_limit = self._layout.y_max_safe - 0.26, self._content_y_min + 0.18
+        # Keep top_limit below drawtext badge and reserve Shorts bottom caption band on 9:16.
+        is_port = self._layout.aspect_profile == AspectProfile.PORTRAIT_9X16
+        top_limit = self._layout.y_max_safe - 0.26
+        bottom_limit = self._content_y_min + (0.65 if is_port else 0.18)
         hdr, top_limit = self._build_header_mob(header, top_limit)
         self._fit_content(content, top_limit, bottom_limit)
         fade_in = getattr(manim, "FadeIn", None)
@@ -837,11 +851,13 @@ class CameraStage(BeatStage):
         elif not live_primary:
             self._consolidate_progressive(primary, sub_items)
 
-        top, bot = self._layout.y_max_safe - 0.10, self._content_y_min + 0.18
+        is_port = self._layout.aspect_profile == AspectProfile.PORTRAIT_9X16
+        effective_side = "top" if is_port else dock_side
+        top, bot = self._layout.y_max_safe - 0.10, self._content_y_min + (0.65 if is_port else 0.18)
         avail_h, cy = max(0.8, top - bot), (top + bot) / 2.0
         safe_w, gap = self._layout.safe_width * 0.94, 0.36
         # Partition safe content area into disjoint dock and focus rectangles.
-        if dock_side == "left":
+        if effective_side == "left":
             dw = max(1.2, safe_w * (float(dock_scale) * 0.72))
             fw = max(1.2, safe_w - dw - gap)
             dock_pos = [-safe_w / 2.0 + dw / 2.0, cy, 0.0]

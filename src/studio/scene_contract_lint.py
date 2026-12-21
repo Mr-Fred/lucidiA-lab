@@ -633,6 +633,138 @@ def _check_barrier_side_duplicates(
                 issues.append(f"[L{node.lineno}] barrier_split {desc} ({dup_fmt}); {hint}")
 
 
+_MOBJECT_BUILDERS = frozenset(
+    {
+        "Circle",
+        "Group",
+        "MarkupText",
+        "MathTex",
+        "Rectangle",
+        "RoundedRectangle",
+        "Text",
+        "VDict",
+        "VGroup",
+        "architecture_dag",
+        "attribution_footer",
+        "barrier_split",
+        "callout_pointer",
+        "code_card",
+        "dim_and_reveal_tex",
+        "feature_cards",
+        "lucide_icon",
+        "markup_highlight",
+        "mini_bar_chart",
+        "safe_text",
+    }
+)
+
+
+# Check whether an AST expression is a string literal, .get("key"), or ["key"] lookup.
+def _is_str_expr(expr: ast.AST | None) -> bool:
+    """Return True for a string literal or `.get("key")` / `["key"]` string-table lookup."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return True
+    # Match any string-table variable alias (e.g. `strings` or `s`) like `_extract_text_tokens`.
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "get"
+        and bool(expr.args)
+        and isinstance(expr.args[0], ast.Constant)
+        and isinstance(expr.args[0].value, str)
+    ):
+        return True
+    return (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.slice, ast.Constant)
+        and isinstance(expr.slice.value, str)
+    )
+
+
+# Reject mobjects passed where kit builders require plain strings or numeric bar values.
+def _check_kit_arg_types(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: dict[str, str],
+    issues: list[str],
+) -> None:
+    """Catch recurring mobject/string type mismatches in kit builder calls."""
+    # Track local variables directly bound to mobject constructors or kit builders.
+    mob_vars: set[str] = set()
+    for stmt in ast.walk(fn_node):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if not isinstance(tgt, ast.Name):
+                continue
+            val = stmt.value
+            canon = _call_canon(val, aliases) if isinstance(val, ast.Call) else None
+            if canon is None and isinstance(val, ast.Call) and isinstance(val.func, ast.Name):
+                canon = val.func.id
+            if canon in _MOBJECT_BUILDERS:
+                mob_vars.add(tgt.id)
+            else:
+                mob_vars.discard(tgt.id)
+
+    def _is_mob(expr: ast.AST | None) -> bool:
+        """Return True when `expr` references a known mobject variable or builder call."""
+        if isinstance(expr, ast.Name):
+            return expr.id in mob_vars
+        if isinstance(expr, ast.Call):
+            c = _call_canon(expr, aliases)
+            if c is None and isinstance(expr.func, ast.Name):
+                c = expr.func.id
+            return c in _MOBJECT_BUILDERS
+        return False
+
+    # Inspect callout_pointer, barrier_split, and mini_bar_chart argument types statically.
+    for node in ast.walk(fn_node):
+        if not isinstance(node, ast.Call):
+            continue
+        canon = _call_canon(node, aliases)
+        # 1. callout_pointer expects a plain str label, never a Text/Group mobject.
+        if canon == "callout_pointer":
+            if _is_mob(_call_arg(node, 1, "label")):
+                issues.append(
+                    f"[L{node.lineno}] callout_pointer(..., label=...) requires a plain str "
+                    "(e.g. strings.get('<key>')), not a mobject/Text/Group."
+                )
+        # 2. barrier_split titles and item lists expect plain strings, never mobjects.
+        elif canon == "barrier_split":
+            if _is_mob(_call_arg(node, 0, "left_title")) or _is_mob(
+                _call_arg(node, 2, "right_title")
+            ):
+                issues.append(
+                    f"[L{node.lineno}] barrier_split titles must be plain str "
+                    "(strings.get('<key>')), not mobjects."
+                )
+            for pos, kw in ((1, "left_items"), (3, "right_items")):
+                arg = _call_arg(node, pos, kw)
+                bad_seq = isinstance(arg, (ast.List, ast.Tuple)) and any(
+                    _is_mob(elt) for elt in arg.elts
+                )
+                if _is_mob(arg) or bad_seq:
+                    issues.append(
+                        f"[L{node.lineno}] barrier_split left_items/right_items must be "
+                        "sequences of plain str ([strings.get('<key>')]), not mobjects."
+                    )
+                    break
+        # 3. mini_bar_chart bar values must be numeric, never strings or mobjects.
+        elif canon == "mini_bar_chart":
+            bars_arg = _call_arg(node, 0, "bars")
+            if isinstance(bars_arg, (ast.List, ast.Tuple)):
+                for elt in bars_arg.elts:
+                    if (
+                        isinstance(elt, (ast.List, ast.Tuple))
+                        and len(elt.elts) >= 2
+                        and (_is_str_expr(elt.elts[1]) or _is_mob(elt.elts[1]))
+                    ):
+                        issues.append(
+                            f"[L{node.lineno}] mini_bar_chart(bars=...) requires numeric "
+                            "(label, float) pairs (e.g. (strings.get('k'), 4.5)), "
+                            "not string/mobject values."
+                        )
+                        break
+
+
 # Public entry point invoked by `src.studio.scene_stage_lint.lint_stage_and_i18n`.
 def lint_scene_contracts(
     tree: ast.Module,
@@ -663,6 +795,7 @@ def lint_scene_contracts(
         if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_dag_methods_and_step_lengths(fn_node, stage_vars, issues)
             _check_barrier_side_duplicates(fn_node, aliases, issues)
+            _check_kit_arg_types(fn_node, aliases, issues)
             if has_ws:
                 _check_prose_vars_in_fn(fn_node, aliases, stage_vars, issues)
     if has_ws:
