@@ -29,7 +29,7 @@ stage.present(
     hero, cue_times=[clock.beat_start("b1_intro_hook"), clock.at("topic"), clock.at("why")]
 )
 note = callout_pointer(
-    headline,
+    sub,
     strings.get("b1_hook_callout"),
     layout=layout,
     font_profile=font,
@@ -82,7 +82,12 @@ stage.highlight_code_lines(
     card, [(1, 2), (3, 5), (6, 7)], cue_times=cues, highlight_color=pal.accent_primary
 )
 badge = callout_pointer(
-    card, strings.get("b3_code_note"), layout=layout, font_profile=font, direction="up", palette=pal
+    card,
+    strings.get("b3_code_note"),
+    layout=layout,
+    font_profile=font,
+    direction="down",
+    palette=pal,
 )
 self.play(FadeIn(badge))
 stage.hold_until(clock.beat_end("b3_code"))
@@ -163,7 +168,7 @@ peak_note = callout_pointer(
     strings.get("b6_peak_callout"),
     layout=layout,
     font_profile=font,
-    direction="up",
+    direction="down",
     palette=pal,
 )
 self.play(FadeIn(peak_note))

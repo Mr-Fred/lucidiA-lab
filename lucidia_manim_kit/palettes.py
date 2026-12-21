@@ -35,6 +35,14 @@ class LucidiaPalette:
     footer_bg: str
     footer_text: str
 
+    # Support `palette["accent_primary"]` subscript access for valid palette role fields.
+    def __getitem__(self, role: str) -> str:
+        """Return hex color string for a valid `LucidiaPalette` field name."""
+        key = str(role).strip()
+        if key in self.__dataclass_fields__:
+            return str(getattr(self, key))
+        raise KeyError(f"Unknown LucidiaPalette role {role!r}.")
+
 
 # Construct preset palettes from compact whitespace-separated role strings.
 def _mk_palette(spec: str) -> LucidiaPalette:

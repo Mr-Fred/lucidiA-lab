@@ -188,6 +188,8 @@ class CameraStage(BeatStage):
             if frame is not None
             else layout.frame_width
         )
+        # Track active world-space beat header so camera zooms can hide it before clipping.
+        self._active_hdr: Any | None = None
         # Pin footer and progress bar chrome to camera viewport when camera.frame exists.
         self._hud_base: list[tuple[Any, tuple[float, float], float]] = []
         hud = [m for m in (self._footer_mob, self._track_mob, self._progress_fill) if m is not None]
@@ -216,6 +218,51 @@ class CameraStage(BeatStage):
         ) / max(0.01, self._default_cam_width)
         return (cx + self._bar_left * s, cy + self._bar_y * s, self._bar_width * s)
 
+    # Hide active world-space beat header while zoomed camera would clip it past safe margins.
+    def _sync_header_opacity(
+        self, target_cx: float, target_cy: float, target_w: float, *, animate: bool
+    ) -> Any | None:
+        """Fade active beat header to 0 during clipping zooms and restore on default framing.
+
+        Args:
+            target_cx: Target camera frame center X coordinate.
+            target_cy: Target camera frame center Y coordinate.
+            target_w: Target camera frame width in world units.
+            animate: When True, return an opacity animation instead of mutating immediately.
+
+        Returns:
+            Manim opacity animation when `animate` is True and supported, else `None`.
+        """
+        hdr = self._active_hdr
+        if hdr is None or (
+            hdr not in self._active_beat and hdr not in getattr(self._scene, "mobjects", ())
+        ):
+            return None
+        is_default = (
+            abs(target_cx - self._default_cam_center[0]) <= 1e-4
+            and abs(target_cy - self._default_cam_center[1]) <= 1e-4
+            and abs(target_w - self._default_cam_width) <= 1e-4
+        )
+        # Compute safe half-extents of the target camera viewport in world coordinates.
+        target_h = target_w * (self._layout.frame_height / max(0.01, self._layout.frame_width))
+        m_fac = 0.5 - self._layout.safe_margin
+        safe_hw, safe_hh = target_w * m_fac, target_h * m_fac
+        hx, hy = _center_xy(hdr)
+        hw, hh = _mob_dim(hdr, "width", 1.0) / 2.0, _mob_dim(hdr, "height", 0.45) / 2.0
+        fits_safe = is_default or (
+            abs(hx - target_cx) + hw <= safe_hw and abs(hy - target_cy) + hh <= safe_hh
+        )
+        # Use target opacity 0.0 only when zoom would push the header past safe borders.
+        target_op = 1.0 if fits_safe else 0.0
+        anim_obj = getattr(hdr, "animate", None)
+        if animate and anim_obj is not None and hasattr(anim_obj, "set_opacity"):
+            return anim_obj.set_opacity(target_op)
+        if callable(set_op := getattr(hdr, "set_opacity", None)):
+            set_op(target_op)
+        else:
+            hdr.opacity = target_op
+        return None
+
     def _move_camera(self, target_cx: float, target_cy: float, target_w: float, dt: float) -> None:
         """Animate or snap `camera.frame` and pinned HUD chrome to target framing."""
         if (frame := self._camera_frame()) is None:
@@ -241,17 +288,22 @@ class CameraStage(BeatStage):
                 pos = [target_cx + ox * hud_ratio, target_cy + oy * hud_ratio, 0.0]
             hud_targets.append((mob, rel, pos))
 
-        # Scale pinned HUD items around camera center when zoomed/panned.
+        # Scale pinned HUD items around camera center and guard world-space header during zooms.
         if hasattr(frame, "animate") and callable(play_fn := getattr(self._scene, "play", None)):
             h_anims = [
                 m.animate.scale(r).move_to(p) for m, r, p in hud_targets if hasattr(m, "animate")
             ]
+            if (
+                hdr_anim := self._sync_header_opacity(target_cx, target_cy, target_w, animate=True)
+            ) is not None:
+                h_anims.append(hdr_anim)
             cam_anim = frame.animate.scale(rel_frame).move_to([target_cx, target_cy, 0.0])
             play_fn(cam_anim, *h_anims, run_time=dt)
         else:
             _apply_geom(frame, rel_frame, [target_cx, target_cy, 0.0])
             for mob, rel, pos in hud_targets:
                 _apply_geom(mob, rel, pos)
+            self._sync_header_opacity(target_cx, target_cy, target_w, animate=False)
             if callable(wait_fn := getattr(self._scene, "wait", None)):
                 wait_fn(dt)
         self._elapsed += dt
@@ -286,6 +338,8 @@ class CameraStage(BeatStage):
         Args:
             fade_time: Fade-out and optional camera reset duration in seconds (`>= 0.0`).
         """
+        # Drop active header reference before clearing beat mobjects and resetting camera.
+        self._active_hdr = None
         super().clear_beat(fade_time=fade_time)
         self._reset_camera_if_moved(max(0.10, float(fade_time)))
 
@@ -357,22 +411,21 @@ class CameraStage(BeatStage):
         if content not in scene_mobs and callable(add_fn := getattr(self._scene, "add", None)):
             add_fn(content)
 
-    def _build_header_mob(self, header: str | None, top_limit: float) -> tuple[Any | None, float]:
-        """Build and position optional beat header below `top_limit`, returning `(hdr, top)`."""
-        if header is None or not header.strip():
+    def _build_header_mob(self, header: Any, top_limit: float) -> tuple[Any | None, float]:
+        """Build or position optional beat header below `top_limit`, returning `(hdr, top)`."""
+        if header is None or (isinstance(header, str) and not header.strip()):
+            self._active_hdr = None
             return None, top_limit
-        hdr = safe_text(
-            header,
-            layout=self._layout,
-            font_profile=self._font_profile,
-            font_size=30.0,
-            max_width_ratio=0.92,
-            wrap_chars=52,
-            color=self._accent_color,
-        )
+        hdr = header
+        if isinstance(header, str):
+            kw: dict[str, Any] = {"layout": self._layout, "font_profile": self._font_profile}
+            kw.update({"font_size": 30.0, "max_width_ratio": 0.92, "wrap_chars": 52})
+            hdr = safe_text(header, **kw, color=self._accent_color)
         hdr_h = _mob_dim(hdr, "height", 0.45)
         hdr_y = top_limit - hdr_h / 2.0
         hdr.move_to([0.0, hdr_y, 0.0])
+        # Track active header mobject for camera-zoom safe-margin hiding.
+        self._active_hdr = hdr
         return hdr, hdr_y - hdr_h / 2.0 - 0.18
 
     def _reveal_hdr(self, fade_in: Any, hdr: Any | None, dt: float) -> None:

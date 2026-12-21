@@ -581,6 +581,15 @@ def _compact_attribution_segment(segment: str) -> str:
     if cc_match is not None:
         cleaned = f"{cleaned[: cc_match.start()]} {cleaned[cc_match.end() :]}"
     src = _ATTR_SOURCE_PREFIX_RE.sub("", cleaned).strip(" \t\r\n\u2014\u2013\u2022-,;|()")
+    # Prefer human display name inside `snake_case_id (Display Name Attribution)` (balanced or not).
+    paren_match = re.match(r"^([a-z0-9]+(?:_[a-z0-9]+)+)\s*\(([^()]+)\)?$", src, re.IGNORECASE)
+    if paren_match is not None:
+        src = paren_match.group(2).strip()
+    src = re.sub(r"\s+attribution$", "", src, flags=re.IGNORECASE).strip()
+    # Humanize bare snake_case source slugs when no display name was provided.
+    if re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", src):
+        src = " ".join(part.capitalize() for part in src.split("_"))
+    src = src.replace("(", "").replace(")", "")
     src = " ".join(part for part in src.split("\u2022") if part.strip())
     parts = [p for p in (" ".join(src.split()), cc_tag, domain) if p]
     return " • ".join(parts) if parts else cleaned.strip()

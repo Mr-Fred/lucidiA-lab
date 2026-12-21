@@ -443,4 +443,5 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     # Cell 10 (index 9) passes video path positionally so IPython.display.Video avoids TypeError.
     playback_cell = code_cells[9]
     assert "Video(str(video), embed=True)" in playback_cell
+    assert "MAX_INLINE_EMBED_BYTES" in playback_cell
     assert "Video(filename=" not in playback_cell

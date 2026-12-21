@@ -18,7 +18,7 @@ from lucidia_manim_kit.components import (
 )
 from lucidia_manim_kit.layout import CanvasLayout
 from lucidia_manim_kit.palettes import LucidiaPalette, resolve_palette, set_active_palette
-from lucidia_manim_kit.telemetry import _scene_timestamp, record_scene_snapshot
+from lucidia_manim_kit.telemetry import _scene_timestamp, record_scene_snapshot, set_active_scene
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.pixel_qa import BoundingBox
 
@@ -72,6 +72,8 @@ class BeatStage:
         self._font_profile = font_profile
         self._palette = resolve_palette(palette)
         set_active_palette(self._palette)
+        # Register active scene weakly so callout_pointer avoids overlapping live mobjects.
+        set_active_scene(scene)
         self._total_duration = (
             float(total_duration) if total_duration is not None and total_duration > 0 else None
         )

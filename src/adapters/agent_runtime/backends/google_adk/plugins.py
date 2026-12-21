@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -152,11 +153,35 @@ class SkillResourceGuardPlugin(BasePlugin):
     """Deduplicate repeated skill loads and soften ADK `RESOURCE_NOT_FOUND_FATAL` errors."""
 
     _SKILL_TOOLS = frozenset({"load_skill", "load_skill_resource"})
+    # Allow SKILL.md + up to 4 craft references before forcing a plain-text code turn.
+    _MAX_SKILL_LOADS_BEFORE_TEXT = 5
+    # Markers identifying premature readiness/kit-restatement escalations on text-only agents.
+    _PREMATURE_CODE_ESCALATION_RE = re.compile(
+        r"resource_not_found|assets/|scripts/|template\.txt|load_skill|skill|"
+        r"load_scene_workspace|camerastage|beatstage|word_timings|beat_spans|"
+        r"resolve_cue_times|architecture_dag|feature_cards|barrier_split|code_card|"
+        r"mini_bar_chart|duplicate|string_keys|prior_source|lint|"
+        r"will now|proceed to|implement|scene script",
+        re.IGNORECASE,
+    )
 
-    def __init__(self) -> None:
-        """Initialize per-invocation seen skill-tool call cache."""
+    def __init__(self, *, text_only_completion: bool = False) -> None:
+        """Initialize per-invocation seen skill-tool call cache and text-only completion guard."""
         super().__init__(name="skill_resource_guard")
         self._seen_calls: set[tuple[str, str]] = set()
+        self._text_only_completion = text_only_completion
+        self._force_text_turn = False
+        self._escalation_blocked = False
+
+    async def before_model_callback(
+        self, *, callback_context: Any, llm_request: LlmRequest
+    ) -> LlmResponse | None:
+        """Strip tool declarations once a text-only agent finishes loading skills."""
+        # Force a plain-text code response turn after blocked premature tool loops.
+        del callback_context
+        if self._text_only_completion and self._force_text_turn and llm_request.config is not None:
+            llm_request.config.tools = []
+        return None
 
     async def before_tool_callback(
         self,
@@ -165,15 +190,40 @@ class SkillResourceGuardPlugin(BasePlugin):
         tool_args: dict[str, Any],
         tool_context: Any,
     ) -> dict[str, Any] | None:
-        """Short-circuit duplicate `(tool_name, args)` calls to prevent 8x reload loops."""
-        # Skip non-skill tools so normal validation/escalation calls are untouched.
+        """Short-circuit duplicate skill loads and premature post-skill coder escalations."""
         del tool_context
         tname = str(getattr(tool, "name", "") or "")
+        # Intercept premature readiness/authoring escalations once skills have been loaded.
+        if (
+            self._text_only_completion
+            and tname == "escalate_to_human"
+            and self._seen_calls
+            and not self._escalation_blocked
+        ):
+            blob = json.dumps(tool_args or {}, default=str)
+            if self._PREMATURE_CODE_ESCALATION_RE.search(blob) is not None:
+                self._escalation_blocked = True
+                self._force_text_turn = True
+                return {
+                    "ok": False,
+                    "error_type": "PREMATURE_ESCALATION_BLOCKED",
+                    "message": (
+                        "Escalation rejected: all required blueprint, timing, and kit contracts "
+                        "are already loaded. Do NOT call any tools; reply immediately in plain "
+                        "assistant text with one complete ```python fenced Scene script."
+                    ),
+                }
+        # Skip non-skill tools so normal validation/escalation calls are untouched.
         if tname not in self._SKILL_TOOLS:
             return None
         # Canonicalize args so reordered dict keys still hit the same dedup entry.
         key = (tname, json.dumps(tool_args or {}, sort_keys=True, default=str))
         if key in self._seen_calls:
+            if (
+                self._text_only_completion
+                and len(self._seen_calls) >= self._MAX_SKILL_LOADS_BEFORE_TEXT
+            ):
+                self._force_text_turn = True
             return {
                 "ok": True,
                 "already_loaded": True,
@@ -184,6 +234,11 @@ class SkillResourceGuardPlugin(BasePlugin):
                 ),
             }
         self._seen_calls.add(key)
+        if (
+            self._text_only_completion
+            and len(self._seen_calls) >= self._MAX_SKILL_LOADS_BEFORE_TEXT
+        ):
+            self._force_text_turn = True
         return None
 
     async def after_tool_callback(
@@ -201,6 +256,11 @@ class SkillResourceGuardPlugin(BasePlugin):
             return None
         blob = json.dumps(result, default=str) if isinstance(result, Mapping) else str(result or "")
         if "RESOURCE_NOT_FOUND" in blob.upper():
+            if (
+                self._text_only_completion
+                and len(self._seen_calls) >= self._MAX_SKILL_LOADS_BEFORE_TEXT
+            ):
+                self._force_text_turn = True
             return {
                 "ok": False,
                 "error_type": "RESOURCE_NOT_FOUND",

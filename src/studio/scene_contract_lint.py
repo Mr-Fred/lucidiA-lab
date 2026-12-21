@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 from lucidia_manim_kit.palettes import SUPPORTED_LUCIDE_ICONS
 
@@ -20,6 +22,37 @@ _NON_PROSE_VAR_RE = re.compile(
 )
 _BANNED_DAG_METHODS = frozenset({"get_node", "get_edge_center"})
 _BARRIER_ICON_KWS = ("left_icon", "right_icon")
+_RICH_VISUAL_BUILDERS = frozenset(
+    {
+        "architecture_dag",
+        "barrier_split",
+        "code_card",
+        "dim_and_reveal_tex",
+        "feature_cards",
+        "mini_bar_chart",
+        "RoundedRectangle",
+        "Rectangle",
+        "Circle",
+        "VDict",
+    }
+)
+_TEXT_ONLY_BUILDERS = frozenset({"safe_text", "markup_highlight", "Text", "MarkupText"})
+_BEAT_MOTION_METHODS = frozenset(
+    {
+        "animate_flow",
+        "dock_and_zoom",
+        "focus_zoom",
+        "highlight_code_lines",
+        "morph_beat",
+        "reveal_vdict_part",
+        "spotlight",
+        "spotlight_sequence",
+        "step_reveal",
+    }
+)
+_BEAT_STANDALONE_MOTION = frozenset(
+    {"animate_flow", "highlight_code_lines", "morph_beat", "spotlight_sequence"}
+)
 _BARRIER_TEXT_ARGS: tuple[tuple[int, str], ...] = (
     (0, "left_title"),
     (1, "left_body"),
@@ -191,6 +224,335 @@ def _check_prose_vars_in_fn(
                 )
 
 
+# Lightweight beat metadata collected while walking `construct()` chronologically.
+@dataclass
+class _BeatRecord:
+    """Tracked visual-richness, header, and motion state for one presented beat."""
+
+    beat_idx: int
+    lineno: int
+    has_header: bool
+    is_text_only: bool
+    has_motion: bool = False
+
+
+# Return canonical kit/Manim symbol name for a call expression when directly resolvable.
+def _call_canon(call: ast.Call, aliases: dict[str, str]) -> str:
+    """Return canonical imported kit symbol or bare callable name for `call`."""
+    if isinstance(call.func, ast.Name):
+        return aliases.get(call.func.id, call.func.id)
+    return ""
+
+
+# Extract all literal `strings.get("<key>")` keys referenced inside an expression.
+def _extract_string_keys(expr: ast.AST | None, str_vars: dict[str, set[str]]) -> set[str]:
+    """Collect string-table keys referenced directly or via tracked local variables."""
+    keys: set[str] = set()
+    if expr is None:
+        return keys
+    for sub in ast.walk(expr):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "get"
+            and sub.args
+            and isinstance(sub.args[0], ast.Constant)
+            and isinstance(sub.args[0].value, str)
+        ):
+            keys.add(sub.args[0].value.strip())
+        elif isinstance(sub, ast.Name) and sub.id in str_vars:
+            keys.update(str_vars[sub.id])
+    return {k for k in keys if k}
+
+
+# Classify whether an expression is strictly text-only vs carrying a rich visual builder.
+def _classify_expr(
+    expr: ast.AST | None,
+    aliases: dict[str, str],
+    var_flags: dict[str, tuple[bool, bool]],
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    visited: frozenset[str] = frozenset(),
+) -> tuple[bool, bool]:
+    """Return `(has_rich_builder, has_text_builder)` for `expr`."""
+    if expr is None:
+        return (False, False)
+    if isinstance(expr, ast.Name):
+        return var_flags.get(expr.id, (False, False))
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        rich = text = False
+        for elt in expr.elts:
+            r, t = _classify_expr(elt, aliases, var_flags, helpers, visited)
+            rich, text = rich or r, text or t
+        return (rich, text)
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Attribute):
+            # Follow chained calls such as Group(...).arrange(DOWN) or rect.move_to(...).
+            if (
+                isinstance(expr.func.value, ast.Name)
+                and expr.func.value.id == "self"
+                and expr.func.attr in helpers
+                and expr.func.attr not in visited
+            ):
+                return _classify_helper(helpers[expr.func.attr], aliases, helpers, visited)
+            return _classify_expr(expr.func.value, aliases, var_flags, helpers, visited)
+        canon = _call_canon(expr, aliases)
+        if canon in _RICH_VISUAL_BUILDERS:
+            return (True, False)
+        if canon in _TEXT_ONLY_BUILDERS:
+            return (False, True)
+        if canon in {"Group", "VGroup"}:
+            rich = text = False
+            for arg in expr.args:
+                r, t = _classify_expr(arg, aliases, var_flags, helpers, visited)
+                rich, text = rich or r, text or t
+            return (rich, text)
+    return (False, False)
+
+
+# Inspect a single-level helper method body for returned rich vs text-only builders.
+def _classify_helper(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: dict[str, str],
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    visited: frozenset[str],
+) -> tuple[bool, bool]:
+    """Summarize `(has_rich, has_text)` across builders constructed/returned inside `fn`."""
+    local_flags: dict[str, tuple[bool, bool]] = {}
+    nxt = visited | {fn.name}
+    rich = text = False
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            tgt = node.targets[0]
+            if isinstance(tgt, ast.Name):
+                local_flags[tgt.id] = _classify_expr(node.value, aliases, local_flags, helpers, nxt)
+        elif isinstance(node, ast.Call):
+            canon = _call_canon(node, aliases)
+            if canon in _RICH_VISUAL_BUILDERS:
+                rich = True
+            elif canon in _TEXT_ONLY_BUILDERS:
+                text = True
+    return (rich, text)
+
+
+# Detect vertical `Group(icon, target, ...)` layouts where `lucide_icon` sits above `target`.
+def _track_group_arrange(
+    stmt: ast.Assign,
+    aliases: dict[str, str],
+    icon_vars: set[str],
+    icon_above_targets: set[str],
+) -> None:
+    """Record target variable names placed below a `lucide_icon` in a vertical `Group`."""
+    val = stmt.value
+    # Handle Group(icon, target, ...).arrange(DOWN) or standalone Group(icon, target, ...).
+    grp_call: ast.Call | None = None
+    if (
+        isinstance(val, ast.Call)
+        and isinstance(val.func, ast.Attribute)
+        and val.func.attr == "arrange"
+        and isinstance(val.func.value, ast.Call)
+    ):
+        dir_ok = not val.args or (isinstance(val.args[0], ast.Name) and val.args[0].id == "DOWN")
+        if dir_ok:
+            grp_call = val.func.value
+    if grp_call is None or _call_canon(grp_call, aliases) not in {"Group", "VGroup"}:
+        return
+    saw_icon = False
+    for arg in grp_call.args:
+        is_icon_ref = (isinstance(arg, ast.Name) and arg.id in icon_vars) or (
+            isinstance(arg, ast.Call) and _call_canon(arg, aliases) == "lucide_icon"
+        )
+        if is_icon_ref:
+            saw_icon = True
+        elif saw_icon and isinstance(arg, ast.Name):
+            icon_above_targets.add(arg.id)
+
+
+# Mutable state bag for chronological richness/header/motion tracking inside one Scene class.
+@dataclass
+class _RichnessWalker:
+    """Walk one `Scene` class chronologically to audit beat richness, headers, and motion."""
+
+    aliases: dict[str, str]
+    stage_vars: set[str]
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
+    issues: list[str]
+    beats: list[_BeatRecord] = field(default_factory=list)
+    var_flags: dict[str, tuple[bool, bool]] = field(default_factory=dict)
+    str_vars: dict[str, set[str]] = field(default_factory=dict)
+    icon_vars: set[str] = field(default_factory=set)
+    icon_above_targets: set[str] = field(default_factory=set)
+    b1_keys: set[str] = field(default_factory=set)
+
+    def _has_expr(self, expr: ast.AST | None) -> bool:
+        """Return True when `expr` is present and not literal `None`."""
+        return expr is not None and not (isinstance(expr, ast.Constant) and expr.value is None)
+
+    def _record_beat(
+        self,
+        ln: int,
+        content: ast.AST | None,
+        header: ast.AST | None,
+        *,
+        has_motion: bool,
+    ) -> None:
+        """Append a `_BeatRecord` and capture Beat 1 string keys for callout dedup checks."""
+        rich, text = _classify_expr(content, self.aliases, self.var_flags, self.helpers)
+        beat_idx = len(self.beats) + 1
+        if beat_idx == 1:
+            self.b1_keys.update(_extract_string_keys(content, self.str_vars))
+            self.b1_keys.update(_extract_string_keys(header, self.str_vars))
+        self.beats.append(
+            _BeatRecord(
+                beat_idx=beat_idx,
+                lineno=ln,
+                has_header=self._has_expr(header),
+                is_text_only=text and not rich,
+                has_motion=has_motion,
+            )
+        )
+
+    def _handle_name_call(self, node: ast.Call, ln: int) -> None:
+        """Process bare function calls (`morph_beat`, `callout_pointer`, standalone motion)."""
+        canon = _call_canon(node, self.aliases)
+        if canon == "morph_beat":
+            self._record_beat(
+                ln, _call_arg(node, 2, "incoming"), _call_arg(node, 3, "header"), has_motion=True
+            )
+        elif canon in _BEAT_STANDALONE_MOTION and self.beats:
+            self.beats[-1].has_motion = True
+        elif canon == "callout_pointer" and len(self.beats) <= 1:
+            # Rule B: Beat 1 callout_pointer duplicate key and hero icon overlap.
+            lbl_keys = _extract_string_keys(_call_arg(node, 1, "label"), self.str_vars)
+            for key in sorted(lbl_keys & self.b1_keys):
+                self.issues.append(
+                    f"[L{ln}] Beat 1 callout_pointer duplicates Beat 1 string key {key!r}; "
+                    "use a distinct short annotation key or omit callout_pointer."
+                )
+            tgt_arg = _call_arg(node, 0, "target")
+            dir_arg = _call_arg(node, 99, "direction")
+            is_up = dir_arg is None or (isinstance(dir_arg, ast.Constant) and dir_arg.value == "up")
+            if is_up and isinstance(tgt_arg, ast.Name) and tgt_arg.id in self.icon_above_targets:
+                self.issues.append(
+                    f"[L{ln}] Beat 1 callout_pointer defaults to direction='up' which overlaps "
+                    "the hero lucide_icon above target; pass direction='down'/'right' on the "
+                    "hero Group or omit callout_pointer."
+                )
+        elif canon in _TEXT_ONLY_BUILDERS and len(self.beats) <= 1:
+            self.b1_keys.update(_extract_string_keys(node, self.str_vars))
+
+    def _handle_attr_call(self, node: ast.Call, ln: int, *, in_helper: bool) -> None:
+        """Process method calls on `self` helpers, stage methods, and `self.play(...)`."""
+        assert isinstance(node.func, ast.Attribute)
+        attr, recv = node.func.attr, node.func.value
+        is_self = isinstance(recv, ast.Name) and recv.id == "self"
+        # Follow single-level self._helper() methods once to catch extracted beat builders.
+        if not in_helper and is_self and attr in self.helpers and attr != "construct":
+            self.walk(self.helpers[attr].body, in_helper=True)
+            return
+        is_stg = isinstance(recv, ast.Name) and recv.id in self.stage_vars
+        # Treat stage.present(...) and stage.morph_beat(...) as canonical beat boundaries.
+        if is_stg and attr == "present":
+            self._record_beat(
+                ln,
+                _call_arg(node, 0, "content"),
+                _call_arg(node, 1, "header"),
+                has_motion=self._has_expr(_call_arg(node, 99, "cue_times")),
+            )
+        elif is_stg and attr == "morph_beat":
+            self._record_beat(
+                ln, _call_arg(node, 1, "incoming"), _call_arg(node, 2, "header"), has_motion=True
+            )
+        elif self.beats and (
+            (is_stg and attr in _BEAT_MOTION_METHODS) or (is_self and attr == "play" and node.args)
+        ):
+            self.beats[-1].has_motion = True
+
+    def walk(self, stmts: Sequence[ast.stmt], *, in_helper: bool = False) -> None:
+        """Visit statements sequentially to track beat starts, text keys, and motion.
+
+        Args:
+            stmts: Ordered AST statements from `construct()` or a helper method.
+            in_helper: True when already walking a single-level `self._helper()` body.
+        """
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name):
+                    val = stmt.value
+                    self.var_flags[tgt.id] = _classify_expr(
+                        val, self.aliases, self.var_flags, self.helpers
+                    )
+                    self.str_vars[tgt.id] = _extract_string_keys(val, self.str_vars)
+                    if (
+                        isinstance(val, ast.Call)
+                        and _call_canon(val, self.aliases) == "lucide_icon"
+                    ):
+                        self.icon_vars.add(tgt.id)
+                    _track_group_arrange(
+                        stmt, self.aliases, self.icon_vars, self.icon_above_targets
+                    )
+            # Inspect every Call inside the statement in AST walk order.
+            for node in ast.walk(stmt):
+                if not isinstance(node, ast.Call):
+                    continue
+                ln = getattr(node, "lineno", 1)
+                if isinstance(node.func, ast.Name):
+                    self._handle_name_call(node, ln)
+                elif isinstance(node.func, ast.Attribute):
+                    self._handle_attr_call(node, ln, in_helper=in_helper)
+
+    def emit_findings(self) -> None:
+        """Emit Rule A (headers/richness) and Rule C (dead holds) on scenes with >= 3 beats."""
+        # Apply Rules A & C only on scenes with >= 3 beats so 1-2 beat fixtures stay green.
+        if len(self.beats) < 3:
+            return
+        # Check every non-hook beat for a top header and framed kit visual component.
+        for rec in self.beats:
+            if rec.beat_idx >= 2:
+                if not rec.has_header:
+                    self.issues.append(
+                        f"[L{rec.lineno}] Beat {rec.beat_idx} omits header=strings.get('<key>') "
+                        "on stage.present/morph_beat; pass a distinct beat header string."
+                    )
+                if rec.is_text_only:
+                    self.issues.append(
+                        f"[L{rec.lineno}] Beat {rec.beat_idx} renders bare unstyled text without "
+                        "a framed kit component; use barrier_split, feature_cards, "
+                        "architecture_dag, code_card, mini_bar_chart, dim_and_reveal_tex, or a "
+                        "RoundedRectangle card."
+                    )
+        # Flag scenes where two or more beats hold statically without any cue-paced motion.
+        dead_beats = [rec for rec in self.beats if not rec.has_motion]
+        if len(dead_beats) >= 2:
+            nums = ", ".join(str(rec.beat_idx) for rec in dead_beats)
+            self.issues.append(
+                f"[L{dead_beats[0].lineno}] Dead static hold on Beat(s) {nums} (no cue-paced "
+                "motion before hold_until); pair beats with animate_flow, spotlight_sequence, "
+                "highlight_code_lines, step_reveal, focus_zoom, dock_and_zoom, or cue_times=..."
+            )
+
+
+# Enforce non-hook richness/headers, Beat-1 callout safety, and per-beat motion coverage.
+def _check_scene_richness_and_motion(
+    tree: ast.Module,
+    aliases: dict[str, str],
+    stage_vars: set[str],
+    issues: list[str],
+) -> None:
+    """Audit beat richness, headers, Beat-1 `callout_pointer` safety, and dead static holds."""
+    if not stage_vars:
+        return
+    for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+        helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+            f.name: f for f in cls.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        if (cfn := helpers.get("construct")) is None:
+            continue
+        walker = _RichnessWalker(aliases, stage_vars, helpers, issues)
+        walker.walk(cfn.body)
+        walker.emit_findings()
+
+
 # Public entry point invoked by `src.studio.scene_stage_lint.lint_stage_and_i18n`.
 def lint_scene_contracts(
     tree: ast.Module,
@@ -222,6 +584,8 @@ def lint_scene_contracts(
             _check_dag_methods_and_step_lengths(fn_node, stage_vars, issues)
             if has_ws:
                 _check_prose_vars_in_fn(fn_node, aliases, stage_vars, issues)
+    if has_ws:
+        _check_scene_richness_and_motion(tree, aliases, stage_vars, issues)
     return issues
 
 

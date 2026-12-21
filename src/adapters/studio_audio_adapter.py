@@ -324,6 +324,7 @@ class StudioTtsAdapter:
             default_output_dir=default_output_dir,
             inter_beat_pause_seconds=self._inter_beat_pause_seconds,
             tail_silence_seconds=self._tail_silence_seconds,
+            cache_dir=Path(default_output_dir) / ".kokoro_cache",
         )
         self._gemini_tts_fn: GeminiTtsSynthFn = gemini_tts_fn or _default_gemini_tts_synth
         self._storage = storage

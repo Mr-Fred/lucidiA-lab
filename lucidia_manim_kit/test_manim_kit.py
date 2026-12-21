@@ -991,6 +991,27 @@ def test_m26_2_attribution_compaction_group_blind_spots_and_dividers(
     assert "• •" not in _compact_attribution_text(
         "Source: Example Org • CC-BY-4.0 — https://example.com/post"
     )
+    # Humanize snake_case source IDs with balanced or unbalanced parenthesized display names.
+    assert (
+        _compact_attribution_text(
+            "Source: google_developers_blog (Google Developers Blog Attribution) "
+            "— https://developers.googleblog.com/en/test (CC-BY-4.0)"
+        )
+        == "Google Developers Blog • CC-BY-4.0 • developers.googleblog.com"
+    )
+    assert (
+        _compact_attribution_text(
+            "google_developers_blog (Google Developers Blog Attribution "
+            "— https://developers.googleblog.com/en/test"
+        )
+        == "Google Developers Blog • developers.googleblog.com"
+    )
+    assert (
+        _compact_attribution_text(
+            "Source: google_developers_blog — https://developers.googleblog.com/en/x (CC-BY-4.0)"
+        )
+        == "Google Developers Blog • CC-BY-4.0 • developers.googleblog.com"
+    )
 
     mod = _install_geo_manim(monkeypatch)
     ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
@@ -2357,3 +2378,50 @@ def test_camera_stage_auto_resets_camera_on_present_and_morph_beat(
     assert scene.camera.frame.get_center()[0] == pytest.approx(0.0, abs=1e-4)
     assert scene.camera.frame.get_center()[1] == pytest.approx(0.0, abs=1e-4)
     assert scene.camera.frame.width == pytest.approx(ly.frame_width, abs=1e-4)
+
+
+# Verify CameraStage hides world-space beat header during clipping focus_zoom and restores it.
+def test_camera_stage_focus_zoom_hides_clipping_header_and_restores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent Gate A border clipping when `focus_zoom` zooms in on a headed beat."""
+    mod = _install_living_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(
+        scene, layout=ly, font_profile=en, attribution_text="CC-BY-4.0 Example", total_duration=10.0
+    )
+    card = feature_cards([("Focus", "Target card")], layout=ly, font_profile=en)
+    stage.present(card, header=safe_text("Mob Hdr", layout=ly, font_profile=en), enter_time=0.2)
+    assert any(b.label == "text:Mob Hdr" for b in extract_scene_bounding_boxes(scene, ly))
+    stage.present(card, header="Key Benefits", enter_time=0.2)
+    assert any(b.label == "text:Key Benefits" for b in extract_scene_bounding_boxes(scene, ly))
+    # Zooming to 0.8 clips the header past y_max_safe, so CameraStage hides it for Gate A.
+    stage.focus_zoom(card, scale_factor=0.8, duration=0.4, restore=False)
+    zoom_boxes = extract_scene_bounding_boxes(scene, ly)
+    assert not any(b.label == "text:Key Benefits" for b in zoom_boxes)
+    frame = FrameTelemetry(frame_index=0, timestamp_seconds=0.6, boxes=zoom_boxes, frame_hash="z1")
+    report = evaluate_gate_a((frame,), scene_duration_seconds=1.0, alignment_duration_seconds=1.0)
+    assert report.passed is True, f"Unexpected Gate A failure: {report.violations}"
+    # Restoring camera framing brings the beat header back inside safe margins.
+    stage.focus_zoom(card, scale_factor=0.8, duration=0.4, restore=True)
+    hdr_box = next(
+        b for b in extract_scene_bounding_boxes(scene, ly) if b.label == "text:Key Benefits"
+    )
+    assert not hdr_box.clips_margin(ly.safe_margin)
+    # Stacked Group callout_pointer avoids sibling and header collisions automatically.
+    ms = [
+        safe_text(t, layout=ly, font_profile=en).move_to([0, y, 0])
+        for t, y in (("T", 1), ("M", 0), ("B", -1))
+    ]
+    stage.present(mod.Group(*ms), header="Beat Header", enter_time=0.2)
+    scene.add(callout_pointer(ms[1], "Callout", layout=ly, font_profile=en, direction="down"))
+    sb = extract_scene_bounding_boxes(scene, ly)
+    assert all(sb[i].iou(sb[j]) == 0.0 for i in range(len(sb)) for j in range(i + 1, len(sb)))
+    # Top-corner callout_pointer(direction="up") flips away from target instead of clamping on it.
+    ps, cr = mod.Scene(), mod.RoundedRectangle(width=2.0, height=1.0).move_to([6.2, 3.2, 0.0])
+    ps.add(cr, callout_pointer(cr, "Edge Tip", layout=ly, font_profile=en, direction="up"))
+    assert len(cb := extract_scene_bounding_boxes(ps, ly)) == 2 and cb[0].iou(cb[1]) == 0.0
+    assert LocaleStringTable("fr-FR", {"k": "Bonjour"})["k"] == "Bonjour"
+    assert EDITORIAL_LIGHT["accent_primary"] == EDITORIAL_LIGHT.accent_primary

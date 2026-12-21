@@ -23,8 +23,8 @@ _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 # Minimum distinct string_keys per non-hook beat archetype so multi-slot visuals stay unique.
 _MIN_KEYS_BY_ARCHETYPE: dict[str, int] = {
     "dag": 4,
-    "comparison": 4,
-    "cards": 3,
+    "comparison": 5,
+    "cards": 5,
     "timeline": 3,
 }
 
@@ -107,8 +107,19 @@ class BlueprintSubmission(BaseModel):
                 "Beat 1 ('b1_intro_hook') must declare at least 1 string_key "
                 "(e.g., intro_title or hook_label)."
             )
-        # Ensure multi-slot non-hook archetypes declare enough distinct keys to avoid repeats.
-        for beat in value[1:]:
+        # Ensure cross-beat string_keys are disjoint and multi-slot beats have enough unique keys.
+        seen_keys: set[str] = set()
+        for idx, beat in enumerate(value):
+            # Reject cross-beat string_keys reuse so downstream scene_stage_lint never traps coder.
+            dups = sorted(seen_keys.intersection(beat.string_keys))
+            if dups:
+                raise ValueError(
+                    f"Beat {beat.beat_id!r} reuses string_keys {dups} from an earlier beat; "
+                    "every beat must declare disjoint string_keys."
+                )
+            seen_keys.update(beat.string_keys)
+            if idx == 0:
+                continue
             min_keys = _MIN_KEYS_BY_ARCHETYPE.get(beat.visual_archetype)
             if min_keys is None:
                 continue

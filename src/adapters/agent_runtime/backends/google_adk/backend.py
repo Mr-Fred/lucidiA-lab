@@ -167,7 +167,8 @@ class GoogleAdkBackend:
                 agent_name=bundle.config.name,
             ),
             TerminalToolPlugin(terminal_names),
-            SkillResourceGuardPlugin(),
+            # Text-only agents (no submit_* local tools) force plain code after skill loops.
+            SkillResourceGuardPlugin(text_only_completion=not bool(request.local_tools)),
             *build_retry_plugins(),
         ]
         user_parts: list[types.Part] = [types.Part(text=request.user_prompt)]

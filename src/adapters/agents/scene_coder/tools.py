@@ -140,6 +140,18 @@ def check_scene_source(
                 "Use distinct string_keys for each beat's header and body (never reuse "
                 "Beat 1 keys in later beats or repeat the beat header inside card/DAG labels)."
             )
+        if any("Undefined name " in issue for issue in rpt.issues):
+            hints.append(
+                "Import every missing Manim symbol at the top: `from manim import Arrow, Circle, "
+                "Create, DOWN, FadeIn, FadeOut, Group, LEFT, Line, MovingCameraScene, ORIGIN, "
+                "Rectangle, RIGHT, RoundedRectangle, Scene, UP, VDict, Write`."
+            )
+        if any("card title and body repeat" in issue for issue in rpt.issues):
+            hints.append(
+                "Never pass (strings.get('k'), strings.get('k')) to feature_cards(...): pair two "
+                "distinct keys [(strings.get('k2'), strings.get('k3'))] alongside a distinct "
+                "header=strings.get('k1'), or use barrier_split(...) with unique side keys."
+            )
         return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
     return {"ok": True}
 

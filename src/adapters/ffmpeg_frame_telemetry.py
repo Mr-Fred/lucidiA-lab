@@ -118,27 +118,34 @@ def compute_contact_sheet_plan(
 
 # Map AspectProfile + quality mode to Manim CLI resolution flags and FFmpeg dimensions.
 def resolve_manim_aspect_args(
-    aspect_profile: AspectProfile, *, preview_quality: bool
+    aspect_profile: AspectProfile,
+    *,
+    preview_quality: bool,
+    preview_flag: str = "-ql",
 ) -> tuple[tuple[str, ...], str, str, tuple[int, int]]:
     """Resolve Manim resolution flags, output dir, contact-sheet scale, and luma grid.
 
     Args:
         aspect_profile: Target `AspectProfile` (`LANDSCAPE_16X9` or `PORTRAIT_9X16`).
-        preview_quality: When True, target `480p` preview; else `1080p` production.
+        preview_quality: When True, target preview (`-ql` or `-qm`); else `1080p` production.
+        preview_flag: Preview quality flag (`"-ql"` for 480p15 or `"-qm"` for 720p30).
 
     Returns:
         Four-tuple `(manim_res_flags, quality_subdir, tile_scale, (luma_w, luma_h))`.
 
     Raises:
-        RenderError: If `aspect_profile` is unsupported.
+        RenderError: If `aspect_profile` or `preview_flag` is unsupported.
     """
+    if preview_flag not in {"-ql", "-qm"}:
+        raise RenderError(f"preview_flag must be '-ql' or '-qm', got {preview_flag!r}.")
+    is_qm = preview_quality and preview_flag == "-qm"
     # Landscape 16:9 uses Manim defaults; portrait 9:16 passes explicit -r W,H flags.
     if aspect_profile == AspectProfile.LANDSCAPE_16X9:
-        sub = "480p15" if preview_quality else "1080p60"
+        sub = "720p30" if is_qm else ("480p15" if preview_quality else "1080p60")
         return ((), sub, "640:360", (160, 90))
     if aspect_profile == AspectProfile.PORTRAIT_9X16:
-        res_arg = "480,854" if preview_quality else "1080,1920"
-        sub = "854p15" if preview_quality else "1920p60"
+        res_arg = "720,1280" if is_qm else ("480,854" if preview_quality else "1080,1920")
+        sub = "1280p30" if is_qm else ("854p15" if preview_quality else "1920p60")
         return (("-r", res_arg), sub, "360:640", (90, 160))
     raise RenderError(f"Unsupported AspectProfile: {aspect_profile!r}")
 

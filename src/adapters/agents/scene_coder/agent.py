@@ -24,9 +24,12 @@ _BUNDLE_DIR = Path(__file__).resolve().parent
 _MAX_DRAFTS = 3
 # Pattern identifying line-numbered AST/lint diagnostics invalidated by a newer draft.
 _LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
-# Markers identifying recoverable skill-resource probing escalations from ADK tool responses.
+# Markers identifying recoverable skill-resource or premature readiness escalations.
 _SKILL_RESOURCE_ESCALATION_RE = re.compile(
-    r"resource_not_found|assets/|scripts/|template\.txt|load_skill|skill resource",
+    r"resource_not_found|assets/|scripts/|template\.txt|load_skill|skill resource|"
+    r"load_scene_workspace|camerastage|beatstage|word_timings|beat_spans|"
+    r"resolve_cue_times|will now (?:construct|proceed|implement)|"
+    r"reviewed the (?:blueprint|skill)",
     re.IGNORECASE,
 )
 
