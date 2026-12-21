@@ -2691,3 +2691,105 @@ def test_cli_bgm_path_ambient_and_missing_file_wiring(tmp_path: Path) -> None:
     )
     with pytest.raises(StudioError):
         _build_studio_orchestrator(bad_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+
+
+# Verify `--aspect`, `--burn-captions`, and `--encoding-profile` CLI wiring across Studio commands.
+def test_cli_aspect_burn_captions_and_encoding_profile_wiring(tmp_path: Path) -> None:
+    """Confirm Track 2 delivery flags wire cleanly into renderer config and start() override."""
+    import lucidia_tool
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator, _resolve_aspect_profile
+
+    assert _resolve_aspect_profile("auto") is None
+    assert _resolve_aspect_profile("9:16") == AspectProfile.PORTRAIT_9X16
+    assert _resolve_aspect_profile("PORTRAIT_9X16") == AspectProfile.PORTRAIT_9X16
+    assert _resolve_aspect_profile("16:9") == AspectProfile.LANDSCAPE_16X9
+    assert _resolve_aspect_profile("LANDSCAPE_16X9") == AspectProfile.LANDSCAPE_16X9
+    with pytest.raises(StudioError):
+        _resolve_aspect_profile("4:3")
+
+    parser = lucidia_tool.build_parser()
+    repo = FakeStorage()
+    audio_dir = str(tmp_path / "delivery_audio")
+
+    # Verify defaults across studio-smoke.
+    def_args = parser.parse_args(["studio-smoke", "--profile", "local_l4_v2"])
+    orch_def = _build_studio_orchestrator(def_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+    def_cfg = orch_def._steps._renderer_port._delivery_config
+    assert def_cfg.burn_captions is False and def_cfg.encoding_profile == "standard"
+    assert def_args.aspect == "auto"
+
+    # Verify explicit flags across studio-draft, studio-resume, and studio-smoke.
+    for argv in (
+        [
+            "studio-draft",
+            "brief.json",
+            "--profile",
+            "local_l4_v2",
+            "--aspect",
+            "9:16",
+            "--burn-captions",
+            "--encoding-profile",
+            "data_saver",
+        ],
+        [
+            "studio-resume",
+            "--session-id",
+            "s1",
+            "--interrupt-id",
+            "i1",
+            "--profile",
+            "local_l4_v2",
+            "--burn-captions",
+            "--encoding-profile",
+            "data_saver",
+        ],
+        [
+            "studio-smoke",
+            "--profile",
+            "local_l4_v2",
+            "--aspect",
+            "PORTRAIT_9X16",
+            "--burn-captions",
+            "--encoding-profile",
+            "data_saver",
+        ],
+    ):
+        parsed = parser.parse_args(argv)
+        orch = _build_studio_orchestrator(parsed, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+        cfg = orch._steps._renderer_port._delivery_config
+        assert cfg.burn_captions is True and cfg.encoding_profile == "data_saver"
+
+    # Confirm studio-draft forwards --aspect 9:16 override even for a DUAL_FUNNEL brief.
+    from src.adapters.studio_cli_runner import build_smoke_brief, run_studio_draft
+    from src.studio.graph import StudioGraphOrchestrator, load_session_state
+
+    brief = build_smoke_brief(["en-US"])
+    brief_path = tmp_path / "dual_brief.json"
+    brief_path.write_text(brief.model_dump_json(), encoding="utf-8")
+    sess_db = tmp_path / "sessions.db"
+    draft_args = parser.parse_args(
+        [
+            "studio-draft",
+            str(brief_path),
+            "--profile",
+            "local_l4_v2",
+            "--aspect",
+            "9:16",
+            "--session-db",
+            str(sess_db),
+            "--reviews-dir",
+            str(tmp_path / "reviews"),
+            "--output-dir",
+            str(tmp_path / "renders"),
+            "--dry-run-studio",
+        ]
+    )
+    asyncio.run(run_studio_draft(draft_args, repo))  # type: ignore[arg-type]
+    from google.adk.sessions.sqlite_session_service import SqliteSessionService
+
+    svc = SqliteSessionService(db_path=str(sess_db))
+    assert isinstance(StudioGraphOrchestrator, type)
+    sessions = asyncio.run(svc.list_sessions(app_name="lucidia_studio", user_id="studio")).sessions
+    assert len(sessions) == 1
+    st = asyncio.run(load_session_state(svc, sessions[0].id))
+    assert st["aspect_profile"] == AspectProfile.PORTRAIT_9X16.value

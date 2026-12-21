@@ -2227,3 +2227,54 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
         / "repair_recipes.md"
     ).read_text(encoding="utf-8")
     assert "barrier_split left_title/right_title" in recipes_txt
+
+
+# Verify check_scene_source enforces load_scene_workspace aspect parity against blueprint.
+def test_check_scene_source_enforces_aspect_parity() -> None:
+    """Reject omitted/mismatched `load_scene_workspace` aspect when PORTRAIT_9X16 is expected."""
+    base = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import BeatStage, load_scene_workspace, safe_text\n\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = {call}\n"
+        "        stage = BeatStage(\n"
+        "            self, layout=layout, font_profile=font,\n"
+        '            attribution_text="CC-BY-4.0", total_duration=clock.total_duration,\n'
+        "        )\n"
+        '        mob = safe_text(strings.get("k2"), layout=layout, font_profile=font)\n'
+        '        stage.present(mob, header=strings.get("k1"))\n'
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    # Omitted aspect defaults to LANDSCAPE_16X9 -> rejected for PORTRAIT_9X16.
+    res_omit = check_scene_source(
+        base.format(call="load_scene_workspace()"),
+        VisualStyle.MANIM_TECHNICAL,
+        ("k1", "k2"),
+        expected_aspect=AspectProfile.PORTRAIT_9X16,
+    )
+    assert res_omit["ok"] is False
+    assert any("PORTRAIT_9X16" in i for i in res_omit["issues"])
+
+    # Explicit mismatched LANDSCAPE_16X9 -> rejected for PORTRAIT_9X16.
+    res_mismatch = check_scene_source(
+        base.format(call='load_scene_workspace(aspect="LANDSCAPE_16X9")'),
+        VisualStyle.MANIM_TECHNICAL,
+        ("k1", "k2"),
+        expected_aspect=AspectProfile.PORTRAIT_9X16,
+    )
+    assert res_mismatch["ok"] is False
+    assert any("LANDSCAPE_16X9" in i for i in res_mismatch["issues"])
+
+    # Matching aliases "PORTRAIT_9X16" and "9:16" pass cleanly.
+    for ok_call in (
+        'load_scene_workspace(aspect="PORTRAIT_9X16")',
+        'load_scene_workspace(aspect="9:16")',
+    ):
+        res_ok = check_scene_source(
+            base.format(call=ok_call),
+            VisualStyle.MANIM_TECHNICAL,
+            ("k1", "k2"),
+            expected_aspect=AspectProfile.PORTRAIT_9X16,
+        )
+        assert res_ok["ok"] is True, f"Expected pass for {ok_call}, got {res_ok}"

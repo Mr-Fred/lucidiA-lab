@@ -18,9 +18,10 @@ import wave
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from src.studio.exceptions import RenderError
+from src.studio.models import AspectProfile
 
 _logger = logging.getLogger(__name__)
 _MAX_TIMEOUT_SECONDS = 60.0
@@ -397,12 +398,157 @@ def synthesize_ambient_bgm_wav(
     return out_path
 
 
+# Immutable video delivery settings controlling burned-in captions and H.264 bitrate profile.
+@dataclass(frozen=True)
+class VideoDeliveryConfig:
+    """Immutable FFmpeg video delivery, burned-in captions, and mobile encoding settings."""
+
+    burn_captions: bool = False
+    encoding_profile: Literal["standard", "data_saver"] = "standard"
+
+    def __post_init__(self) -> None:
+        """Validate boolean caption flag and supported H.264 encoding profile.
+
+        Raises:
+            RenderError: If `burn_captions` is not a bool or `encoding_profile` is invalid.
+        """
+        if not isinstance(self.burn_captions, bool):
+            raise RenderError(f"burn_captions must be a bool, got {self.burn_captions!r}.")
+        if self.encoding_profile not in {"standard", "data_saver"}:
+            raise RenderError(
+                f"encoding_profile must be 'standard' or 'data_saver', "
+                f"got {self.encoding_profile!r}."
+            )
+
+
+# Escape path characters that have special meaning inside FFmpeg subtitles filter expressions.
+def _escape_subtitles_filter_path(path_str: str) -> str:
+    """Escape backslashes, colons, quotes, brackets, commas, and semicolons for FFmpeg."""
+    escaped = path_str
+    for ch in ("\\", ":", "'", "[", "]", ",", ";"):
+        escaped = escaped.replace(ch, f"\\{ch}")
+    return escaped
+
+
+# Build FFmpeg libass subtitles filter for high-contrast burned-in captions on 16:9 or 9:16.
+def build_burn_captions_filter(
+    srt_path: Path | str,
+    *,
+    aspect_profile: AspectProfile,
+    font_family: str = "Noto Sans",
+    work_dir: Path | None = None,
+) -> str:
+    """Build an FFmpeg `subtitles=...:force_style=...` filter for burned-in captions.
+
+    Args:
+        srt_path: Path to the UTF-8 `.srt` subtitle file.
+        aspect_profile: Target `AspectProfile` (`LANDSCAPE_16X9` or `PORTRAIT_9X16`).
+        font_family: Font family name sanitized for libass `force_style`.
+        work_dir: Optional bounded workspace root enforcing `srt_path` containment.
+
+    Returns:
+        FFmpeg `subtitles='...':force_style='...'` filter string.
+
+    Raises:
+        RenderError: If `srt_path` is blank or escapes `work_dir`.
+    """
+    raw_srt = str(srt_path).strip()
+    if not raw_srt:
+        raise RenderError("srt_path must not be blank.")
+    srt_file = Path(raw_srt)
+    if work_dir is not None:
+        base = work_dir.resolve()
+        resolved = srt_file.resolve()
+        if not resolved.is_relative_to(base):
+            raise RenderError(f"Subtitle path {resolved} escapes workspace {base}.")
+        # Use relative POSIX path inside work_dir so spaces/colons never break filter parsing.
+        display_path = resolved.relative_to(base).as_posix()
+    else:
+        display_path = srt_file.as_posix()
+
+    # Strip ASS style separator characters before interpolating font_family.
+    clean_font = font_family
+    for ch in (",", "'", ":", ";", "="):
+        clean_font = clean_font.replace(ch, "")
+    clean_font = clean_font.strip() or "Noto Sans"
+
+    # ASS uses &HAABBGGRR byte order; #0F172A at ~80% opacity is &H332A170F.
+    geom = (
+        "FontSize=12,MarginV=40,MarginL=18,MarginR=18"
+        if aspect_profile == AspectProfile.PORTRAIT_9X16
+        else "FontSize=15,MarginV=36,MarginL=28,MarginR=28"
+    )
+    style = (
+        f"FontName={clean_font},{geom},BorderStyle=3,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H332A170F,BackColour=&H332A170F,"
+        "Bold=1,Outline=4,Shadow=0,Alignment=2"
+    )
+    escaped_path = _escape_subtitles_filter_path(display_path)
+    return f"subtitles='{escaped_path}':force_style='{style}'"
+
+
+# Build FFmpeg video/audio codec flags for standard or mobile data-saver H.264 delivery.
+def build_video_encoding_args(config: VideoDeliveryConfig | None = None) -> list[str]:
+    """Return FFmpeg H.264 + AAC codec flags for `config.encoding_profile`.
+
+    Args:
+        config: Optional `VideoDeliveryConfig` (defaults to `encoding_profile="standard"`).
+
+    Returns:
+        List of explicit FFmpeg CLI arguments for video/audio encoding.
+    """
+    cfg = config or VideoDeliveryConfig()
+    if cfg.encoding_profile == "data_saver":
+        # Tuned for crisp flat vector animation at low mobile bandwidth (~<= 900 kbps).
+        return [
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "main",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "medium",
+            "-tune",
+            "animation",
+            "-crf",
+            "28",
+            "-maxrate",
+            "900k",
+            "-bufsize",
+            "1800k",
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-ar",
+            "48000",
+        ]
+    return [
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+    ]
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "AudioPostProdConfig",
     "PostProdRunner",
+    "VideoDeliveryConfig",
+    "build_burn_captions_filter",
     "build_loudnorm_filter",
     "build_postprod_ffmpeg_args",
+    "build_video_encoding_args",
     "postprocess_audio",
     "synthesize_ambient_bgm_wav",
 ]

@@ -334,12 +334,12 @@ def _build_zone_spec(
     if any(not it for it in clean_items):
         raise RenderError("barrier_split items must not contain blank strings.")
 
-    # Give landscape split panels richer editorial typography and breathing room.
-    t_fs, i_fs = (20.0, 16.0) if is_portrait else (30.0, 22.0)
-    ratio, wrap_c = (0.38, 16) if is_portrait else (0.42, 26)
+    # Give landscape split panels richer editorial typography and portrait full-width legibility.
+    t_fs, i_fs = (24.0, 18.0) if is_portrait else (30.0, 22.0)
+    ratio, wrap_c = (0.82, 26) if is_portrait else (0.42, 26)
     title_mob = _lbl(clean_title, layout, font_profile, t_fs, ratio, wrap_c, accent_color)
     icon_mob = (
-        lucide_icon(icon_name, color=accent_color, size=0.32 if is_portrait else 0.38)
+        lucide_icon(icon_name, color=accent_color, size=0.34 if is_portrait else 0.38)
         if icon_name is not None
         else None
     )
@@ -369,7 +369,7 @@ def _build_zone_spec(
     for mob, mh in zip(item_mobs, item_hs, strict=True):
         mob.move_to([0.0, y_cur - mh / 2.0, 0.0])
         y_cur -= mh + 0.16
-    pad_w, pad_h = (0.34, 0.40) if is_portrait else (0.50, 0.56)
+    pad_w, pad_h = (0.42, 0.44) if is_portrait else (0.50, 0.56)
     return clean_title, children, inner_w + pad_w, inner_h + pad_h
 
 
@@ -435,32 +435,47 @@ def barrier_split(
         text_color=pal.text_primary,
         is_portrait=is_port,
     )
-    zh = max(1.2 if is_port else 1.95, l_rh, r_rh)
-    # Frame left and right zones with distinct palette accents and surface fills.
+    # Frame left/right zones with distinct palette accents and surface fills.
     l_st = {"stroke_color": pal.accent_primary, "fill_color": pal.surface, "fill_opacity": 0.95}
     r_st = {
         "stroke_color": pal.accent_secondary,
         "fill_color": pal.surface_alt,
         "fill_opacity": 0.95,
     }
-    min_zw = col_w * 0.90
-    l_zone, (lw, lh) = _framed_card(manim, lc, max(min_zw, l_rw), zh, f"zone:{lt[:24]}", **l_st)
-    r_zone, (rw, rh) = _framed_card(manim, rc, max(min_zw, r_rw), zh, f"zone:{rt[:24]}", **r_st)
-
-    # Keep divider strictly centered in the gap so it never slices any text box.
-    l_zone.move_to([-(gap / 2.0 + lw / 2.0), 0.0, 0.0])
-    r_zone.move_to([gap / 2.0 + rw / 2.0, 0.0, 0.0])
-    div_h = max(lh, rh) * 0.96
     div_cls = getattr(manim, "DashedLine", None) or getattr(manim, "Line", None)
     if not callable(div_cls):
         raise RenderError("Manim Line/DashedLine unavailable for barrier_split divider.")
+    # Stack vertically with a horizontal divider on 9:16 portrait; side-by-side on 16:9.
+    if is_port:
+        zw = max(layout.safe_width * 0.88, l_rw, r_rw)
+        l_zh, r_zh = max(1.30, l_rh), max(1.30, r_rh)
+        l_zone, (lw, lh) = _framed_card(manim, lc, zw, l_zh, f"zone:{lt[:24]}", **l_st)
+        r_zone, (rw, rh) = _framed_card(manim, rc, zw, r_zh, f"zone:{rt[:24]}", **r_st)
+        l_zone.move_to([0.0, gap / 2.0 + lh / 2.0, 0.0])
+        r_zone.move_to([0.0, -(gap / 2.0 + rh / 2.0), 0.0])
+        div_w = max(lw, rw) * 0.94
+        divider = div_cls(
+            [-div_w / 2.0, 0.0, 0.0],
+            [div_w / 2.0, 0.0, 0.0],
+            color=divider_color or pal.border,
+            stroke_width=2.5,
+        )
+    else:
+        zh = max(1.95, l_rh, r_rh)
+        min_zw = col_w * 0.90
+        l_zone, (lw, lh) = _framed_card(manim, lc, max(min_zw, l_rw), zh, f"zone:{lt[:24]}", **l_st)
+        r_zone, (rw, rh) = _framed_card(manim, rc, max(min_zw, r_rw), zh, f"zone:{rt[:24]}", **r_st)
+        # Keep divider strictly centered in the gap so it never slices any text box.
+        l_zone.move_to([-(gap / 2.0 + lw / 2.0), 0.0, 0.0])
+        r_zone.move_to([gap / 2.0 + rw / 2.0, 0.0, 0.0])
+        div_h = max(lh, rh) * 0.96
+        divider = div_cls(
+            [0.0, -div_h / 2.0, 0.0],
+            [0.0, div_h / 2.0, 0.0],
+            color=divider_color or pal.border,
+            stroke_width=2.5,
+        )
     # Tag divider so CameraStage.present() animates Create(divider) before revealing zones.
-    divider = div_cls(
-        [0.0, -div_h / 2.0, 0.0],
-        [0.0, div_h / 2.0, 0.0],
-        color=divider_color or pal.border,
-        stroke_width=2.5,
-    )
     divider._lucidia_label = "divider:barrier"
     grp = _fit_to_safe_zone(
         manim.Group(l_zone, divider, r_zone), layout, max_width_ratio=0.94, max_height_ratio=0.76

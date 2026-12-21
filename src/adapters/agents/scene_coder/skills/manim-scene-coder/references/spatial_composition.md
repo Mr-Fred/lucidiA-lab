@@ -11,6 +11,7 @@ Clean-room editorial layout templates for `lucidia_manim_kit` (`CameraStage` + `
    - Build 3–5 labeled nodes with `architecture_dag(..., layout=layout, font_profile=font, palette=pal)` framed under `header=strings.get("<key>")`. Animate edge flow with `stage.animate_flow(...)`.
 3. **Split Boundary (`comparison`):**
    - Build two framed contrasting panels separated by a vertical divider via `barrier_split(..., left_icon=..., right_icon=..., layout=layout, font_profile=font, palette=pal)`. Drive attention with `stage.spotlight_sequence(...)`.
+   - In `9:16` portrait, `barrier_split(...)` automatically stacks top-to-bottom with a horizontal divider and `dock_and_zoom(...)` automatically docks top/bottom to preserve full-width mobile legibility.
 4. **2×2 Card Grid (`cards`):**
    - Use `feature_cards(..., cols=2)` in `16:9` (`cols=1` in `9:16`) framed under `header=strings.get("<key>")`. Reveal progressively via `cue_times=...` or spotlight sequentially.
 5. **Annotated Code (`code`):**

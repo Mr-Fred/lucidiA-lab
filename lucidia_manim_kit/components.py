@@ -399,7 +399,7 @@ def architecture_dag(
     for idx, (node_id, label) in enumerate(nodes):
         lbl = _lbl(label, layout, font_profile, 24.0, lbl_ratio, wrap_chars, pal.text_primary)
         req_w, req_h = (
-            max(1.6, _dim(lbl, "width", 1.2) + 0.50),
+            max(2.4 if vertical else 1.6, _dim(lbl, "width", 1.2) + 0.50),
             max(0.90, _dim(lbl, "height", 0.5) + 0.40),
         )
         kw = {"stroke_color": pal.accent_primary, "fill_color": node_fill}
@@ -485,11 +485,11 @@ def feature_cards(
     built_cards: list[Any] = []
     card_sizes: list[tuple[float, float]] = []
     is_port = layout.aspect_profile == AspectProfile.PORTRAIT_9X16
-    # Give 1-2 column landscape cards generous editorial proportions and legibility.
+    # Give 1-2 column landscape cards and 1-column portrait cards uniform editorial proportions.
     title_fs = 26.0 if is_port else 30.0
     body_fs = 20.0 if is_port else 22.0
-    min_w = 3.4 if (not is_port and n_cols <= 2) else 1.8
-    min_h = 1.55 if (not is_port and n_cols <= 2) else 0.95
+    min_w = 3.2 if is_port else (3.4 if n_cols <= 2 else 1.8)
+    min_h = 1.10 if is_port else (1.55 if n_cols <= 2 else 0.95)
     pad_w = 0.50 if is_port else 0.68
     pad_h = 0.45 if is_port else 0.58
     # Construct each card independently with bounded internal label wrapping.
