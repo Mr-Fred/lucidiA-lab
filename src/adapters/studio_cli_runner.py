@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from src.adapters.agent_runtime import DefaultStudioChatTransport
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_studio_ports import (
+    FakeArtifactStorePort,
     FakeAudioTranscriptionPort,
     FakeRendererPort,
     FakeSceneCoderPort,
@@ -39,7 +40,7 @@ from src.adapters.studio_llm_adapter import StudioLlmAdapter
 from src.curation.exceptions import LucidiaError, SchemaValidationError
 from src.curation.locale_policy import resolve_target_locales
 from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
-from src.ports.studio_port import AudioTranscriptionResult
+from src.ports.studio_port import ArtifactStorePort, AudioTranscriptionResult
 from src.studio.exceptions import StudioError
 from src.studio.graph_state import (
     expected_narration,
@@ -156,6 +157,30 @@ def _open_session_service(session_db: str | Path) -> Any:
     return SqliteSessionService(db_path=str(resolved))
 
 
+# Open an ADK ArtifactStorePort lazily (local disk, memory://, or gs:// bucket).
+def _open_artifact_store(artifacts_dir: str | Path) -> ArtifactStorePort:
+    """Instantiate quarantined `AdkArtifactStoreAdapter` without top-level ADK imports.
+
+    Args:
+        artifacts_dir: Local directory path, `"memory://"`, or `"gs://<bucket>"`.
+
+    Returns:
+        Configured `ArtifactStorePort` instance.
+
+    Raises:
+        StudioError: If optional `.[studio]` extra is missing or location is invalid.
+    """
+    try:
+        from src.adapters.agent_runtime.backends.google_adk.artifacts import (
+            open_adk_artifact_store,
+        )
+    except ImportError as err:
+        raise StudioError(
+            "Studio commands require `google-adk`; install optional extra `.[studio]`."
+        ) from err
+    return open_adk_artifact_store(artifacts_dir)
+
+
 # Build pre-aligned fake ASR responses when running Studio CLI in dry-run mode.
 def _seed_dry_run_asr(state: Mapping[str, Any] | None) -> FakeAudioTranscriptionPort:
     """Seed `FakeAudioTranscriptionPort` with aligned narration text for `--dry-run-studio`.
@@ -196,6 +221,7 @@ def _build_studio_orchestrator(
     audio_dir: str = "data/studio/audio",
     session_service: Any | None = None,
     chat_transport: DefaultStudioChatTransport | None = None,
+    artifact_store: ArtifactStorePort | None = None,
 ) -> Any:
     """Lazily import `StudioGraphOrchestrator` and wire dry-run or concrete Studio ports.
 
@@ -206,6 +232,7 @@ def _build_studio_orchestrator(
         audio_dir: Default directory for synthesized TTS audio outputs.
         session_service: Optional ADK `BaseSessionService` (e.g., `SqliteSessionService`).
         chat_transport: Optional shared `DefaultStudioChatTransport` for VRAM flushing.
+        artifact_store: Optional explicit `ArtifactStorePort` override.
 
     Returns:
         Configured `StudioGraphOrchestrator` instance.
@@ -237,6 +264,7 @@ def _build_studio_orchestrator(
             billing_month_fn=month_fn,
             allow_soft_override=bool(args.allow_soft_override),
             session_service=session_service,
+            artifact_store=artifact_store or FakeArtifactStorePort(),
         )
     # Wire concrete Phase 2 adapters, active framework backend, and MonthlyBudgetGuard.
     budget_guard = MonthlyBudgetGuard(repo)
@@ -271,6 +299,8 @@ def _build_studio_orchestrator(
         burn_captions=bool(getattr(args, "burn_captions", False)),
         encoding_profile=getattr(args, "encoding_profile", "standard") or "standard",
     )
+    art_loc = getattr(args, "artifacts_dir", "data/studio/artifacts") or "data/studio/artifacts"
+    store = artifact_store or _open_artifact_store(art_loc)
     return StudioGraphOrchestrator(
         routing=routing,
         script_port=llm_adapter,
@@ -290,6 +320,7 @@ def _build_studio_orchestrator(
         allow_soft_override=allow_soft,
         session_service=session_service,
         promote_final=True,
+        artifact_store=store,
     )
 
 
@@ -407,6 +438,7 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
         loc: {
             "status": res.status,
             "final_mp4_path": res.artifact.final_mp4_path if res.artifact is not None else None,
+            "artifacts_count": len(res.artifact_refs),
         }
         for loc, res in result.locale_results.items()
     }
@@ -470,6 +502,11 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
         brief = build_smoke_brief(raw_locs)
         audio_dir = str(tmp / "audio")
         svc = _open_session_service(tmp / "adk_sessions.db")
+        art_store: ArtifactStorePort = (
+            FakeArtifactStorePort()
+            if args.dry_run_studio
+            else _open_artifact_store(tmp / "artifacts")
+        )
         # Share one transport across draft & resume orchestrators so model transitions flush VRAM.
         chat_transport = _make_chat_transport(args)
         try:
@@ -479,6 +516,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 audio_dir=audio_dir,
                 session_service=svc,
                 chat_transport=chat_transport,
+                artifact_store=art_store,
             )
             draft = await draft_orch.start(
                 brief=brief,
@@ -501,6 +539,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 audio_dir=audio_dir,
                 session_service=svc,
                 chat_transport=chat_transport,
+                artifact_store=art_store,
             )
             render = await resume_orch.resume(
                 session_id=draft.session_id,

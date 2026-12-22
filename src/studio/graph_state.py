@@ -278,6 +278,20 @@ class PendingHitlInterrupt(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
+# Compact JSON-safe reference to a versioned binary artifact persisted via ArtifactStorePort.
+class ArtifactVersionRef(BaseModel):
+    """Frozen lightweight pointer to a versioned Studio artifact (no raw bytes)."""
+
+    model_config = _STRICT_CONFIG
+
+    filename: str = Field(min_length=1)
+    version: StrictInt = Field(ge=0)
+    mime_type: str = Field(min_length=1)
+    size_bytes: StrictInt = Field(ge=0)
+    sha256: str = Field(min_length=64, max_length=64)
+    metadata: dict[str, str] = Field(default_factory=dict)
+
+
 # Immutable per-locale outcome capturing Stage B audio QA and Stage C render/QA outputs.
 class LocaleSceneResult(BaseModel):
     """Frozen per-locale execution outcome across Stage B audio and Stage C visual QA."""
@@ -295,6 +309,7 @@ class LocaleSceneResult(BaseModel):
     reused_master_code: StrictBool = False
     needs_human_visual_spot_check: StrictBool = False
     rescue_reasons: tuple[str, ...] = ()
+    artifact_refs: tuple[ArtifactVersionRef, ...] = ()
 
     @field_validator("locale")
     @classmethod
@@ -350,6 +365,7 @@ class StudioGraphResult(BaseModel):
     locale_results: dict[str, LocaleSceneResult] = Field(default_factory=dict)
     pending_interrupt: PendingHitlInterrupt | None = None
     revision: StrictInt = Field(default=1, ge=1)
+    stage_a_artifacts: tuple[ArtifactVersionRef, ...] = ()
 
     @field_validator("locale_results")
     @classmethod
@@ -447,6 +463,7 @@ class LocaleBuffer(BaseModel):
     last_clean_raw_duration: float | None = None
     outcome: Literal["pending", "failed", "approved"] = "pending"
     exhausted: bool = False
+    artifact_refs: list[ArtifactVersionRef] = Field(default_factory=list)
 
     def to_result(self, status: Literal["APPROVED", "ABORTED_AT_RESCUE"]) -> LocaleSceneResult:
         """Freeze this buffer into an immutable `LocaleSceneResult`.
@@ -469,6 +486,7 @@ class LocaleBuffer(BaseModel):
             reused_master_code=self.reused_master_code,
             needs_human_visual_spot_check=self.needs_spot_check,
             rescue_reasons=() if status == "APPROVED" else tuple(self.repair_feedback),
+            artifact_refs=tuple(self.artifact_refs),
         )
 
 
@@ -508,6 +526,7 @@ class StudioRunState(BaseModel):
     pending_interrupt: PendingHitlInterrupt | None = None
     final_status: StudioGraphStatus | None = None
     result: StudioGraphResult | None = None
+    stage_a_artifacts: list[ArtifactVersionRef] = Field(default_factory=list)
 
 
 # Load and slice ctx.state dict into a validated StudioRunState.
@@ -601,6 +620,7 @@ def render_review_notes(revision: int, notes: Sequence[str]) -> str:
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "HITL_RESPONSE_MODELS",
+    "ArtifactVersionRef",
     "ClarificationResponse",
     "Gate2Decision",
     "HitlKind",

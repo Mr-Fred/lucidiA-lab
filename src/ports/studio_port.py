@@ -8,7 +8,8 @@ rendering, and Zero-History Gate B visual critique (`src.ports.studio_port`).
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -312,8 +313,120 @@ class StudioBudgetGuardPort(Protocol):
         ...
 
 
+# Compiled 64-character lowercase SHA-256 hex digest validator.
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+# Immutable descriptor returned by `ArtifactStorePort.save_bytes`.
+@dataclass(frozen=True)
+class ArtifactRef:
+    """Compact versioned reference to a persisted binary Studio artifact."""
+
+    session_id: str
+    filename: str
+    version: int
+    mime_type: str
+    size_bytes: int
+    sha256: str
+    metadata: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        """Validate non-blank identifiers, non-negative ints, and SHA-256 format.
+
+        Raises:
+            ValueError: If any field violates basic integrity invariants.
+        """
+        # Reject blank identifier or MIME strings before references enter session state.
+        if not self.session_id.strip():
+            raise ValueError("ArtifactRef.session_id must not be blank.")
+        if not self.filename.strip():
+            raise ValueError("ArtifactRef.filename must not be blank.")
+        if not self.mime_type.strip():
+            raise ValueError("ArtifactRef.mime_type must not be blank.")
+        # Guard against booleans because bool subclasses int in Python.
+        if isinstance(self.version, bool) or self.version < 0:
+            raise ValueError("ArtifactRef.version must be a non-negative integer.")
+        if isinstance(self.size_bytes, bool) or self.size_bytes < 0:
+            raise ValueError("ArtifactRef.size_bytes must be a non-negative integer.")
+        if _SHA256_HEX_RE.fullmatch(self.sha256) is None:
+            raise ValueError("ArtifactRef.sha256 must be a 64-char lowercase hex digest.")
+
+
+# Port 8: Versioned binary artifact storage isolating ADK/GCS/local filesystem I/O.
+@runtime_checkable
+class ArtifactStorePort(Protocol):
+    """Async protocol for saving, loading, and listing versioned Studio artifacts."""
+
+    async def save_bytes(
+        self,
+        *,
+        session_id: str,
+        filename: str,
+        data: bytes,
+        mime_type: str,
+        metadata: Mapping[str, str] | None = None,
+    ) -> ArtifactRef:
+        """Persist raw artifact bytes as a new immutable version for `filename`.
+
+        Args:
+            session_id: Owning Studio workflow session identifier.
+            filename: Logical artifact key (e.g., `"fr-FR/scene.py"`).
+            data: Raw payload bytes to store.
+            mime_type: Content MIME type (e.g., `"text/x-python"`).
+            metadata: Optional flat string metadata tags stored alongside the version.
+
+        Returns:
+            Immutable `ArtifactRef` carrying assigned version and SHA-256 digest.
+        """
+        ...
+
+    async def load_bytes(
+        self,
+        *,
+        session_id: str,
+        filename: str,
+        version: int | None = None,
+    ) -> tuple[bytes, str] | None:
+        """Load stored bytes and MIME type for a specific or latest artifact version.
+
+        Args:
+            session_id: Owning Studio workflow session identifier.
+            filename: Logical artifact key.
+            version: Optional 0-based version integer; `None` loads the latest version.
+
+        Returns:
+            `(data, mime_type)` tuple when present, or `None` if absent.
+        """
+        ...
+
+    async def list_artifacts(self, *, session_id: str) -> tuple[str, ...]:
+        """List sorted logical artifact keys saved under `session_id`.
+
+        Args:
+            session_id: Owning Studio workflow session identifier.
+
+        Returns:
+            Sorted tuple of logical artifact filenames.
+        """
+        ...
+
+    async def list_versions(self, *, session_id: str, filename: str) -> tuple[int, ...]:
+        """List sorted 0-based version integers persisted for `(session_id, filename)`.
+
+        Args:
+            session_id: Owning Studio workflow session identifier.
+            filename: Logical artifact key.
+
+        Returns:
+            Sorted tuple of available version integers.
+        """
+        ...
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
+    "ArtifactRef",
+    "ArtifactStorePort",
     "AudioTranscriptionPort",
     "AudioTranscriptionResult",
     "RenderResult",
