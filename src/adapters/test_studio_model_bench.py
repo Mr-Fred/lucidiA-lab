@@ -258,6 +258,9 @@ def test_run_studio_bench_flushes_active_model_on_exit(
     class _FakeBenchTransport:
         """Fake transport recording `flush_active_ollama_model()` on exit."""
 
+        def __init__(self, **_kwargs: Any) -> None:
+            """Accept optional transport kwargs forwarded by `run_studio_bench`."""
+
         async def flush_active_ollama_model(self) -> None:
             """Record exit VRAM flush invocation."""
             flushed.append("flushed")
@@ -289,3 +292,80 @@ def test_run_studio_bench_flushes_active_model_on_exit(
     )
     asyncio.run(smb.run_studio_bench(args, repo=None))  # type: ignore[arg-type]
     assert flushed == ["flushed"]
+
+
+# Verify run_model_bench accepts local_vllm_v1 (no Ollama unload) and rejects paid hf_inference_v1.
+def test_run_model_bench_local_vllm_allowed_and_paid_hf_rejected() -> None:
+    """Allow zero-cost `local_vllm_v1` without Ollama unload; reject paid `hf_inference_v1`."""
+    unloaded: list[str] = []
+
+    class _VllmBenchTransport:
+        async def unload_ollama_model(self, model_name: str, *, base_url: str = "") -> None:
+            del base_url
+            unloaded.append(model_name)
+
+        async def chat(
+            self,
+            *,
+            endpoint: ModelEndpointSpec,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolDeclaration] = (),
+            json_mode: bool = False,
+            think: bool | None = None,
+            thinking_token_budget: int | None = None,
+        ) -> ChatResponse:
+            del messages, tools, json_mode, think, thinking_token_budget
+            assert endpoint.provider == "openai_compat"
+            return ChatResponse(text="No tool call.", stop_reason=StopReason.END_TURN)
+
+    # Run local vLLM benchmark sweep and confirm Ollama unload hook is never invoked.
+    brief = build_smoke_brief(["en-US"])
+    rows = asyncio.run(
+        run_model_bench(
+            models=["m-a", "m-b"],
+            briefs=[brief],
+            profile_id="local_vllm_v1",
+            transport=_VllmBenchTransport(),
+        )
+    )
+    assert len(rows) == 2
+    assert unloaded == []
+
+    # Reject remote paid HF Inference profiles fail-closed before calling transport.
+    with pytest.raises(StudioError, match="local Ollama"):
+        asyncio.run(
+            run_model_bench(
+                models=["m-a"],
+                briefs=[brief],
+                profile_id="hf_inference_v1",
+                transport=_VllmBenchTransport(),
+            )
+        )
+
+    # Reject zero_cost_local vLLM profile overriding base URL to a remote paid host.
+    import httpx
+
+    from src.adapters.agent_runtime import DefaultStudioChatTransport
+
+    http_calls = 0
+
+    def _forbid_http(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(200, json={})
+
+    remote_tr = DefaultStudioChatTransport(
+        openai_base_url="https://router.huggingface.co/v1",
+        openai_http_transport=httpx.MockTransport(_forbid_http),
+    )
+    bad_rows = asyncio.run(
+        run_model_bench(
+            models=["m-a"],
+            briefs=[brief],
+            profile_id="local_vllm_v1",
+            transport=remote_tr,
+        )
+    )
+    assert http_calls == 0
+    assert len(bad_rows) == 1 and bad_rows[0].ok is False
+    assert "zero_cost_local" in bad_rows[0].error or "MonthlyBudgetGuard" in bad_rows[0].error

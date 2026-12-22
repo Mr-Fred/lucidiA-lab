@@ -2461,3 +2461,25 @@ def test_kit_arg_type_lint_rejects_mobjects_and_string_bar_values() -> None:
             "mini_bar_chart(bars=...)",
         )
     )
+
+
+# Verify local_vllm_v1 and hf_inference_v1 routing profiles and Attempt-3 escalation.
+def test_openai_compat_routing_profiles_local_and_hf() -> None:
+    """Validate `local_vllm_v1` ($0 loopback) and `hf_inference_v1` (paid HTTPS router)."""
+    vllm = get_model_routing_profile("local_vllm_v1")
+    ep_sc1 = vllm.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1)
+    ep_sc3 = vllm.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3)
+    assert ep_sc1.provider == "openai_compat" and ep_sc1.zero_cost_local is True
+    assert ep_sc1.base_url == "http://127.0.0.1:8000/v1"
+    assert ep_sc1.model_name == "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+    assert ep_sc3.model_name == "google/gemma-4-26B-A4B-it"
+    assert vllm.resolve(NodeRole.VISION_CRITIC_GATE_B).model_name == "Qwen/Qwen3-VL-8B-Instruct"
+    assert list_profile_ollama_models("local_vllm_v1") == ()
+
+    hf = get_model_routing_profile("hf_inference_v1")
+    ep_hf = hf.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1)
+    assert ep_hf.provider == "openai_compat" and ep_hf.zero_cost_local is False
+    assert ep_hf.base_url == "https://router.huggingface.co/v1"
+    assert hf.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == (
+        "google/gemma-4-26B-A4B-it"
+    )

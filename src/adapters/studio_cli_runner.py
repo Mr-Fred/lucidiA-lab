@@ -293,6 +293,14 @@ def _build_studio_orchestrator(
     )
 
 
+# Construct shared Studio chat transport honoring optional --openai-base-url override.
+def _make_chat_transport(args: argparse.Namespace) -> DefaultStudioChatTransport | None:
+    """Return `DefaultStudioChatTransport` for live runs, or `None` in dry-run mode."""
+    if args.dry_run_studio:
+        return None
+    return DefaultStudioChatTransport(openai_base_url=getattr(args, "openai_base_url", None))
+
+
 # Execute Stage A blueprint, localization, Gate 2 export, and SqliteSessionService pause.
 async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> None:
     """Start a Studio workflow session, export Gate 2 sheets, and pause at HITL.
@@ -305,7 +313,7 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
     brief = _load_verified_brief(Path(args.brief_json))
     style = VisualStyle[args.style.strip().upper()]
     svc = _open_session_service(args.session_db)
-    chat_transport = None if args.dry_run_studio else DefaultStudioChatTransport()
+    chat_transport = _make_chat_transport(args)
     orch = _build_studio_orchestrator(
         args, repo, session_service=svc, chat_transport=chat_transport
     )
@@ -370,7 +378,7 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
     else:
         response = {"answer": args.notes, "skip_unclear_items": bool(args.skip_unclear)}
 
-    chat_transport = None if args.dry_run_studio else DefaultStudioChatTransport()
+    chat_transport = _make_chat_transport(args)
     orch = _build_studio_orchestrator(
         args, repo, state=state, session_service=svc, chat_transport=chat_transport
     )
@@ -463,7 +471,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
         audio_dir = str(tmp / "audio")
         svc = _open_session_service(tmp / "adk_sessions.db")
         # Share one transport across draft & resume orchestrators so model transitions flush VRAM.
-        chat_transport = None if args.dry_run_studio else DefaultStudioChatTransport()
+        chat_transport = _make_chat_transport(args)
         try:
             draft_orch = _build_studio_orchestrator(
                 args,

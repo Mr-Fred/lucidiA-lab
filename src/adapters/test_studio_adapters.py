@@ -2793,3 +2793,26 @@ def test_cli_aspect_burn_captions_and_encoding_profile_wiring(tmp_path: Path) ->
     assert len(sessions) == 1
     st = asyncio.run(load_session_state(svc, sessions[0].id))
     assert st["aspect_profile"] == AspectProfile.PORTRAIT_9X16.value
+
+
+# Verify `--openai-base-url` parses on Studio commands and forwards to DefaultStudioChatTransport.
+def test_cli_openai_base_url_forwarding() -> None:
+    """Confirm `--openai-base-url` is accepted on all Studio commands and forwarded cleanly."""
+    import lucidia_tool
+    from src.adapters.studio_cli_runner import _make_chat_transport
+
+    parser = lucidia_tool.build_parser()
+    url = "http://127.0.0.1:8001/v1"
+    for argv in (
+        ["studio-draft", "b.json", "--openai-base-url", url],
+        ["studio-resume", "--session-id", "s1", "--interrupt-id", "i1", "--openai-base-url", url],
+        ["studio-smoke", "--openai-base-url", url],
+        ["studio-bench", "--models", "m1", "--openai-base-url", url],
+    ):
+        parsed = parser.parse_args(argv)
+        assert parsed.openai_base_url == url
+        if argv[0] != "studio-bench":
+            tr = _make_chat_transport(parsed)
+            assert tr is not None and tr._openai_base_url == url
+    dry_args = parser.parse_args(["studio-smoke", "--dry-run-studio", "--openai-base-url", url])
+    assert _make_chat_transport(dry_args) is None
