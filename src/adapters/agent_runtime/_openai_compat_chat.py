@@ -374,6 +374,13 @@ async def call_openai_compat_chat(
     norm_url, is_loopback = validate_openai_compat_base_url(
         raw_url, allowed_remote_hosts=allowed_remote_hosts
     )
+    # Prevent $0 local profiles from bypassing MonthlyBudgetGuard via remote URL overrides.
+    if endpoint.zero_cost_local and not is_loopback:
+        raise UrlPolicyError(
+            f"zero_cost_local endpoint {endpoint.model_name!r} cannot target remote host "
+            f"{norm_url!r}; use a paid remote profile (e.g. 'hf_inference_v1') so "
+            "MonthlyBudgetGuard is enforced."
+        )
     # Resolve and verify DNS IPs for remote HTTPS hosts (skip live DNS when mocked).
     if not is_loopback and (dns_resolver is not None or http_transport is None):
         host = (urlsplit(norm_url).hostname or "").lower()
@@ -461,6 +468,11 @@ async def call_openai_compat_chat(
                     text="",
                     stop_reason=StopReason.MALFORMED_TOOL_CALL,
                     raw_stop_reason=f"openai_tool_parse_{resp.status_code}: {snippet}",
+                )
+            # Fail closed with UrlPolicyError on any 3xx redirect without leaking Location targets.
+            if 300 <= resp.status_code < 400:
+                raise UrlPolicyError(
+                    f"HTTP redirect ({resp.status_code}) forbidden for OpenAI-compat endpoint."
                 )
             resp.raise_for_status()
             return _parse_openai_compat_payload(resp.json())

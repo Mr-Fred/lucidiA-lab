@@ -1624,17 +1624,38 @@ def test_openai_compat_transport_tools_vision_auth_and_adk_ledger(
     assert "chat_template_kwargs" not in hf_seen[0][1]
     assert secret not in str(exc_info.value)
 
-    # 3xx redirect fails closed (follow_redirects=False).
+    # Prevent zero_cost_local endpoint from targeting remote paid hosts (0 HTTP calls).
+    remote_override_calls = 0
+
+    def _count_calls(_r: httpx.Request) -> httpx.Response:
+        nonlocal remote_override_calls
+        remote_override_calls += 1
+        return httpx.Response(200, json={})
+
+    with pytest.raises(UrlPolicyError, match="MonthlyBudgetGuard"):
+        asyncio.run(
+            call_openai_compat_chat(
+                endpoint=ep_local,
+                messages=(ChatMessage(role="user", content="hi"),),
+                base_url_override="https://router.huggingface.co/v1",
+                http_transport=httpx.MockTransport(_count_calls),
+                dns_resolver=lambda _h: ("13.225.10.20",),
+            )
+        )
+    assert remote_override_calls == 0
+
+    # 3xx redirect fails closed with UrlPolicyError without exposing Location target.
     tr_redir = DefaultStudioChatTransport(
         openai_api_key=secret,
         openai_http_transport=httpx.MockTransport(
             lambda _r: httpx.Response(302, headers={"location": "https://evil.example/steal"})
         ),
     )
-    with pytest.raises(StudioError):
+    with pytest.raises(UrlPolicyError, match="302") as redir_exc:
         asyncio.run(
             tr_redir.chat(endpoint=ep_remote, messages=(ChatMessage(role="user", content="hi"),))
         )
+    assert "evil.example" not in str(redir_exc.value)
 
     # 5. ADK run_agent_bundle + StudioBudgetLedgerPlugin: $0 local vs paid USD remote.
     bundle_dir = tmp_path / "oai_agent"

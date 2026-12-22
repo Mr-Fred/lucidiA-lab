@@ -341,3 +341,31 @@ def test_run_model_bench_local_vllm_allowed_and_paid_hf_rejected() -> None:
                 transport=_VllmBenchTransport(),
             )
         )
+
+    # Reject zero_cost_local vLLM profile overriding base URL to a remote paid host.
+    import httpx
+
+    from src.adapters.agent_runtime import DefaultStudioChatTransport
+
+    http_calls = 0
+
+    def _forbid_http(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(200, json={})
+
+    remote_tr = DefaultStudioChatTransport(
+        openai_base_url="https://router.huggingface.co/v1",
+        openai_http_transport=httpx.MockTransport(_forbid_http),
+    )
+    bad_rows = asyncio.run(
+        run_model_bench(
+            models=["m-a"],
+            briefs=[brief],
+            profile_id="local_vllm_v1",
+            transport=remote_tr,
+        )
+    )
+    assert http_calls == 0
+    assert len(bad_rows) == 1 and bad_rows[0].ok is False
+    assert "zero_cost_local" in bad_rows[0].error or "MonthlyBudgetGuard" in bad_rows[0].error
