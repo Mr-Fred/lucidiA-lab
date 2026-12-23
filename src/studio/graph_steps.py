@@ -30,6 +30,8 @@ _MAX_FEEDBACK_ITEM_CHARS = 400
 _MAX_ICON_OR_RENDER_ITEM_CHARS = 800
 _MAX_HUMAN_GUIDANCE_CHARS = 1200
 _HUMAN_GUIDANCE_PREFIX = "Human guidance:"
+# Match adapter-side 250 MiB ceiling before reading local files into memory.
+_MAX_ARTIFACT_FILE_BYTES = 250 * 1024 * 1024
 
 
 # Normalize and truncate a single repair feedback diagnostic by category.
@@ -152,6 +154,7 @@ class StudioStageSteps:
         budget_guard: studio_port.StudioBudgetGuardPort | None = None,
         allow_soft_override: bool = False,
         promote_final: bool = False,
+        artifact_store: studio_port.ArtifactStorePort | None = None,
     ) -> None:
         """Bind hexagonal ports and budget policy for Studio stage handlers.
 
@@ -166,13 +169,74 @@ class StudioStageSteps:
             budget_guard: Optional monthly USD spend guard checked before paid RPCs.
             allow_soft_override: Permit paid calls above soft stop up to hard cap.
             promote_final: When True, render `-ql` for Gate A/B then promote to `-qh`.
+            artifact_store: Optional versioned `ArtifactStorePort` persisting stage outputs.
         """
         # Store injected ports and budget policy; no ADK or transport state is held here.
         self._routing, self._script_port, self._tts_port = routing, script_port, tts_port
         self._transcription_port, self._coder_port = transcription_port, coder_port
         self._renderer_port, self._vision_port = renderer_port, vision_port
         self._budget_guard, self._allow_soft_override = budget_guard, allow_soft_override
-        self._promote_final = promote_final
+        self._promote_final, self._artifact_store = promote_final, artifact_store
+
+    async def _save_artifact_bytes(
+        self,
+        run: gs.StudioRunState,
+        refs: list[gs.ArtifactVersionRef],
+        *,
+        filename: str,
+        data: bytes,
+        mime_type: str,
+        metadata: Mapping[str, str] | None = None,
+    ) -> None:
+        """Persist raw bytes via `artifact_store` and record a compact ref if enabled."""
+        if self._artifact_store is None:
+            return
+        ref = await self._artifact_store.save_bytes(
+            session_id=run.session_id,
+            filename=filename,
+            data=data,
+            mime_type=mime_type,
+            metadata=metadata,
+        )
+        refs.append(
+            gs.ArtifactVersionRef(
+                filename=ref.filename,
+                version=ref.version,
+                mime_type=ref.mime_type,
+                size_bytes=ref.size_bytes,
+                sha256=ref.sha256,
+                metadata=dict(ref.metadata),
+            )
+        )
+
+    async def _save_artifact_file(
+        self,
+        run: gs.StudioRunState,
+        refs: list[gs.ArtifactVersionRef],
+        *,
+        filename: str,
+        raw_path: str | None,
+        mime_type: str,
+        metadata: Mapping[str, str] | None = None,
+    ) -> None:
+        """Snapshot an existing local file into `artifact_store`; skip absent fake paths."""
+        if self._artifact_store is None or not (raw_path or "").strip():
+            return
+        path = Path(raw_path or "")
+        if not path.is_file():
+            return
+        try:
+            size = path.stat().st_size
+            # Skip oversized blobs gracefully rather than exhausting worker RAM.
+            if size > _MAX_ARTIFACT_FILE_BYTES:
+                logger.warning("Skipping artifact %s (%d bytes > limit).", filename, size)
+                return
+            data = path.read_bytes()
+        except OSError as err:
+            raise exceptions.StudioError(f"Failed reading artifact file {path}: {err}") from err
+        await self._save_artifact_bytes(
+            run, refs, filename=filename, data=data, mime_type=mime_type, metadata=metadata
+        )
 
     def _ep(self, role: NodeRole, run: gs.StudioRunState, attempt: int = 1) -> ModelEndpointSpec:
         """Resolve role endpoint and enforce `StudioBudgetGuardPort` when non-local.
@@ -236,6 +300,25 @@ class StudioStageSteps:
         run.blueprint, run.locale_packs, run.review_paths = bp, packs, paths
         run.gate2_decision = None
         run.unclear_items = [] if run.skip_unclear else gs.find_unclear_items(bp, packs)
+        # Version-save Stage A JSON outputs when an ArtifactStorePort is attached.
+        meta_a = {"stage": "stage_a", "revision": str(run.revision)}
+        await self._save_artifact_bytes(
+            run,
+            run.stage_a_artifacts,
+            filename="blueprint.json",
+            data=bp.model_dump_json(indent=2).encode("utf-8"),
+            mime_type="application/json",
+            metadata=meta_a,
+        )
+        for loc, pack in packs.items():
+            await self._save_artifact_bytes(
+                run,
+                run.stage_a_artifacts,
+                filename=f"{loc}/locale_pack.json",
+                data=pack.model_dump_json(indent=2).encode("utf-8"),
+                mime_type="application/json",
+                metadata=meta_a,
+            )
 
     async def stage_b(self, run: gs.StudioRunState) -> None:
         """Run Stage B audio-first TTS and Unicode Audio QA for pending locales.
@@ -267,6 +350,23 @@ class StudioStageSteps:
                     metrics = audio_qa.score_transcript_alignment(expected, asr.transcript)
                     if metrics.passed:
                         buf.alignment = audio_qa.project_script_alignment(bp, pack, asr.alignment)
+                        meta_b = {"stage": "stage_b", "attempt": str(buf.audio_tries)}
+                        await self._save_artifact_bytes(
+                            run,
+                            buf.artifact_refs,
+                            filename=f"{loc}/alignment.json",
+                            data=buf.alignment.model_dump_json(indent=2).encode("utf-8"),
+                            mime_type="application/json",
+                            metadata=meta_b,
+                        )
+                        await self._save_artifact_file(
+                            run,
+                            buf.artifact_refs,
+                            filename=f"{loc}/narration.wav",
+                            raw_path=buf.audio_path,
+                            mime_type="audio/wav",
+                            metadata=meta_b,
+                        )
                         by_loc[loc] = buf
                         break
                     reasons.extend(metrics.reasons)
@@ -360,12 +460,30 @@ class StudioStageSteps:
                 repair_feedback=tuple(active.repair_feedback),
             )
             active.reused_master_code = False
+            await self._save_artifact_bytes(
+                run,
+                active.artifact_refs,
+                filename=f"{active.locale}/scene.py",
+                data=(active.current_source or "").encode("utf-8"),
+                mime_type="text/x-python",
+                metadata={"stage": "scene_coder", "attempt": str(tries), "status": "generated"},
+            )
             return "static_guard"
         except exceptions.StudioError as err:
             # Capture prior-source presence before candidate_source updates active.current_source.
             had_prior = active.current_source is not None
             # Preserve candidate_source when StaticGuardError/HumanEscalationError carries a draft.
-            active.current_source = getattr(err, "candidate_source", None) or active.current_source
+            cand = getattr(err, "candidate_source", None)
+            active.current_source = cand or active.current_source
+            if cand and str(cand).strip():
+                await self._save_artifact_bytes(
+                    run,
+                    active.artifact_refs,
+                    filename=f"{active.locale}/scene.py",
+                    data=str(cand).encode("utf-8"),
+                    mime_type="text/x-python",
+                    metadata={"stage": "scene_coder", "attempt": str(tries), "status": "rejected"},
+                )
             if isinstance(err, exceptions.HumanEscalationError):
                 self.record_failure(run, (str(err), *err.attempted_fixes))
                 # Only short-circuit to rescue on initial draft (no prior) or Attempt 3+.
@@ -423,6 +541,39 @@ class StudioStageSteps:
             active.render_frames = list(rr.frame_telemetry)
             active.render_duration = rr.scene_duration_seconds
             active.render_raw_duration = rr.raw_duration_seconds
+            # Snapshot rendered preview/sheet/subtitles when real files exist on disk.
+            mp4_path = rr.artifact.final_mp4_path or ""
+            srt_path = str(Path(mp4_path).parent / "captions.srt") if mp4_path else None
+            mp4_key = (
+                f"{active.locale}/preview.mp4"
+                if self._promote_final
+                else f"{active.locale}/final.mp4"
+            )
+            meta_r = {"stage": "render"}
+            await self._save_artifact_file(
+                run,
+                active.artifact_refs,
+                filename=f"{active.locale}/contact_sheet.png",
+                raw_path=rr.artifact.contact_sheet_path,
+                mime_type="image/png",
+                metadata=meta_r,
+            )
+            await self._save_artifact_file(
+                run,
+                active.artifact_refs,
+                filename=f"{active.locale}/captions.srt",
+                raw_path=srt_path,
+                mime_type="application/x-subrip",
+                metadata=meta_r,
+            )
+            await self._save_artifact_file(
+                run,
+                active.artifact_refs,
+                filename=mp4_key,
+                raw_path=rr.artifact.final_mp4_path,
+                mime_type="video/mp4",
+                metadata=meta_r,
+            )
             return "gate_a"
         except exceptions.RenderError as err:
             # Render failures route back to SceneCoder or rescue without invoking Vision.
@@ -518,6 +669,14 @@ class StudioStageSteps:
                         active.locale,
                         err,
                     )
+                    await self._save_artifact_file(
+                        run,
+                        active.artifact_refs,
+                        filename=f"{active.locale}/final.mp4",
+                        raw_path=active.render_artifact.final_mp4_path,
+                        mime_type="video/mp4",
+                        metadata={"stage": "promote_final", "quality": "ql_fallback"},
+                    )
                 else:
                     self.record_failure(run, (str(err),))
                     return False
@@ -526,6 +685,25 @@ class StudioStageSteps:
                 active.render_frames = list(promoted.frame_telemetry)
                 active.render_duration = promoted.scene_duration_seconds
                 active.render_raw_duration = promoted.raw_duration_seconds
+                meta_p = {"stage": "promote_final", "quality": "qh"}
+                p_mp4 = promoted.artifact.final_mp4_path or ""
+                p_srt = str(Path(p_mp4).parent / "captions.srt") if p_mp4 else None
+                await self._save_artifact_file(
+                    run,
+                    active.artifact_refs,
+                    filename=f"{active.locale}/final.mp4",
+                    raw_path=promoted.artifact.final_mp4_path,
+                    mime_type="video/mp4",
+                    metadata=meta_p,
+                )
+                await self._save_artifact_file(
+                    run,
+                    active.artifact_refs,
+                    filename=f"{active.locale}/captions.srt",
+                    raw_path=p_srt,
+                    mime_type="application/x-subrip",
+                    metadata=meta_p,
+                )
         # Persist approved locale outcome and capture first approved scene as master template.
         run.locale_results[active.locale] = active.to_result("APPROVED")
         if run.master_source_code is None:
@@ -661,6 +839,7 @@ class StudioStageSteps:
             locale_results=ordered,
             pending_interrupt=pending,
             revision=run.revision,
+            stage_a_artifacts=tuple(run.stage_a_artifacts),
         )
 
     async def finalize(self, run: gs.StudioRunState) -> None:

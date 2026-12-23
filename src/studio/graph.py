@@ -291,6 +291,7 @@ class StudioGraphOrchestrator:
         allow_soft_override: bool = False,
         session_service: BaseSessionService | None = None,
         promote_final: bool = False,
+        artifact_store: studio_port.ArtifactStorePort | None = None,
     ) -> None:
         """Initialize the Studio orchestrator with ports and an ADK session service.
 
@@ -307,11 +308,13 @@ class StudioGraphOrchestrator:
             allow_soft_override: Permit paid calls above soft stop up to hard cap.
             session_service: Optional ADK `BaseSessionService` (defaults to in-memory).
             promote_final: When True, render `-ql` for Gate A/B then promote to `-qh`.
+            artifact_store: Optional versioned `ArtifactStorePort` persisting stage outputs.
         """
         # Default to in-memory sessions for hermetic tests; CLI injects SqliteSessionService.
         self._routing = routing
         self._billing_month_fn = billing_month_fn or (lambda: datetime.now(UTC).strftime("%Y-%m"))
         self._sessions: BaseSessionService = session_service or InMemorySessionService()
+        self._artifact_store = artifact_store
         self._steps = StudioStageSteps(
             routing=routing,
             script_port=script_port,
@@ -323,6 +326,7 @@ class StudioGraphOrchestrator:
             budget_guard=budget_guard,
             allow_soft_override=allow_soft_override,
             promote_final=promote_final,
+            artifact_store=artifact_store,
         )
 
     async def start(
@@ -463,10 +467,12 @@ class StudioGraphOrchestrator:
         """
         # Stream ADK events and capture any native adk_request_input function call.
         interrupt_fc: Any | None = None
+        adk_art = getattr(self._artifact_store, "adk_service", None)
         async with Runner(
             node=build_studio_workflow(self),
             app_name=_APP_NAME,
             session_service=self._sessions,
+            artifact_service=adk_art,
         ) as runner:
             kwargs: dict[str, Any] = {"user_id": user_id, "session_id": sid}
             if message is not None:

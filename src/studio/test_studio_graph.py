@@ -25,9 +25,11 @@ from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.adk.workflow import Edge
 from pydantic import ValidationError
 
+from src.adapters.agent_runtime.backends.google_adk.artifacts import open_adk_artifact_store
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_ports import FakeStorage
 from src.adapters.fakes.fake_studio_ports import (
+    FakeArtifactStorePort,
     FakeAudioTranscriptionPort,
     FakeRendererPort,
     FakeSceneCoderPort,
@@ -45,7 +47,12 @@ from src.curation.synthesis_brief import (
     verify_brief_integrity,
 )
 from src.curation.triage_scoring import TriageEvaluation, TriageScores
-from src.ports.studio_port import AudioTranscriptionResult, RenderResult, StudioBudgetGuardPort
+from src.ports.studio_port import (
+    AudioTranscriptionResult,
+    RenderResult,
+    StudioBudgetGuardPort,
+    TtsSynthesisResult,
+)
 from src.studio import (
     AlignmentTrack,
     AspectProfile,
@@ -1535,3 +1542,140 @@ def test_rescue_preserves_last_clean_artifact_across_failed_repair(tmp_path: Pat
     assert approved.locale_results["fr-FR"].artifact.scene_id == "qh-restored-v2"
     assert renderer.calls[-1].preview_quality is False
     assert renderer.calls[-1].source_code == good_v2_source
+
+
+# Verify versioned ArtifactStorePort persists Stage A revisions, Stage B audio, and Stage C drafts.
+def test_artifact_store_versions_full_studio_lifecycle(tmp_path: Path) -> None:
+    """Persist `blueprint.json` v0/v1, `scene.py` v0/v1/v2, audio, captions, sheet, and MP4."""
+    brief = _make_brief(("fr-FR",))
+    # Create real dummy media files on disk so _save_artifact_file snapshots them into ADK.
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    wav_path = media_dir / "narration.wav"
+    wav_path.write_bytes(b"RIFFdemoWAV")
+    sheet_path = media_dir / "sheet.png"
+    sheet_path.write_bytes(b"\x89PNGsheet")
+    srt_path = media_dir / "captions.srt"
+    srt_path.write_text("1\n00:00:00,000 --> 00:00:01,000\nExplain\n", encoding="utf-8")
+    prev_mp4 = media_dir / "preview.mp4"
+    prev_mp4.write_bytes(b"mp4-preview-ql")
+    final_mp4 = media_dir / "final.mp4"
+    final_mp4.write_bytes(b"mp4-final-qh")
+
+    def _file_render(scene_id: str, mp4: Path) -> RenderResult:
+        """Build a Gate-A-passing RenderResult pointing at real temporary media files."""
+        art = SceneArtifact(
+            scene_id=scene_id,
+            locale="fr-FR",
+            visual_style=VisualStyle.MANIM_TECHNICAL,
+            source_code=_CLEAN_MANIM_SOURCE,
+            preview_path=str(prev_mp4),
+            contact_sheet_path=str(sheet_path),
+            final_mp4_path=str(mp4),
+        )
+        box = BoundingBox(x_min=0.1, y_min=0.1, x_max=0.9, y_max=0.9, label="main")
+        frame = FrameTelemetry(
+            frame_index=0,
+            timestamp_seconds=0.0,
+            boxes=(box,),
+            is_blank=False,
+            frame_hash="frame-0",
+            active_pixel_ratio=0.25,
+        )
+        return RenderResult(art, (frame,), 1.0)
+
+    # Script 2 REVISE verdicts followed by APPROVE so scene.py records versions 0, 1, and 2.
+    drafts = [
+        _CLEAN_MANIM_SOURCE.replace("Scene", "SceneV0"),
+        _CLEAN_MANIM_SOURCE.replace("Scene", "SceneV1"),
+        _CLEAN_MANIM_SOURCE.replace("Scene", "SceneV2"),
+    ]
+    revise = VisualCritiqueVerdict(
+        verdict="REVISE", issues=("pad",), suggested_fixes=("fix",), confidence=0.8
+    )
+    approve = VisualCritiqueVerdict(
+        verdict="APPROVE", issues=(), suggested_fixes=(), confidence=0.95
+    )
+    fp_asr = [
+        AudioTranscriptionResult(
+            locale="fr-FR",
+            transcript="[fr-FR] Explain",
+            alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+        )
+    ]
+    # Drive with real FileArtifactService-backed AdkArtifactStoreAdapter to verify Runner + disk.
+    store = open_adk_artifact_store(tmp_path / "artifacts")
+    orch = StudioGraphOrchestrator(
+        routing=get_model_routing_profile("hybrid_ultra_v1"),
+        script_port=FakeScriptSynthesisPort(),
+        tts_port=FakeTtsPort(
+            outcomes=[
+                TtsSynthesisResult(
+                    audio_path=str(wav_path),
+                    alignment=_make_alignment("fr-FR", ("fr-FR", "Explain")),
+                )
+            ]
+        ),
+        transcription_port=FakeAudioTranscriptionPort(outcomes=fp_asr),
+        coder_port=FakeSceneCoderPort(outcomes=drafts),
+        renderer_port=FakeRendererPort(
+            outcomes=[
+                _file_render("ql-0", prev_mp4),
+                _file_render("ql-1", prev_mp4),
+                _file_render("ql-2", prev_mp4),
+                _file_render("qh-final", final_mp4),
+            ]
+        ),
+        vision_port=FakeVisionCriticPort(outcomes=[revise, revise, approve]),
+        promote_final=True,
+        artifact_store=store,
+    )
+
+    # Start Stage A -> revise once at Gate 2 -> approve to complete Stage B + C.
+    d0 = asyncio.run(orch.start(brief=brief, reviews_dir=tmp_path / "reviews"))
+    assert d0.pending_interrupt is not None
+    d1 = asyncio.run(
+        orch.resume(
+            session_id=d0.session_id,
+            interrupt_id=d0.pending_interrupt.interrupt_id,
+            response={"decision": "revise", "human_notes": "tighten intro"},
+        )
+    )
+    assert d1.pending_interrupt is not None
+    done = asyncio.run(
+        orch.resume(
+            session_id=d1.session_id,
+            interrupt_id=d1.pending_interrupt.interrupt_id,
+            response={"decision": "approve", "human_notes": ""},
+        )
+    )
+    assert done.status is StudioGraphStatus.COMPLETED
+    # Stage A saved v0 and v1 for both blueprint.json and fr-FR/locale_pack.json.
+    bp_vers = [r.version for r in done.stage_a_artifacts if r.filename == "blueprint.json"]
+    assert bp_vers == [0, 1]
+    loc_refs = done.locale_results["fr-FR"].artifact_refs
+    scene_refs = [r for r in loc_refs if r.filename == "fr-FR/scene.py"]
+    assert [r.version for r in scene_refs] == [0, 1, 2]
+    # Reload each historical draft directly from FileArtifactService on disk.
+    for idx, expected_src in enumerate(drafts):
+        loaded = asyncio.run(
+            store.load_bytes(session_id=done.session_id, filename="fr-FR/scene.py", version=idx)
+        )
+        assert loaded == (expected_src.encode("utf-8"), "text/x-python")
+    # Confirm narration, alignment, contact sheet, preview, captions, and promoted final MP4 exist.
+    saved_keys = set(asyncio.run(store.list_artifacts(session_id=done.session_id)))
+    assert {
+        "blueprint.json",
+        "fr-FR/locale_pack.json",
+        "fr-FR/alignment.json",
+        "fr-FR/narration.wav",
+        "fr-FR/scene.py",
+        "fr-FR/contact_sheet.png",
+        "fr-FR/captions.srt",
+        "fr-FR/preview.mp4",
+        "fr-FR/final.mp4",
+    } <= saved_keys
+    assert asyncio.run(
+        store.load_bytes(session_id=done.session_id, filename="fr-FR/final.mp4")
+    ) == (b"mp4-final-qh", "video/mp4")
+    assert isinstance(FakeArtifactStorePort(), object)

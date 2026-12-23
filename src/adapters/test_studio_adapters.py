@@ -2816,3 +2816,42 @@ def test_cli_openai_base_url_forwarding() -> None:
             assert tr is not None and tr._openai_base_url == url
     dry_args = parser.parse_args(["studio-smoke", "--dry-run-studio", "--openai-base-url", url])
     assert _make_chat_transport(dry_args) is None
+
+
+# Verify `--artifacts-dir` CLI wiring across dry-run, live FileArtifactService, and /content/drive.
+def test_cli_artifacts_dir_wiring_and_guard(tmp_path: Path) -> None:
+    """Confirm `--artifacts-dir` selects Fake in dry-run, FileArtifactService live, and guards."""
+    import lucidia_tool
+    from src.adapters.agent_runtime.backends.google_adk.artifacts import AdkArtifactStoreAdapter
+    from src.adapters.fakes.fake_studio_ports import FakeArtifactStorePort
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator
+
+    parser = lucidia_tool.build_parser()
+    repo = FakeStorage()
+    art_dir = str(tmp_path / "cli_artifacts")
+    audio_dir = str(tmp_path / "cli_audio")
+
+    # Verify flag acceptance across all three Studio workflow subcommands.
+    for argv in (
+        ["studio-draft", "brief.json", "--artifacts-dir", art_dir],
+        ["studio-resume", "--session-id", "s1", "--interrupt-id", "i1", "--artifacts-dir", art_dir],
+        ["studio-smoke", "--artifacts-dir", art_dir],
+    ):
+        parsed = parser.parse_args(argv)
+        assert parsed.artifacts_dir == art_dir
+
+    # Dry-run wires FakeArtifactStorePort; live mode wires AdkArtifactStoreAdapter on disk.
+    dry_args = parser.parse_args(["studio-smoke", "--dry-run-studio", "--artifacts-dir", art_dir])
+    dry_orch = _build_studio_orchestrator(dry_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+    assert isinstance(dry_orch._artifact_store, FakeArtifactStorePort)
+
+    live_args = parser.parse_args(["studio-smoke", "--artifacts-dir", art_dir])
+    live_orch = _build_studio_orchestrator(live_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+    assert isinstance(live_orch._artifact_store, AdkArtifactStoreAdapter)
+
+    # Reject Google Drive FUSE mount paths fail-closed.
+    bad_args = parser.parse_args(
+        ["studio-smoke", "--artifacts-dir", "/content/drive/MyDrive/artifacts"]
+    )
+    with pytest.raises(StudioError, match="/content/drive"):
+        _build_studio_orchestrator(bad_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]

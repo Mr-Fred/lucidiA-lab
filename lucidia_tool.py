@@ -70,6 +70,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--reviews-dir", {"default": "data/reviews"}),
         ("--output-dir", {"default": "data/studio/renders"}),
         ("--session-db", {"default": "data/studio/adk_sessions.db"}),
+        ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         ("--draft-audio", {"action": "store_true"}),
         ("--agent-framework", {"default": "google_adk"}),
         # Video delivery overrides (aspect, burned-in captions, mobile bitrate, optional BGM).
@@ -92,6 +93,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
     ],
     "studio-resume": [
         ("--session-db", {"default": "data/studio/adk_sessions.db"}),
+        ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         ("--session-id", {"required": True}),
         ("--interrupt-id", {"required": True}),
         (
@@ -133,6 +135,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--bgm-path", {"default": None}),
         ("--bgm-volume-db", {"type": float, "default": -22.0}),
         ("--openai-base-url", {"default": None}),
+        ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         ("--billing-month", {"default": None}),
         ("--allow-soft-override", {"action": "store_true"}),
         ("--dry-run-studio", {"action": "store_true"}),

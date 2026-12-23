@@ -8,9 +8,10 @@ queues for Phase 2 retry, escalation, and Zero-History critic tests.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -20,7 +21,12 @@ from src.curation.locale_policy import (
     validate_bcp47_locale,
 )
 from src.curation.synthesis_brief import SynthesisBrief
-from src.ports.studio_port import AudioTranscriptionResult, RenderResult, TtsSynthesisResult
+from src.ports.studio_port import (
+    ArtifactRef,
+    AudioTranscriptionResult,
+    RenderResult,
+    TtsSynthesisResult,
+)
 from src.studio.exceptions import AudioQaError, PixelQaError, RenderError, StudioError
 from src.studio.locale_pack import LocalizedScriptPack
 from src.studio.model_routing import ModelEndpointSpec
@@ -590,9 +596,107 @@ class FakeVisionCriticPort(_QueueFakeBase[VisualCritiqueVerdict, VisionCriticCal
         )
 
 
+# Frozen telemetry entry recorded by FakeArtifactStorePort.save_bytes.
+@dataclass(frozen=True)
+class ArtifactSaveCall:
+    """Recorded save invocation on `FakeArtifactStorePort`."""
+
+    session_id: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    sha256: str
+    version: int
+    metadata: tuple[tuple[str, str], ...]
+
+
+# Validate session_id and POSIX filename segments inside hermetic FakeArtifactStorePort.
+def _check_fake_artifact_key(session_id: str, filename: str) -> None:
+    """Reject blank, traversal, backslash, or NUL artifact identifiers."""
+    if not session_id.strip() or any(c in session_id for c in ("/", "\\", "\x00", "..")):
+        raise StudioError(f"Invalid fake artifact session_id: {session_id!r}")
+    if (
+        not filename.strip()
+        or filename.startswith("/")
+        or filename.endswith("/")
+        or any(c in filename for c in ("\\", "\x00"))
+        or any(seg in {"", ".", ".."} for seg in filename.split("/"))
+    ):
+        raise StudioError(f"Invalid fake artifact filename: {filename!r}")
+
+
+# Fake 7: Stateful in-memory versioned artifact store double.
+class FakeArtifactStorePort:
+    """In-memory `ArtifactStorePort` keeping monotonic 0-based versions and call log."""
+
+    def __init__(self) -> None:
+        """Initialize empty versioned blob store and call-history list."""
+        self._blobs: dict[
+            tuple[str, str], list[tuple[bytes, str, tuple[tuple[str, str], ...]]]
+        ] = {}
+        self.calls: list[ArtifactSaveCall] = []
+
+    async def save_bytes(
+        self,
+        *,
+        session_id: str,
+        filename: str,
+        data: bytes,
+        mime_type: str,
+        metadata: Mapping[str, str] | None = None,
+    ) -> ArtifactRef:
+        """Store `data` as the next version and return an `ArtifactRef`."""
+        _check_fake_artifact_key(session_id, filename)
+        mime = mime_type.strip().lower()
+        if not mime:
+            raise StudioError("FakeArtifactStorePort.save_bytes requires non-blank mime_type.")
+        meta = tuple(sorted((str(k), str(v)) for k, v in (metadata or {}).items()))
+        bucket = self._blobs.setdefault((session_id, filename), [])
+        ver = len(bucket)
+        digest = hashlib.sha256(data).hexdigest()
+        bucket.append((bytes(data), mime, meta))
+        self.calls.append(
+            ArtifactSaveCall(session_id, filename, mime, len(data), digest, ver, meta)
+        )
+        return ArtifactRef(session_id, filename, ver, mime, len(data), digest, meta)
+
+    async def load_bytes(
+        self,
+        *,
+        session_id: str,
+        filename: str,
+        version: int | None = None,
+    ) -> tuple[bytes, str] | None:
+        """Return `(bytes, mime_type)` for latest or explicit `version`, else `None`."""
+        _check_fake_artifact_key(session_id, filename)
+        if version is not None and (isinstance(version, bool) or version < 0):
+            raise StudioError(f"Invalid artifact version: {version!r}")
+        bucket = self._blobs.get((session_id, filename))
+        if not bucket:
+            return None
+        idx = len(bucket) - 1 if version is None else version
+        if idx >= len(bucket):
+            return None
+        payload, mime, _ = bucket[idx]
+        return payload, mime
+
+    async def list_artifacts(self, *, session_id: str) -> tuple[str, ...]:
+        """Return sorted logical artifact filenames stored under `session_id`."""
+        _check_fake_artifact_key(session_id, "placeholder")
+        return tuple(sorted(fname for sid, fname in self._blobs if sid == session_id))
+
+    async def list_versions(self, *, session_id: str, filename: str) -> tuple[int, ...]:
+        """Return sorted 0-based version integers saved for `(session_id, filename)`."""
+        _check_fake_artifact_key(session_id, filename)
+        bucket = self._blobs.get((session_id, filename), [])
+        return tuple(range(len(bucket)))
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
+    "ArtifactSaveCall",
     "AudioTranscriptionCall",
+    "FakeArtifactStorePort",
     "FakeAudioTranscriptionPort",
     "FakeRendererPort",
     "FakeSceneCoderPort",
