@@ -1,0 +1,212 @@
+export type AspectProfile = "LANDSCAPE_16X9" | "PORTRAIT_9X16";
+export type ScriptDirection = "LTR" | "RTL";
+
+export interface LucidiaPalette {
+  readonly name: string;
+  readonly background: string;
+  readonly surface: string;
+  readonly surface_alt: string;
+  readonly border: string;
+  readonly text_primary: string;
+  readonly text_secondary: string;
+  readonly accent_primary: string;
+  readonly accent_secondary: string;
+  readonly accent_positive: string;
+  readonly accent_warning: string;
+  readonly code_formatter_style: string;
+  readonly footer_bg: string;
+  readonly footer_text: string;
+}
+
+export const EDITORIAL_LIGHT: LucidiaPalette = {
+  name: "editorial_light",
+  background: "#FAF7F2",
+  surface: "#FFFFFF",
+  surface_alt: "#F3EFE6",
+  border: "#D6CFC2",
+  text_primary: "#1E293B",
+  text_secondary: "#475569",
+  accent_primary: "#2563EB",
+  accent_secondary: "#D97706",
+  accent_positive: "#059669",
+  accent_warning: "#D97706",
+  code_formatter_style: "monokai",
+  footer_bg: "#F3EFE6",
+  footer_text: "#1E293B",
+};
+
+export const STUDIO_DARK: LucidiaPalette = {
+  name: "studio_dark",
+  background: "#0B1120",
+  surface: "#0F172A",
+  surface_alt: "#1E293B",
+  border: "#334155",
+  text_primary: "#F8FAFC",
+  text_secondary: "#E2E8F0",
+  accent_primary: "#38BDF8",
+  accent_secondary: "#818CF8",
+  accent_positive: "#34D399",
+  accent_warning: "#FBBF24",
+  code_formatter_style: "monokai",
+  footer_bg: "#0F172A",
+  footer_text: "#E2E8F0",
+};
+
+export function resolvePalette(
+  palette?: LucidiaPalette | string | null,
+): LucidiaPalette {
+  if (!palette) {
+    return STUDIO_DARK;
+  }
+  if (typeof palette !== "string") {
+    return palette;
+  }
+  const key = palette.trim().toLowerCase().replace(/-/g, "_");
+  if (key === "editorial" || key === "editorial_light" || key === "light") {
+    return EDITORIAL_LIGHT;
+  }
+  if (key === "studio" || key === "studio_dark" || key === "dark") {
+    return STUDIO_DARK;
+  }
+  return STUDIO_DARK;
+}
+
+export interface SafeZone {
+  readonly paddingX: number;
+  readonly paddingTop: number;
+  readonly paddingBottom: number;
+  readonly headerHeight: number;
+  readonly footerHeight: number;
+}
+
+export const ASPECT_DIMENSIONS: Record<
+  AspectProfile,
+  { readonly width: number; readonly height: number }
+> = {
+  LANDSCAPE_16X9: { width: 1920, height: 1080 },
+  PORTRAIT_9X16: { width: 1080, height: 1920 },
+};
+
+export const SAFE_ZONES: Record<AspectProfile, SafeZone> = {
+  LANDSCAPE_16X9: {
+    paddingX: 96,
+    paddingTop: 56,
+    paddingBottom: 72,
+    headerHeight: 88,
+    footerHeight: 54,
+  },
+  PORTRAIT_9X16: {
+    paddingX: 72,
+    paddingTop: 120,
+    paddingBottom: 220,
+    headerHeight: 112,
+    footerHeight: 58,
+  },
+};
+
+export interface WordTiming {
+  readonly word: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface BeatSpan {
+  readonly beat_id: string;
+  readonly start_seconds: number;
+  readonly end_seconds: number;
+}
+
+export interface AlignmentTrack {
+  readonly locale: string;
+  readonly words: readonly WordTiming[];
+  readonly total_duration_seconds: number;
+  readonly beat_spans?: readonly BeatSpan[];
+}
+
+export interface SceneInputProps {
+  readonly sceneId: string;
+  readonly locale: string;
+  readonly direction: ScriptDirection;
+  readonly fontFamily: string;
+  readonly codeFontFamily: string;
+  readonly aspectProfile: AspectProfile;
+  readonly palette: string | LucidiaPalette;
+  readonly attributionFooter: string;
+  readonly strings: Readonly<Record<string, string>>;
+  readonly alignment: AlignmentTrack;
+  readonly fps: number;
+}
+
+export interface BeatClock {
+  readonly fps: number;
+  readonly totalFrames: number;
+  readonly secToFrame: (seconds: number) => number;
+  readonly beatWindow: (beatId: string) => {
+    readonly from: number;
+    readonly durationInFrames: number;
+  };
+  readonly wordFrame: (word: string, occurrence?: number) => number;
+  readonly progressAtFrame: (frame: number) => number;
+}
+
+export function createBeatClock(
+  alignment: AlignmentTrack,
+  fps: number,
+): BeatClock {
+  const safeFps = Math.max(1, fps);
+  const totalSec = Math.max(0.5, alignment.total_duration_seconds);
+  const totalFrames = Math.max(1, Math.ceil(totalSec * safeFps));
+
+  const secToFrame = (seconds: number): number => {
+    return Math.max(0, Math.round(seconds * safeFps));
+  };
+
+  const beatWindow = (
+    beatId: string,
+  ): { readonly from: number; readonly durationInFrames: number } => {
+    const spans = alignment.beat_spans ?? [];
+    const match = spans.find((span) => span.beat_id === beatId);
+    if (!match) {
+      return { from: 0, durationInFrames: totalFrames };
+    }
+    const from = Math.min(totalFrames - 1, secToFrame(match.start_seconds));
+    const end = Math.max(from + 1, Math.min(totalFrames, secToFrame(match.end_seconds)));
+    return { from, durationInFrames: Math.max(1, end - from) };
+  };
+
+  const wordFrame = (word: string, occurrence = 1): number => {
+    const needle = word.trim().toLowerCase();
+    let seen = 0;
+    for (const entry of alignment.words) {
+      if (entry.word.trim().toLowerCase() === needle) {
+        seen += 1;
+        if (seen === occurrence) {
+          return secToFrame(entry.start);
+        }
+      }
+    }
+    return 0;
+  };
+
+  const progressAtFrame = (frame: number): number => {
+    return Math.min(1, Math.max(0, frame / totalFrames));
+  };
+
+  return {
+    fps: safeFps,
+    totalFrames,
+    secToFrame,
+    beatWindow,
+    wordFrame,
+    progressAtFrame,
+  };
+}
+
+export function createStringLookup(
+  strings: Readonly<Record<string, string>>,
+): (key: string) => string {
+  return (key: string): string => {
+    const value = strings[key];
+    return typeof value === "string" ? value : key;
+  };
+}
