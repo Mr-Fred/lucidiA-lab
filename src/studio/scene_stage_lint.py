@@ -174,6 +174,14 @@ def _collect_bindings(
     _scan_direct_bindings(tree.body, aliases, mod_s, mod_g, allow_self=False)
 
     def _reg(fn: _FnNode, os: set[str], og: set[str], *, allow_self: bool) -> None:
+        """Register scoped string and stage bindings for one function node.
+
+        Args:
+            fn: Function AST node whose body is scanned for bindings.
+            os: Outer string-table variable/attribute bindings visible to `fn`.
+            og: Outer stage variable/attribute bindings visible to `fn`.
+            allow_self: Whether `self.*` assignments should be recorded.
+        """
         a = fn.args
         ps = {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)}
         ps.update(x.arg for x in (a.vararg, a.kwarg) if x)
@@ -215,10 +223,18 @@ def _iter_scoped_nodes(
         yield from _iter_scoped_nodes(ch, ns, ng, fn_b)
 
 
-# Return True when `expr` is a raw string literal or `<strings>.get(...)` call.
+# Return True when `expr` is a raw string literal, `.get(...)`, or `strings["..."]` subscript.
 def _is_raw_text_expr(expr: ast.AST | None, string_vars: set[str]) -> bool:
     """Return True if `expr` evaluates directly to text instead of a Manim mobject."""
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return True
+    # Match `strings["key"]` subscripts matching `LocaleStringTable.__getitem__`.
+    if (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.slice, ast.Constant)
+        and isinstance(expr.slice.value, str)
+        and (_target_key(expr.value) or "") in string_vars
+    ):
         return True
     fn = expr.func if isinstance(expr, ast.Call) else None
     return (
@@ -344,7 +360,15 @@ class _DupTracker:
         self.stack: frozenset[str] = frozenset({"construct"})
 
     def _skey(self, expr: ast.AST) -> str | None:
-        """Return stripped localization key when `expr` is `<string_var>.get('<key>')`."""
+        """Return stripped key when `expr` is `<str_var>.get('<k>')` or `<str_var>['<k>']`."""
+        # Support `LocaleStringTable.__getitem__` subscript syntax alongside `.get(...)`.
+        if (
+            isinstance(expr, ast.Subscript)
+            and self.st.roles.get(_target_key(expr.value) or "") == "str"
+            and isinstance(expr.slice, ast.Constant)
+            and isinstance(expr.slice.value, str)
+        ):
+            return expr.slice.value.strip() or None
         if not isinstance(expr, ast.Call) or not expr.args:
             return None
         fn, a0 = expr.func, expr.args[0]
@@ -649,6 +673,17 @@ def _check_beat_duplication(tree: ast.Module, aliases: dict[str, str], issues: l
         }
         if (cfn := methods.get("construct")) is not None:
             tr = _DupTracker(aliases, methods)
+            # Walk `setup()` first so `self.*` roles/refs persist into `construct()` cleanly.
+            if (sfn := methods.get("setup")) is not None:
+                tr.stack = frozenset({"setup", "construct"})
+                tr._walk_stmts(sfn.body)
+                tr.st = tr.st.clone(only_self=True)
+                tr.st.roles = {
+                    "strings": "str",
+                    "clock": "clk",
+                    **{k: v for k, v in tr.st.roles.items() if k.startswith("self.")},
+                }
+                tr.stack = frozenset({"construct"})
             tr._walk_stmts(cfn.body)
             issues.extend(tr.issues)
 

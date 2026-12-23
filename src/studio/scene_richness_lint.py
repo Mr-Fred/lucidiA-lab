@@ -99,7 +99,14 @@ class _ScopeEnv:
     icon_above: set[str] = field(default_factory=set)
 
     def spawn(self, extra_stage: set[str]) -> _ScopeEnv:
-        """Create child scope retaining only `self.*` entries plus `extra_stage`."""
+        """Create child scope retaining only `self.*` entries plus `extra_stage`.
+
+        Args:
+            extra_stage: Stage variable names bound to the callee's parameters.
+
+        Returns:
+            Isolated child `_ScopeEnv` initialized with `self.*` entries and `extra_stage`.
+        """
         sf = "self."
         return _ScopeEnv(
             {k for k in self.stage_vars if k.startswith(sf)} | extra_stage,
@@ -110,7 +117,11 @@ class _ScopeEnv:
         )
 
     def merge_self_from(self, child: _ScopeEnv) -> None:
-        """Propagate `self.*` mutations from `child` back into this caller scope."""
+        """Propagate `self.*` mutations from `child` back into this caller scope.
+
+        Args:
+            child: Callee `_ScopeEnv` whose `self.*` updates should merge into this scope.
+        """
         sf = "self."
         self.stage_vars.update(k for k in child.stage_vars if k.startswith(sf))
         self.var_flags.update({k: v for k, v in child.var_flags.items() if k.startswith(sf)})

@@ -562,7 +562,13 @@ def _check_kit_arg_types(
 def propagate_helper_bindings(
     methods: dict[str, _FnNode], aliases: dict[str, str], fn_b: dict[int, tuple[set[str], set[str]]]
 ) -> None:
-    """Propagate string/stage bindings from callers to `self.<helper>` parameters transitively."""
+    """Propagate string/stage bindings from callers to `self.<helper>` parameters transitively.
+
+    Args:
+        methods: Mapping of scene method names to parsed function AST nodes.
+        aliases: Mapping of local imported names to canonical `lucidia_manim_kit` symbols.
+        fn_b: Per-function `id(fn) -> (string_vars, stage_vars)` binding map updated in place.
+    """
     q: list[str] = [n for n in ("setup", "construct") if n in methods]
     q.extend(n for n in methods if n not in q)
     while q:

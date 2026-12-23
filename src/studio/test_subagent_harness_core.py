@@ -836,3 +836,74 @@ def test_self_attrs_helper_propagation_chained_group_subscript_and_richness() ->
     )
     assert not rep_recheck.passed
     assert any("Bad key 'nonexistent_key'" in iss for iss in rep_recheck.issues)
+
+
+# Regression test: setup() self.* R3 tracking and strings['k'] subscript parity.
+def test_setup_self_r3_and_subscript_duplication_raw_present() -> None:
+    """Catch setup()-initialized R3 duplication/recycling and strings['k'] lint traps."""
+    # 1. setup(self) binds self.stage/self.strings plus a local `tmp` that must not leak.
+    setup_r3_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class SetupR3Scene(MovingCameraScene):\n"
+        "    def setup(self) -> None:\n"
+        "        super().setup()\n"
+        "        self.layout, self.clock, self.strings, self.font = load_scene_workspace(\n"
+        "            aspect='LANDSCAPE_16X9'\n"
+        "        )\n"
+        "        self.stage = CameraStage(self, layout=self.layout, font_profile=self.font)\n"
+        "        tmp = self.strings.get('b1_b')\n"
+        "        _ = tmp\n"
+        "    def construct(self) -> None:\n"
+        "        tmp = self.strings.get('b2_h')\n"
+        "        c1 = feature_cards(\n"
+        "            [(self.strings.get('b1_t'), self.strings.get('b1_b'))],\n"
+        "            layout=self.layout, font_profile=self.font,\n"
+        "        )\n"
+        "        self.stage.present(c1, header=self.strings.get('b1_t'), cue_times=[0.2])\n"
+        "        c2 = feature_cards(\n"
+        "            [(tmp, self.strings.get('b1_b'))],\n"
+        "            layout=self.layout, font_profile=self.font,\n"
+        "        )\n"
+        "        self.stage.present(c2, header=self.strings.get('b2_t'))\n"
+        "        self.stage.hold_until(self.clock.total_duration)\n"
+    )
+    # R3 must flag Beat 1 header/body duplication and Beat 2 recycling from setup()-bound self.*.
+    rep_setup = lint_scene_candidate(
+        setup_r3_scene,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_t", "b1_b", "b2_h", "b2_t"),
+    )
+    j_setup = "\n".join(rep_setup.issues)
+    assert not rep_setup.passed
+    assert "Duplicate header-vs-body text (strings.get('b1_t'))" in j_setup
+    assert "Recycled text (strings.get('b1_b')) in Beat 2" in j_setup
+    assert "b2_h" not in j_setup
+
+    # 2. strings['k'] subscript triggers both R3 duplication and raw-string present() rejection.
+    subscript_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class SubscriptParityScene(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, strings, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        stage = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        cards = feature_cards(\n"
+        "            [(strings['k1'], strings['k2'])], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        stage.present(cards, header=strings['k1'], cue_times=[0.2])\n"
+        "        stage.present(strings['k3'], header=strings['k4'])\n"
+        "        stage.hold_until(clk.total_duration)\n"
+    )
+    # Verify both subscript R3 header/body check and raw content rejection fire together.
+    rep_sub = lint_scene_candidate(
+        subscript_scene,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("k1", "k2", "k3", "k4"),
+    )
+    j_sub = "\n".join(rep_sub.issues)
+    assert not rep_sub.passed
+    assert "Duplicate header-vs-body text (strings.get('k1'))" in j_sub
+    assert "stage.present(content) requires a Manim mobject" in j_sub
