@@ -36,8 +36,8 @@ flowchart LR
 
 | PR | Branch | Scope |
 | :--- | :--- | :--- |
-| **PR A1** | `feat/remotion-pure-linter-and-kit` | This design spec (`0011`), hardened `validate_js_scene_source`, pure `src/studio/remotion_linter.py` wired into `scene_linter.py`, style-aware `scene.tsx` artifact persistence in `graph_artifacts.py`, clean-room `lucidia_remotion_kit/`, purity lock update (`17 -> 18`), and hermetic unit/parity tests. |
-| **PR A2** | `feat/remotion-renderer-adapter` | Extract engine-agnostic `src/adapters/ffmpeg_media_finalizer.py` from `manim_renderer_adapter.py`, add `RemotionRendererAdapter` + `StyleDispatchRendererAdapter` behind `RendererPort` (`480p@15fps` preview → `1080p@60fps` final), and wire `--style REMOTION_MOTION` in `studio_cli_runner.py`. |
+| **PR A1** | `feat/remotion-pure-linter-and-kit` | This design spec (`0011`), `.gitignore` (`node_modules/`), hardened `validate_js_scene_source`, pure `src/studio/remotion_linter.py` wired into `scene_linter.py`, style-aware `scene.tsx` artifact persistence in `graph_artifacts.py`, clean-room `lucidia_remotion_kit/`, purity lock update (`17 -> 18`), and hermetic unit/parity tests. |
+| **PR A2** | `feat/remotion-renderer-adapter` | Extract engine-agnostic `src/adapters/ffmpeg_media_finalizer.py` from `manim_renderer_adapter.py`, add `RemotionRendererAdapter` (defaulting to `--gl=swangle` on headless Linux) + `StyleDispatchRendererAdapter` behind `RendererPort` (`480p@15fps` preview → `1080p@60fps` final), wire `--style REMOTION_MOTION` in `studio_cli_runner.py`, and update Colab notebook Chromium/Remotion bootstrap (`Cell 2` & `Cell 5`). |
 | **PR A3** | `feat/remotion-coder-agent-slice` | Add isolated Layer 2 slice `src/adapters/agents/remotion_coder/` (`config.toml`, `prompt.md`, `schemas.py`, `tools.py`, `agent.py`, `skills/remotion-scene-coder/`), dispatch `REMOTION_MOTION` in `StudioLlmAdapter`, update `test_antipatterns.py`, and verify end-to-end ADK Stage A/B/C dry-runs (`16:9` & `9:16`, `fr-FR` + `en-US` reuse). |
 
 ---
@@ -78,3 +78,22 @@ The Remotion kit lives under `lucidia_remotion_kit/` as a standalone private Typ
 4. **Verification:**
    - All Python checks (`ruff check`, `ruff format --check`, `mypy --strict src`, `mypy src lucidia_manim_kit lucidia_tool.py`, `pytest -q`) remain hermetic (`< 2s`, zero real sockets).
    - Live parity tests verify `lucidia_remotion_kit/src/kit/index.ts`, `icons.tsx`, and `tokens.ts` stay synchronized with Python constants, and `GeneratedScene.tsx` passes both `validate_js_scene_source` and `lint_remotion_source`.
+
+---
+
+## 5. Colab Ubuntu 24.04 Runtime & Notebook Prerequisites (PR A2 / PR A3)
+
+Live verification on Colab's base Ubuntu 24.04 runtime identified the following requirements for Remotion's bundled `chrome-headless-shell` and the runbook's fail-closed `git:clean_tree` gates:
+
+1. **Clean-Tree & Lockfile Hygiene:**
+   - `.gitignore` ignores `node_modules/`, `lucidia_remotion_kit/out/`, and `*.tsbuildinfo` so Cell 5 / Cell 11 `git:clean_tree` assertions in `notebooks/colab_gpu_studio_runbook.ipynb` are not tripped after `npm install`.
+   - Generate and commit `lucidia_remotion_kit/package-lock.json` via real `npm install --package-lock-only` on a Node 20+ machine or Colab so Colab/CI can run deterministic `npm ci`. Until the lockfile is committed, use `npm install --no-package-lock` to avoid untracked lockfile drift.
+2. **Cell 2 (`APT_PACKAGES`):**
+   - `libcairo2-dev` and `libpango1.0-dev` do not pull in the ATK/X11 libraries required by `chrome-headless-shell`. Add:
+     `libatk1.0-0`, `libatk-bridge2.0-0`, `libatspi2.0-0`, `libxcomposite1`, `libxdamage1`, `libgbm1`, `libnss3`, `libxfixes3`, `libxrandr2`, and `fonts-noto-core`.
+3. **Cell 2 & Cell 5 Bootstrap / Preflight:**
+   - Pass `-e lucidia_remotion_kit/node_modules` to Cell 2's `git clean -fd` step so re-running Cell 2 preserves installed packages and the cached headless browser.
+   - Run `npm ci` and `npx remotion browser ensure` inside `lucidia_remotion_kit/`, and add `node`/`npx` checks to Cell 5's preflight gate.
+4. **`RemotionRendererAdapter` (PR A2):**
+   - Default to `--gl=swangle` on headless Linux containers without a display server so WebGL/canvas frames render reliably.
+   - Surface an actionable hint listing the missing ATK/X11 shared libraries whenever `chrome-headless-shell` fails to launch.
