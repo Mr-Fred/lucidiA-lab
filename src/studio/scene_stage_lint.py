@@ -9,12 +9,12 @@ from __future__ import annotations
 import ast
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
 from lucidia_manim_kit.palettes import SUPPORTED_LUCIDE_ICONS
-from src.studio.scene_contract_lint import lint_scene_contracts
+from src.studio.scene_contract_lint import lint_scene_contracts, propagate_helper_bindings
 
 
 # Split whitespace-separated identifier tokens into a frozenset concisely.
@@ -23,13 +23,9 @@ def _ws(raw: str) -> frozenset[str]:
     return frozenset(re.findall(r"\S+", raw))
 
 
-# Pictograph/emoji Unicode ranges dropped silently by Noto Sans.
-_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 # Pango XML tag stripper used solely for `MarkupText` and `markup_highlight`.
 _PANGO_TAG_RE = re.compile(r"<[^>]+>")
 _OUTER_PUNCT = ".,:;!?-\u2013\u2014\"'()[]"
-_ARROW_CALLS = _ws("Arrow CurvedArrow DoubleArrow")
-_ARROW_KW_NAMES = _ws("start end start_point end_point")
 
 # Public kit symbols recognized when collecting `from lucidia_manim_kit import ...`.
 _KIT_SYMBOLS = _ws(
@@ -45,10 +41,6 @@ _STAGE_MOTION_METHODS = _ws(
 )
 _STANDALONE_MOTION_CALLS = _ws("animate_flow highlight_code_lines morph_beat spotlight_sequence")
 _MANIM_MOTION_CALLS = _ws("Create GrowArrow LaggedStart Write")
-_STAGE_ACTION_METHODS = _ws(
-    "animate_flow dock_and_zoom focus_zoom highlight_code_lines hold hold_until "
-    "morph_beat present reveal_vdict_part spotlight spotlight_sequence step_reveal"
-)
 # Constructor/kit names that return Manim mobjects rather than plain strings.
 _MOBJECT_CALLS = _ws(
     "Circle Group MarkupText Rectangle RoundedRectangle Text VDict VGroup "
@@ -75,24 +67,33 @@ _SKIP_TEXT_CALLS = _ws(
     "resolve_cue_times resolve_palette spotlight_sequence"
 )
 _PLAY_ADD_ANIMS = _ws("Create FadeIn Write")
+_FN_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
 type _FnNode = ast.FunctionDef | ast.AsyncFunctionDef
 type _TextRef = tuple[Literal["key", "lit"], str]
+
+
+# Return identifier name for `Name` or `'self.<attr>'` for `self` attribute access.
+def _target_key(node: ast.AST | None) -> str | None:
+    """Return `'self.<attr>'` for `self` attribute access or identifier name for `Name`."""
+    if isinstance(node, ast.Name):
+        return node.id
+    is_self = isinstance(node, ast.Attribute) and getattr(node.value, "id", None) == "self"
+    return f"self.{node.attr}" if is_self and isinstance(node, ast.Attribute) else None
 
 
 # Return True when `expr` calls a Manim or kit constructor returning a mobject.
 def _is_mobject_call(expr: ast.AST, aliases: dict[str, str]) -> bool:
     """Return True if `expr` constructs a Manim mobject instead of a plain string."""
-    if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Name):
-        return False
-    return aliases.get(expr.func.id, expr.func.id) in _MOBJECT_CALLS
+    fn = expr.func if isinstance(expr, ast.Call) else None
+    return isinstance(fn, ast.Name) and aliases.get(fn.id, fn.id) in _MOBJECT_CALLS
 
 
 # Flag hardcoded UI prose string literals (>=4 chars with letters) bypassing `strings.get(...)`.
 def _flag_prose(node: ast.AST | None, lineno: int, ctx: str, issues: list[str]) -> None:
     """Append hardcoded-UI-string issue if `node` is a prose string constant."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        stripped = node.value.strip()
-        if len(stripped) >= 4 and any(ch.isalpha() for ch in stripped):
+        s = node.value.strip()
+        if len(s) >= 4 and any(ch.isalpha() for ch in s):
             msg = f"Hardcoded UI string {node.value!r} in {ctx}; use strings.get('<key>')."
             issues.append(f"[L{lineno}] {msg}")
 
@@ -119,28 +120,99 @@ def _collect_kit_aliases(tree: ast.Module) -> dict[str, str]:
     return aliases
 
 
-# Track local variable names bound to `strings` and `BeatStage` instances.
-def _collect_bindings(tree: ast.Module, aliases: dict[str, str]) -> tuple[set[str], set[str]]:
-    """Return `(string_table_vars, stage_vars)` from workspace and BeatStage assigns."""
-    string_vars: set[str] = set()
-    stage_vars: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+# Scan statements in one scope (without crossing nested defs) for strings/stage bindings.
+def _scan_direct_bindings(
+    stmts: Sequence[ast.stmt],
+    aliases: dict[str, str],
+    s_v: set[str],
+    g_v: set[str],
+    *,
+    allow_self: bool,
+) -> None:
+    """Record direct `load_scene_workspace`, stage, and alias assignments from `stmts`."""
+    for st in stmts:
+        if isinstance(st, (*_FN_TYPES, ast.ClassDef)):
             continue
-        if not isinstance(fn := node.value.func, ast.Name):
-            continue
-        canon = aliases.get(fn.id)
-        if canon == "load_scene_workspace" and len(node.targets) == 1:
-            tgt = node.targets[0]
+        if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
+            tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
+            val = st.value
+            fn = val.func if isinstance(val, ast.Call) else None
+            canon = aliases.get(fn.id, "") if isinstance(fn, ast.Name) else ""
+            t0 = tgts[0] if len(tgts) == 1 else None
             if (
-                isinstance(tgt, (ast.Tuple, ast.List))
-                and len(tgt.elts) >= 3
-                and isinstance(tgt.elts[2], ast.Name)
+                canon == "load_scene_workspace"
+                and isinstance(t0, (ast.Tuple, ast.List))
+                and len(t0.elts) >= 3
             ):
-                string_vars.add(tgt.elts[2].id)
-        elif canon in _STAGE_CLASSES:
-            stage_vars.update(t.id for t in node.targets if isinstance(t, ast.Name))
-    return string_vars, stage_vars
+                if (sk := _target_key(t0.elts[2])) and (allow_self or not sk.startswith("self.")):
+                    s_v.add(sk)
+                continue
+            rk = _target_key(val)
+            for t in tgts:
+                if (tk := _target_key(t)) and (allow_self or not tk.startswith("self.")):
+                    if canon in _STAGE_CLASSES or rk in g_v:
+                        g_v.add(tk)
+                    if rk in s_v:
+                        s_v.add(tk)
+        else:
+            # Recurse into compound statement blocks without crossing nested defs.
+            subs = [getattr(st, f, ()) for f in ("body", "orelse", "finalbody")]
+            subs.extend(h.body for h in getattr(st, "handlers", ()))
+            for sub in subs:
+                if sub:
+                    _scan_direct_bindings(sub, aliases, s_v, g_v, allow_self=allow_self)
+
+
+# Collect per-function and per-class scoped `strings` and `BeatStage` bindings.
+def _collect_bindings(
+    tree: ast.Module, aliases: dict[str, str]
+) -> tuple[set[str], set[str], dict[int, tuple[set[str], set[str]]]]:
+    """Return `(mod_str, mod_stg, fn_bindings)` scoped per function and class."""
+    mod_s: set[str] = set()
+    mod_g: set[str] = set()
+    fn_b: dict[int, tuple[set[str], set[str]]] = {}
+    _scan_direct_bindings(tree.body, aliases, mod_s, mod_g, allow_self=False)
+
+    def _reg(fn: _FnNode, os: set[str], og: set[str], *, allow_self: bool) -> None:
+        a = fn.args
+        ps = {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)}
+        ps.update(x.arg for x in (a.vararg, a.kwarg) if x)
+        fs, fg = {k for k in os if k not in ps}, {k for k in og if k not in ps}
+        _scan_direct_bindings(fn.body, aliases, fs, fg, allow_self=allow_self)
+        fn_b[id(fn)] = (fs, fg)
+
+    for stmt in tree.body:
+        if isinstance(stmt, _FN_TYPES):
+            _reg(stmt, mod_s, mod_g, allow_self=False)
+        elif isinstance(stmt, ast.ClassDef):
+            fns = [f for f in stmt.body if isinstance(f, _FN_TYPES)]
+            cs: set[str] = set()
+            cg: set[str] = set()
+            # Scan class methods first so `self.*` bindings apply across the Scene class.
+            for m in fns:
+                ts, tg = set(mod_s), set(mod_g)
+                _scan_direct_bindings(m.body, aliases, ts, tg, allow_self=True)
+                cs.update(k for k in ts if k.startswith("self."))
+                cg.update(k for k in tg if k.startswith("self."))
+            for m in fns:
+                _reg(m, mod_s | cs, mod_g | cg, allow_self=True)
+            propagate_helper_bindings({f.name: f for f in fns}, aliases, fn_b)
+        if isinstance(stmt, (*_FN_TYPES, ast.ClassDef)):
+            for sub in ast.walk(stmt):
+                if isinstance(sub, _FN_TYPES) and id(sub) not in fn_b:
+                    _reg(sub, mod_s, mod_g, allow_self=isinstance(stmt, ast.ClassDef))
+    return mod_s, mod_g, fn_b
+
+
+# Yield `(node, string_vars, stage_vars)` for every AST node in `tree` under active scope.
+def _iter_scoped_nodes(
+    node: ast.AST, cs: set[str], cg: set[str], fn_b: dict[int, tuple[set[str], set[str]]]
+) -> Iterator[tuple[ast.AST, set[str], set[str]]]:
+    """Traverse `node` yielding each node paired with its lexical/class-scoped bindings."""
+    yield (node, cs, cg)
+    ns, ng = fn_b.get(id(node), (cs, cg)) if isinstance(node, _FN_TYPES) else (cs, cg)
+    for ch in ast.iter_child_nodes(node):
+        yield from _iter_scoped_nodes(ch, ns, ng, fn_b)
 
 
 # Return True when `expr` is a raw string literal or `<strings>.get(...)` call.
@@ -152,47 +224,48 @@ def _is_raw_text_expr(expr: ast.AST | None, string_vars: set[str]) -> bool:
     return (
         isinstance(fn, ast.Attribute)
         and fn.attr == "get"
-        and getattr(fn.value, "id", "") in string_vars
+        and (_target_key(fn.value) or "") in string_vars
     )
 
 
 # Check shape, types, duplicates, and hardcoded prose in `feature_cards` or `architecture_dag`.
 def _check_pair_sequence(
-    seq_node: ast.AST | None, canon: str, lineno: int, aliases: dict[str, str], issues: list[str]
+    seq_node: ast.AST | None, canon: str, ln: int, aliases: dict[str, str], issues: list[str]
 ) -> None:
     """Flag malformed items, mobject/non-str values, duplicates, and hardcoded prose."""
     if not isinstance(seq_node, (ast.List, ast.Tuple)):
         return
     # For architecture_dag, inspect ONLY label index 1 for prose so ASCII node_id stays allowed.
-    prose_indices = (0, 1) if canon == "feature_cards" else (1,)
+    prose_idx = (0, 1) if canon == "feature_cards" else (1,)
     for elt in seq_node.elts:
         if not isinstance(elt, (ast.List, ast.Tuple)) or len(elt.elts) != 2:
-            msg = f"{canon}(...) items must be 2-tuples of strings (never raw strings or 3-tuples)."
-            issues.append(f"[L{lineno}] {msg}")
+            issues.append(
+                f"[L{ln}] {canon}(...) items must be 2-tuples of strings "
+                "(never raw strings or 3-tuples)."
+            )
             continue
         for item in elt.elts:
             if _is_mobject_call(item, aliases):
                 issues.append(
-                    f"[L{lineno}] {canon}(...) expects plain str values "
+                    f"[L{ln}] {canon}(...) expects plain str values "
                     "(e.g. strings.get('<key>')), not Manim mobjects."
                 )
             elif isinstance(item, ast.Constant) and not isinstance(item.value, str):
                 issues.append(
-                    f"[L{lineno}] {canon}(...) items must be strings, "
-                    f"not {type(item.value).__name__}."
+                    f"[L{ln}] {canon}(...) items must be strings, not {type(item.value).__name__}."
                 )
-        for idx in prose_indices:
-            _flag_prose(elt.elts[idx], lineno, f"{canon}(...)", issues)
+        for idx in prose_idx:
+            _flag_prose(elt.elts[idx], ln, f"{canon}(...)", issues)
         if canon == "feature_cards" and ast.dump(elt.elts[0]) == ast.dump(elt.elts[1]):
             issues.append(
-                f"[L{lineno}] feature_cards(...) card title and body repeat the same value; "
+                f"[L{ln}] feature_cards(...) card title and body repeat the same value; "
                 "use distinct keys/strings."
             )
 
 
 # Validate `architecture_dag(..., edges=...)` entries are 2-tuples of node_id strings.
 def _check_dag_edges(
-    edges_node: ast.AST | None, lineno: int, aliases: dict[str, str], issues: list[str]
+    edges_node: ast.AST | None, ln: int, aliases: dict[str, str], issues: list[str]
 ) -> None:
     """Flag non-2-tuple or non-string endpoints passed to `architecture_dag(..., edges=...)`."""
     if not isinstance(edges_node, (ast.List, ast.Tuple)):
@@ -200,8 +273,8 @@ def _check_dag_edges(
     for elt in edges_node.elts:
         if not isinstance(elt, (ast.List, ast.Tuple)) or len(elt.elts) != 2:
             issues.append(
-                f"[L{lineno}] architecture_dag(..., edges=...) items must be 2-tuples of "
-                "node_id strings."
+                f"[L{ln}] architecture_dag(..., edges=...) items must be "
+                "2-tuples of node_id strings."
             )
             continue
         # Reject mobject calls or non-string constants passed as DAG edge endpoints.
@@ -211,79 +284,8 @@ def _check_dag_edges(
             for ep in elt.elts
         ):
             issues.append(
-                f"[L{lineno}] architecture_dag(..., edges=...) endpoints must be node_id strings."
+                f"[L{ln}] architecture_dag(..., edges=...) endpoints must be node_id strings."
             )
-
-
-# Walk statements chronologically to reject trailing `stage.clear_beat()` in `construct()`.
-def _check_trailing_clear_beat(tree: ast.Module, stage_vars: set[str], issues: list[str]) -> None:
-    """Flag a `clear_beat()` appearing after the final `present`/`hold`/`spotlight` call."""
-    if not stage_vars:
-        return
-    # Inspect construct() methods across top-level Scene classes chronologically.
-    constructs = [
-        fn
-        for cls in tree.body
-        if isinstance(cls, ast.ClassDef)
-        for fn in cls.body
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name == "construct"
-    ]
-    for fn in constructs:
-        last_act: tuple[str, int] | None = None
-        for node in ast.walk(fn):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(fn_n := node.func, ast.Attribute)
-                and getattr(fn_n.value, "id", "") in stage_vars
-                and (fn_n.attr == "clear_beat" or fn_n.attr in _STAGE_ACTION_METHODS)
-                and (last_act is None or node.lineno >= last_act[1])
-            ):
-                last_act = (fn_n.attr, node.lineno)
-        if last_act is not None and last_act[0] == "clear_beat":
-            issues.append(
-                f"[L{last_act[1]}] Do NOT call stage.clear_beat() at the end of "
-                "construct(); hold the final beat with stage.hold_until(clock.total_duration)."
-            )
-
-
-# Check universal emoji-glyph and center-anchored arrow traps across all Manim scenes.
-def _check_emoji_and_arrows(tree: ast.Module, issues: list[str]) -> None:
-    """Flag emoji string literals and `Arrow`/`DoubleArrow` endpoints using `.get_center()`."""
-    doc_ids = {
-        id(e.value)
-        for n in ast.walk(tree)
-        if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-        and n.body
-        and isinstance(e := n.body[0], ast.Expr)
-        and isinstance(e.value, ast.Constant)
-        and isinstance(e.value.value, str)
-    }
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and id(node) not in doc_ids
-            and _EMOJI_RE.search(node.value)
-        ):
-            issues.append(
-                f"[L{node.lineno}] Unicode emoji/pictograph glyph in string literal "
-                "(Noto Sans drops emojis); use plain text or vector shapes "
-                "(Circle, Line, RoundedRectangle)."
-            )
-        elif (
-            isinstance(node, ast.Call)
-            and getattr(node.func, "id", getattr(node.func, "attr", "")) in _ARROW_CALLS
-        ):
-            eps = [*node.args[:2], *(k.value for k in node.keywords if k.arg in _ARROW_KW_NAMES)]
-            if any(
-                isinstance(ep, ast.Call) and getattr(ep.func, "attr", "") == "get_center"
-                for ep in eps
-            ):
-                issues.append(
-                    f"[L{node.lineno}] Do NOT connect Arrow/DoubleArrow to .get_center() "
-                    "(clips label text); use architecture_dag(...) or edge anchors "
-                    "(.get_right()/.get_left()/.get_top()/.get_bottom()) with buff=0.18."
-                )
 
 
 # Normalize a UI literal to NFC, collapsed whitespace, and casefolded alphanumeric core.
@@ -312,16 +314,15 @@ class _WalkState:
 
     def clone(self, *, only_self: bool = False) -> _WalkState:
         """Return an isolated snapshot (preserving only `self.*`/globals when `only_self`)."""
-        st = _WalkState(self.beat, set(self.hdr), set(self.body), dict(self.seen))
-        keep = {"strings", "clock"}
-        st.refs = {
-            k: set(v) for k, v in self.refs.items() if not only_self or k.startswith("self.")
-        }
-        st.asts = {k: v for k, v in self.asts.items() if not only_self or k.startswith("self.")}
+        st, sf, keep = (
+            _WalkState(self.beat, set(self.hdr), set(self.body), dict(self.seen)),
+            "self.",
+            {"strings", "clock"},
+        )
+        st.refs = {k: set(v) for k, v in self.refs.items() if not only_self or k.startswith(sf)}
+        st.asts = {k: v for k, v in self.asts.items() if not only_self or k.startswith(sf)}
         st.roles = {
-            k: v
-            for k, v in self.roles.items()
-            if not only_self or k in keep or k.startswith("self.")
+            k: v for k, v in self.roles.items() if not only_self or k in keep or k.startswith(sf)
         }
         return st
 
@@ -342,26 +343,17 @@ class _DupTracker:
         self.st = _WalkState()
         self.stack: frozenset[str] = frozenset({"construct"})
 
-    @staticmethod
-    def _tkey(node: ast.AST | None) -> str | None:
-        """Return variable key for `Name` or `self.<attr>` expressions."""
-        if isinstance(node, ast.Name):
-            return node.id
-        is_self = isinstance(node, ast.Attribute) and getattr(node.value, "id", "") == "self"
-        return f"self.{node.attr}" if is_self and isinstance(node, ast.Attribute) else None
-
     def _skey(self, expr: ast.AST) -> str | None:
         """Return stripped localization key when `expr` is `<string_var>.get('<key>')`."""
         if not isinstance(expr, ast.Call) or not expr.args:
             return None
         fn, a0 = expr.func, expr.args[0]
-        if (
+        role_ok = (
             isinstance(fn, ast.Attribute)
             and fn.attr == "get"
-            and self.st.roles.get(self._tkey(fn.value) or "") == "str"
-            and isinstance(a0, ast.Constant)
-            and isinstance(a0.value, str)
-        ):
+            and self.st.roles.get(_target_key(fn.value) or "") == "str"
+        )
+        if role_ok and isinstance(a0, ast.Constant) and isinstance(a0.value, str):
             return a0.value.strip() or None
         return None
 
@@ -371,7 +363,7 @@ class _DupTracker:
         for sub in ast.walk(expr) if expr is not None else ():
             if key := self._skey(sub):
                 refs.add(("key", key))
-            elif (k := self._tkey(sub)) and k not in vis:
+            elif (k := _target_key(sub)) and k not in vis:
                 refs.update(self.st.refs.get(k, ()))
         return refs
 
@@ -379,7 +371,7 @@ class _DupTracker:
         """Unwrap list/tuple literals or aliased sequence variables into element ASTs."""
         if isinstance(expr, (ast.List, ast.Tuple)):
             return list(expr.elts)
-        if expr is not None and (k := self._tkey(expr)) and k not in vis:
+        if expr is not None and (k := _target_key(expr)) and k not in vis:
             return [e for b in self.st.asts.get(k, ()) for e in self._seq_elts(b, vis | {k})]
         return []
 
@@ -392,18 +384,16 @@ class _DupTracker:
         vis: frozenset[str] = frozenset(),
     ) -> set[_TextRef]:
         """Extract `TextRef`s from a UI text argument (`ui=True`) or mobject expression."""
-        ex, st = self._extract, self.st
+        ex, st, tk = self._extract, self.st, _target_key
         if expr is None:
             return set()
         if key := self._skey(expr):
             return {("key", key)}
         if ui and isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            norm = _normalize_lit(expr.value, strip_markup=mk)
-            return {("lit", norm)} if norm else set()
-        if (k := self._tkey(expr)) and k not in vis:
+            return {("lit", n)} if (n := _normalize_lit(expr.value, strip_markup=mk)) else set()
+        if (k := tk(expr)) and k not in vis:
             out = set(st.refs.get(k, ()))
             if ui:
-                # Follow non-call aliases and `strings.get` bindings for UI text arguments.
                 for b in st.asts.get(k, ()):
                     if not isinstance(b, ast.Call) or self._skey(b):
                         out.update(ex(b, ui=True, mk=mk, vis=vis | {k}))
@@ -417,11 +407,11 @@ class _DupTracker:
             return ex(expr.body, ui=ui, mk=mk, vis=vis) | ex(expr.orelse, ui=ui, mk=mk, vis=vis)
         if not isinstance(expr, ast.Call):
             return self._keys_only(expr, vis) if ui else set()
-        if self._tkey(expr.func) in {f"self.{m}" for m in self.methods if m not in self.stack}:
+        if tk(expr.func) in {f"self.{m}" for m in self.methods if m not in self.stack}:
             return self._trace_helper(expr)
         if isinstance(expr.func, ast.Attribute):
             # Exclude BeatClock calls and propagate refs across chained `.move_to(...)` calls.
-            role = st.roles.get(self._tkey(expr.func.value) or "")
+            role = st.roles.get(tk(expr.func.value) or "")
             return set() if role in {"clk", "stg", "str"} else ex(expr.func.value, vis=vis)
         if not isinstance(expr.func, ast.Name):
             return self._keys_only(expr, vis) if ui else set()
@@ -439,7 +429,7 @@ class _DupTracker:
             refs = {
                 r for e in elts for i in pair[1] if i < len(e.elts) for r in ex(e.elts[i], ui=True)
             }
-            return refs | set(st.refs.get(self._tkey(seq) or "", ()))
+            return refs | set(st.refs.get(tk(seq) or "", ()))
         if canon == "barrier_split":
             args = [_call_arg(expr, 0, "left_title"), _call_arg(expr, 2, "right_title")]
             for p, kw in ((1, "left_items"), (3, "right_items")):
@@ -448,16 +438,17 @@ class _DupTracker:
         if canon in {"code_card", "dim_and_reveal_tex"}:
             return self._keys_only(expr)
         if canon == "VDict":
-            # Exclude VDict keys; inspect only child mobjects.
             a0 = _call_arg(expr, 0, "mapping_or_pairs")
-            if isinstance(a0, ast.Dict):
-                return {r for v in a0.values for r in ex(v)}
-            return {
-                r
-                for e in self._seq_elts(a0)
-                if isinstance(e, (ast.List, ast.Tuple)) and len(e.elts) > 1
-                for r in ex(e.elts[1])
-            }
+            velts: Sequence[ast.expr] = (
+                a0.values
+                if isinstance(a0, ast.Dict)
+                else [
+                    e.elts[1]
+                    for e in self._seq_elts(a0)
+                    if isinstance(e, (ast.List, ast.Tuple)) and len(e.elts) > 1
+                ]
+            )
+            return {r for v in velts for r in ex(v)}
         return self._keys_only(expr, vis) if ui else {r for a in expr.args for r in ex(a)}
 
     def _record(
@@ -494,13 +485,15 @@ class _DupTracker:
         """Inline-trace a `self._helper(...)` call with bound args at its call site."""
         assert isinstance(call.func, ast.Attribute)
         fn = self.methods[call.func.attr]
-        params = [a.arg for a in fn.args.args if a.arg != "self"]
+        params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args) if a.arg != "self"]
         prev, prev_stack = self.st, self.stack
         child = prev.clone(only_self=True)
+        for pname in params:
+            child.roles.pop(pname, None)
         kws = [(kw.arg, kw.value) for kw in call.keywords if kw.arg]
         for pname, arg in [*zip(params, call.args, strict=False), *kws]:
             child.refs[pname] = self._extract(arg)
-            if (k := self._tkey(arg)) and k in prev.roles:
+            if (k := _target_key(arg)) and k in prev.roles:
                 child.roles[pname] = prev.roles[k]
             child.asts[pname] = prev.asts.get(k, (arg,)) if k else (arg,)
         self.st, self.stack = child, prev_stack | {fn.name}
@@ -508,17 +501,17 @@ class _DupTracker:
             ret = self._walk_stmts(fn.body)
         finally:
             self.st, self.stack = prev, prev_stack
-        # Propagate beat progress and `self.*` mutations back to caller.
         prev.beat, prev.seen, prev.hdr, prev.body = child.beat, child.seen, child.hdr, child.body
-        prev.refs.update({k: v for k, v in child.refs.items() if k.startswith("self.")})
-        prev.asts.update({k: v for k, v in child.asts.items() if k.startswith("self.")})
-        prev.roles.update({k: v for k, v in child.roles.items() if k.startswith("self.")})
+        for fld in ("refs", "asts", "roles"):
+            getattr(prev, fld).update(
+                {k: v for k, v in getattr(child, fld).items() if k.startswith("self.")}
+            )
         return ret
 
     def _handle_call(self, call: ast.Call) -> set[_TextRef] | None:
         """Process beat boundaries, mid-beat additions, and helper calls, returning mobject refs."""
         ex, ca, ln = self._extract, _call_arg, call.lineno
-        if self._tkey(call.func) in {f"self.{m}" for m in self.methods if m not in self.stack}:
+        if _target_key(call.func) in {f"self.{m}" for m in self.methods if m not in self.stack}:
             return self._trace_helper(call)
         if isinstance(call.func, ast.Name):
             if self.aliases.get(call.func.id, call.func.id) == "morph_beat":
@@ -529,34 +522,31 @@ class _DupTracker:
             return None
         if not isinstance(call.func, ast.Attribute):
             return None
-        recv, attr = self._tkey(call.func.value) or "", call.func.attr
+        recv, attr = _target_key(call.func.value) or "", call.func.attr
         if self.st.roles.get(recv) == "stg":
             if attr in {"present", "morph_beat"}:
-                # For morph_beat, exclude `outgoing`; only `incoming` and `header` enter Beat `b`.
                 hp, (bp, bkw) = (1, (0, "content")) if attr == "present" else (2, (1, "incoming"))
                 body = ex(ca(call, bp, bkw))
                 self._record(ln, ex(ca(call, hp, "header"), ui=True), body, True)
                 return body
             if attr in {"dock_and_zoom", "step_reveal"}:
-                # Exclude `dock_and_zoom` `primary`; track only `detail` or `step_reveal` `items`.
                 arg = ca(call, 1, "detail") if attr == "dock_and_zoom" else ca(call, 0, "items")
                 added = ex(arg)
                 self._record(ln, set(), added)
                 return added
             return set()
         if recv == "self" and attr in {"add", "play"}:
-            # Attribute newly revealed items from self.add(...) or self.play(FadeIn/Create/Write).
             mobs = list(call.args) if attr == "add" else []
             for a in () if attr == "add" else call.args:
                 if isinstance(a, ast.Call):
                     subs = a.args if getattr(a.func, "id", "") == "LaggedStart" else (a,)
-                    for s in subs:
-                        if (
-                            isinstance(s, ast.Call)
-                            and getattr(s.func, "id", "") in _PLAY_ADD_ANIMS
-                            and s.args
-                        ):
-                            mobs.append(s.args[0])
+                    mobs.extend(
+                        s.args[0]
+                        for s in subs
+                        if isinstance(s, ast.Call)
+                        and getattr(s.func, "id", "") in _PLAY_ADD_ANIMS
+                        and s.args
+                    )
             self._record(ln, set(), {r for m in mobs for r in ex(m)})
             return set()
         return None
@@ -567,19 +557,19 @@ class _DupTracker:
         canon = self.aliases.get(fn.id, fn.id) if fn is not None else ""
         if canon == "load_scene_workspace" and isinstance(tgt, (ast.Tuple, ast.List)):
             for role, el in zip((None, "clk", "str", None), tgt.elts, strict=False):
-                if role is not None and (k := self._tkey(el)):
+                if role is not None and (k := _target_key(el)):
                     self.st.roles[k] = role
             return
         # Route assigned stage/morph/helper calls through `_handle_call` so Check A/B still fire.
         handled = self._handle_call(val) if isinstance(val, ast.Call) else None
         if isinstance(tgt, (ast.Tuple, ast.List)):
             rhs = handled if handled is not None else self._extract(val)
-            for el in tgt.elts:
-                if k := self._tkey(el):
-                    self.st.refs[k] = set(rhs)
-        elif k := self._tkey(tgt):
+            self.st.refs.update({k: set(rhs) for el in tgt.elts if (k := _target_key(el))})
+        elif k := _target_key(tgt):
             if canon in _STAGE_CLASSES:
                 self.st.roles[k] = "stg"
+            elif (vk := _target_key(val)) is not None and vk in self.st.roles:
+                self.st.roles[k] = self.st.roles[vk]
             else:
                 self.st.refs[k] = handled if handled is not None else self._extract(val)
                 self.st.asts[k] = (val,)
@@ -602,8 +592,7 @@ class _DupTracker:
         ch_asts: dict[str, list[ast.AST]] = {}
         for s in states:
             for ref, pb in s.seen.items():
-                if ref not in base.seen or pb < base.seen[ref]:
-                    base.seen[ref] = pb
+                base.seen[ref] = min(pb, base.seen.get(ref, pb))
             base.roles.update(s.roles)
             for k, v in s.refs.items():
                 if v != base.refs.get(k, set()):
@@ -611,9 +600,10 @@ class _DupTracker:
             for k, a in s.asts.items():
                 if a != base.asts.get(k, ()):
                     ch_asts.setdefault(k, []).extend(a)
-        base.beat = (max_b := max((s.beat for s in states), default=base.beat))
-        base.hdr = {r for s in states if s.beat == max_b for r in s.hdr}
-        base.body = {r for s in states if s.beat == max_b for r in s.body}
+        mb = max((s.beat for s in states), default=base.beat)
+        base.beat = mb
+        base.hdr = {r for s in states if s.beat == mb for r in s.hdr}
+        base.body = {r for s in states if s.beat == mb for r in s.body}
         base.refs.update(ch_refs)
         base.asts.update({k: tuple(lst) for k, lst in ch_asts.items()})
         self.st = base
@@ -622,7 +612,6 @@ class _DupTracker:
     def _walk_stmts(self, stmts: Sequence[ast.stmt]) -> set[_TextRef]:
         """Walk statements chronologically and return any `return` mobject refs."""
         ret: set[_TextRef] = set()
-        # Dispatch assignments, calls, returns, conditionals, loops, and try blocks.
         for stmt in stmts:
             if isinstance(stmt, ast.Assign):
                 for tgt in stmt.targets:
@@ -632,23 +621,22 @@ class _DupTracker:
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 self._handle_call(stmt.value)
             elif isinstance(stmt, ast.Return) and stmt.value is not None:
-                handled = (
-                    self._handle_call(stmt.value) if isinstance(stmt.value, ast.Call) else None
-                )
-                ret.update(handled if handled is not None else self._extract(stmt.value))
+                h = self._handle_call(stmt.value) if isinstance(stmt.value, ast.Call) else None
+                ret.update(h if h is not None else self._extract(stmt.value))
             elif isinstance(stmt, ast.If):
                 ret.update(self._walk_if(stmt))
             elif isinstance(
                 stmt,
                 (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar),
             ):
-                # Walk loop/with/try bodies once in order without unrolling loops.
-                subs = [stmt.body, *(h.body for h in getattr(stmt, "handlers", ()))]
-                for fld in ("orelse", "finalbody"):
-                    if sub := getattr(stmt, fld, ()):
-                        subs.append(sub)
+                subs = [
+                    stmt.body,
+                    *(h.body for h in getattr(stmt, "handlers", ())),
+                    *(getattr(stmt, f, ()) for f in ("orelse", "finalbody")),
+                ]
                 for sub in subs:
-                    ret.update(self._walk_stmts(sub))
+                    if sub:
+                        ret.update(self._walk_stmts(sub))
         return ret
 
 
@@ -676,113 +664,107 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
         List of `[L<n>]` diagnostic strings, empty when all checks pass.
     """
     issues: list[str] = []
-    # Run universal emoji, arrow-anchor, and R3 duplication/recycling checks.
-    _check_emoji_and_arrows(tree, issues)
     aliases = _collect_kit_aliases(tree)
     _check_beat_duplication(tree, aliases, issues)
     has_ws = "load_scene_workspace" in aliases.values()
-    string_vars, stage_vars = _collect_bindings(tree, aliases) if has_ws else (set(), set())
+    mod_str, mod_stg, fn_bindings = (
+        _collect_bindings(tree, aliases) if has_ws else (set(), set(), {})
+    )
+    scoped_stage_vars = {fn_id: stg for fn_id, (_, stg) in fn_bindings.items()}
     valid_csv = ", ".join(sorted(SUPPORTED_LUCIDE_ICONS))
-    uses_beat_stage, present_count, last_present_line, motion_count = bool(stage_vars), 0, 1, 0
+    uses_beat_stage = bool(mod_stg) or any(bool(s) for s in scoped_stage_vars.values())
+    present_count, last_present_line, motion_count = 0, 1, 0
 
     ca = _call_arg
-    for node in ast.walk(tree):
+    for node, string_vars, stage_vars in _iter_scoped_nodes(tree, mod_str, mod_stg, fn_bindings):
         ln = getattr(node, "lineno", 1)
-        # Reject `with stage.present(...):` context-manager misuse.
-        if (
-            has_ws
-            and isinstance(node, ast.With)
-            and any(
-                isinstance(it.context_expr, ast.Call)
-                and isinstance(fc := it.context_expr.func, ast.Attribute)
-                and fc.attr == "present"
-                and getattr(fc.value, "id", "") in stage_vars
-                for it in node.items
-            )
-        ):
-            issues.append(
-                f"[L{ln}] Do NOT use 'with stage.present(...)'; "
-                "call stage.present(mobject) directly."
-            )
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name):
-                canon = aliases.get(node.func.id)
+        # Reject `with stage.present(...):` context-manager misuse using `_target_key`.
+        if has_ws and isinstance(node, ast.With):
+            for it in node.items:
+                fc = it.context_expr.func if isinstance(it.context_expr, ast.Call) else None
                 if (
-                    canon == "lucide_icon"
-                    and isinstance(arg := ca(node, 0, "name"), ast.Constant)
-                    and isinstance(arg.value, str)
-                    and arg.value.strip().lower().replace("-", "_") not in SUPPORTED_LUCIDE_ICONS
+                    isinstance(fc, ast.Attribute)
+                    and fc.attr == "present"
+                    and (_target_key(fc.value) or "") in stage_vars
                 ):
+                    issues.append(
+                        f"[L{ln}] Do NOT use 'with stage.present(...)'; "
+                        "call stage.present(mobject) directly."
+                    )
+                    break
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            canon = aliases.get(node.func.id)
+            if (
+                canon == "lucide_icon"
+                and isinstance(arg := ca(node, 0, "name"), ast.Constant)
+                and isinstance(arg.value, str)
+            ):
+                if arg.value.strip().lower().replace("-", "_") not in SUPPORTED_LUCIDE_ICONS:
                     issues.append(
                         f"[L{ln}] Unknown Lucide icon {arg.value!r}; valid icons are: {valid_csv}."
                     )
-                elif canon in _STAGE_CLASSES:
-                    uses_beat_stage = True
-                    # Guard against passing the `attribution_footer` function object directly.
-                    if (
-                        isinstance(attr_arg := ca(node, 99, "attribution_text"), ast.Name)
-                        and aliases.get(attr_arg.id) == "attribution_footer"
-                    ):
-                        issues.append(
-                            f"[L{ln}] Do NOT pass the attribution_footer function object "
-                            "to attribution_text=...; pass the exact string from the prompt JSON "
-                            "'attribution_footer' field instead."
-                        )
-                if not has_ws:
-                    continue
-                if node.func.id in _MANIM_MOTION_CALLS or canon in _STANDALONE_MOTION_CALLS:
-                    motion_count += 1
-                if canon == "morph_beat":
-                    _flag_prose(ca(node, 3, "header"), ln, "morph_beat(header=...)", issues)
-                elif canon == "attribution_footer" and uses_beat_stage:
+            elif canon in _STAGE_CLASSES:
+                uses_beat_stage = True
+                # Guard against passing the `attribution_footer` function object directly.
+                aa = ca(node, 99, "attribution_text")
+                if isinstance(aa, ast.Name) and aliases.get(aa.id) == "attribution_footer":
                     issues.append(
-                        f"[L{ln}] Do NOT call attribution_footer(...) manually when "
-                        "using BeatStage (BeatStage already pins the persistent footer)."
+                        f"[L{ln}] Do NOT pass the attribution_footer function object "
+                        "to attribution_text=...; pass the exact string from the prompt JSON "
+                        "'attribution_footer' field instead."
                     )
-                elif canon in _UI_TEXT_POS:
-                    pos, kw_name, _ = _UI_TEXT_POS[canon]
-                    _flag_prose(ca(node, pos, kw_name), ln, f"{canon}(...)", issues)
-                elif canon in {"feature_cards", "architecture_dag"}:
-                    kw = "cards" if canon == "feature_cards" else "nodes"
-                    _check_pair_sequence(ca(node, 0, kw), canon, ln, aliases, issues)
-                    if canon == "architecture_dag":
-                        _check_dag_edges(ca(node, 1, "edges"), ln, aliases, issues)
-            elif has_ws and isinstance(node.func, ast.Attribute):
-                is_stg = isinstance(node.func.value, ast.Name) and node.func.value.id in stage_vars
-                attr = node.func.attr
-                # Validate stage.present(content, header=...) argument types and i18n.
-                if is_stg and attr == "present":
-                    present_count += 1
-                    last_present_line = max(last_present_line, ln)
-                    if (cv := ca(node, 99, "cue_times")) is not None and not (
-                        isinstance(cv, ast.Constant) and cv.value is None
-                    ):
-                        motion_count += 1
-                    if _is_raw_text_expr(ca(node, 0, "content"), string_vars):
-                        issues.append(
-                            f"[L{ln}] stage.present(content) requires a Manim mobject, "
-                            "not a raw string or strings.get(...)."
-                        )
-                    _flag_prose(ca(node, 1, "header"), ln, "stage.present(header=...)", issues)
-                elif is_stg and attr == "morph_beat":
+            if not has_ws:
+                continue
+            if node.func.id in _MANIM_MOTION_CALLS or canon in _STANDALONE_MOTION_CALLS:
+                motion_count += 1
+            if canon == "morph_beat":
+                _flag_prose(ca(node, 3, "header"), ln, "morph_beat(header=...)", issues)
+            elif canon == "attribution_footer" and uses_beat_stage:
+                issues.append(
+                    f"[L{ln}] Do NOT call attribution_footer(...) manually when "
+                    "using BeatStage (BeatStage already pins the persistent footer)."
+                )
+            elif canon in _UI_TEXT_POS:
+                pos, kw_name, _ = _UI_TEXT_POS[canon]
+                _flag_prose(ca(node, pos, kw_name), ln, f"{canon}(...)", issues)
+            elif canon in {"feature_cards", "architecture_dag"}:
+                kw = "cards" if canon == "feature_cards" else "nodes"
+                _check_pair_sequence(ca(node, 0, kw), canon, ln, aliases, issues)
+                if canon == "architecture_dag":
+                    _check_dag_edges(ca(node, 1, "edges"), ln, aliases, issues)
+        elif has_ws and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            is_stg, attr = (_target_key(node.func.value) or "") in stage_vars, node.func.attr
+            # Validate stage.present(content, header=...) argument types and i18n.
+            if is_stg and attr == "present":
+                present_count += 1
+                last_present_line = max(last_present_line, ln)
+                cv = ca(node, 99, "cue_times")
+                if cv is not None and not (isinstance(cv, ast.Constant) and cv.value is None):
                     motion_count += 1
-                    _flag_prose(ca(node, 2, "header"), ln, "stage.morph_beat(header=...)", issues)
-                elif (is_stg and attr in _STAGE_MOTION_METHODS) or attr in _MANIM_MOTION_CALLS:
-                    motion_count += 1
+                if _is_raw_text_expr(ca(node, 0, "content"), string_vars):
+                    issues.append(
+                        f"[L{ln}] stage.present(content) requires a Manim mobject, "
+                        "not a raw string or strings.get(...)."
+                    )
+                _flag_prose(ca(node, 1, "header"), ln, "stage.present(header=...)", issues)
+            elif is_stg and attr == "morph_beat":
+                motion_count += 1
+                _flag_prose(ca(node, 2, "header"), ln, "stage.morph_beat(header=...)", issues)
+            elif (is_stg and attr in _STAGE_MOTION_METHODS) or attr in _MANIM_MOTION_CALLS:
+                motion_count += 1
 
-    if not has_ws:
-        issues.extend(lint_scene_contracts(tree, aliases, stage_vars, has_ws=False))
-        return issues
-    issues.extend(lint_scene_contracts(tree, aliases, stage_vars, has_ws=True))
+    issues.extend(
+        lint_scene_contracts(
+            tree, aliases, mod_stg, has_ws=has_ws, scoped_stage_vars=scoped_stage_vars
+        )
+    )
     # Reject multi-beat scenes that only present() and hold() without real motion.
-    if uses_beat_stage and present_count >= 2 and motion_count == 0:
+    if has_ws and uses_beat_stage and present_count >= 2 and motion_count == 0:
         issues.append(
             f"[L{last_present_line}] Multi-beat scene uses only static present() + "
             "hold/hold_until() slides; add real motion (step_reveal, focus_zoom, "
             "dock_and_zoom, spotlight, reveal_vdict_part, or Create/Write)."
         )
-
-    _check_trailing_clear_beat(tree, stage_vars, issues)
     return issues
 
 
