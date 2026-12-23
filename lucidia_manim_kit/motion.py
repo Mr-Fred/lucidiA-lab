@@ -355,6 +355,28 @@ def animate_flow(
             record_scene_snapshot(sc, stage._layout)
 
 
+# Remap logical 1-based line ranges across wrapped physical code_card lines.
+def _remap_line_ranges(
+    inner: Any, code_mob: Any, line_ranges: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Map logical 1-based `line_ranges` through `_lucidia_code_line_map` if present."""
+    # Check both outer code_card group and inner Code mobject for stored line mapping.
+    line_map = getattr(code_mob, "_lucidia_code_line_map", None) or getattr(
+        inner, "_lucidia_code_line_map", None
+    )
+    if not line_map:
+        return list(line_ranges)
+    n_orig = len(line_map)
+    last_phys = int(line_map[-1][1])
+    mapped: list[tuple[int, int]] = []
+    # Expand each original line to its full wrapped [phys_start, phys_end] span.
+    for s_ln, e_ln in line_ranges:
+        ms = int(line_map[s_ln - 1][0]) if s_ln <= n_orig else last_phys + (s_ln - n_orig)
+        me = int(line_map[e_ln - 1][1]) if e_ln <= n_orig else last_phys + (e_ln - n_orig)
+        mapped.append((ms, max(ms, me)))
+    return mapped
+
+
 # Compute vertical `(y_center, bar_height)` bands from `.code_lines` or line subdivision.
 def _line_bands(inner: Any, ranges: Sequence[tuple[int, int]]) -> list[tuple[float, float]]:
     """Compute world-space `(y_center, bar_height)` for each 1-based code line range."""
@@ -423,7 +445,10 @@ def highlight_code_lines(
     kids = _kids(code_mob)
     inner = kids[0] if getattr(code_mob, "_lucidia_label", "") == "code_card" and kids else code_mob
     cx, _ = _xy(inner)
-    bar_w, bands = max(0.4, _mob_dim(inner, "width", 4.0) - 0.16), _line_bands(inner, line_ranges)
+    # Remap original line ranges onto wrapped physical lines when code_card wrapped text.
+    mapped_ranges = _remap_line_ranges(inner, code_mob, line_ranges)
+    bar_w = max(0.4, _mob_dim(inner, "width", 4.0) - 0.16)
+    bands = _line_bands(inner, mapped_ranges)
     has_cues = cue_times is not None or beat_span is not None or end_time is not None
     step_min = max(0.2, run_t + hold_t)
     cues = (

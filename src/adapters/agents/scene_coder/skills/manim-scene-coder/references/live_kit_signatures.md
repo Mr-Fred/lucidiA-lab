@@ -106,7 +106,7 @@ callout_pointer(target: 'Any', label: 'str', *, layout: 'CanvasLayout', font_pro
 Renders a dark syntax-styled code panel bounded to `max_width_ratio` of canvas width.
 
 ```python
-code_card(code: 'str', *, layout: 'CanvasLayout', language: 'str' = 'python', font_profile: 'LocaleFontProfile | None' = None, max_width_ratio: 'float' = 0.92, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
+code_card(code: 'str', *, layout: 'CanvasLayout', language: 'str' = 'python', font_profile: 'LocaleFontProfile | None' = None, max_width_ratio: 'float' = 0.92, palette: 'LucidiaPalette | str | None' = None, max_line_chars: 'int | None' = None) -> 'Any'
 ```
 
 ### `dim_and_reveal_tex`

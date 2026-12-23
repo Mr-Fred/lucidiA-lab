@@ -7,6 +7,7 @@ cleanly without requiring Cairo, Pango, or FFmpeg installed.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import re
 from collections.abc import Sequence
@@ -28,6 +29,8 @@ from src.studio.models import AspectProfile
 _ATTR_URL_RE = re.compile(r"https?://\S+")
 _ATTR_CC_RE = re.compile(r"\(?\s*(CC-BY(?:-\d+(?:\.\d+)?)?)\s*\)?", re.IGNORECASE)
 _ATTR_SOURCE_PREFIX_RE = re.compile(r"^source\s*:\s*", re.IGNORECASE)
+_PORTRAIT_CODE_MAX_CHARS = 40
+_CODE_WRAP_BREAK_CHARS = (" ", ",", "(", "[", "{", "=", ".", "/", ":")
 
 
 # Lazy module loader isolating optional `manim` dependency from CI/Context A.
@@ -204,6 +207,86 @@ def _framed_card(
     )
 
 
+# Wrap long source lines for narrow canvases and track 1-based physical line spans.
+def _wrap_code_lines(code: str, max_chars: int | None) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """Wrap source lines to `max_chars` and return `(wrapped_code, line_map)`.
+
+    Args:
+        code: Raw source snippet.
+        max_chars: Optional maximum column width (`>= 1`); `None` disables wrapping.
+
+    Returns:
+        Tuple of `(wrapped_code, line_map)` where `line_map[i]` is the 1-based
+        inclusive `(phys_start, phys_end)` physical line range for original line `i`.
+
+    Raises:
+        ValueError: If `max_chars` is provided and is a bool, non-int, or `<= 0`.
+    """
+    if max_chars is None:
+        raw_lines = code.splitlines()
+        return code, tuple((idx, idx) for idx in range(1, len(raw_lines) + 1))
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+        raise ValueError(f"max_line_chars must be an integer > 0, got {max_chars!r}.")
+
+    out_lines: list[str] = []
+    line_map: list[tuple[int, int]] = []
+    # Expand tabs using the same 4-space tab_width passed to manim.Code.
+    for raw_line in code.expandtabs(4).splitlines():
+        phys_start = len(out_lines) + 1
+        if len(raw_line) <= max_chars:
+            out_lines.append(raw_line)
+            line_map.append((phys_start, phys_start))
+            continue
+
+        stripped = raw_line.lstrip(" ")
+        if not stripped:
+            # Collapse oversized whitespace-only lines into a single blank physical line.
+            out_lines.append("")
+            line_map.append((phys_start, phys_start))
+            continue
+
+        indent = raw_line[: len(raw_line) - len(stripped)]
+        # Clamp both first-line and continuation prefixes strictly < max_chars.
+        first_cap = max(0, max_chars // 2 if len(indent) >= max_chars else max_chars - 1)
+        first_indent = indent[:first_cap]
+        cont_cap = max(0, min(max_chars - 1, max_chars // 2))
+        cont_indent = (indent[:cont_cap] + "  ")[:cont_cap]
+
+        rest = stripped
+        prefix = first_indent
+        while rest:
+            chunk_limit = max(1, max_chars - len(prefix))
+            if len(rest) <= chunk_limit:
+                out_lines.append(f"{prefix}{rest}")
+                break
+
+            # Prefer the rightmost safe break boundary inside the right half of chunk_limit.
+            min_break = max(1, chunk_limit // 2)
+            best_pos = -1
+            best_ch = ""
+            for ch in _CODE_WRAP_BREAK_CHARS:
+                pos = rest.rfind(ch, 0, chunk_limit)
+                if pos >= min_break and pos > best_pos:
+                    best_pos, best_ch = pos, ch
+
+            if best_pos >= min_break:
+                cut = best_pos if best_ch == " " else best_pos + 1
+                chunk = rest[:cut].rstrip(" ")
+                next_start = best_pos + 1 if best_ch == " " else cut
+            else:
+                cut = max(1, chunk_limit)
+                chunk = rest[:cut].rstrip(" ")
+                next_start = cut
+
+            out_lines.append(f"{prefix}{chunk}")
+            rest = rest[next_start:].lstrip(" ")
+            prefix = cont_indent
+
+        line_map.append((phys_start, len(out_lines)))
+
+    return "\n".join(out_lines), tuple(line_map)
+
+
 # Framed syntax-highlighted code block fitted safely inside the canvas safe zone.
 def code_card(
     code: str,
@@ -213,30 +296,51 @@ def code_card(
     font_profile: LocaleFontProfile | None = None,
     max_width_ratio: float = 0.92,
     palette: LucidiaPalette | str | None = None,
+    max_line_chars: int | None = None,
 ) -> Any:
     """Build a framed syntax-highlighted Manim `Code` card fitted inside the safe zone.
 
     Args:
         code: Source snippet to display verbatim.
-        layout: Active `CanvasLayout` controlling card scaling.
+        layout: Active `CanvasLayout` controlling card scaling and default 9:16 wrap.
         language: Syntax highlighter language name (default `"python"`).
         font_profile: Optional `LocaleFontProfile` supplying `code_font_family`.
         max_width_ratio: Fraction of `layout.safe_width` available (`(0.0, 1.0]`).
         palette: Optional `LucidiaPalette` or preset name styling card colors.
+        max_line_chars: Optional line-wrap column limit (`>= 1`). Defaults to `40`
+            when `layout.aspect_profile == AspectProfile.PORTRAIT_9X16` and `None`
+            (unwrapped) for `LANDSCAPE_16X9`.
 
     Returns:
         Manim `Group` containing the rounded card container and `Code` block.
 
     Raises:
         RenderError: If `manim` is unavailable or `code` is blank.
+        ValueError: If `max_line_chars` is a bool, non-int, or `<= 0`.
     """
     if not code.strip():
         raise RenderError("code_card requires non-blank source code.")
+    if max_line_chars is not None and (
+        isinstance(max_line_chars, bool)
+        or not isinstance(max_line_chars, int)
+        or max_line_chars <= 0
+    ):
+        raise ValueError(f"max_line_chars must be an integer > 0, got {max_line_chars!r}.")
+    wrap_limit = (
+        max_line_chars
+        if max_line_chars is not None
+        else (
+            _PORTRAIT_CODE_MAX_CHARS
+            if layout.aspect_profile == AspectProfile.PORTRAIT_9X16
+            else None
+        )
+    )
+    wrapped_code, line_map = _wrap_code_lines(code, wrap_limit)
     pal = resolve_palette(palette)
     manim = _load_manim()
     # Style Manim CE v0.20+ Code native background directly to avoid double-border offset.
     code_kwargs: dict[str, Any] = {
-        "code_string": code,
+        "code_string": wrapped_code,
         "language": language,
         "tab_width": 4,
         "formatter_style": pal.code_formatter_style,
@@ -252,11 +356,15 @@ def code_card(
     if font_profile is not None:
         code_kwargs["paragraph_config"] = {"font": font_profile.code_font_family}
     code_mob = manim.Code(**code_kwargs)
+    # Record original-to-physical line map on code_mob (when assignable) and group.
+    with contextlib.suppress(AttributeError):
+        code_mob._lucidia_code_line_map = line_map
     # Center Manim CE v0.20+ Code mobject at ORIGIN before atomic grouping.
     if callable(getattr(code_mob, "move_to", None)):
         code_mob.move_to([0.0, 0.0, 0.0])
     group = manim.Group(code_mob)
     group._lucidia_atomic_box, group._lucidia_label = True, "code_card"
+    group._lucidia_code_line_map = line_map
     return _fit_to_safe_zone(group, layout, max_width_ratio=max_width_ratio)
 
 
