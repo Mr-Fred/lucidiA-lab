@@ -2278,3 +2278,145 @@ def test_check_scene_source_enforces_aspect_parity() -> None:
             expected_aspect=AspectProfile.PORTRAIT_9X16,
         )
         assert res_ok["ok"] is True, f"Expected pass for {ok_call}, got {res_ok}"
+
+
+# Verify targeted missing-symbol import hints and prior_source feedback sanitization.
+def test_check_scene_source_import_hints_and_prior_feedback_sanitization() -> None:
+    """Verify exact Manim/kit import hints and stripped `prior_source` retry feedback."""
+    # 1. check_scene_source emits exact import hints for missing Manim and kit symbols.
+    missing_syms_src = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import load_scene_workspace, resolve_palette\n"
+        "class MissingSyms(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette(EDITORIAL_LIGHT)\n"
+        "        stg = CameraStage(self, layout=lyt, font_profile=fnt, palette=pal)\n"
+        "        sq = Square(color=BLUE)\n"
+        "        stg.present(sq, header=s.get('k1'))\n"
+        "        stg.hold_until(clk.total_duration)\n"
+    )
+    chk = check_scene_source(missing_syms_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert chk["ok"] is False and chk["error_type"] == "LINT_FAILED"
+    hints_joined = "\n".join(chk["fix_hints"])
+    assert "from lucidia_manim_kit import CameraStage, EDITORIAL_LIGHT" in hints_joined
+    assert "from manim import BLUE, Square" in hints_joined
+
+    # 2. run_scene_coder strips outer draft wrapper and `Offending lines:` on prior_source retry.
+    bp = _make_blueprint()
+    fp = resolve_locale_font_profile("en-US")
+    pack = LocalizedScriptPack(
+        brief_id=bp.brief_id,
+        locale="en-US",
+        script_direction=fp.direction,
+        font_family=fp.font_family,
+        code_font_family=fp.code_font_family,
+        visual_qa_supported=fp.visual_qa_supported,
+        strings={"beat.1.title": "KV-Cache"},
+        narration_beats={"b1_intro_hook": "KV-Cache cuts latency."},
+        phonetic_glossary=(),
+        title="KV-Cache",
+        description="Guide",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="CC-BY-4.0",
+    )
+    align = AlignmentTrack(
+        locale="en-US",
+        words=(WordTiming(word="KV-Cache", start=0.0, end=1.0),),
+        total_duration_seconds=1.0,
+    )
+    ep = get_model_routing_profile("local_ollama_gpu_v1").resolve(NodeRole.SCENE_CODER_INITIAL)
+    clean_scene = (
+        "from __future__ import annotations\n"
+        "from manim import Scene, Text\n\n"
+        "class CleanSanitized(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(Text('KV-Cache'))\n"
+    )
+    tr = _ScriptedTransport(
+        [ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN)]
+    )
+    wrapped_fb = (
+        "scene_coder produced no verified scene after 3 drafts: "
+        "[L4] Bad key 'foo' | Offending lines: L4: bad_a() | L9: bad_b() | "
+        "Keep cards centered",
+        "Offending lines: L1: stale_line()",
+    )
+    code = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            prior_source="bad_a()",
+            repair_feedback=wrapped_fb,
+            ctx=AgentRunContext(transport=tr),
+        )
+    )
+    assert code == clean_scene.strip()
+    t1_usr = next(m.content for m in tr.calls[0]["messages"] if m.role == "user")
+    assert "scene_coder produced no verified scene after 3 drafts:" not in t1_usr
+    assert "Offending lines:" not in t1_usr
+    assert "L4: bad_a()" not in t1_usr
+    assert "L9: bad_b()" not in t1_usr
+    assert "L1: stale_line()" not in t1_usr
+    assert "[L4] Bad key 'foo'" in t1_usr
+    assert "Keep cards centered" in t1_usr
+
+    # 3. Regression: `|` inside an offending code line must not leak `Offending lines:` fragments.
+    tr_pipe = _ScriptedTransport(
+        [ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN)]
+    )
+    pipe_fb = (
+        "scene_coder produced no verified scene after 3 drafts: "
+        "[L4] Bad key 'foo' | "
+        "Offending lines: L4: stg = CameraStage(attribution_text='Src | CC-BY-4.0') | "
+        "L9: bad_b() | Keep cards centered",
+    )
+    code_pipe = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            prior_source="bad_a()",
+            repair_feedback=pipe_fb,
+            ctx=AgentRunContext(transport=tr_pipe),
+        )
+    )
+    assert code_pipe == clean_scene.strip()
+    t1_pipe_usr = next(m.content for m in tr_pipe.calls[0]["messages"] if m.role == "user")
+    # Ensure neither the split code fragment nor trailing L9 snippet leaks into the retry prompt.
+    assert "CC-BY-4.0')" not in t1_pipe_usr
+    assert "L9: bad_b()" not in t1_pipe_usr
+    assert "[L4] Bad key 'foo'" in t1_pipe_usr
+    assert "Keep cards centered" in t1_pipe_usr
+
+    # 4. Regression: Python 3.12 union (`x: int | str = 1`) in `Offending lines:` must not leak.
+    tr_union = _ScriptedTransport(
+        [ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN)]
+    )
+    union_fb = (
+        "scene_coder produced no verified scene after 3 drafts: "
+        "[L1] Bad key 'foo' | Offending lines: L1: x: int | str = 1 | Keep cards centered",
+    )
+    code_union = asyncio.run(
+        run_scene_coder(
+            blueprint=bp,
+            script_pack=pack,
+            alignment=align,
+            endpoint=ep,
+            prior_source="x: int | str = 1",
+            repair_feedback=union_fb,
+            ctx=AgentRunContext(transport=tr_union),
+        )
+    )
+    assert code_union == clean_scene.strip()
+    t1_union_usr = next(m.content for m in tr_union.calls[0]["messages"] if m.role == "user")
+    payload = json.loads(t1_union_usr)
+    fb_items = payload["repair_feedback"]
+    assert not any("str = 1" in item or "Offending lines:" in item for item in fb_items)
+    assert "[L1] Bad key 'foo'" in fb_items
+    assert "Keep cards centered" in fb_items
+    assert "1: x: int | str = 1" in payload["numbered_prior_source"]
