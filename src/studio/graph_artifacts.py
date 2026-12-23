@@ -185,6 +185,23 @@ async def snapshot_stage_b(
     )
 
 
+# Map VisualStyle to canonical scene artifact filename and MIME type.
+def _scene_artifact_spec(visual_style: models.VisualStyle) -> tuple[str, str]:
+    """Return `(filename, mime_type)` for a generated scene source artifact.
+
+    Args:
+        visual_style: Target `VisualStyle` engine for the active run.
+
+    Returns:
+        Two-tuple of `(filename, mime_type)` such as `("scene.tsx", "text/tsx")`.
+    """
+    if visual_style == models.VisualStyle.REMOTION_MOTION:
+        return ("scene.tsx", "text/tsx")
+    if visual_style == models.VisualStyle.CANVAS_THEATER:
+        return ("scene.js", "text/javascript")
+    return ("scene.py", "text/x-python")
+
+
 async def snapshot_scene_coder(
     store: studio_port.ArtifactStorePort | None,
     run: gs.StudioRunState,
@@ -194,24 +211,25 @@ async def snapshot_scene_coder(
     attempt: int,
     status: Literal["generated", "rejected"],
 ) -> None:
-    """Persist a Stage C candidate `scene.py` snapshot (`generated` or `rejected`).
+    """Persist a Stage C candidate scene snapshot (`scene.py`/`scene.tsx`/`scene.js`).
 
     Args:
         store: Optional versioned `ArtifactStorePort`.
         run: Active `StudioRunState`.
         active: Active `LocaleBuffer` receiving appended `artifact_refs`.
-        source: Python or JS scene source text to snapshot.
+        source: Python or JS/TSX scene source text to snapshot.
         attempt: 1-based SceneCoder attempt number.
         status: Snapshot status tag (`"generated"` or `"rejected"`).
     """
-    # Preserve both accepted and static-guard-rejected drafts as sequential scene.py versions.
+    # Preserve both accepted and static-guard-rejected drafts with style-aware extension.
+    ext, mime = _scene_artifact_spec(run.visual_style)
     await save_artifact_bytes(
         store,
         run,
         active.artifact_refs,
-        filename=f"{active.locale}/scene.py",
+        filename=f"{active.locale}/{ext}",
         data=source.encode("utf-8"),
-        mime_type="text/x-python",
+        mime_type=mime,
         metadata={"stage": "scene_coder", "attempt": str(attempt), "status": status},
     )
 

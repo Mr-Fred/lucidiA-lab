@@ -117,16 +117,23 @@ _FORBIDDEN_DUNDERS: frozenset[str] = frozenset(
 )
 
 # Ordered ReDoS-free JS/HTML/CSS security rules; avoids literal forbidden CI tokens.
+_NODE_BLOCKED_MODS = (
+    r"(?:child_process|fs|net|https?|os|path|vm|worker_threads|cluster|"
+    r"dgram|dns|tls|inspector|module|process)"
+)
 _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    # Block direct Node process spawning and `node:` built-in protocol specifiers.
+    # Block direct Node process spawning and `node:`/`bun:`/`deno:` built-in specifiers.
     ("child_process reference", re.compile(r"\bchild_process\b")),
-    ("node: built-in module", re.compile(r"\bnode:(?:child_process|fs|net|https?)\b")),
-    # Block CommonJS `require(...)` of fs, net, http/https, child_process, or external URLs.
+    (
+        "runtime built-in protocol module",
+        re.compile(r"\b(?:node|bun|deno):[A-Za-z0-9_/-]+"),
+    ),
+    # Block CommonJS `require(...)` of forbidden Node/runtime modules or external URLs.
     (
         "CommonJS require of forbidden Node/network module",
         re.compile(
-            r"""\brequire\s*\(\s*['"`](?:node:)?"""
-            r"""(?:child_process|fs|net|https?)(?:/[^'"`\s)]*)?['"`]\s*\)"""
+            rf"""\brequire\s*\(\s*['"`](?:node:|bun:|deno:)?"""
+            rf"""{_NODE_BLOCKED_MODS}(?:/[^'"`\s)]*)?['"`]\s*\)"""
         ),
     ),
     (
@@ -137,25 +144,40 @@ _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ESM import-from forbidden Node/network module",
         re.compile(
-            r"""\bfrom\s*['"`](?:node:)?(?:child_process|fs|net|https?)(?:/[^'"`\s;]*)?['"`]"""
+            rf"""\bfrom\s*['"`](?:node:|bun:|deno:)?"""
+            rf"""{_NODE_BLOCKED_MODS}(?:/[^'"`\s;]*)?['"`]"""
         ),
     ),
     (
         "ESM side-effect import of forbidden Node/network module",
         re.compile(
-            r"""\bimport\s*['"`](?:node:)?(?:child_process|fs|net|https?)(?:/[^'"`\s;]*)?['"`]"""
+            rf"""\bimport\s*['"`](?:node:|bun:|deno:)?"""
+            rf"""{_NODE_BLOCKED_MODS}(?:/[^'"`\s;]*)?['"`]"""
         ),
     ),
-    # Block environment exfiltration and browser/Node network client APIs (including `?.`).
+    # Block environment exfiltration, runtime globals, and browser/Node network APIs.
     (
         "process.env access",
         re.compile(
             r"""\bprocess\s*(?:(?:\?\s*)?\.\s*env\b|(?:\?\s*\.\s*)?\[\s*['"`]env['"`]\s*\])"""
         ),
     ),
+    ("Deno/Bun runtime global access", re.compile(r"\b(?:Deno|Bun)\s*(?:\?\s*)?\.")),
+    (
+        "globalThis dynamic primitive escape",
+        re.compile(
+            r"""\bglobalThis\s*(?:\?\s*\.\s*)?\[\s*['"`]"""
+            r"""(?:eval|Function|fetch|process)['"`]\s*\]"""
+        ),
+    ),
     ("fetch API call", re.compile(r"\bfetch\s*(?:\?\.\s*)?\(")),
     ("XMLHttpRequest reference", re.compile(r"\bXMLHttpRequest\b")),
     ("WebSocket reference", re.compile(r"\bWebSocket\b")),
+    # Block unsafe DOM injection, popup navigation, cookie theft, and iframes.
+    ("dangerouslySetInnerHTML prop", re.compile(r"\bdangerouslySetInnerHTML\b")),
+    ("window.open call", re.compile(r"\bwindow\s*(?:\?\s*)?\.\s*open\s*\(")),
+    ("document.cookie access", re.compile(r"\bdocument\s*(?:\?\s*)?\.\s*cookie\b")),
+    ("embedded iframe element", re.compile(r"<iframe\b", re.IGNORECASE)),
     # Block direct, optional-chained, indirect, aliased, and bracket dynamic code evaluation.
     (
         "dynamic `eval` reference",
@@ -164,14 +186,22 @@ _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("new Function constructor", re.compile(r"\bnew\s+Function\b")),
     ("Function constructor call", re.compile(r"\bFunction\s*(?:\?\.\s*)?\(")),
     ("dynamic import call", re.compile(r"\bimport\s*\(")),
-    # Block external remote `<script>`, CSS `@import`, and ESM `http(s)://` URLs.
+    # Block external remote `<script>`, `<img>`, CSS `@import`/`url(...)`, and ESM URLs.
     (
         "external script URL",
         re.compile(r"""<script\b[^<>]*\bsrc\s*=\s*(?:['"]\s*)?(?:https?:)?//""", re.IGNORECASE),
     ),
     (
+        "external image URL",
+        re.compile(r"""<img\b[^<>]*\bsrc\s*=\s*(?:['"]\s*)?(?:https?:)?//""", re.IGNORECASE),
+    ),
+    (
         "external CSS @import URL",
         re.compile(r"""@import\s*(?:url\s*\(\s*)?(?:['"]\s*)?(?:https?:)?//""", re.IGNORECASE),
+    ),
+    (
+        "external CSS url() reference",
+        re.compile(r"""\burl\s*\(\s*(?:['"]\s*)?(?:https?:)?//""", re.IGNORECASE),
     ),
     (
         "external ESM URL import",
