@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import functools
 import re
 from collections.abc import Sequence
@@ -24,6 +25,9 @@ _BUNDLE_DIR = Path(__file__).resolve().parent
 _MAX_DRAFTS = 3
 # Pattern identifying line-numbered AST/lint diagnostics invalidated by a newer draft.
 _LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
+_DRAFT_WRAPPER_RE = re.compile(r"^scene_coder produced no verified scene after \d+ drafts:\s*")
+_OFFENDING_LINE_SEG_RE = re.compile(r"^L\d+:\s")
+_BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Markers identifying recoverable skill-resource or premature readiness escalations.
 _SKILL_RESOURCE_ESCALATION_RE = re.compile(
     r"resource_not_found|assets/|scripts/|template\.txt|load_skill|skill resource|"
@@ -39,6 +43,92 @@ def _is_recoverable_skill_escalation(err: HumanEscalationError) -> bool:
     """Detect recoverable missing-skill-resource escalations so retries continue."""
     combined = " ".join((str(err), *err.attempted_fixes))
     return _SKILL_RESOURCE_ESCALATION_RE.search(combined) is not None
+
+
+# Check whether quotes and brackets in a code snippet buffer are balanced.
+def _balanced_delims(text: str) -> bool:
+    """Return True when `text` has no unclosed quotes or unmatched `()[]{}` brackets."""
+    quote: str | None = None
+    depth = 0
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return quote is None and depth == 0
+
+
+# Return True when a `|`-split segment parses as a Python code fragment rather than prose.
+def _is_python_code_fragment(text: str) -> bool:
+    """Return True when `text` is a bare identifier or valid Python statement/expression."""
+    if _BARE_IDENT_RE.fullmatch(text):
+        return True
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    # Ignore `Label: word` diagnostic headers that happen to parse as valueless `AnnAssign`.
+    if (
+        len(tree.body) == 1
+        and isinstance(tree.body[0], ast.AnnAssign)
+        and tree.body[0].value is None
+    ):
+        return False
+    return bool(tree.body)
+
+
+# Strip retry wrapper prefixes and `Offending lines:` blocks when seeding prior_source retries.
+def _sanitize_prior_feedback(feedback: Sequence[str]) -> list[str]:
+    """Unwrap `scene_coder` retry wrappers and drop `Offending lines:` blocks cleanly."""
+    cleaned: list[str] = []
+    for raw in feedback:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if _DRAFT_WRAPPER_RE.match(text):
+            inner = _DRAFT_WRAPPER_RE.sub("", text, count=1).strip()
+            parts = [seg.strip() for seg in inner.split(" | ") if seg.strip()]
+            in_offending = False
+            offending_buf = ""
+            # Track quote/bracket balance, `L<n>:` lookahead, and AST fragments across `|`.
+            for idx, part in enumerate(parts):
+                if part.startswith("Offending lines:"):
+                    in_offending = True
+                    offending_buf = part
+                    continue
+                if in_offending:
+                    has_later_line = any(_OFFENDING_LINE_SEG_RE.match(p) for p in parts[idx + 1 :])
+                    if _OFFENDING_LINE_SEG_RE.match(part):
+                        offending_buf = part
+                        continue
+                    if (
+                        not _balanced_delims(offending_buf)
+                        or has_later_line
+                        or not _balanced_delims(part)
+                        or _is_python_code_fragment(part)
+                    ):
+                        offending_buf = f"{offending_buf} | {part}"
+                        continue
+                    in_offending = False
+                    offending_buf = ""
+                cleaned.append(part)
+        elif not text.startswith("Offending lines:"):
+            cleaned.append(text)
+    return cleaned
 
 
 # Strip stale line-numbered lint diagnostics once a newer candidate source replaces prior_source.
@@ -95,7 +185,10 @@ async def run_scene_coder(
         StudioError: On transport or fail-closed runtime errors.
     """
     # Bounded draft verification loop lives inside this Layer 2 slice, never Layer 3 facade.
-    cur_src, cur_fb = prior_source, cap_repair_feedback(repair_feedback)
+    initial_fb = (
+        _sanitize_prior_feedback(repair_feedback) if prior_source is not None else repair_feedback
+    )
+    cur_src, cur_fb = prior_source, cap_repair_feedback(initial_fb)
     allowed_keys = tuple(script_pack.strings)
     for draft_idx in range(_MAX_DRAFTS):
         prompt = build_scene_coder_prompt(

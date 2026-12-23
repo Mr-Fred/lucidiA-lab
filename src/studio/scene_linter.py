@@ -10,7 +10,7 @@ import ast
 import inspect
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import lucidia_manim_kit
 from src.studio import static_guard
@@ -100,6 +100,20 @@ def _self_attr(node: ast.AST, ctx: type[ast.expr_context]) -> str | None:
     return None
 
 
+# Return identifier name for `Name` or `'self.<attr>'` for `self` attribute access.
+def _target_key(node: ast.AST | None) -> str | None:
+    """Return `'self.<attr>'` for `self` attribute access or identifier name for `Name`."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    ):
+        return f"self.{node.attr}"
+    return None
+
+
 # Collect all parameter names from an `ast.arguments` node.
 def _arg_names(args: ast.arguments) -> set[str]:
     """Return parameter identifier names from `args`."""
@@ -118,7 +132,36 @@ def _is_non_positive_num(node: ast.AST) -> bool:
 
 
 type _FnNode = ast.FunctionDef | ast.AsyncFunctionDef
-type _FnTask = tuple[_FnNode, set[str], bool, set[str]]
+type _RoleSnapshot = tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]
+
+
+# Freeze a helper's 4 role sets (`table`, `clock`, `layout`, `group`) for change detection.
+def _freeze_roles(roles: tuple[set[str], set[str], set[str], set[str]] | None) -> _RoleSnapshot:
+    """Return immutable 4-tuple of frozensets from mutable helper role sets."""
+    if roles is None:
+        return (frozenset(), frozenset(), frozenset(), frozenset())
+    return (frozenset(roles[0]), frozenset(roles[1]), frozenset(roles[2]), frozenset(roles[3]))
+
+
+# Per-class scoped `self.*` bindings and transitive helper parameter role state.
+@dataclass
+class _ClassScopeState:
+    """Class-isolated `self.*` role sets and helper parameter bindings."""
+
+    methods: dict[str, _FnNode]
+    method_order: list[str]
+    cls_attrs: set[str]
+    is_scene: bool
+    self_table: set[str] = field(default_factory=set)
+    self_clock: set[str] = field(default_factory=set)
+    self_layout: set[str] = field(default_factory=set)
+    self_group: set[str] = field(default_factory=set)
+    helper_roles: dict[str, tuple[set[str], set[str], set[str], set[str]]] = field(
+        default_factory=dict
+    )
+
+
+type _FnTask = tuple[_FnNode, set[str], _ClassScopeState | None]
 
 
 # Extract positional `idx` argument or named keyword argument from an `ast.Call`.
@@ -148,6 +191,9 @@ class _SceneAstChecker:
         self.layout_vars: set[str] = {"layout"}
         self.deferred: list[_FnTask] = []
         self._cls_attrs: set[str] = set()
+        self._cls_state: _ClassScopeState | None = None
+        self._checked_roles: dict[str, _RoleSnapshot] = {}
+        self._bfs_queue: list[str] = []
         self.group_vars: set[str] = set()
 
     def check_module(self, tree: ast.Module) -> None:
@@ -156,16 +202,58 @@ class _SceneAstChecker:
         Args:
             tree: Parsed Python AST module for the candidate scene source.
         """
-        # Pass 1 walks module statements top-to-bottom; Pass 2 inspects deferred callables.
+        # Pass 1 walks module statements; Pass 2 inspects callables in call-graph order.
         self._stmts(tree.body, set(_SAFE_BUILTINS), defer=True)
-        for fn, base_scope, in_scene, cls_attrs in self.deferred:
-            self._check_fn(fn, base_scope, in_scene, cls_attrs)
+        seen_classes: set[int] = set()
+        for fn, base_scope, cls_state in self.deferred:
+            if cls_state is None:
+                self._check_fn(fn, base_scope, None)
+                continue
+            if id(cls_state) in seen_classes:
+                continue
+            seen_classes.add(id(cls_state))
+            self._check_class_methods(base_scope, cls_state)
         if not self.has_construct:
             self._err(1, "Missing Scene subclass with `def construct(self) -> None:`.")
+
+    def _check_class_methods(self, base_scope: set[str], cls_state: _ClassScopeState) -> None:
+        """Inspect class methods in monotonic fixed-point BFS order from `setup`/`construct`."""
+        self._checked_roles = {}
+        self._bfs_queue = [name for name in ("setup", "construct") if name in cls_state.methods]
+        while self._bfs_queue:
+            mname = self._bfs_queue.pop(0)
+            cur_roles = _freeze_roles(cls_state.helper_roles.get(mname))
+            if self._checked_roles.get(mname) == cur_roles:
+                continue
+            self._checked_roles[mname] = cur_roles
+            self._check_fn(cls_state.methods[mname], base_scope, cls_state)
+        # Inspect any remaining helper methods not reachable from construct().
+        for mname in cls_state.method_order:
+            if mname not in self._checked_roles:
+                self._checked_roles[mname] = _freeze_roles(cls_state.helper_roles.get(mname))
+                self._check_fn(cls_state.methods[mname], base_scope, cls_state)
 
     def _err(self, line: int, msg: str) -> None:
         """Record a `[L<line>]` lint diagnostic message."""
         self.issues.append(f"[L{line}] {msg}")
+
+    def _propagate_var_roles(self, targets: Sequence[ast.stmt | ast.expr], rk: str) -> None:
+        """Propagate workspace role tags on simple assignment aliases (`self.s = s`)."""
+        role_pairs = [
+            (self.table_vars, self._cls_state.self_table if self._cls_state else None),
+            (self.clock_vars, self._cls_state.self_clock if self._cls_state else None),
+            (self.layout_vars, self._cls_state.self_layout if self._cls_state else None),
+        ]
+        for t in targets:
+            if (key := _target_key(t)) is None:
+                continue
+            if key.startswith("self.") and not self._in_scene:
+                continue
+            for local_bkt, self_bkt in role_pairs:
+                if rk in local_bkt:
+                    local_bkt.add(key)
+                    if key.startswith("self.") and self_bkt is not None:
+                        self_bkt.add(key)
 
     def _stmts(self, stmts: Sequence[ast.stmt], scope: set[str], *, defer: bool) -> None:
         """Walk statements sequentially so RHS reads see only previously bound names."""
@@ -183,18 +271,34 @@ class _SceneAstChecker:
                     and self.kit_aliases.get(vfn.id) == "load_scene_workspace"
                 ):
                     buckets = (self.layout_vars, self.clock_vars, self.table_vars)
+                    cls_bkts = (
+                        (
+                            self._cls_state.self_layout,
+                            self._cls_state.self_clock,
+                            self._cls_state.self_table,
+                        )
+                        if self._cls_state is not None
+                        else (None, None, None)
+                    )
                     for t in s.targets:
-                        for bkt, el in zip(
-                            buckets, t.elts if isinstance(t, ast.Tuple) else (), strict=False
-                        ):
-                            if isinstance(el, ast.Name):
-                                bkt.add(el.id)
+                        elts = t.elts if isinstance(t, (ast.Tuple, ast.List)) else ()
+                        for bkt, cbkt, el in zip(buckets, cls_bkts, elts, strict=False):
+                            if (key := _target_key(el)) is not None:
+                                if key.startswith("self.") and not self._in_scene:
+                                    continue
+                                bkt.add(key)
+                                if key.startswith("self.") and cbkt is not None:
+                                    cbkt.add(key)
+                elif (rk := _target_key(s.value)) is not None:
+                    self._propagate_var_roles(s.targets, rk)
                 is_grp = self._is_group_expr(s.value)
                 for t in s.targets:
                     self._check_lhs(t, scope, is_grp)
             elif isinstance(s, ast.AnnAssign):
                 if s.value is not None:
                     self._expr(s.value, scope)
+                    if (rk := _target_key(s.value)) is not None:
+                        self._propagate_var_roles([s.target], rk)
                 if not self.future_ann:
                     self._expr(s.annotation, scope)
                 grp_val = self._is_group_expr(s.value) if s.value is not None else None
@@ -207,9 +311,9 @@ class _SceneAstChecker:
             elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 scope.add(s.name)
                 if defer:
-                    self.deferred.append((s, scope, self._in_scene, self._cls_attrs))
+                    self.deferred.append((s, scope, self._cls_state))
                 else:
-                    self._check_fn(s, set(scope), self._in_scene, self._cls_attrs)
+                    self._check_fn(s, set(scope), self._cls_state)
             elif isinstance(s, ast.ClassDef):
                 self._handle_class(s, scope)
             elif isinstance(s, (ast.Return, ast.Expr, ast.Assert, ast.Raise, ast.Delete)):
@@ -247,8 +351,8 @@ class _SceneAstChecker:
                     scope.add(h.name)
                 self._stmts(h.body, scope, defer=False)
         skip_body = isinstance(s, (ast.If, ast.Try, ast.TryStar))
-        for field in ("body", "orelse", "finalbody"):
-            if not (skip_body and field == "body") and (sub := getattr(s, field, None)):
+        for fld in ("body", "orelse", "finalbody"):
+            if not (skip_body and fld == "body") and (sub := getattr(s, fld, None)):
                 self._stmts(sub, scope, defer=False)
 
     def _check_lhs(self, target: ast.AST, scope: set[str], is_grp: bool | None) -> None:
@@ -259,8 +363,16 @@ class _SceneAstChecker:
         elif isinstance(target, ast.Attribute):
             self._expr(target.value, scope)
             self._check_attr_write(target)
-        if is_grp is not None and isinstance(target, ast.Name):
-            self.group_vars.add(target.id) if is_grp else self.group_vars.discard(target.id)
+        # Track `Group` container bindings for `Name` and `Scene` `self.<attr>` targets.
+        if (
+            is_grp is not None
+            and (key := _target_key(target)) is not None
+            and not (key.startswith("self.") and not self._in_scene)
+        ):
+            self.group_vars.add(key) if is_grp else self.group_vars.discard(key)
+            if key.startswith("self.") and self._cls_state is not None:
+                bkt = self._cls_state.self_group
+                bkt.add(key) if is_grp else bkt.discard(key)
         _bind_target(target, scope)
 
     def _import_from(self, node: ast.ImportFrom, scope: set[str]) -> None:
@@ -302,37 +414,91 @@ class _SceneAstChecker:
         for n in ast.walk(cls):
             if attr := _self_attr(n, ast.Store):
                 cls_attrs.add(attr)
-        for m in methods:
-            self.deferred.append((m, scope, is_scene, cls_attrs))
+        # Order `construct` first before helper methods inside one isolated class scope.
+        ordered = [m for m in methods if m.name == "construct"]
+        ordered.extend(m for m in methods if m.name != "construct")
+        cls_state = _ClassScopeState(
+            methods={m.name: m for m in methods},
+            method_order=[m.name for m in ordered],
+            cls_attrs=cls_attrs,
+            is_scene=is_scene,
+        )
+        for m in ordered:
+            self.deferred.append((m, scope, cls_state))
 
     def _check_attr_write(self, target: ast.Attribute) -> None:
         """Reject writes to read-only `BeatClock.total_duration`."""
-        val = target.value
-        is_clk = (isinstance(val, ast.Name) and val.id in self.clock_vars) or (
-            self._in_scene and _self_attr(val, ast.Load) == "clock"
+        val_key = _target_key(target.value)
+        is_clk = (val_key in self.clock_vars) or (
+            self._in_scene and _self_attr(target.value, ast.Load) == "clock"
         )
         if is_clk and target.attr == "total_duration":
             self._err(target.lineno, "BeatClock.total_duration is read-only; do NOT assign to it.")
 
     def _is_group_expr(self, node: ast.AST) -> bool:
         """Return True when `node` constructs or references a non-VMobject Group container."""
-        if isinstance(node, ast.Name):
-            return node.id in self.group_vars
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            return self.kit_aliases.get(node.func.id, node.func.id) in _GROUP_BUILDERS
+        cur: ast.AST = node
+        # Unwrap chained mobject transform calls like Group(...).arrange(DOWN).move_to(ORIGIN).
+        while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+            cur = cur.func.value
+        if (key := _target_key(cur)) is not None:
+            return key in self.group_vars
+        if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Name):
+            return self.kit_aliases.get(cur.func.id, cur.func.id) in _GROUP_BUILDERS
         return False
 
-    def _check_fn(self, fn: _FnNode, base: set[str], in_sc: bool, attrs: set[str]) -> None:
+    def _check_fn(self, fn: _FnNode, base: set[str], cls_state: _ClassScopeState | None) -> None:
         """Verify default args and sequential body scope for a single function/method."""
-        prev = (self._in_scene, self._cls_attrs, self.group_vars)
-        self._in_scene, self._cls_attrs, self.group_vars = in_sc, attrs, set()
+        prev = (
+            self._in_scene,
+            self._cls_attrs,
+            self._cls_state,
+            self.table_vars,
+            self.clock_vars,
+            self.layout_vars,
+            self.group_vars,
+        )
+        params = _arg_names(fn.args)
+        in_sc = cls_state.is_scene if cls_state is not None else False
+        attrs = cls_state.cls_attrs if cls_state is not None else set()
+        # Scope bare locals per function while keeping `self.*` and transitive helper bindings.
+        nxt_table = {k for k in prev[3] if not k.startswith("self.") and k not in params}
+        nxt_clock = {k for k in prev[4] if not k.startswith("self.") and k not in params}
+        nxt_layout = {k for k in prev[5] if not k.startswith("self.") and k not in params}
+        nxt_group: set[str] = set()
+        if cls_state is not None:
+            nxt_table.update(cls_state.self_table)
+            nxt_clock.update(cls_state.self_clock)
+            nxt_layout.update(cls_state.self_layout)
+            nxt_group.update(cls_state.self_group)
+            if fn.name in cls_state.helper_roles:
+                ht, hc, hl, hg = cls_state.helper_roles[fn.name]
+                nxt_table.update(ht)
+                nxt_clock.update(hc)
+                nxt_layout.update(hl)
+                nxt_group.update(hg)
+        self._in_scene, self._cls_attrs, self._cls_state = in_sc, attrs, cls_state
+        self.table_vars, self.clock_vars, self.layout_vars, self.group_vars = (
+            nxt_table,
+            nxt_clock,
+            nxt_layout,
+            nxt_group,
+        )
         try:
             for d in (*fn.args.defaults, *(x for x in fn.args.kw_defaults if x is not None)):
                 self._expr(d, base)
             # Seed local scope with enclosing scope plus all declared parameter names.
-            self._stmts(fn.body, set(base) | _arg_names(fn.args), defer=False)
+            self._stmts(fn.body, set(base) | params, defer=False)
         finally:
-            self._in_scene, self._cls_attrs, self.group_vars = prev
+            (
+                self._in_scene,
+                self._cls_attrs,
+                self._cls_state,
+                self.table_vars,
+                self.clock_vars,
+                self.layout_vars,
+                self.group_vars,
+            ) = prev
 
     def _expr(self, expr: ast.AST, scope: set[str]) -> None:
         """Verify identifiers, `self.*` attributes, calls, lambdas, and comprehensions."""
@@ -348,13 +514,29 @@ class _SceneAstChecker:
                 self._err(expr.lineno, _FORBIDDEN_MOTION_MSG)
             # Reject hallucinated Scene/CanvasLayout attrs like self.mobject or layout.center.
             attr = _self_attr(expr, ast.Load) if self._in_scene else None
-            val_id = expr.value.id if isinstance(expr.value, ast.Name) else ""
+            val_key = _target_key(expr.value) or ""
             if attr and attr not in (_SCENE_SELF_ATTRS | self._cls_attrs):
                 msg = f"Invalid Scene attribute 'self.{attr}'; use add/play/wait/remove."
                 self._err(expr.lineno, msg)
-            elif val_id in self.layout_vars and expr.attr not in _LAYOUT_ATTRS:
+            elif val_key in self.layout_vars and expr.attr not in _LAYOUT_ATTRS:
                 self._err(
                     expr.lineno, f"Invalid layout attr '.{expr.attr}'; use ORIGIN/safe_width."
+                )
+        elif isinstance(expr, ast.Subscript):
+            self._expr(expr.value, scope)
+            self._expr(expr.slice, scope)
+            sub_key = _target_key(expr.value)
+            # Validate literal `strings['key']` / `self.strings['key']` subscript lookups.
+            if (
+                sub_key in self.table_vars
+                and isinstance(expr.ctx, ast.Load)
+                and isinstance(expr.slice, ast.Constant)
+                and isinstance(expr.slice.value, str)
+                and self.allowed_keys is not None
+                and expr.slice.value not in self.allowed_keys
+            ):
+                self._err(
+                    expr.lineno, f"Bad key {expr.slice.value!r}; valid={sorted(self.allowed_keys)}"
                 )
         elif isinstance(expr, ast.Call):
             self._call(expr, scope)
@@ -408,17 +590,45 @@ class _SceneAstChecker:
         elif isinstance(fn_node, ast.Attribute):
             self._attr_call(fn_node, call)
 
+    def _record_helper_call(self, helper_name: str, call: ast.Call) -> None:
+        """Bind `self.<helper>(...)` argument roles transitively and enqueue helper checks."""
+        if self._cls_state is None or helper_name not in self._cls_state.methods:
+            return
+        hfn = self._cls_state.methods[helper_name]
+        params = [a.arg for a in (*hfn.args.posonlyargs, *hfn.args.args) if a.arg != "self"]
+        roles = self._cls_state.helper_roles.setdefault(helper_name, (set(), set(), set(), set()))
+        # Propagate table, clock, layout, and Group roles across helper call boundaries.
+        kw_pairs = [(kw.arg, kw.value) for kw in call.keywords if kw.arg]
+        for pname, arg in [*zip(params, call.args, strict=False), *kw_pairs]:
+            akey = _target_key(arg)
+            if akey in self.table_vars:
+                roles[0].add(pname)
+            if akey in self.clock_vars:
+                roles[1].add(pname)
+            if akey in self.layout_vars:
+                roles[2].add(pname)
+            if self._is_group_expr(arg):
+                roles[3].add(pname)
+        # Re-enqueue callee whenever new parameter roles expand beyond last-checked roles.
+        cur = _freeze_roles(roles)
+        prev = self._checked_roles.get(helper_name)
+        grew = prev is None or any(not (c <= p) for c, p in zip(cur, prev, strict=True))
+        if grew and helper_name not in self._bfs_queue:
+            self._bfs_queue.append(helper_name)
+
     def _attr_call(self, fn_node: ast.Attribute, call: ast.Call) -> None:
         """Validate `Scene.play`/`wait`, `BeatClock.spend`/`at`, and `strings.get` calls."""
         s_attr = _self_attr(fn_node, ast.Load) if self._in_scene else None
-        val_id = fn_node.value.id if isinstance(fn_node.value, ast.Name) else ""
+        if s_attr is not None and self._cls_state is not None and s_attr in self._cls_state.methods:
+            self._record_helper_call(s_attr, call)
+        val_key = _target_key(fn_node.value) or ""
         if s_attr == "play":
             self._check_scene_play(call)
         elif s_attr == "wait":
             dur = _call_arg(call, 0, "duration")
             if dur is not None and _is_non_positive_num(dur):
                 self._err(call.lineno, "self.wait(duration) requires duration > 0.")
-        elif val_id in self.clock_vars:
+        elif val_key in self.clock_vars:
             # Enforce float timestamps on `spend` and string tokens on `at`.
             a0 = _call_arg(call, 0, "target_time" if fn_node.attr == "spend" else "word")
             if isinstance(a0, ast.Constant):
@@ -427,7 +637,7 @@ class _SceneAstChecker:
                     self._err(call.lineno, "BeatClock.spend(t) needs float; use clock.at('word').")
                 elif fn_node.attr == "at" and not isinstance(a0.value, str):
                     self._err(call.lineno, "BeatClock.at(word) requires a spoken word string.")
-        elif val_id in self.table_vars and fn_node.attr == "get":
+        elif val_key in self.table_vars and fn_node.attr == "get":
             # Require single literal/variable key lookup matching manifest keys.
             if len(call.args) != 1 or call.keywords:
                 self._err(

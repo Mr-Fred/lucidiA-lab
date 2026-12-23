@@ -618,3 +618,292 @@ def test_scene_contract_lint_icons_dag_methods_step_len_and_prose_vars() -> None
         VisualStyle.MANIM_TECHNICAL,
         allowed_string_keys=("lt", "li", "rt", "ri", "ht"),
     ).passed
+
+
+# Verify self.* tracking, transitive helper role propagation, zero bare leakage, and traps.
+def test_self_attrs_helper_propagation_chained_group_subscript_and_richness() -> None:
+    """Verify `self.*` tracking, transitive helper roles, chained Group, subscript, richness."""
+    # 1. Clean self.* scene across setup()/construct()/helper() passes without false positives.
+    self_clean = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene, ORIGIN\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class SelfClean(MovingCameraScene):\n"
+        "    def _render_beat(self) -> None:\n"
+        "        cards = feature_cards(\n"
+        "            [(self.strings.get('b1_c'), self.strings.get('b1_b'))],\n"
+        "            layout=self.layout, font_profile=self.font,\n"
+        "        )\n"
+        "        cards.move_to(ORIGIN)\n"
+        "        self.stage.present(cards, header=self.strings.get('b1_h'), cue_times=[0.2])\n"
+        "    def construct(self) -> None:\n"
+        "        self.layout, self.clock, self.strings, self.font = load_scene_workspace(\n"
+        "            aspect='LANDSCAPE_16X9'\n"
+        "        )\n"
+        "        self.stage = CameraStage(self, layout=self.layout, font_profile=self.font)\n"
+        "        self._render_beat()\n"
+        "        self.stage.hold_until(self.clock.total_duration)\n"
+    )
+    assert lint_scene_candidate(
+        self_clean,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_c", "b1_b", "b1_h"),
+    ).passed
+
+    # 2. self.* defects across construct() and helper() are caught accurately.
+    self_bad = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class SelfBad(MovingCameraScene):\n"
+        "    def _helper(self) -> None:\n"
+        "        c = feature_cards(\n"
+        "            [(self.strings.get('bad.key'), self.strings.get('k1'))],\n"
+        "            layout=self.layout, font_profile=self.font,\n"
+        "        )\n"
+        "        c.move_to(self.layout.center)\n"
+        "        with self.stage.present(c, header=self.strings.get('k2')):\n"
+        "            self.wait(self.clock.spend('word'))\n"
+        "    def construct(self) -> None:\n"
+        "        self.layout, self.clock, self.strings, self.font = load_scene_workspace(\n"
+        "            aspect='LANDSCAPE_16X9'\n"
+        "        )\n"
+        "        self.stage = CameraStage(self, layout=self.layout, font_profile=self.font)\n"
+        "        self._helper()\n"
+        "        self.stage.clear_beat()\n"
+    )
+    # Verify multi-attribute self.* diagnostics across helper and construct methods.
+    rep_self = lint_scene_candidate(
+        self_bad, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    )
+    j_self = "\n".join(rep_self.issues)
+    assert not rep_self.passed
+    assert "Bad key 'bad.key'" in j_self
+    assert "Invalid layout attr '.center'" in j_self
+    assert "BeatClock.spend(t) needs float" in j_self
+    assert "Do NOT use 'with stage.present(...)'" in j_self
+    assert "Do NOT call stage.clear_beat()" in j_self
+
+    # 3. Transitive helper role propagation (construct -> _beat -> _sub) defined BEFORE construct.
+    helper_bad = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class HelperProp(MovingCameraScene):\n"
+        "    def _sub(self, st_sub, ly_sub, ck_sub, str_sub) -> None:\n"
+        "        c = feature_cards(\n"
+        "            [(str_sub.get('sub.bad'), str_sub.get('k1'))],\n"
+        "            layout=ly_sub, font_profile=self.font,\n"
+        "        )\n"
+        "        c.move_to(ly_sub.center)\n"
+        "        with st_sub.present(c, header=str_sub.get('k2')):\n"
+        "            self.wait(ck_sub.spend('oops'))\n"
+        "    def _beat(self, st_b, ly_b, ck_b, str_b) -> None:\n"
+        "        self._sub(st_b, ly_b, ck_b, str_b)\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, self.font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        stg = CameraStage(self, layout=lyt, font_profile=self.font)\n"
+        "        self._beat(stg, lyt, clk, s)\n"
+        "        stg.hold_until(clk.total_duration)\n"
+    )
+    # _sub sits before construct() in AST order; BFS propagation must still bind all 4 roles.
+    rep_helper = lint_scene_candidate(
+        helper_bad, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    )
+    j_helper = "\n".join(rep_helper.issues)
+    assert not rep_helper.passed
+    assert "Bad key 'sub.bad'" in j_helper
+    assert "Invalid layout attr '.center'" in j_helper
+    assert "BeatClock.spend(t) needs float" in j_helper
+    assert "Do NOT use 'with stage.present(...)'" in j_helper
+
+    # 4. Zero bare-name leakage from construct() into an unrelated module function.
+    no_leak = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class MainScene(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        stg = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        c = feature_cards([(s.get('k1'), s.get('k2'))], layout=lyt, font_profile=fnt)\n"
+        "        stg.present(c, header=s.get('k3'), cue_times=[0.2])\n"
+        "        stg.hold_until(clk.total_duration)\n"
+        "def unrelated_fn(s, clk, lyt) -> object:\n"
+        "    _ = s.get('any_dict_key')\n"
+        "    _ = clk.spend('not_a_beat_clock')\n"
+        "    return lyt.center\n"
+    )
+    # Plain helper function parameters s/clk/lyt must not inherit construct() local roles.
+    assert lint_scene_candidate(
+        no_leak, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2", "k3")
+    ).passed
+
+    # 5. Chained Create(Group(...).arrange(DOWN)) and subscript bad keys are rejected.
+    chained_and_sub = (
+        "from __future__ import annotations\n"
+        "from manim import Create, DOWN, Group, MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, safe_text\n"
+        "class ChainedSub(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, strings, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        self.strings = strings\n"
+        "        stg = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        # Exercise both bare strings['bad.key'] and self.strings['bad.key'] subscripts.\n"
+        "        t1 = safe_text(strings['bad.key'], layout=lyt, font_profile=fnt)\n"
+        "        t2 = safe_text(self.strings['self.bad.key'], layout=lyt, font_profile=fnt)\n"
+        "        self.play(Create(Group(t1, t2).arrange(DOWN)))\n"
+        "        stg.hold_until(clk.total_duration)\n"
+    )
+    rep_cs = lint_scene_candidate(
+        chained_and_sub, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",)
+    )
+    j_cs = "\n".join(rep_cs.issues)
+    assert not rep_cs.passed
+    assert "Bad key 'bad.key'" in j_cs
+    assert "Bad key 'self.bad.key'" in j_cs
+    assert "only works on VMobjects" in j_cs
+
+    # 6. SurroundingRectangle Beat 2+ richness & multi-level helper motion pass cleanly.
+    rich_multi_helper = (
+        "from __future__ import annotations\n"
+        "from manim import Group, MovingCameraScene, SurroundingRectangle\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, feature_cards, load_scene_workspace, safe_text,\n"
+        ")\n"
+        "class RichHelperScene(MovingCameraScene):\n"
+        "    def _sub_focus(self, stg, mob) -> None:\n"
+        "        stg.focus_zoom(mob)\n"
+        "    def _beat_two(self, stg, lyt, fnt, s) -> None:\n"
+        "        txt = safe_text(s.get('b2_body'), layout=lyt, font_profile=fnt)\n"
+        "        framed = Group(SurroundingRectangle(txt), txt)\n"
+        "        stg.present(framed, header=s.get('b2_hdr'))\n"
+        "        self._sub_focus(stg, framed)\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        stg = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        b1 = feature_cards(\n"
+        "            [(s.get('b1_c'), s.get('b1_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        stg.present(b1, header=s.get('b1_hdr'), cue_times=[0.2])\n"
+        "        self._beat_two(stg, lyt, fnt, s)\n"
+        "        b3 = feature_cards(\n"
+        "            [(s.get('b3_c'), s.get('b3_b'))], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        stg.present(b3, header=s.get('b3_hdr'))\n"
+        "        stg.spotlight_sequence(b3, cue_times=[1.0])\n"
+        "        stg.hold_until(clk.total_duration)\n"
+    )
+    rep_rich = lint_scene_candidate(
+        rich_multi_helper,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=(
+            "b1_c",
+            "b1_b",
+            "b1_hdr",
+            "b2_body",
+            "b2_hdr",
+            "b3_c",
+            "b3_b",
+            "b3_hdr",
+        ),
+    )
+    assert rep_rich.passed, f"Unexpected lint failures: {rep_rich.issues}"
+
+    # 7. Regression: transitive helper role propagation when helper is also called earlier.
+    recheck_helper = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, safe_text\n"
+        "class OrderScene(MovingCameraScene):\n"
+        "    def _sub(self, tbl):\n"
+        "        return tbl.get('nonexistent_key')\n"
+        "    def _beat1(self, tbl):\n"
+        "        return self._sub(tbl)\n"
+        "    def construct(self) -> None:\n"
+        "        lay, clk, s, fp = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        stg = CameraStage(self, layout=lay, font_profile=fp)\n"
+        "        d = {'nonexistent_key': 'ok'}\n"
+        "        _ = self._sub(d)\n"
+        "        _ = self._beat1(s)\n"
+        "        mob = safe_text(s.get('k_title'), layout=lay, font_profile=fp)\n"
+        "        stg.present(mob, header=s.get('k_hdr'), cue_times=[0.2])\n"
+        "        stg.hold_until(clk.total_duration)\n"
+    )
+    # _beat1(s) -> _sub(tbl) must still validate tbl.get('nonexistent_key') despite earlier _sub(d).
+    rep_recheck = lint_scene_candidate(
+        recheck_helper, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k_title", "k_hdr")
+    )
+    assert not rep_recheck.passed
+    assert any("Bad key 'nonexistent_key'" in iss for iss in rep_recheck.issues)
+
+
+# Regression test: setup() self.* R3 tracking and strings['k'] subscript parity.
+def test_setup_self_r3_and_subscript_duplication_raw_present() -> None:
+    """Catch setup()-initialized R3 duplication/recycling and strings['k'] lint traps."""
+    # 1. setup(self) binds self.stage/self.strings plus a local `tmp` that must not leak.
+    setup_r3_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class SetupR3Scene(MovingCameraScene):\n"
+        "    def setup(self) -> None:\n"
+        "        super().setup()\n"
+        "        self.layout, self.clock, self.strings, self.font = load_scene_workspace(\n"
+        "            aspect='LANDSCAPE_16X9'\n"
+        "        )\n"
+        "        self.stage = CameraStage(self, layout=self.layout, font_profile=self.font)\n"
+        "        tmp = self.strings.get('b1_b')\n"
+        "        _ = tmp\n"
+        "    def construct(self) -> None:\n"
+        "        tmp = self.strings.get('b2_h')\n"
+        "        c1 = feature_cards(\n"
+        "            [(self.strings.get('b1_t'), self.strings.get('b1_b'))],\n"
+        "            layout=self.layout, font_profile=self.font,\n"
+        "        )\n"
+        "        self.stage.present(c1, header=self.strings.get('b1_t'), cue_times=[0.2])\n"
+        "        c2 = feature_cards(\n"
+        "            [(tmp, self.strings.get('b1_b'))],\n"
+        "            layout=self.layout, font_profile=self.font,\n"
+        "        )\n"
+        "        self.stage.present(c2, header=self.strings.get('b2_t'))\n"
+        "        self.stage.hold_until(self.clock.total_duration)\n"
+    )
+    # R3 must flag Beat 1 header/body duplication and Beat 2 recycling from setup()-bound self.*.
+    rep_setup = lint_scene_candidate(
+        setup_r3_scene,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1_t", "b1_b", "b2_h", "b2_t"),
+    )
+    j_setup = "\n".join(rep_setup.issues)
+    assert not rep_setup.passed
+    assert "Duplicate header-vs-body text (strings.get('b1_t'))" in j_setup
+    assert "Recycled text (strings.get('b1_b')) in Beat 2" in j_setup
+    assert "b2_h" not in j_setup
+
+    # 2. strings['k'] subscript triggers both R3 duplication and raw-string present() rejection.
+    subscript_scene = (
+        "from __future__ import annotations\n"
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace\n"
+        "class SubscriptParityScene(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, strings, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        stage = CameraStage(self, layout=lyt, font_profile=fnt)\n"
+        "        cards = feature_cards(\n"
+        "            [(strings['k1'], strings['k2'])], layout=lyt, font_profile=fnt\n"
+        "        )\n"
+        "        stage.present(cards, header=strings['k1'], cue_times=[0.2])\n"
+        "        stage.present(strings['k3'], header=strings['k4'])\n"
+        "        stage.hold_until(clk.total_duration)\n"
+    )
+    # Verify both subscript R3 header/body check and raw content rejection fire together.
+    rep_sub = lint_scene_candidate(
+        subscript_scene,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("k1", "k2", "k3", "k4"),
+    )
+    j_sub = "\n".join(rep_sub.issues)
+    assert not rep_sub.passed
+    assert "Duplicate header-vs-body text (strings.get('k1'))" in j_sub
+    assert "stage.present(content) requires a Manim mobject" in j_sub

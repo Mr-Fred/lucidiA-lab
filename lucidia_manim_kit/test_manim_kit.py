@@ -2497,3 +2497,124 @@ def test_portrait_9x16_caption_band_header_wrap_and_auto_top_dock(
     )
     assert standalone_scene.camera.frame.width == pytest.approx(4.5, abs=1e-3)
     assert standalone_stage._default_cam_width == pytest.approx(4.5, abs=1e-3)
+
+
+# Verify 9:16 code_card line wrapping, validation, deep indent, and highlight line remapping.
+def test_portrait_code_card_wrapping_and_highlight_remap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 9:16 `code_card` wraps safely, validates bounds, and remaps `highlight_code_lines`."""
+    mod = _install_living_manim(monkeypatch)
+    ly9 = CanvasLayout.for_aspect(AspectProfile.PORTRAIT_9X16)
+    ly16 = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. Portrait 9:16 wraps long lines preserving indentation, keeps short/blank lines intact.
+    sample = (
+        "def run():\n"
+        "\n"
+        "    result = compute_attention_scores(query_tensor, key_tensor, value_tensor)\n"
+        "    return result"
+    )
+    card_9 = code_card(sample, layout=ly9, font_profile=en)
+    wrapped_str = card_9.children[0].kwargs["code_string"]
+    wrapped_lines = wrapped_str.splitlines()
+    assert wrapped_lines[0] == "def run():"
+    assert wrapped_lines[1] == ""
+    assert all(len(ln) <= 40 for ln in wrapped_lines)
+    # Continuation lines retain indentation and never lose tokens from the long line.
+    assert len(wrapped_lines) > 4
+    assert wrapped_lines[2].startswith("    ")
+    assert wrapped_lines[-1] == "    return result"
+    expected_map = (
+        (1, 1),
+        (2, 2),
+        (3, len(wrapped_lines) - 1),
+        (len(wrapped_lines), len(wrapped_lines)),
+    )
+    assert card_9._lucidia_code_line_map == expected_map
+    assert card_9.children[0]._lucidia_code_line_map == expected_map
+
+    # 2. Landscape 16:9 stays unwrapped by default, while explicit max_line_chars wraps it.
+    card_16_default = code_card(sample, layout=ly16, font_profile=en)
+    assert card_16_default.children[0].kwargs["code_string"] == sample
+    assert card_16_default._lucidia_code_line_map == ((1, 1), (2, 2), (3, 3), (4, 4))
+
+    card_16_explicit = code_card(sample, layout=ly16, font_profile=en, max_line_chars=32)
+    assert all(
+        len(ln) <= 32 for ln in card_16_explicit.children[0].kwargs["code_string"].splitlines()
+    )
+    assert len(card_16_explicit._lucidia_code_line_map) == 4
+    assert card_16_explicit._lucidia_code_line_map[2][1] > 3
+
+    # 3. Validation rejects bool and <= 0; deep-indent and max_line_chars=1 terminate cleanly.
+    for bad_limit in (True, False, 0, -5):
+        with pytest.raises(ValueError, match="max_line_chars"):
+            code_card("x = 1", layout=ly9, font_profile=en, max_line_chars=bad_limit)
+
+    deep_line = (" " * 20) + "alpha_beta_gamma_delta"
+    deep_card = code_card(deep_line, layout=ly9, font_profile=en, max_line_chars=12)
+    deep_out = deep_card.children[0].kwargs["code_string"].splitlines()
+    assert len(deep_out) >= 2 and all(len(ln) <= 12 for ln in deep_out)
+    assert "".join(ln.strip() for ln in deep_out) == "alpha_beta_gamma_delta"
+
+    tiny_card = code_card("  abc", layout=ly9, font_profile=en, max_line_chars=1)
+    assert tiny_card.children[0].kwargs["code_string"].splitlines() == ["a", "b", "c"]
+
+    # 4. highlight_code_lines remaps logical lines onto wrapped physical .code_lines bands.
+    base_code: Any = mod.Code
+
+    class _WrappedLineCode(base_code):  # type: ignore[misc]
+        """Fake Code mobject laying out each physical wrapped line at y = 2.0 - 0.5 * idx."""
+
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.width = 3.8
+            phys = kw["code_string"].splitlines()
+            self.height = max(0.5, 0.5 * len(phys))
+            self.pos = [0.0, 0.0, 0.0]
+            self.code_lines = []
+            for idx, ln in enumerate(phys):
+                mob = mod.Text(ln or " ").move_to([0.0, 2.0 - 0.5 * idx, 0.0])
+                mob.height = 0.3
+                self.code_lines.append(mob)
+
+    setattr(mod, "Code", _WrappedLineCode)  # noqa: B010
+    scene = mod.MovingCameraScene(ly9)
+    stage = CameraStage(scene, layout=ly9, font_profile=en, total_duration=10.0)
+    two_line_src = "first = very_long_call(arg_one, arg_two, arg_three)\nsecond = 42"
+    wrapped_card = code_card(two_line_src, layout=ly9, font_profile=en, max_line_chars=24)
+    phys_lines = wrapped_card.children[0].kwargs["code_string"].splitlines()
+    # Logical line 1 wrapped across >= 2 physical lines; logical line 2 shifted to last physical.
+    l1_start, l1_end = wrapped_card._lucidia_code_line_map[0]
+    l2_start, l2_end = wrapped_card._lucidia_code_line_map[1]
+    assert l1_start == 1 and l1_end >= 2
+    assert l2_start == l2_end == len(phys_lines)
+
+    stage.present(wrapped_card, header="Wrapped")
+    scene.plays.clear()
+    stage.highlight_code_lines(wrapped_card, [(1, 1), (2, 2)], hold_per_step=0.1)
+
+    # First highlight bar spans full multi-line wrapped range; Transform moves to shifted line 2.
+    fade_bars = [
+        a.target
+        for anims, _ in scene.plays
+        for a in anims
+        if isinstance(a, mod.FadeIn) and getattr(a.target, "_lucidia_ignore_telemetry", False)
+    ]
+    assert len(fade_bars) == 1
+    bar_l1 = fade_bars[0]
+    tf_targets = [
+        a.extra[0]
+        for anims, _ in scene.plays
+        for a in anims
+        if isinstance(a, mod.Transform) and a.target is bar_l1 and a.extra
+    ]
+    assert len(tf_targets) == 1
+    bar_l2 = tf_targets[0]
+    phys_mobs = wrapped_card.children[0].code_lines
+    l1_top = phys_mobs[l1_start - 1].pos[1] + 0.15
+    l1_bot = phys_mobs[l1_end - 1].pos[1] - 0.15
+    assert bar_l1.height == pytest.approx((l1_top - l1_bot) + 0.08, abs=1e-5)
+    assert bar_l1.pos[1] == pytest.approx((l1_top + l1_bot) / 2.0, abs=1e-5)
+    assert bar_l2.pos[1] == pytest.approx(phys_mobs[l2_start - 1].pos[1], abs=1e-5)

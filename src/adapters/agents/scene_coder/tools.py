@@ -7,6 +7,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+import lucidia_manim_kit
 from src.adapters.agent_runtime import graceful_tool_error
 from src.studio import models as sm
 from src.studio.exceptions import StaticGuardError
@@ -15,6 +16,26 @@ from src.studio.static_guard import validate_scene_source
 
 # Extract fenced ```python / ```py / ``` blocks (including unclosed EOF fences).
 _FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)(?:```|$)", re.DOTALL | re.IGNORECASE)
+_UNDEFINED_NAME_RE = re.compile(r"Undefined name '([^']+)'")
+_KIT_EXPORTS = frozenset(lucidia_manim_kit.__all__)
+# Standard Manim CE exports recognized when generating missing-import fix hints.
+_COMMON_MANIM_SYMBOLS = frozenset(
+    re.findall(
+        r"\S+",
+        "AddTextLetterByLetter AnimationGroup Arrow Axes BLACK BLUE BLUE_A BLUE_B BLUE_C BLUE_D "
+        "BLUE_E BackgroundRectangle BarChart Brace Circle Circumscribe Create CurvedArrow "
+        "DARK_BLUE DARK_GRAY DARK_GREY DL DOWN DR DashedLine DecimalNumber Dot DoubleArrow "
+        "FadeIn FadeOut Flash GOLD GOLD_A GOLD_B GOLD_C GOLD_D GOLD_E GRAY GREEN GREEN_A GREEN_B "
+        "GREEN_C GREEN_D GREEN_E GREY Group GrowArrow GrowFromCenter IN Indicate Integer "
+        "LARGE_BUFF LEFT LIGHT_GRAY LIGHT_GREY LaggedStart Line MED_LARGE_BUFF MED_SMALL_BUFF "
+        "MarkupText MathTex Matrix MovingCameraScene NumberLine NumberPlane ORANGE ORIGIN OUT PI "
+        "PURE_BLUE PURE_GREEN PURE_RED PURPLE Polygon RED RED_A RED_B RED_C RED_D RED_E RIGHT "
+        "Rectangle ReplacementTransform Restore Rotate RoundedRectangle SMALL_BUFF Scene "
+        "ShowPassingFlash Square Succession SurroundingRectangle TAU TEAL TEAL_A TEAL_B TEAL_C "
+        "TEAL_D TEAL_E Table Tex Text Transform Triangle UL UP UR Uncreate VGroup VDict "
+        "ValueTracker WHITE Wait Wiggle Write YELLOW",
+    )
+)
 
 
 # Extract a Python Scene draft from Markdown fences, preferring complete Scene blocks.
@@ -88,6 +109,34 @@ def _check_workspace_aspect(source_code: str, expected_aspect: sm.AspectProfile)
                 f"blueprint aspect {expected_aspect.value!r}."
             )
     return issues
+
+
+# Build targeted import hints for missing kit, Manim, math, and numpy symbols.
+def _missing_symbol_hints(issues: Sequence[str]) -> list[str]:
+    """Parse `Undefined name '<sym>'` diagnostics and emit exact import hints."""
+    missing = {sym for issue in issues for sym in _UNDEFINED_NAME_RE.findall(issue)}
+    if not missing:
+        return []
+    hints: list[str] = []
+    # Partition undefined identifiers by source module for exact copy-paste imports.
+    kit_syms = sorted(sym for sym in missing if sym in _KIT_EXPORTS)
+    manim_syms = sorted(sym for sym in missing if sym in _COMMON_MANIM_SYMBOLS)
+    if kit_syms:
+        joined = ", ".join(kit_syms)
+        hints.append(f"Import missing kit symbol(s): `from lucidia_manim_kit import {joined}`.")
+    if manim_syms:
+        joined = ", ".join(manim_syms)
+        hints.append(f"Import missing Manim symbol(s): `from manim import {joined}`.")
+    if "math" in missing:
+        hints.append("Add `import math` at the top of the scene.")
+    if "np" in missing:
+        hints.append("Add `import numpy as np` at the top of the scene.")
+    hints.append(
+        "Import every missing Manim symbol at the top: `from manim import Arrow, Circle, "
+        "Create, DOWN, FadeIn, FadeOut, Group, LEFT, Line, MovingCameraScene, ORIGIN, "
+        "Rectangle, RIGHT, RoundedRectangle, Scene, UP, VDict, Write`."
+    )
+    return hints
 
 
 # Validate SceneCoder Python source against hard security guards and deterministic AST lint.
@@ -191,17 +240,30 @@ def check_scene_source(
                 "Use distinct string_keys for each beat's header and body (never reuse "
                 "Beat 1 keys in later beats or repeat the beat header inside card/DAG labels)."
             )
-        if any("Undefined name " in issue for issue in rpt.issues):
-            hints.append(
-                "Import every missing Manim symbol at the top: `from manim import Arrow, Circle, "
-                "Create, DOWN, FadeIn, FadeOut, Group, LEFT, Line, MovingCameraScene, ORIGIN, "
-                "Rectangle, RIGHT, RoundedRectangle, Scene, UP, VDict, Write`."
-            )
+        hints.extend(_missing_symbol_hints(rpt.issues))
         if any("card title and body repeat" in issue for issue in all_issues):
             hints.append(
                 "Never pass (strings.get('k'), strings.get('k')) to feature_cards(...): pair two "
                 "distinct keys [(strings.get('k2'), strings.get('k3'))] alongside a distinct "
                 "header=strings.get('k1'), or use barrier_split(...) with unique side keys."
+            )
+        # Emit targeted motion, cue-parity, and Beat 2+ richness repair suggestions.
+        if any("Dead static hold" in issue or "static present()" in issue for issue in all_issues):
+            hints.append(
+                "Add cue-paced motion to every beat (animate_flow, spotlight_sequence, "
+                "highlight_code_lines, step_reveal, focus_zoom, dock_and_zoom, or cue_times=...) "
+                "instead of static present() + hold() slides."
+            )
+        if any("step_reveal items count" in issue for issue in all_issues):
+            hints.append(
+                "Ensure step_reveal(items, cue_times) passes equal-length lists "
+                "(one cue timestamp per item, e.g. resolve_cue_times(len(items), ...))."
+            )
+        if any("renders bare unstyled text" in issue for issue in all_issues):
+            hints.append(
+                "Wrap Beat 2+ text in a framed kit builder (barrier_split, feature_cards, "
+                "architecture_dag, code_card, mini_bar_chart, dim_and_reveal_tex) or "
+                "RoundedRectangle/SurroundingRectangle."
             )
         if aspect_issues and expected_aspect is not None:
             hints.append(

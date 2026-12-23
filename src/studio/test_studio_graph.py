@@ -433,14 +433,42 @@ def test_adk_quarantine_and_zero_hardcoded_models() -> None:
         elif isinstance(stmt, ast.ImportFrom):
             assert not (stmt.module or "").startswith("google.adk")
 
-    # Verify zero hardcoded model strings appear in `graph.py` or `graph_steps.py`.
-    for mod_name in ("graph.py", "graph_steps.py"):
-        mod_tree = ast.parse((_STUDIO_DIR / mod_name).read_text(encoding="utf-8"))
+    # Verify zero hardcoded model strings appear across graph orchestration modules.
+    for mod_name in ("graph.py", "graph_steps.py", "graph_hitl.py", "graph_artifacts.py"):
+        mod_text = (_STUDIO_DIR / mod_name).read_text(encoding="utf-8")
+        mod_tree = ast.parse(mod_text)
         for node in ast.walk(mod_tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert _MODEL_LITERAL_RE.search(node.value) is None, (
                     f"Hardcoded model literal found in {mod_name}: {node.value!r}"
                 )
+
+    # Verify graph_steps.py split keeps all 3 step/HITL/artifact modules <= 350 logical LOC.
+    for split_mod in ("graph_steps.py", "graph_hitl.py", "graph_artifacts.py"):
+        raw_text = (_STUDIO_DIR / split_mod).read_text(encoding="utf-8")
+        split_tree = ast.parse(raw_text)
+        doc_lines: set[int] = set()
+        for node in ast.walk(split_tree):
+            if (
+                isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.body
+                and isinstance(expr := node.body[0], ast.Expr)
+                and isinstance(expr.value, ast.Constant)
+                and isinstance(expr.value.value, str)
+            ):
+                doc_lines.update(range(expr.lineno, (expr.end_lineno or expr.lineno) + 1))
+        logical_loc = sum(
+            1
+            for i, ln in enumerate(raw_text.splitlines(), 1)
+            if ln.strip() and not ln.lstrip().startswith("#") and i not in doc_lines
+        )
+        assert logical_loc <= 350, f"{split_mod} logical LOC {logical_loc} > 350"
+
+    # Preserve backward-compatible _bound_repair_feedback re-export in graph_steps.py.
+    from src.studio.graph_hitl import bound_repair_feedback
+    from src.studio.graph_steps import _bound_repair_feedback
+
+    assert _bound_repair_feedback is bound_repair_feedback
 
     # Confirm build_studio_workflow produces the full 18-node ADK workflow graph.
     bundle = _make_orchestrator(("fr-FR",))
