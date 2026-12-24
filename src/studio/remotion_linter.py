@@ -36,6 +36,10 @@ REMOTION_KIT_EXPORTS: frozenset[str] = frozenset(
 
 # Allowlisted bare package specifiers (plus `./kit` and `./kit/<subpath>`).
 _ALLOWED_BARE_IMPORTS: frozenset[str] = frozenset({"react", "remotion"})
+# Remotion media/iframe components forbidden so Stage B audio/media stays FFmpeg-muxed.
+_FORBIDDEN_REMOTION_MEDIA: frozenset[str] = frozenset(
+    {"Audio", "IFrame", "Img", "OffthreadVideo", "Video"}
+)
 
 # Motion/choreography symbols where at least one must appear in a valid scene.
 _MOTION_TOKENS: frozenset[str] = frozenset(
@@ -54,12 +58,20 @@ _MOTION_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-# Compiled patterns for ESM imports, string keys, JSX prose, icons, and exports.
+# Compiled patterns for ESM imports/re-exports, keys, JSX/object prose, icons, and exports.
 _IMPORT_FROM_RE = re.compile(
-    r"""^\s*import\s+(?P<type_kw>type\s+)?(?P<clause>[\s\S]*?)\s+from\s+['"](?P<spec>[^'"]+)['"]""",
+    r"""(?:^|[;{}])\s*(?P<kw>import)\s+(?P<type_kw>type\s+)?"""
+    r"""(?P<clause>[^;]*?)\s+from\s+['"](?P<spec>[^'"]+)['"]""",
     re.MULTILINE,
 )
-_SIDE_EFFECT_IMPORT_RE = re.compile(r"""^\s*import\s+['"](?P<spec>[^'"]+)['"]""", re.MULTILINE)
+_SIDE_EFFECT_IMPORT_RE = re.compile(
+    r"""(?:^|[;{}])\s*(?P<kw>import)\s+['"](?P<spec>[^'"]+)['"]""", re.MULTILINE
+)
+_EXPORT_FROM_RE = re.compile(
+    r"""(?:^|[;{}])\s*(?P<kw>export)\s+(?P<type_kw>type\s+)?"""
+    r"""[^;]*?\bfrom\s+['"](?P<spec>[^'"]+)['"]""",
+    re.MULTILINE,
+)
 _NAMED_BRACES_RE = re.compile(r"\{([^{}]*)\}")
 _EXPORT_SCENE_RE = re.compile(
     r"\bexport\s+(?:const\s+GeneratedScene\b|function\s+GeneratedScene\b|default\b)"
@@ -72,6 +84,9 @@ _STRING_KEY_RE = re.compile(
 _UI_ATTR_RE = re.compile(
     r"""\b(?P<attr>header|title|subtitle|label|body|caption|leftTitle|rightTitle|badge)"""
     r"""\s*=\s*(?:\{\s*)?['"](?P<val>[^'"]+)['"](?:\s*\})?"""
+)
+_OBJ_PROSE_RE = re.compile(
+    r"""(?<!\w)(?P<prop>title|body|label|subtitle|caption|badge)\s*:\s*['"](?P<val>[^'"]+)['"]"""
 )
 _JSX_TEXT_RE = re.compile(r"<[A-Za-z][^>]*>([^<>{}]+)</[A-Za-z]")
 _ICON_ATTR_RE = re.compile(
@@ -156,48 +171,105 @@ def _strip_ts_comments(source: str) -> str:
     return "".join(out)
 
 
-# Validate ESM import specifiers and named `./kit` exports.
-def _check_imports(cleaned: str, issues: list[str]) -> None:
-    """Flag disallowed module imports and hallucinated `./kit` symbols.
+# Build a mask marking character indices inside string or template literals.
+def _string_mask(cleaned: str) -> bytearray:
+    """Return a bytearray where `1` marks offsets inside quoted/template literals.
 
     Args:
         cleaned: Comment-stripped TSX source code.
+
+    Returns:
+        Bytearray matching `len(cleaned)` with `1` inside string literals.
+    """
+    mask = bytearray(len(cleaned))
+    quote: str | None = None
+    idx, length = 0, len(cleaned)
+    while idx < length:
+        ch = cleaned[idx]
+        if quote is not None:
+            mask[idx] = 1
+            if ch == "\\" and idx + 1 < length:
+                mask[idx + 1] = 1
+                idx += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+            mask[idx] = 1
+        idx += 1
+    return mask
+
+
+# Return True when `spec` is an allowlisted bare package or traversal-free `./kit` path.
+def _is_allowed_spec(spec: str) -> bool:
+    """Validate an ESM module specifier against the Remotion allowlist.
+
+    Args:
+        spec: Trimmed module specifier string.
+
+    Returns:
+        True when `spec` is allowed (`react`, `remotion`, `./kit`, or safe `./kit/...`).
+    """
+    if spec in _ALLOWED_BARE_IMPORTS or spec == "./kit":
+        return True
+    return spec.startswith("./kit/") and ".." not in spec.split("/") and "\\" not in spec
+
+
+# Validate ESM imports, re-exports, `./kit` names, and forbidden Remotion media tags.
+def _check_imports(cleaned: str, mask: bytearray, issues: list[str]) -> None:
+    """Flag disallowed imports/re-exports, bad `./kit` names, and remote media imports.
+
+    Args:
+        cleaned: Comment-stripped TSX source code.
+        mask: Bytearray mask from `_string_mask` flagging offsets inside strings.
         issues: Mutable diagnostic list receiving `[L<n>]` error entries.
     """
     for match in _IMPORT_FROM_RE.finditer(cleaned):
+        if mask[match.start("kw")]:
+            continue
         spec = match.group("spec").strip()
-        ln = _line_no(cleaned, match.start())
-        is_kit_root = spec == "./kit"
-        is_kit_sub = spec.startswith("./kit/") and ".." not in spec.split("/")
-        if spec not in _ALLOWED_BARE_IMPORTS and not is_kit_root and not is_kit_sub:
+        ln = _line_no(cleaned, match.start("kw"))
+        if not _is_allowed_spec(spec):
             issues.append(
                 f"[L{ln}] Disallowed import {spec!r}; use only 'react', 'remotion', or './kit'."
             )
             continue
-        # Validate named value imports against the canonical kit barrel export set.
-        if is_kit_root and not match.group("type_kw"):
-            brace_match = _NAMED_BRACES_RE.search(match.group("clause"))
-            if brace_match is not None:
-                for raw_item in brace_match.group(1).split(","):
-                    item = raw_item.strip()
-                    if not item or item.startswith("type "):
-                        continue
-                    orig = item.split(" as ")[0].strip()
-                    if orig and orig not in REMOTION_KIT_EXPORTS:
-                        issues.append(
-                            f"[L{ln}] Unknown kit export {orig!r} from './kit'; "
-                            f"valid={sorted(REMOTION_KIT_EXPORTS)}."
-                        )
-    # Reject bare side-effect imports outside allowlist (e.g. `import "fs"` or `import "./x"`).
-    for match in _SIDE_EFFECT_IMPORT_RE.finditer(cleaned):
-        spec = match.group("spec").strip()
-        ln = _line_no(cleaned, match.start())
-        is_kit_ok = spec == "./kit" or (spec.startswith("./kit/") and ".." not in spec.split("/"))
-        if spec not in _ALLOWED_BARE_IMPORTS and not is_kit_ok:
-            issues.append(
-                f"[L{ln}] Disallowed side-effect import {spec!r}; "
-                "use only 'react', 'remotion', or './kit'."
-            )
+        if match.group("type_kw"):
+            continue
+        brace_match = _NAMED_BRACES_RE.search(match.group("clause"))
+        if brace_match is None:
+            continue
+        for raw_item in brace_match.group(1).split(","):
+            item = raw_item.strip()
+            if not item or item.startswith("type "):
+                continue
+            orig = item.split(" as ")[0].strip()
+            if spec == "./kit" and orig and orig not in REMOTION_KIT_EXPORTS:
+                issues.append(
+                    f"[L{ln}] Unknown kit export {orig!r} from './kit'; "
+                    f"valid={sorted(REMOTION_KIT_EXPORTS)}."
+                )
+            elif spec == "remotion" and orig in _FORBIDDEN_REMOTION_MEDIA:
+                issues.append(
+                    f"[L{ln}] Forbidden Remotion media import {orig!r}; "
+                    "keep audio/media muxed via FFmpeg instead of Chromium."
+                )
+    # Reject bare side-effect imports and ESM re-exports outside the allowlist.
+    for pattern, label in (
+        (_SIDE_EFFECT_IMPORT_RE, "side-effect import"),
+        (_EXPORT_FROM_RE, "re-export"),
+    ):
+        for match in pattern.finditer(cleaned):
+            if mask[match.start("kw")]:
+                continue
+            spec = match.group("spec").strip()
+            if not _is_allowed_spec(spec):
+                ln = _line_no(cleaned, match.start("kw"))
+                issues.append(
+                    f"[L{ln}] Disallowed {label} {spec!r}; "
+                    "use only 'react', 'remotion', or './kit'."
+                )
 
 
 # Verify balanced `{}`, `()`, and `[]` delimiters outside string literals.
@@ -318,11 +390,19 @@ def _check_stage_frame_duplication(cleaned: str, issues: list[str]) -> None:
         tag_end = cleaned.find(">", start)
         if tag_end == -1:
             continue
-        # Advance past `>` inside `{...}` attribute expressions.
-        cursor, depth = start, 0
+        # Advance past `>` inside `{...}` expressions and quoted/template prop strings.
+        cursor, depth, quote = start, 0, None
         while cursor < len(cleaned):
             ch = cleaned[cursor]
-            if ch == "{":
+            if quote is not None:
+                if ch == "\\" and cursor + 1 < len(cleaned):
+                    cursor += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
                 depth += 1
             elif ch == "}":
                 depth = max(0, depth - 1)
@@ -374,7 +454,8 @@ def lint_remotion_source(
     """
     issues: list[str] = []
     cleaned = _strip_ts_comments(source_code)
-    _check_imports(cleaned, issues)
+    mask = _string_mask(cleaned)
+    _check_imports(cleaned, mask, issues)
     _check_balanced_delimiters(cleaned, issues)
     if _EXPORT_SCENE_RE.search(cleaned) is None:
         issues.append(
@@ -398,6 +479,18 @@ def lint_remotion_source(
             attr = match.group("attr")
             issues.append(
                 f"[L{ln}] Hardcoded UI string {val!r} in {attr}=; "
+                "use strings['<key>'] or t('<key>')."
+            )
+    # Catch hardcoded prose inside object literals (cards/nodes/bars) while keeping `id:`.
+    for match in _OBJ_PROSE_RE.finditer(cleaned):
+        if mask[match.start("prop")]:
+            continue
+        val = match.group("val").strip()
+        if len(val) >= 4 and any(ch.isalpha() for ch in val):
+            ln = _line_no(cleaned, match.start("prop"))
+            prop = match.group("prop")
+            issues.append(
+                f"[L{ln}] Hardcoded UI string {val!r} in object property {prop}:; "
                 "use strings['<key>'] or t('<key>')."
             )
     for match in _JSX_TEXT_RE.finditer(cleaned):

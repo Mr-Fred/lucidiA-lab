@@ -97,3 +97,10 @@ Live verification on Colab's base Ubuntu 24.04 runtime identified the following 
 4. **`RemotionRendererAdapter` (PR A2):**
    - Default to `--gl=swangle` on headless Linux containers without a display server so WebGL/canvas frames render reliably.
    - Surface an actionable hint listing the missing ATK/X11 shared libraries whenever `chrome-headless-shell` fails to launch.
+
+---
+
+## 6. Licensing Boundary
+
+- **Lucidia Lab Codebase (MIT):** All original Python modules, design specs, and clean-room `lucidia_remotion_kit/` React/TypeScript components are licensed under the repository's **MIT** license.
+- **Remotion Runtime Dependency (`https://remotion.dev/license`):** The optional `remotion` and `@remotion/cli` dependencies in `lucidia_remotion_kit/package.json` are governed by the **Remotion License** — free for individuals and teams of up to **3** people, while organizations of **4+** people require a Remotion Company License. Because Remotion is isolated behind `RendererPort` (`VisualStyle.REMOTION_MOTION`), teams without a Remotion license can use `VisualStyle.MANIM_TECHNICAL` (MIT/GPL-free pure Python kit) exclusively.

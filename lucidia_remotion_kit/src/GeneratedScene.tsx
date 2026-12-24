@@ -1,3 +1,8 @@
+/**
+ * @fileoverview Default clean-room two-beat Remotion scene proving `lucidia_remotion_kit`
+ * passes `validate_js_scene_source` and `lint_remotion_source` with zero hardcoded prose.
+ */
+
 import React from "react";
 import { Sequence, useCurrentFrame } from "remotion";
 import {
@@ -10,16 +15,22 @@ import {
 } from "./kit";
 import type { SceneInputProps } from "./kit";
 
+/**
+ * Render the default two-beat editorial showcase synchronized to `props.alignment`.
+ */
 export const GeneratedScene: React.FC<SceneInputProps> = (props) => {
+  // Resolve active palette, audio-first beat clock, and localized lookup helper.
   const frame = useCurrentFrame();
   const palette = resolvePalette(props.palette);
   const clock = createBeatClock(props.alignment, props.fps);
   const t = createStringLookup(props.strings);
   const progress = clock.progressAtFrame(frame);
 
+  // Map blueprint beat IDs to frame-accurate Remotion Sequence windows.
   const b1 = clock.beatWindow("b1_intro_hook");
   const b2 = clock.beatWindow("b2_features");
 
+  // Keep every UI string externalized through `t(...)` with distinct header/body keys.
   return (
     <>
       <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>

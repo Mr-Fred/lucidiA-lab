@@ -1,6 +1,17 @@
+/**
+ * @fileoverview Shared design tokens, palettes, aspect safe zones, alignment types,
+ * and audio-first beat clock helpers for Lucidia Lab Remotion scenes.
+ */
+
+// Supported video aspect profiles matching Python `AspectProfile`.
 export type AspectProfile = "LANDSCAPE_16X9" | "PORTRAIT_9X16";
+
+// Supported text directions matching `LocaleFontProfile.direction`.
 export type ScriptDirection = "LTR" | "RTL";
 
+/**
+ * Immutable 14-field color palette mirroring `lucidia_manim_kit.palettes.LucidiaPalette`.
+ */
 export interface LucidiaPalette {
   readonly name: string;
   readonly background: string;
@@ -18,6 +29,7 @@ export interface LucidiaPalette {
   readonly footer_text: string;
 }
 
+/** Warm paper editorial light palette (cobalt, amber, emerald accents). */
 export const EDITORIAL_LIGHT: LucidiaPalette = {
   name: "editorial_light",
   background: "#FAF7F2",
@@ -35,6 +47,7 @@ export const EDITORIAL_LIGHT: LucidiaPalette = {
   footer_text: "#1E293B",
 };
 
+/** Default dark slate studio palette matching `lucidia_manim_kit.palettes.STUDIO_DARK`. */
 export const STUDIO_DARK: LucidiaPalette = {
   name: "studio_dark",
   background: "#0B1120",
@@ -52,9 +65,13 @@ export const STUDIO_DARK: LucidiaPalette = {
   footer_text: "#E2E8F0",
 };
 
+/**
+ * Resolve a `LucidiaPalette` from a preset alias, palette instance, or nullish value.
+ */
 export function resolvePalette(
   palette?: LucidiaPalette | string | null,
 ): LucidiaPalette {
+  // Default to STUDIO_DARK when no palette override is supplied.
   if (!palette) {
     return STUDIO_DARK;
   }
@@ -71,6 +88,7 @@ export function resolvePalette(
   return STUDIO_DARK;
 }
 
+/** Pixel safe-zone insets keeping content clear of player chrome and Shorts UI. */
 export interface SafeZone {
   readonly paddingX: number;
   readonly paddingTop: number;
@@ -79,6 +97,7 @@ export interface SafeZone {
   readonly footerHeight: number;
 }
 
+/** Canonical full-resolution frame dimensions per `AspectProfile`. */
 export const ASPECT_DIMENSIONS: Record<
   AspectProfile,
   { readonly width: number; readonly height: number }
@@ -87,6 +106,7 @@ export const ASPECT_DIMENSIONS: Record<
   PORTRAIT_9X16: { width: 1080, height: 1920 },
 };
 
+/** Safe-zone layout margins tuned separately for 16:9 YouTube and 9:16 Shorts. */
 export const SAFE_ZONES: Record<AspectProfile, SafeZone> = {
   LANDSCAPE_16X9: {
     paddingX: 96,
@@ -104,18 +124,21 @@ export const SAFE_ZONES: Record<AspectProfile, SafeZone> = {
   },
 };
 
+/** Single word timing interval mirroring Python `WordTiming`. */
 export interface WordTiming {
   readonly word: string;
   readonly start: number;
   readonly end: number;
 }
 
+/** Beat time range mirroring Python `BeatSpan`. */
 export interface BeatSpan {
   readonly beat_id: string;
   readonly start_seconds: number;
   readonly end_seconds: number;
 }
 
+/** Audio-first alignment track mirroring Python `AlignmentTrack`. */
 export interface AlignmentTrack {
   readonly locale: string;
   readonly words: readonly WordTiming[];
@@ -123,6 +146,7 @@ export interface AlignmentTrack {
   readonly beat_spans?: readonly BeatSpan[];
 }
 
+/** Runtime JSON props injected by `RemotionRendererAdapter` via `input_props.json`. */
 export interface SceneInputProps {
   readonly sceneId: string;
   readonly locale: string;
@@ -137,6 +161,7 @@ export interface SceneInputProps {
   readonly fps: number;
 }
 
+/** Frame-converted timing helpers for synchronizing Remotion choreography to audio. */
 export interface BeatClock {
   readonly fps: number;
   readonly totalFrames: number;
@@ -146,9 +171,23 @@ export interface BeatClock {
     readonly durationInFrames: number;
   };
   readonly wordFrame: (word: string, occurrence?: number) => number;
+  readonly toLocalFrame: (beatId: string, globalFrame: number) => number;
+  readonly wordFrameInBeat: (beatId: string, word: string, occurrence?: number) => number;
   readonly progressAtFrame: (frame: number) => number;
 }
 
+// Normalize a spoken word token to NFC lowercase with outer punctuation stripped.
+function normalizeWordToken(raw: string): string {
+  return raw
+    .normalize("NFC")
+    .trim()
+    .toLowerCase()
+    .replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "");
+}
+
+/**
+ * Create a frame-based beat clock synchronized with an `AlignmentTrack`.
+ */
 export function createBeatClock(
   alignment: AlignmentTrack,
   fps: number,
@@ -157,10 +196,12 @@ export function createBeatClock(
   const totalSec = Math.max(0.5, alignment.total_duration_seconds);
   const totalFrames = Math.max(1, Math.ceil(totalSec * safeFps));
 
+  // Convert floating seconds into non-negative frame indices.
   const secToFrame = (seconds: number): number => {
     return Math.max(0, Math.round(seconds * safeFps));
   };
 
+  // Resolve `[from, durationInFrames)` window for one named beat span.
   const beatWindow = (
     beatId: string,
   ): { readonly from: number; readonly durationInFrames: number } => {
@@ -174,11 +215,15 @@ export function createBeatClock(
     return { from, durationInFrames: Math.max(1, end - from) };
   };
 
+  // Match words using NFC normalization and stripped outer punctuation (mirrors Python `at_word`).
   const wordFrame = (word: string, occurrence = 1): number => {
-    const needle = word.trim().toLowerCase();
+    const needle = normalizeWordToken(word);
+    if (!needle) {
+      return 0;
+    }
     let seen = 0;
     for (const entry of alignment.words) {
-      if (entry.word.trim().toLowerCase() === needle) {
+      if (normalizeWordToken(entry.word) === needle) {
         seen += 1;
         if (seen === occurrence) {
           return secToFrame(entry.start);
@@ -188,6 +233,19 @@ export function createBeatClock(
     return 0;
   };
 
+  // Convert a global frame index into a clamped frame offset inside `<Sequence>`.
+  const toLocalFrame = (beatId: string, globalFrame: number): number => {
+    const win = beatWindow(beatId);
+    const maxLocal = Math.max(0, win.durationInFrames - 1);
+    return Math.min(maxLocal, Math.max(0, globalFrame - win.from));
+  };
+
+  // Resolve a spoken word cue directly as a beat-local frame for `<Sequence>` `cueFrames`.
+  const wordFrameInBeat = (beatId: string, word: string, occurrence = 1): number => {
+    return toLocalFrame(beatId, wordFrame(word, occurrence));
+  };
+
+  // Compute monotonic normalized timeline progress in `[0, 1]`.
   const progressAtFrame = (frame: number): number => {
     return Math.min(1, Math.max(0, frame / totalFrames));
   };
@@ -198,13 +256,19 @@ export function createBeatClock(
     secToFrame,
     beatWindow,
     wordFrame,
+    toLocalFrame,
+    wordFrameInBeat,
     progressAtFrame,
   };
 }
 
+/**
+ * Create a safe lookup helper mapping localization keys to externalized strings.
+ */
 export function createStringLookup(
   strings: Readonly<Record<string, string>>,
 ): (key: string) => string {
+  // Fall back to the key string so missing keys remain visibly auditable.
   return (key: string): string => {
     const value = strings[key];
     return typeof value === "string" ? value : key;

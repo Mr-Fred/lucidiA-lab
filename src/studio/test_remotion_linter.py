@@ -272,3 +272,65 @@ def test_graph_artifacts_snapshot_scene_coder_uses_style_extension() -> None:
             assert loaded == (src.encode("utf-8"), expected_mime)
 
     asyncio.run(_run())
+
+
+# Regression tests for Zero-Trust audit findings in linter, kit, and license boundary.
+def test_remotion_zero_trust_audit_regressions() -> None:
+    """Block chained/re-exported/media imports, object prose, `>` prop quotes, and verify kit."""
+    audit_bad_tsx = (
+        "import React from 'react';\n"
+        "import { Audio, IFrame, Img, OffthreadVideo, Video } from 'remotion';\n"
+        "const x = 1; import evil from 'axios';\n"
+        "import bad from './kit/..\\\\secret';\n"
+        "export * from '@remotion/cli';\n"
+        "export const GeneratedScene = () => (\n"
+        "  <StageFrame attributionFooter='A -> B' header={t('dup_k')}>\n"
+        "    <FeatureGrid cards={[{ id: 'api_gateway_node', title: 'Hardcoded Title', "
+        "body: 'Hardcoded Body' }]} />\n"
+        "    <HeroCallout title={t('dup_k')} />\n"
+        "  </StageFrame>\n"
+        ");\n"
+    )
+    # Confirm every bypass vector from the audit emits a deterministic diagnostic.
+    issues = lint_remotion_source(audit_bad_tsx, allowed_string_keys=("dup_k",))
+    joined = "\n".join(issues)
+    for media_sym in ("Audio", "IFrame", "Img", "OffthreadVideo", "Video"):
+        assert f"Forbidden Remotion media import {media_sym!r}" in joined
+    assert "Disallowed import 'axios'" in joined
+    assert "Disallowed import './kit/.." in joined and "secret'" in joined
+    assert "Disallowed re-export '@remotion/cli'" in joined
+    assert "Hardcoded UI string 'Hardcoded Title' in object property title:" in joined
+    assert "Hardcoded UI string 'Hardcoded Body' in object property body:" in joined
+    assert "api_gateway_node" not in joined
+    assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
+
+    # Verify all 9 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    kit_root = _REPO_ROOT / "lucidia_remotion_kit"
+    ts_files = sorted(
+        p
+        for p in kit_root.rglob("*")
+        if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
+    )
+    assert len(ts_files) == 9
+    for ts_file in ts_files:
+        text = ts_file.read_text(encoding="utf-8")
+        assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
+        non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        cmt = sum(1 for ln in non_empty if ln.startswith(("//", "/*", "*", "*/", "{/*")))
+        assert cmt / len(non_empty) >= 0.05, f"{ts_file.name}: {cmt}/{len(non_empty)} < 5%"
+
+    # Verify NFC beat clock, LTR CodeWindow isolation, RTL FlowDiagram arrow, Shorts lift, license.
+    tokens_ts = (_REMOTION_KIT_DIR / "tokens.ts").read_text(encoding="utf-8")
+    assert '.normalize("NFC")' in tokens_ts
+    assert "wordFrameInBeat" in tokens_ts and "toLocalFrame" in tokens_ts
+    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    assert 'dir="ltr"' in comps_ts and 'unicodeBidi: "isolate"' in comps_ts
+    assert "scaleX(-1)" in comps_ts
+    stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
+    assert "bottomChromeOffset" in stage_ts
+    pkg_json = (kit_root / "package.json").read_text(encoding="utf-8")
+    design_md = (
+        _REPO_ROOT / "docs" / "designs" / "0011-phase3-remotion-motion-engine.md"
+    ).read_text(encoding="utf-8")
+    assert "https://remotion.dev/license" in pkg_json
+    assert "https://remotion.dev/license" in design_md

@@ -1,5 +1,11 @@
+/**
+ * @fileoverview Clean-room inline SVG icon glyphs matching `lucidia_manim_kit`'s
+ * `SUPPORTED_LUCIDE_ICONS` set with zero external network fetches.
+ */
+
 import React from "react";
 
+/** Allowed icon names synchronized with Python `SUPPORTED_LUCIDE_ICONS`. */
 export type LucideIconName =
   | "alert"
   | "arrow_right"
@@ -10,6 +16,7 @@ export type LucideIconName =
   | "database"
   | "layers";
 
+/** Props accepted by `LucideGlyph`. */
 export interface LucideGlyphProps {
   readonly name: LucideIconName;
   readonly color?: string;
@@ -17,13 +24,18 @@ export interface LucideGlyphProps {
   readonly strokeWidth?: number;
 }
 
+/**
+ * Render an inline MIT-style Lucide vector glyph without external requests.
+ */
 export const LucideGlyph: React.FC<LucideGlyphProps> = ({
   name,
   color = "#38BDF8",
   size = 28,
   strokeWidth = 2.2,
 }) => {
+  // Normalize kebab-case inputs to canonical snake_case glyph keys.
   const normalized = name.trim().toLowerCase().replace(/-/g, "_");
+  // Share uniform crisp round-cap stroke properties across all glyphs.
   const common = {
     stroke: color,
     strokeWidth,
@@ -32,6 +44,7 @@ export const LucideGlyph: React.FC<LucideGlyphProps> = ({
     fill: "none",
   };
 
+  // Render strictly inline SVG primitives (zero image/font URLs).
   return (
     <svg
       width={size}
@@ -41,6 +54,7 @@ export const LucideGlyph: React.FC<LucideGlyphProps> = ({
       aria-label={normalized}
       style={{ display: "block", flexShrink: 0 }}
     >
+      {/* Warning triangle with exclamation mark */}
       {normalized === "alert" && (
         <>
           <polygon points="12,3 21,20 3,20" {...common} />
@@ -48,6 +62,7 @@ export const LucideGlyph: React.FC<LucideGlyphProps> = ({
           <circle cx="12" cy="17.2" r="0.8" fill={color} stroke="none" />
         </>
       )}
+      {/* Directional arrow mirrored by FlowDiagram in RTL mode */}
       {normalized === "arrow_right" && (
         <>
           <line x1="4" y1="12" x2="20" y2="12" {...common} />
@@ -70,6 +85,7 @@ export const LucideGlyph: React.FC<LucideGlyphProps> = ({
           <line x1="13.5" y1="5" x2="10.5" y2="19" {...common} />
         </>
       )}
+      {/* Processor square with symmetrical pin leads */}
       {normalized === "cpu" && (
         <>
           <rect x="6" y="6" width="12" height="12" rx="2" {...common} />

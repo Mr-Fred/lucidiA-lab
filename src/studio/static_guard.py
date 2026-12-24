@@ -128,17 +128,12 @@ _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "runtime built-in protocol module",
         re.compile(r"\b(?:node|bun|deno):[A-Za-z0-9_/-]+"),
     ),
-    # Block CommonJS `require(...)` of forbidden Node/runtime modules or external URLs.
+    # Block ALL CommonJS `require(...)` calls including dynamic expressions.
+    ("CommonJS require call", re.compile(r"\brequire\s*(?:\?\.\s*)?\(")),
+    # Block prototype-chain constructor escapes (`[].constructor.constructor(...)`).
     (
-        "CommonJS require of forbidden Node/network module",
-        re.compile(
-            rf"""\brequire\s*\(\s*['"`](?:node:|bun:|deno:)?"""
-            rf"""{_NODE_BLOCKED_MODS}(?:/[^'"`\s)]*)?['"`]\s*\)"""
-        ),
-    ),
-    (
-        "external URL CommonJS require",
-        re.compile(r"""\brequire\s*\(\s*['"`]\s*(?:https?:)?//""", re.IGNORECASE),
+        "prototype constructor escape",
+        re.compile(r"""(?:\.\s*constructor\b|\[\s*['"`]constructor['"`]\s*\])"""),
     ),
     # Block ESM `import ... from "..."` and side-effect `import "..."` (including zero-whitespace).
     (
@@ -155,28 +150,30 @@ _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             rf"""{_NODE_BLOCKED_MODS}(?:/[^'"`\s;]*)?['"`]"""
         ),
     ),
-    # Block environment exfiltration, runtime globals, and browser/Node network APIs.
-    (
-        "process.env access",
-        re.compile(
-            r"""\bprocess\s*(?:(?:\?\s*)?\.\s*env\b|(?:\?\s*\.\s*)?\[\s*['"`]env['"`]\s*\])"""
-        ),
-    ),
+    # Block runtime globals, environment access, and browser/worker network APIs.
+    ("process runtime reference", re.compile(r"\bprocess\b")),
+    ("globalThis reference", re.compile(r"\bglobalThis\b")),
     ("Deno/Bun runtime global access", re.compile(r"\b(?:Deno|Bun)\s*(?:\?\s*)?\.")),
-    (
-        "globalThis dynamic primitive escape",
-        re.compile(
-            r"""\bglobalThis\s*(?:\?\s*\.\s*)?\[\s*['"`]"""
-            r"""(?:eval|Function|fetch|process)['"`]\s*\]"""
-        ),
-    ),
     ("fetch API call", re.compile(r"\bfetch\s*(?:\?\.\s*)?\(")),
     ("XMLHttpRequest reference", re.compile(r"\bXMLHttpRequest\b")),
     ("WebSocket reference", re.compile(r"\bWebSocket\b")),
-    # Block unsafe DOM injection, popup navigation, cookie theft, and iframes.
+    ("EventSource reference", re.compile(r"\bEventSource\b")),
+    ("Web/Service Worker reference", re.compile(r"\b(?:Shared|Service)?Worker\b")),
+    ("navigator.sendBeacon reference", re.compile(r"\bsendBeacon\b")),
+    # Block unsafe DOM injection, navigation, cookies, window/self escapes, and iframes.
     ("dangerouslySetInnerHTML prop", re.compile(r"\bdangerouslySetInnerHTML\b")),
-    ("window.open call", re.compile(r"\bwindow\s*(?:\?\s*)?\.\s*open\s*\(")),
-    ("document.cookie access", re.compile(r"\bdocument\s*(?:\?\s*)?\.\s*cookie\b")),
+    (
+        "dangerous document API access",
+        re.compile(r"\bdocument\s*(?:\?\s*)?\.\s*(?:cookie|write|createElement|location)\b"),
+    ),
+    (
+        "dangerous window/self access",
+        re.compile(
+            r"""\b(?:window|self)\s*(?:(?:\?\s*)?\.\s*"""
+            r"""(?:open|location|fetch|eval|Function|process)\b"""
+            r"""|(?:\?\s*\.\s*)?\[\s*['"`](?:open|location|fetch|eval|Function|process)['"`]\s*\])"""
+        ),
+    ),
     ("embedded iframe element", re.compile(r"<iframe\b", re.IGNORECASE)),
     # Block direct, optional-chained, indirect, aliased, and bracket dynamic code evaluation.
     (
@@ -186,14 +183,14 @@ _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("new Function constructor", re.compile(r"\bnew\s+Function\b")),
     ("Function constructor call", re.compile(r"\bFunction\s*(?:\?\.\s*)?\(")),
     ("dynamic import call", re.compile(r"\bimport\s*\(")),
-    # Block external remote `<script>`, `<img>`, CSS `@import`/`url(...)`, and ESM URLs.
+    # Block external remote media/script elements (including JSX braces and template literals).
     (
-        "external script URL",
-        re.compile(r"""<script\b[^<>]*\bsrc\s*=\s*(?:['"]\s*)?(?:https?:)?//""", re.IGNORECASE),
-    ),
-    (
-        "external image URL",
-        re.compile(r"""<img\b[^<>]*\bsrc\s*=\s*(?:['"]\s*)?(?:https?:)?//""", re.IGNORECASE),
+        "external media/script URL element",
+        re.compile(
+            r"""<(?:script|img|video|offthreadvideo|audio|source|embed|object|link)\b"""
+            r"""[^<>]*\b(?:src|href|data)\s*=\s*(?:\{\s*)?(?:['"`]\s*)?(?:https?:)?//""",
+            re.IGNORECASE,
+        ),
     ),
     (
         "external CSS @import URL",

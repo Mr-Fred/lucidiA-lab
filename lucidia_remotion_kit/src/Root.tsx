@@ -1,10 +1,17 @@
+/**
+ * @fileoverview Root Remotion composition registering `LucidiaScene` with dynamic
+ * aspect-ratio dimensions and audio-driven duration metadata.
+ */
+
 import React from "react";
 import { Composition } from "remotion";
 import { GeneratedScene } from "./GeneratedScene";
 import { ASPECT_DIMENSIONS, SceneInputProps } from "./kit";
 
+// Default production framerate matching Manim `-qh` output (1080p60).
 const DEFAULT_FPS = 60;
 
+// Sample props used when previewing or rendering the standalone kit directly.
 const DEFAULT_PROPS: SceneInputProps = {
   sceneId: "lucidia-demo",
   locale: "fr-FR",
@@ -36,7 +43,11 @@ const DEFAULT_PROPS: SceneInputProps = {
   fps: DEFAULT_FPS,
 };
 
+/**
+ * Root composition component wiring dynamic width, height, fps, and duration.
+ */
 export const LucidiaRoot: React.FC = () => {
+  // Compute composition dimensions & duration directly from `input_props.json`.
   return (
     <Composition
       id="LucidiaScene"

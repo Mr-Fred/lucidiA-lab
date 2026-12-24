@@ -1,8 +1,15 @@
+/**
+ * @fileoverview Clean-room SaaS/editorial Remotion motion components
+ * (`HeroCallout`, `FlowDiagram`, `ComparisonSplit`, `FeatureGrid`, `CodeWindow`,
+ * `MetricBars`) driven purely by Remotion frame hooks.
+ */
+
 import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { LucideGlyph, LucideIconName } from "./icons";
-import { AspectProfile, LucidiaPalette } from "./tokens";
+import { AspectProfile, LucidiaPalette, ScriptDirection } from "./tokens";
 
+// Resolve the active spotlight item index for the current beat-local frame.
 function activeIndexForFrame(
   frame: number,
   cueFrames: readonly number[] | undefined,
@@ -11,6 +18,7 @@ function activeIndexForFrame(
   if (!cueFrames || cueFrames.length === 0 || count === 0) {
     return count - 1;
   }
+  // Return -1 before the first cue so items start dimmed until cued.
   let idx = -1;
   for (let i = 0; i < Math.min(cueFrames.length, count); i += 1) {
     if (frame >= cueFrames[i]) {
@@ -20,6 +28,7 @@ function activeIndexForFrame(
   return idx;
 }
 
+/** Props for `HeroCallout`. */
 export interface HeroCalloutProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
@@ -29,6 +38,7 @@ export interface HeroCalloutProps {
   readonly badge?: string;
 }
 
+/** High-impact opening hero card with icon badge and spring zoom entrance. */
 export const HeroCallout: React.FC<HeroCalloutProps> = ({
   palette,
   aspectProfile,
@@ -40,9 +50,11 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  // Gentle spring scale-in creates focal momentum without jitter.
   const enter = spring({ frame, fps, config: { damping: 16, stiffness: 120 } });
   const scale = interpolate(enter, [0, 1], [0.92, 1]);
 
+  // Centered surface card framing the hero icon, optional pill badge, title, and subtitle.
   return (
     <div
       style={{
@@ -117,31 +129,38 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
   );
 };
 
+/** Single node descriptor rendered by `FlowDiagram`. */
 export interface FlowNode {
   readonly id: string;
   readonly label: string;
   readonly icon?: LucideIconName;
 }
 
+/** Props for `FlowDiagram`. */
 export interface FlowDiagramProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
   readonly nodes: readonly FlowNode[];
   readonly edges: readonly (readonly [string, string])[];
   readonly cueFrames?: readonly number[];
+  readonly direction?: ScriptDirection;
 }
 
+/** Responsive flow diagram laying out horizontally in 16:9 and vertically in 9:16. */
 export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   palette,
   aspectProfile,
   nodes,
   edges,
   cueFrames,
+  direction = "LTR",
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isRtlLandscape = !isPortrait && direction === "RTL";
   const activeIdx = activeIndexForFrame(frame, cueFrames, nodes.length);
+  // Index declared edges once for O(1) connector arrow lookups while rendering nodes.
   const edgeSet = new Set(edges.map(([from, to]) => `${from}->${to}`));
 
   return (
@@ -165,6 +184,12 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
         const isCurrent = idx === activeIdx;
         const hasNextEdge =
           idx < nodes.length - 1 && edgeSet.has(`${node.id}->${nodes[idx + 1].id}`);
+        // Rotate arrow down in portrait Shorts; mirror horizontally in RTL landscape.
+        const arrowTransform = isPortrait
+          ? "rotate(90deg)"
+          : isRtlLandscape
+            ? "scaleX(-1)"
+            : undefined;
 
         return (
           <React.Fragment key={node.id}>
@@ -207,7 +232,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
             {hasNextEdge ? (
               <div
                 style={{
-                  transform: isPortrait ? "rotate(90deg)" : undefined,
+                  transform: arrowTransform,
                   opacity: interpolate(enter, [0, 1], [0.2, 1]),
                 }}
               >
@@ -225,6 +250,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   );
 };
 
+/** Props for `ComparisonSplit`. */
 export interface ComparisonSplitProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
@@ -237,6 +263,7 @@ export interface ComparisonSplitProps {
   readonly cueFrames?: readonly number[];
 }
 
+/** Two-column (16:9) or stacked (9:16) before/after comparison panel. */
 export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   palette,
   aspectProfile,
@@ -252,6 +279,7 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   const { fps } = useVideoConfig();
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
 
+  // Shared column renderer keeping warning/positive contrast accents symmetrical.
   const renderColumn = (
     title: string,
     items: readonly string[],
@@ -259,6 +287,7 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
     accent: string,
     delay: number,
   ) => {
+    // Animate each comparison column vertically upward with subtle spring damping.
     const enter = spring({
       frame: Math.max(0, frame - delay),
       fps,
@@ -322,12 +351,14 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   );
 };
 
+/** Single card entry rendered by `FeatureGrid`. */
 export interface FeatureCardItem {
   readonly title: string;
   readonly body: string;
   readonly icon?: LucideIconName;
 }
 
+/** Props for `FeatureGrid`. */
 export interface FeatureGridProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
@@ -335,6 +366,7 @@ export interface FeatureGridProps {
   readonly cueFrames?: readonly number[];
 }
 
+/** Responsive 2-column (16:9) or single-column (9:16) feature card grid with spotlighting. */
 export const FeatureGrid: React.FC<FeatureGridProps> = ({
   palette,
   aspectProfile,
@@ -344,6 +376,7 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  // Highlight whichever card matches the latest elapsed narration cue timestamp.
   const activeIdx = activeIndexForFrame(frame, cueFrames, cards.length);
 
   return (
@@ -412,6 +445,7 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
   );
 };
 
+/** Props for `CodeWindow`. */
 export interface CodeWindowProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
@@ -422,6 +456,7 @@ export interface CodeWindowProps {
   readonly cueFrames?: readonly number[];
 }
 
+/** Dark Monokai code window strictly isolated in LTR so RTL locales never mirror code. */
 export const CodeWindow: React.FC<CodeWindowProps> = ({
   palette,
   aspectProfile,
@@ -439,10 +474,13 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
   const rangeIdx = activeIndexForFrame(frame, cueFrames, highlightRanges?.length ?? 0);
   const activeRange = rangeIdx >= 0 ? highlightRanges?.[rangeIdx] : undefined;
 
+  // Isolate code direction strictly as LTR to preserve syntax & line-number order in RTL.
   return (
     <div
+      dir="ltr"
       style={{
         width: "100%",
+        unicodeBidi: "isolate",
         backgroundColor: "#1E1F29",
         borderRadius: 22,
         border: `2px solid ${palette.border}`,
@@ -451,6 +489,7 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
         transform: `translateY(${interpolate(enter, [0, 1], [18, 0])}px)`,
       }}
     >
+      {/* Window chrome header bar with language badge */}
       <div
         style={{
           display: "flex",
@@ -470,6 +509,7 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
           {language}
         </span>
       </div>
+      {/* Scroll-free wrapped code lines with active cue band */}
       <div
         style={{
           padding: isPortrait ? "24px 20px" : "28px 30px",
@@ -510,12 +550,14 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
   );
 };
 
+/** Single quantitative bar datum rendered by `MetricBars`. */
 export interface MetricBarItem {
   readonly label: string;
   readonly value: number;
   readonly unit?: string;
 }
 
+/** Props for `MetricBars`. */
 export interface MetricBarsProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
@@ -523,6 +565,7 @@ export interface MetricBarsProps {
   readonly cueFrames?: readonly number[];
 }
 
+/** Animated horizontal bar chart scaled relative to the maximum bar value. */
 export const MetricBars: React.FC<MetricBarsProps> = ({
   palette,
   aspectProfile,
@@ -532,6 +575,7 @@ export const MetricBars: React.FC<MetricBarsProps> = ({
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  // Guard maxVal >= 1 so empty or zero-value charts never divide by zero.
   const maxVal = Math.max(1, ...bars.map((bar) => Math.max(0, bar.value)));
 
   return (
@@ -555,6 +599,7 @@ export const MetricBars: React.FC<MetricBarsProps> = ({
           config: { damping: 20, stiffness: 110 },
         });
         const pct = Math.min(100, Math.max(0, (bar.value / maxVal) * 100 * grow));
+        // Emphasize the final bar with positive emerald accent for contrast.
         const fill = idx === bars.length - 1 ? palette.accent_positive : palette.accent_primary;
         return (
           <div key={`${bar.label}-${idx}`} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
