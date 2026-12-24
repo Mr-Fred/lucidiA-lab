@@ -1,0 +1,365 @@
+"""Co-located hermetic unit tests for `RemotionRendererAdapter` and style dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import pytest
+
+import lucidia_tool
+from src.adapters.fakes.fake_ports import FakeStorage
+from src.adapters.fakes.fake_studio_ports import FakeSceneCoderPort
+from src.adapters.ffmpeg_postprod import VideoDeliveryConfig
+from src.adapters.manim_renderer_adapter import (
+    SAFE_SUBPROCESS_ENV_KEYS,
+    ManimRendererAdapter,
+    SubprocessResult,
+    _validate_subprocess_args,
+    build_scrubbed_env,
+)
+from src.adapters.remotion_renderer_adapter import (
+    RemotionRendererAdapter,
+    StyleDispatchRendererAdapter,
+)
+from src.adapters.studio_cli_runner import _build_studio_orchestrator
+from src.curation.locale_policy import resolve_locale_font_profile
+from src.ports.studio_port import RendererPort
+from src.studio.exceptions import RenderError, StaticGuardError
+from src.studio.locale_pack import LocalizedScriptPack
+from src.studio.model_routing import get_model_routing_profile
+from src.studio.models import (
+    AlignmentTrack,
+    AspectProfile,
+    BeatSpan,
+    SceneBeatSpec,
+    SceneBlueprint,
+    VisualStyle,
+    WordTiming,
+)
+from src.studio.scene_linter import lint_scene_candidate
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_VALID_TSX = (
+    "import React from 'react';\n"
+    "import { Sequence, useCurrentFrame } from 'remotion';\n"
+    "import { HeroCallout, StageFrame, createBeatClock, createStringLookup, "
+    "resolvePalette } from './kit';\n"
+    "import type { SceneInputProps } from './kit';\n"
+    "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+    "  const frame = useCurrentFrame();\n"
+    "  const palette = resolvePalette(props.palette);\n"
+    "  const clock = createBeatClock(props.alignment, props.fps);\n"
+    "  const t = createStringLookup(props.strings);\n"
+    "  const b1 = clock.beatWindow('b1_intro');\n"
+    "  return (\n"
+    "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+    "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+    "direction={props.direction} fontFamily={props.fontFamily} "
+    "progress={clock.progressAtFrame(frame)} attributionFooter={props.attributionFooter}>\n"
+    "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+    "icon='cpu' title={t('b1_title')} />\n"
+    "      </StageFrame>\n"
+    "    </Sequence>\n"
+    "  );\n"
+    "};\n"
+)
+
+
+# Build consistent blueprint, script pack, and alignment fixtures for renderer tests.
+def _make_fixtures(
+    *,
+    style: VisualStyle = VisualStyle.REMOTION_MOTION,
+    aspect: AspectProfile = AspectProfile.LANDSCAPE_16X9,
+    scene_id: str = "rem-demo-01",
+    locale: str = "fr-FR",
+) -> tuple[SceneBlueprint, LocalizedScriptPack, AlignmentTrack]:
+    """Create minimal valid Remotion/Manim fixtures with `beat_spans`."""
+    prof = resolve_locale_font_profile(locale)
+    bp = SceneBlueprint(
+        brief_id="brief-rem-01",
+        scene_id=scene_id,
+        visual_style=style,
+        aspect_profile=aspect,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_intro",
+                string_keys=("b1_title",),
+                visual_intent="Show HeroCallout intro",
+            ),
+        ),
+        target_duration_seconds=4.0,
+    )
+    pack = LocalizedScriptPack(
+        brief_id="brief-rem-01",
+        locale=prof.locale,
+        script_direction=prof.direction,
+        font_family=prof.font_family,
+        code_font_family=prof.code_font_family,
+        visual_qa_supported=prof.visual_qa_supported,
+        strings={"b1_title": "Lucidia Motion"},
+        narration_beats={"b1_intro": "Bonjour Lucidia Motion."},
+        phonetic_glossary=(),
+        title="Lucidia Motion",
+        description="Remotion motion graphics demo.",
+        hashtags=("#LucidiaLab",),
+        cc_by_attribution_footer="Lucidia Lab • CC-BY-4.0",
+    )
+    track = AlignmentTrack(
+        locale=prof.locale,
+        words=(
+            WordTiming(word="Bonjour", start=0.0, end=0.5),
+            WordTiming(word="Lucidia", start=0.5, end=1.0),
+        ),
+        total_duration_seconds=4.0,
+        beat_spans=(BeatSpan(beat_id="b1_intro", start_seconds=0.0, end_seconds=4.0),),
+    )
+    return bp, pack, track
+
+
+# Fake subprocess runner recording argv, cwd, env, timeout, and creating dummy telemetry.
+class _FakeRemotionRunner:
+    """Hermetic `SubprocessRunner` simulating Remotion, FFprobe, and FFmpeg."""
+
+    def __init__(self, *, fail_remotion_stderr: str | None = None) -> None:
+        """Initialize the fake runner with optional forced Remotion stderr failure."""
+        self.calls: list[tuple[list[str], Path, dict[str, str], float]] = []
+        self._fail_stderr = fail_remotion_stderr
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        input_text: str | None = None,
+    ) -> SubprocessResult:
+        """Record call metadata and emit stub outputs for probe/telemetry steps."""
+        del input_text
+        cmd = list(argv)
+        self.calls.append((cmd, cwd, dict(env), float(timeout_seconds)))
+        if "remotion" in cmd[1:3] and "render" in cmd[1:4]:
+            if self._fail_stderr is not None:
+                return SubprocessResult(1, "", self._fail_stderr)
+            out_mp4 = Path(cmd[5])
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            out_mp4.write_bytes(b"raw-mp4")
+            return SubprocessResult(0, "rendered", "")
+        if "ffprobe" in Path(cmd[0]).name:
+            # Return shorter video duration so tpad=stop_mode=clone activates.
+            return SubprocessResult(0, "3.2\n", "")
+        if "ffmpeg" in Path(cmd[0]).name and "rawvideo" in cmd:
+            # Write 2 non-blank grayscale frames matching the last output path.
+            gray_path = Path(cmd[-1])
+            scale_tok = next(tok for tok in cmd if "scale=" in tok and "format=gray" in tok)
+            dims = scale_tok.split("scale=")[1].split(",")[0].split(":")
+            w, h = int(dims[0]), int(dims[1])
+            gray_path.write_bytes(bytes([48] * (w * h * 2)))
+            return SubprocessResult(0, "", "")
+        return SubprocessResult(0, "", "")
+
+
+# Confirm protocol conformance, static-guard fail-closed, and timeout validation.
+def test_remotion_protocol_guard_and_timeout_bounds(tmp_path: Path) -> None:
+    """Reject unsafe JS before writes, bad styles/slugs, and invalid subprocess timeouts."""
+    manim = ManimRendererAdapter()
+    remotion = RemotionRendererAdapter()
+    dispatcher = StyleDispatchRendererAdapter(manim=manim, remotion=remotion)
+    assert isinstance(remotion, RendererPort)
+    assert isinstance(dispatcher, RendererPort)
+
+    # Validate subprocess timeout bounds for preview vs final Remotion renders.
+    scrubbed = build_scrubbed_env()
+    _, _, final_to = _validate_subprocess_args(
+        ["npx", "remotion", "render", "index.ts", "LucidiaScene", "out.mp4", "--gl=swangle"],
+        scrubbed,
+        180.0,
+    )
+    assert final_to == 180.0
+    for bad_cmd, bad_to in (
+        (["npx", "remotion", "render", "a", "b", "c", "--scale=0.5"], 61.0),
+        (["npx", "remotion", "render", "a", "b", "c"], 301.0),
+    ):
+        with pytest.raises(RenderError):
+            _validate_subprocess_args(bad_cmd, scrubbed, bad_to)
+
+    # Constructor timeout validation rejects invalid ranges, bools, and NaN.
+    for bad_val in (0.0, -1.0, 61.0, True, float("nan")):
+        with pytest.raises(RenderError):
+            RemotionRendererAdapter(timeout_seconds=bad_val)
+    for bad_promo in (0.0, -1.0, 301.0, True, float("inf")):
+        with pytest.raises(RenderError):
+            RemotionRendererAdapter(promotion_timeout_seconds=bad_promo)
+
+    # Static guard blocks unsafe TSX before any workspace directory is created.
+    bp, pack, track = _make_fixtures()
+    runner = _FakeRemotionRunner()
+    adp = RemotionRendererAdapter(runner=runner, kit_dir=_REPO_ROOT / "lucidia_remotion_kit")
+    out_root = tmp_path / "renders"
+    with pytest.raises(StaticGuardError):
+        asyncio.run(
+            adp.render_scene(
+                "import { useCurrentFrame } from 'remotion';\nfetch('https://evil.example');\n",
+                bp,
+                pack,
+                track,
+                str(tmp_path / "audio.wav"),
+                output_dir=str(out_root),
+            )
+        )
+    assert runner.calls == []
+    assert not out_root.exists()
+
+    # Reject wrong VisualStyle, blank audio_path, and traversal scene_id.
+    manim_bp, _, _ = _make_fixtures(style=VisualStyle.MANIM_TECHNICAL)
+    bad_slug_bp, _, _ = _make_fixtures(scene_id="../escape")
+    with pytest.raises(RenderError):
+        asyncio.run(adp.render_scene(_VALID_TSX, manim_bp, pack, track, "a.wav"))
+    with pytest.raises(RenderError):
+        asyncio.run(adp.render_scene(_VALID_TSX, bp, pack, track, "   "))
+    with pytest.raises(RenderError):
+        asyncio.run(adp.render_scene(_VALID_TSX, bad_slug_bp, pack, track, "a.wav"))
+
+
+# Confirm preview (`15fps`, `--scale=0.5`) and promoted (`60fps`) renders + portrait muxing.
+def test_remotion_preview_final_portrait_and_chromium_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--gl=swangle`, `input_props.json`, scrubbed env, finalizer, and apt hint."""
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-never-leaks")
+    kit_dir = _REPO_ROOT / "lucidia_remotion_kit"
+    orig_kit_scene = (kit_dir / "src" / "GeneratedScene.tsx").read_text(encoding="utf-8")
+    out_root = tmp_path / "out"
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(b"wav")
+
+    # 1. Preview render (16:9): fps=15, --scale=0.5, --gl=swangle, timeout=60s.
+    prev_runner = _FakeRemotionRunner()
+    prev_adp = RemotionRendererAdapter(runner=prev_runner, kit_dir=kit_dir, timeout_seconds=60.0)
+    bp_land, pack_land, track_land = _make_fixtures()
+    res_prev = asyncio.run(
+        prev_adp.render_scene(
+            _VALID_TSX,
+            bp_land,
+            pack_land,
+            track_land,
+            str(audio_file),
+            output_dir=str(out_root),
+            preview_quality=True,
+        )
+    )
+    rem_cmd, rem_cwd, rem_env, rem_to = prev_runner.calls[0]
+    assert rem_cwd == kit_dir
+    assert rem_to == 60.0
+    assert "--gl=swangle" in rem_cmd and "--scale=0.5" in rem_cmd
+    assert set(rem_env.keys()) <= SAFE_SUBPROCESS_ENV_KEYS
+    assert "GEMINI_API_KEY" not in rem_env
+    props_prev = json.loads(
+        (out_root / bp_land.scene_id / "fr-FR" / "input_props.json").read_text(encoding="utf-8")
+    )
+    assert props_prev["fps"] == 15 and props_prev["aspectProfile"] == "LANDSCAPE_16X9"
+    assert res_prev.artifact.visual_style == VisualStyle.REMOTION_MOTION
+    assert len(res_prev.frame_telemetry) == 2
+    # Confirm mux command applied tpad=stop_mode=clone and inline loudnorm.
+    mux_cmd = prev_runner.calls[2][0]
+    assert any("tpad=stop_mode=clone" in tok for tok in mux_cmd)
+    assert any("loudnorm=" in tok for tok in mux_cmd)
+    # Confirm shared repo GeneratedScene.tsx was never mutated.
+    assert (kit_dir / "src" / "GeneratedScene.tsx").read_text(encoding="utf-8") == orig_kit_scene
+
+    # 2. Final promoted render (9:16 + burn_captions + data_saver): fps=60, no --scale, 180s.
+    final_runner = _FakeRemotionRunner()
+    final_adp = RemotionRendererAdapter(
+        runner=final_runner,
+        kit_dir=kit_dir,
+        promotion_timeout_seconds=180.0,
+        delivery_config=VideoDeliveryConfig(burn_captions=True, encoding_profile="data_saver"),
+    )
+    bp_port, pack_port, track_port = _make_fixtures(
+        aspect=AspectProfile.PORTRAIT_9X16, scene_id="rem-short-01"
+    )
+    asyncio.run(
+        final_adp.render_scene(
+            _VALID_TSX,
+            bp_port,
+            pack_port,
+            track_port,
+            str(audio_file),
+            output_dir=str(out_root),
+            preview_quality=False,
+        )
+    )
+    fin_cmd, _, _, fin_to = final_runner.calls[0]
+    assert fin_to == 180.0 and "--gl=swangle" in fin_cmd
+    assert not any(tok.startswith("--scale") for tok in fin_cmd)
+    props_fin = json.loads(
+        (out_root / bp_port.scene_id / "fr-FR" / "input_props.json").read_text(encoding="utf-8")
+    )
+    assert props_fin["fps"] == 60 and props_fin["aspectProfile"] == "PORTRAIT_9X16"
+    fin_mux = final_runner.calls[2][0]
+    assert any("subtitles=" in tok for tok in fin_mux)
+
+    # 3. Missing ATK/X11 shared-library stderr emits Ubuntu 24.04 apt remediation hint.
+    fail_runner = _FakeRemotionRunner(
+        fail_remotion_stderr="chrome-headless-shell: libatk-1.0.so.0: cannot open shared object"
+    )
+    fail_adp = RemotionRendererAdapter(runner=fail_runner, kit_dir=kit_dir)
+    with pytest.raises(RenderError, match=r"libatk1\.0-0") as exc_info:
+        asyncio.run(
+            fail_adp.render_scene(
+                _VALID_TSX,
+                bp_land,
+                pack_land,
+                track_land,
+                str(audio_file),
+                output_dir=str(out_root),
+            )
+        )
+    assert "npx remotion browser ensure" in str(exc_info.value)
+
+
+# Confirm style dispatcher, CLI wiring, FakeSceneCoderPort TSX, and Colab notebook updates.
+def test_style_dispatch_cli_fake_tsx_and_colab_notebook() -> None:
+    """Verify `StyleDispatchRendererAdapter`, fake TSX lint pass, and runbook prerequisites."""
+    bp_rem, pack_rem, track_rem = _make_fixtures()
+    bp_canvas, _, _ = _make_fixtures(style=VisualStyle.CANVAS_THEATER)
+    dispatcher = StyleDispatchRendererAdapter(
+        manim=ManimRendererAdapter(), remotion=RemotionRendererAdapter()
+    )
+    with pytest.raises(RenderError, match="No renderer registered"):
+        asyncio.run(dispatcher.render_scene("x", bp_canvas, pack_rem, track_rem, "a.wav"))
+
+    # CLI wires StyleDispatchRendererAdapter for live runs cleanly.
+    parser = lucidia_tool.build_parser()
+    parsed = parser.parse_args(
+        ["studio-draft", "brief.json", "--profile", "local_l4_v2", "--style", "REMOTION_MOTION"]
+    )
+    orch = _build_studio_orchestrator(parsed, FakeStorage())  # type: ignore[arg-type]
+    assert isinstance(orch._steps._renderer_port, StyleDispatchRendererAdapter)
+
+    # FakeSceneCoderPort emits clean Remotion TSX passing static_guard and remotion_linter.
+    coder = FakeSceneCoderPort()
+    ep = get_model_routing_profile("local_l4_v2").routes
+    any_ep = next(iter(ep.values()))
+    tsx = asyncio.run(coder.generate_scene_code(bp_rem, pack_rem, track_rem, any_ep))
+    assert lint_scene_candidate(tsx, VisualStyle.REMOTION_MOTION).passed
+
+    # Verify Colab notebook JSON contains Chromium apt packages, git clean -e, and node/npx.
+    nb = json.loads((_REPO_ROOT / "notebooks" / "colab_gpu_studio_runbook.ipynb").read_text())
+    cells = {c["id"]: "".join(c["source"]) for c in nb["cells"] if "id" in c}
+    c2 = cells["cell-02-apt-clone-venv"]
+    for pkg in (
+        "libatk1.0-0",
+        "libatk-bridge2.0-0",
+        "libatspi2.0-0",
+        "libxcomposite1",
+        "libxdamage1",
+    ):
+        assert pkg in c2, f"Missing {pkg} in Cell 2 APT_PACKAGES"
+    assert '"lucidia_remotion_kit/node_modules"' in c2
+    assert '"npm", "ci"' in c2 and '"remotion", "browser", "ensure"' in c2
+    c5 = cells["cell-05-verification-gate"]
+    assert '"node"' in c5 and '"npx"' in c5

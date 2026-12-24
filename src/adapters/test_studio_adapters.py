@@ -2610,6 +2610,11 @@ def test_kokoro_corrupt_cache_regenerates_without_piper_and_cli_preview_flag_wir
     # CLI `--preview-quality` defaults to `low` (`-ql`) and forwards `medium` (`-qm`).
     parser = lucidia_tool.build_parser()
     repo = FakeStorage()
+    from src.adapters.remotion_renderer_adapter import (
+        RemotionRendererAdapter,
+        StyleDispatchRendererAdapter,
+    )
+
     for cli_args, expected_flag in (
         (["studio-smoke", "--profile", "local_l4_v2"], "-ql"),
         (["studio-smoke", "--profile", "local_l4_v2", "--preview-quality", "medium"], "-qm"),
@@ -2642,7 +2647,9 @@ def test_kokoro_corrupt_cache_regenerates_without_piper_and_cli_preview_flag_wir
         parsed = parser.parse_args(cli_args)
         orch = _build_studio_orchestrator(parsed, repo)  # type: ignore[arg-type]
         ren = orch._steps._renderer_port
-        assert isinstance(ren, ManimRendererAdapter)
+        assert isinstance(ren, StyleDispatchRendererAdapter)
+        assert isinstance(ren.manim, ManimRendererAdapter)
+        assert isinstance(ren.remotion, RemotionRendererAdapter)
         assert ren._preview_flag == expected_flag
 
 
