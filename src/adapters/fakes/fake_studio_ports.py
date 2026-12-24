@@ -56,6 +56,33 @@ _DEFAULT_MANIM_SOURCE = (
 # Clean-room JS fallback passing `validate_js_scene_source` without banned tokens.
 _DEFAULT_JS_SOURCE = "export function renderScene(ctx) {\n  ctx.fillRect(0, 0, 100, 100);\n}\n"
 
+# Clean-room Remotion TSX fallback passing both static_guard and remotion_linter.
+_DEFAULT_REMOTION_SOURCE = (
+    "import React from 'react';\n"
+    "import { Sequence, useCurrentFrame } from 'remotion';\n"
+    "import { HeroCallout, StageFrame, createBeatClock, createStringLookup, "
+    "resolvePalette } from './kit';\n"
+    "import type { SceneInputProps } from './kit';\n\n"
+    "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+    "  const frame = useCurrentFrame();\n"
+    "  const palette = resolvePalette(props.palette);\n"
+    "  const clock = createBeatClock(props.alignment, props.fps);\n"
+    "  const t = createStringLookup(props.strings);\n"
+    "  const firstKey = Object.keys(props.strings)[0] ?? 'hook.title';\n"
+    "  const b1 = clock.beatWindow(props.alignment.beat_spans?.[0]?.beat_id ?? 'beat-1');\n"
+    "  return (\n"
+    "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+    "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+    "direction={props.direction} fontFamily={props.fontFamily} "
+    "progress={clock.progressAtFrame(frame)} attributionFooter={props.attributionFooter}>\n"
+    "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+    "icon='cpu' title={t(firstKey)} />\n"
+    "      </StageFrame>\n"
+    "    </Sequence>\n"
+    "  );\n"
+    "};\n"
+)
+
 
 # Shared FIFO outcome-queue helper keeping all 6 fakes concise and deterministic.
 def _pop_or_default[T](queue: deque[T | Exception], default_factory: Callable[[], T]) -> T:
@@ -475,9 +502,13 @@ class FakeSceneCoderPort(_QueueFakeBase[str, SceneCoderCall]):
             raise StudioError(
                 f"Locale mismatch: script={script_pack.locale!r}, alignment={alignment.locale!r}."
             )
-        # Select clean-room Manim Python or JS template matching target VisualStyle.
-        is_manim = blueprint.visual_style == VisualStyle.MANIM_TECHNICAL
-        default_src = _DEFAULT_MANIM_SOURCE if is_manim else _DEFAULT_JS_SOURCE
+        # Select clean-room Manim Python, Remotion TSX, or Canvas JS template.
+        if blueprint.visual_style == VisualStyle.MANIM_TECHNICAL:
+            default_src = _DEFAULT_MANIM_SOURCE
+        elif blueprint.visual_style == VisualStyle.REMOTION_MOTION:
+            default_src = _DEFAULT_REMOTION_SOURCE
+        else:
+            default_src = _DEFAULT_JS_SOURCE
         return _pop_or_default(self._outcomes, lambda: default_src)
 
 
