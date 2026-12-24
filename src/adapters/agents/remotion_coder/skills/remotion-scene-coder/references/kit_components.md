@@ -1,0 +1,65 @@
+# `lucidia_remotion_kit` Component & Token Reference
+
+Exact contract synced with `lucidia_remotion_kit/src/kit/{index.ts,tokens.ts,icons.tsx,StageFrame.tsx,components.tsx}`.
+
+## 1. All 15 Runtime Exports from `./kit`
+
+| Export | Kind | Purpose |
+| :--- | :--- | :--- |
+| `ASPECT_DIMENSIONS` | constant | Canonical pixels: `LANDSCAPE_16X9` (`1920x1080`), `PORTRAIT_9X16` (`1080x1920`). |
+| `SAFE_ZONES` | constant | Inset margins keeping visuals clear of player chrome and Shorts UI. |
+| `EDITORIAL_LIGHT` | constant | Warm paper light palette (`#FAF7F2` ground, cobalt/amber/emerald accents). |
+| `STUDIO_DARK` | constant | Default dark slate palette (`#0B1120` ground, sky/indigo/emerald accents). |
+| `resolvePalette` | helper | `(palette?: LucidiaPalette \| string \| null) => LucidiaPalette` |
+| `createBeatClock` | helper | `(alignment: AlignmentTrack, fps: number) => BeatClock` |
+| `createStringLookup` | helper | `(strings: Readonly<Record<string, string>>) => (key: string) => string` |
+| `StageFrame` | component | Safe-zone editorial shell with header, monotonic progress bar, and CC-BY-4.0 footer. |
+| `HeroCallout` | component | Centered icon badge, optional pill badge, title, and subtitle with spring zoom. |
+| `FlowDiagram` | component | Multi-node flow diagram with connector arrows (`16:9` row, `9:16` column, RTL-mirrored). |
+| `ComparisonSplit` | component | Two-column (`16:9`) or stacked (`9:16`) warning vs positive contrast cards. |
+| `FeatureGrid` | component | Responsive 2-column (`16:9`) or 1-column (`9:16`) card grid with cue spotlighting. |
+| `CodeWindow` | component | Dark monospace code card strictly isolated as `dir="ltr"` with line-range highlight bands. |
+| `MetricBars` | component | Animated horizontal bar chart scaled relative to the largest value. |
+| `LucideGlyph` | component | Inline `<svg>` vector glyph (zero remote URLs). |
+
+## 2. `SceneInputProps` & `BeatClock`
+
+```ts
+export interface SceneInputProps {
+  readonly sceneId: string;
+  readonly locale: string;
+  readonly direction: "LTR" | "RTL";
+  readonly fontFamily: string;
+  readonly codeFontFamily: string;
+  readonly aspectProfile: "LANDSCAPE_16X9" | "PORTRAIT_9X16";
+  readonly palette: string | LucidiaPalette;
+  readonly attributionFooter: string;
+  readonly strings: Readonly<Record<string, string>>;
+  readonly alignment: AlignmentTrack;
+  readonly fps: number;
+}
+```
+
+`BeatClock` methods returned by `createBeatClock(props.alignment, props.fps)`:
+- `fps: number` and `totalFrames: number`
+- `secToFrame(seconds: number): number`
+- `beatWindow(beatId: string): { readonly from: number; readonly durationInFrames: number }`
+- `wordFrame(word: string, occurrence?: number): number` (NFC-normalized, strips outer punctuation)
+- `toLocalFrame(beatId: string, globalFrame: number): number` (clamped relative to `<Sequence>`)
+- `wordFrameInBeat(beatId: string, word: string, occurrence?: number): number` (best for `cueFrames`)
+- `progressAtFrame(frame: number): number` (monotonic `[0, 1]`)
+
+## 3. Component Prop Signatures
+
+- **`StageFrame`**: `palette`, `aspectProfile`, `direction`, `fontFamily`, `header?`, `progress`, `attributionFooter`, `children`.
+- **`HeroCallout`**: `palette`, `aspectProfile`, `title`, `subtitle?`, `icon?`, `badge?`.
+- **`FlowDiagram`**: `palette`, `aspectProfile`, `nodes: readonly { id, label, icon? }[]`, `edges: readonly (readonly [string, string])[]`, `cueFrames?`, `direction?`.
+- **`ComparisonSplit`**: `palette`, `aspectProfile`, `leftTitle`, `leftItems: readonly string[]`, `rightTitle`, `rightItems: readonly string[]`, `leftIcon?`, `rightIcon?`, `cueFrames?`.
+- **`FeatureGrid`**: `palette`, `aspectProfile`, `cards: readonly { title, body, icon? }[]`, `cueFrames?`.
+- **`CodeWindow`**: `palette`, `aspectProfile`, `codeFontFamily`, `code`, `language?`, `highlightRanges?: readonly (readonly [number, number])[]`, `cueFrames?`.
+- **`MetricBars`**: `palette`, `aspectProfile`, `bars: readonly { label, value, unit? }[]`, `cueFrames?`.
+- **`LucideGlyph`**: `name: LucideIconName`, `color?`, `size?`, `strokeWidth?`.
+
+## 4. Supported `LucideIconName` Values (8 Exact Names)
+
+`alert`, `arrow_right`, `check`, `clock`, `code`, `cpu`, `database`, `layers`

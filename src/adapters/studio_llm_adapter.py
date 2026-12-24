@@ -21,6 +21,7 @@ from src.adapters.agent_runtime import (
 from src.adapters.agents import AgentRunContext
 from src.adapters.agents.blueprint_architect import run_blueprint_architect
 from src.adapters.agents.locale_translator import run_locale_translator
+from src.adapters.agents.remotion_coder import run_remotion_coder
 from src.adapters.agents.scene_coder import run_scene_coder
 from src.adapters.agents.vision_critic import run_vision_critic
 from src.curation.locale_policy import LocaleFontProfile
@@ -168,12 +169,15 @@ class StudioLlmAdapter:
         prior_source: str | None = None,
         repair_feedback: Sequence[str] = (),
     ) -> str:
-        """Delegate Manim scene authoring and self-repair to `scene_coder`.
+        """Delegate scene authoring and self-repair by `blueprint.visual_style`.
+
+        Routes `VisualStyle.REMOTION_MOTION` deterministically to `remotion_coder`
+        and all other styles to `scene_coder`, preserving the 4-agent-per-run cap.
 
         Args:
-            blueprint: Storyboard blueprint defining beats and visual intent.
+            blueprint: Storyboard blueprint defining beats, style, and visual intent.
             script_pack: Externalized localized strings and typography profile.
-            alignment: Monotonic `AlignmentTrack` for `BeatClock` timing cues.
+            alignment: Monotonic `AlignmentTrack` for beat-clock timing cues.
             endpoint: Resolved `ModelEndpointSpec` (initial or Attempt-3 escalated).
             prior_source: Optional previous scene source on repair attempts.
             repair_feedback: Optional static-guard, Gate A, or Gate B diagnostics.
@@ -181,6 +185,17 @@ class StudioLlmAdapter:
         Returns:
             Static-guard and lint-verified scene source string.
         """
+        # Route deterministically by visual engine with zero loops inside Layer 3.
+        if blueprint.visual_style == sm.VisualStyle.REMOTION_MOTION:
+            return await run_remotion_coder(
+                blueprint=blueprint,
+                script_pack=script_pack,
+                alignment=alignment,
+                endpoint=endpoint,
+                prior_source=prior_source,
+                repair_feedback=repair_feedback,
+                ctx=self._ctx(),
+            )
         # Delegate Manim generation and static_guard/linter self-repair to scene_coder.
         return await run_scene_coder(
             blueprint=blueprint,
