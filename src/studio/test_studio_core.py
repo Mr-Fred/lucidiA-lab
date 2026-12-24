@@ -573,6 +573,18 @@ def test_p2_ec02_js_scene_static_guard_and_style_dispatch() -> None:
         validate_scene_source("import os", VisualStyle.MANIM_TECHNICAL)
     with pytest.raises(StaticGuardError):
         validate_scene_source("fetch('https://evil.example')", VisualStyle.CANVAS_THEATER)
+    # Remotion static guard also enforces ESM import/re-export/media allowlist strictly.
+    for bad_remotion_imp in (
+        'import { renderMedia } from "@remotion/renderer";',
+        'import secret from "../../../.env";',
+    ):
+        with pytest.raises(StaticGuardError):
+            validate_scene_source(bad_remotion_imp, VisualStyle.REMOTION_MOTION)
+    # CANVAS_THEATER stays unaffected by Remotion-specific import restrictions.
+    validate_scene_source(
+        'import helper from "./local_canvas_helper";\nexport const d = () => helper();\n',
+        VisualStyle.CANVAS_THEATER,
+    )
 
     # Reject Node built-ins, network clients, dynamic execution, and external URLs.
     forbidden_js_samples = [

@@ -520,5 +520,22 @@ def lint_remotion_source(
     return issues
 
 
+# Pure import/re-export/media allowlist validator reused by `static_guard`.
+def validate_remotion_imports(source_code: str) -> list[str]:
+    """Validate Remotion ESM imports, re-exports, `./kit` names, and media bans.
+
+    Args:
+        source_code: Candidate TypeScript/TSX scene source code.
+
+    Returns:
+        List of `[L<n>]` import violation strings, empty when all imports are allowed.
+    """
+    issues: list[str] = []
+    cleaned = _strip_ts_comments(source_code)
+    mask = _string_mask(cleaned)
+    _check_imports(cleaned, mask, issues)
+    return issues
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = ["REMOTION_KIT_EXPORTS", "lint_remotion_source"]
+__all__ = ["REMOTION_KIT_EXPORTS", "lint_remotion_source", "validate_remotion_imports"]

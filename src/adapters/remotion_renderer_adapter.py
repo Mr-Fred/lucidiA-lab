@@ -1,11 +1,11 @@
 """Sandboxed Remotion & FFmpeg media renderer adapter (`VisualStyle.REMOTION_MOTION`).
 
 Implements `RendererPort` (`src.ports.studio_port`) for clean-room Remotion
-TSX motion-graphics scenes with pre-execution `static_guard.validate_js_scene_source`,
+TSX motion-graphics scenes with pre-execution `static_guard.validate_scene_source`,
 isolated per-scene staging (never mutating `lucidia_remotion_kit/src/`), scrubbed
-`shell=False` execution defaulting to `--gl=swangle`, Ubuntu 24.04 Chromium
-shared-library diagnostics, and shared FFmpeg finalization via
-`src.adapters.ffmpeg_media_finalizer`.
+`shell=False` execution preferring the local `remotion` binary and defaulting to
+`--gl=swangle`, Ubuntu 24.04 Chromium shared-library diagnostics, and shared FFmpeg
+finalization via `src.adapters.ffmpeg_media_finalizer`.
 """
 
 from __future__ import annotations
@@ -37,6 +37,9 @@ _logger = logging.getLogger(__name__)
 _MAX_SUBPROCESS_TIMEOUT_SECONDS = 60.0
 _MAX_PROMOTION_TIMEOUT_SECONDS = 300.0
 _DEFAULT_PROMOTION_TIMEOUT_SECONDS = 180.0
+_ALLOWED_GL_BACKENDS: frozenset[str] = frozenset(
+    {"", "angle", "angle-egl", "egl", "swangle", "swiftshader", "vulkan"}
+)
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Markers identifying missing Chromium ATK/X11 shared libraries on Ubuntu 24.04.
@@ -115,17 +118,21 @@ def _stage_remotion_workspace(work_dir: Path, kit_dir: Path, source_code: str) -
     # Write candidate scene inside per-run staging dir so shared kit remains pristine.
     atomic_write_text(stage_dir / "GeneratedScene.tsx", stage_dir, source_code)
 
-    # Copy Root.tsx and index.ts from the kit package when present, else use safe stubs.
+    # Copy Root.tsx, index.ts, and tsconfig.json from the kit package when present.
     kit_src = kit_dir / "src"
     root_src = kit_src / "Root.tsx"
     idx_src = kit_src / "index.ts"
+    tsconfig_src = kit_dir / "tsconfig.json"
     try:
         root_text = root_src.read_text(encoding="utf-8") if root_src.is_file() else None
         idx_text = idx_src.read_text(encoding="utf-8") if idx_src.is_file() else None
+        tsconfig_text = tsconfig_src.read_text(encoding="utf-8") if tsconfig_src.is_file() else None
     except OSError as err:
         raise RenderError(f"Failed reading Remotion kit entry files from {kit_src}: {err}") from err
     atomic_write_text(stage_dir / "Root.tsx", stage_dir, root_text or _FALLBACK_ROOT_TSX)
     entry_ts = atomic_write_text(stage_dir / "index.ts", stage_dir, idx_text or _FALLBACK_INDEX_TS)
+    if tsconfig_text is not None:
+        atomic_write_text(stage_dir / "tsconfig.json", stage_dir, tsconfig_text)
 
     # Symlink (or copy fallback) `kit_dir/src/kit` -> `stage_dir/kit` when present.
     kit_components = kit_src / "kit"
@@ -203,6 +210,13 @@ class RemotionRendererAdapter:
             raise RenderError(
                 f"promotion_timeout_seconds must be in (0, 300], got {promotion_timeout_seconds!r}."
             )
+        # Reject unrecognized `--gl` backend names before saving configuration.
+        cleaned_gl = gl_backend.strip()
+        if cleaned_gl not in _ALLOWED_GL_BACKENDS:
+            raise RenderError(
+                f"Unsupported gl_backend {gl_backend!r}; expected one of "
+                f"{sorted(_ALLOWED_GL_BACKENDS)}."
+            )
         self._runner: SubprocessRunner = runner or DefaultSubprocessRunner()
         self._default_output_dir = default_output_dir
         self._preview_quality = preview_quality
@@ -212,7 +226,7 @@ class RemotionRendererAdapter:
         self._ffprobe_bin = ffprobe_bin
         self._ffmpeg_bin = ffmpeg_bin
         self._kit_dir = kit_dir or (Path(__file__).resolve().parents[2] / "lucidia_remotion_kit")
-        self._gl_backend = gl_backend.strip()
+        self._gl_backend = cleaned_gl
         self._palette = palette.strip() or "editorial_light"
         self._postprod_config = postprod_config or AudioPostProdConfig()
         self._delivery_config = delivery_config or VideoDeliveryConfig()
@@ -252,8 +266,8 @@ class RemotionRendererAdapter:
                 "RemotionRendererAdapter supports REMOTION_MOTION only, "
                 f"got {blueprint.visual_style}."
             )
-        # Enforce P2-EC-02 JS/TS static guard BEFORE any disk write or subprocess spawn.
-        static_guard.validate_js_scene_source(source_code)
+        # Enforce P2-EC-02 JS/TS guard and Remotion import allowlist BEFORE any disk write.
+        static_guard.validate_scene_source(source_code, VisualStyle.REMOTION_MOTION)
         if not audio_path.strip():
             raise RenderError("audio_path must not be blank.")
         if _SAFE_SLUG_RE.fullmatch(blueprint.scene_id) is None or ".." in blueprint.scene_id:
@@ -305,13 +319,18 @@ class RemotionRendererAdapter:
             json.dumps(props_payload, ensure_ascii=False),
         )
 
-        # Stage isolated TSX entry files and invoke `npx remotion render` with scrubbed env.
+        # Clear any stale Manim mobject telemetry so prior runs cannot pollute Remotion Gate A.
+        (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
+        # Stage isolated TSX entry files and prefer local Remotion bin (avoiding npx cache/net).
         entry_ts = _stage_remotion_workspace(work_dir, self._kit_dir, source_code)
         raw_mp4 = work_dir / f"{blueprint.scene_id}_{locale}_raw.mp4"
+        local_bin = self._kit_dir / "node_modules" / ".bin" / "remotion"
+        if self._npx_bin == "npx" and local_bin.is_file():
+            base_cmd = [str(local_bin), "render"]
+        else:
+            base_cmd = [self._npx_bin, "--no-install", "remotion", "render"]
         argv: list[str] = [
-            self._npx_bin,
-            "remotion",
-            "render",
+            *base_cmd,
             str(entry_ts),
             "LucidiaScene",
             str(raw_mp4),

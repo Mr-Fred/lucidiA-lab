@@ -142,10 +142,13 @@ class _FakeRemotionRunner:
         del input_text
         cmd = list(argv)
         self.calls.append((cmd, cwd, dict(env), float(timeout_seconds)))
-        if "remotion" in cmd[1:3] and "render" in cmd[1:4]:
+        is_remotion = (
+            any("remotion" in Path(a).name.lower() for a in cmd[:3]) and "render" in cmd[1:4]
+        )
+        if is_remotion:
             if self._fail_stderr is not None:
                 return SubprocessResult(1, "", self._fail_stderr)
-            out_mp4 = Path(cmd[5])
+            out_mp4 = Path(cmd[cmd.index("render") + 3])
             out_mp4.parent.mkdir(parents=True, exist_ok=True)
             out_mp4.write_bytes(b"raw-mp4")
             return SubprocessResult(0, "rendered", "")
@@ -172,20 +175,26 @@ def test_remotion_protocol_guard_and_timeout_bounds(tmp_path: Path) -> None:
     assert isinstance(remotion, RendererPort)
     assert isinstance(dispatcher, RendererPort)
 
-    # Validate subprocess timeout bounds for preview vs final Remotion renders.
+    # Validate subprocess timeout bounds for both local bin and npx --no-install forms.
     scrubbed = build_scrubbed_env()
-    _, _, final_to = _validate_subprocess_args(
-        ["npx", "remotion", "render", "index.ts", "LucidiaScene", "out.mp4", "--gl=swangle"],
-        scrubbed,
-        180.0,
-    )
-    assert final_to == 180.0
+    for final_argv in (
+        ["npx", "--no-install", "remotion", "render", "index.ts", "LucidiaScene", "out.mp4"],
+        ["/tmp/kit/node_modules/.bin/remotion", "render", "index.ts", "LucidiaScene", "out.mp4"],
+    ):
+        _, _, final_to = _validate_subprocess_args(final_argv, scrubbed, 180.0)
+        assert final_to == 180.0
     for bad_cmd, bad_to in (
-        (["npx", "remotion", "render", "a", "b", "c", "--scale=0.5"], 61.0),
-        (["npx", "remotion", "render", "a", "b", "c"], 301.0),
+        (["npx", "--no-install", "remotion", "render", "a", "b", "c", "--scale=0.5"], 61.0),
+        (["/tmp/kit/node_modules/.bin/remotion", "render", "a", "b", "c", "--scale=0.5"], 61.0),
+        (["npx", "--no-install", "remotion", "render", "a", "b", "c"], 301.0),
     ):
         with pytest.raises(RenderError):
             _validate_subprocess_args(bad_cmd, scrubbed, bad_to)
+
+    # Reject disallowed gl_backend values before any render executes.
+    for bad_gl in ("--evil", "opengl"):
+        with pytest.raises(RenderError, match="Unsupported gl_backend"):
+            RemotionRendererAdapter(gl_backend=bad_gl)
 
     # Constructor timeout validation rejects invalid ranges, bools, and NaN.
     for bad_val in (0.0, -1.0, 61.0, True, float("nan")):
@@ -200,17 +209,22 @@ def test_remotion_protocol_guard_and_timeout_bounds(tmp_path: Path) -> None:
     runner = _FakeRemotionRunner()
     adp = RemotionRendererAdapter(runner=runner, kit_dir=_REPO_ROOT / "lucidia_remotion_kit")
     out_root = tmp_path / "renders"
-    with pytest.raises(StaticGuardError):
-        asyncio.run(
-            adp.render_scene(
-                "import { useCurrentFrame } from 'remotion';\nfetch('https://evil.example');\n",
-                bp,
-                pack,
-                track,
-                str(tmp_path / "audio.wav"),
-                output_dir=str(out_root),
+    for bad_src in (
+        "import { useCurrentFrame } from 'remotion';\nfetch('https://evil.example');\n",
+        'import { renderMedia } from "@remotion/renderer";\n',
+        'import secret from "../../../.env";\n',
+    ):
+        with pytest.raises(StaticGuardError):
+            asyncio.run(
+                adp.render_scene(
+                    bad_src,
+                    bp,
+                    pack,
+                    track,
+                    str(tmp_path / "audio.wav"),
+                    output_dir=str(out_root),
+                )
             )
-        )
     assert runner.calls == []
     assert not out_root.exists()
 
@@ -241,6 +255,12 @@ def test_remotion_preview_final_portrait_and_chromium_hint(
     prev_runner = _FakeRemotionRunner()
     prev_adp = RemotionRendererAdapter(runner=prev_runner, kit_dir=kit_dir, timeout_seconds=60.0)
     bp_land, pack_land, track_land = _make_fixtures()
+    # Pre-seed stale Manim telemetry to verify Remotion unlinks it before Gate A.
+    work_dir_land = out_root / bp_land.scene_id / "fr-FR"
+    work_dir_land.mkdir(parents=True, exist_ok=True)
+    stale_telemetry = work_dir_land / "mobject_telemetry.json"
+    stale_telemetry.write_text('{"stale": true}', encoding="utf-8")
+
     res_prev = asyncio.run(
         prev_adp.render_scene(
             _VALID_TSX,
@@ -252,10 +272,34 @@ def test_remotion_preview_final_portrait_and_chromium_hint(
             preview_quality=True,
         )
     )
+    assert not stale_telemetry.exists()
+    assert (work_dir_land / "remotion_src" / "tsconfig.json").is_file()
     rem_cmd, rem_cwd, rem_env, rem_to = prev_runner.calls[0]
     assert rem_cwd == kit_dir
     assert rem_to == 60.0
+    assert rem_cmd[:4] == ["npx", "--no-install", "remotion", "render"]
     assert "--gl=swangle" in rem_cmd and "--scale=0.5" in rem_cmd and "--muted" in rem_cmd
+
+    # 1b. When local `node_modules/.bin/remotion` exists, invoke it directly without npx.
+    temp_kit = tmp_path / "temp_kit"
+    local_bin = temp_kit / "node_modules" / ".bin" / "remotion"
+    local_bin.parent.mkdir(parents=True, exist_ok=True)
+    local_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    (temp_kit / "tsconfig.json").write_text('{"compilerOptions":{}}\n', encoding="utf-8")
+    local_runner = _FakeRemotionRunner()
+    local_adp = RemotionRendererAdapter(runner=local_runner, kit_dir=temp_kit)
+    asyncio.run(
+        local_adp.render_scene(
+            _VALID_TSX,
+            bp_land,
+            pack_land,
+            track_land,
+            str(audio_file),
+            output_dir=str(out_root),
+            preview_quality=True,
+        )
+    )
+    assert local_runner.calls[0][0][:2] == [str(local_bin), "render"]
     assert set(rem_env.keys()) <= SAFE_SUBPROCESS_ENV_KEYS
     assert "GEMINI_API_KEY" not in rem_env
     props_prev = json.loads(
