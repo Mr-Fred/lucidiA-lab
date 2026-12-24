@@ -52,13 +52,15 @@ export interface SceneInputProps {
 ## 3. Component Prop Signatures
 
 - **`StageFrame`**: `palette`, `aspectProfile`, `direction`, `fontFamily`, `header?`, `progress`, `attributionFooter`, `children`.
-- **`HeroCallout`**: `palette`, `aspectProfile`, `title`, `subtitle?`, `icon?`, `badge?`.
-- **`FlowDiagram`**: `palette`, `aspectProfile`, `nodes: readonly { id, label, icon? }[]`, `edges: readonly (readonly [string, string])[]`, `cueFrames?`, `direction?`.
-- **`ComparisonSplit`**: `palette`, `aspectProfile`, `leftTitle`, `leftItems: readonly string[]`, `rightTitle`, `rightItems: readonly string[]`, `leftIcon?`, `rightIcon?`, `cueFrames?`.
-- **`FeatureGrid`**: `palette`, `aspectProfile`, `cards: readonly { title, body, icon? }[]`, `cueFrames?`.
+- **`HeroCallout`**: `palette`, `aspectProfile`, `title`, `subtitle?`, `icon?: LucideIconName` (string, e.g. `"cpu"` — NEVER `<LucideGlyph />`), `badge?`.
+- **`FlowDiagram`**: `palette`, `aspectProfile`, `nodes: readonly { id: string; label: string; icon?: LucideIconName }[]`, `edges: readonly (readonly [string, string])[]`, `cueFrames?`, `direction?`.
+- **`ComparisonSplit`**: `palette`, `aspectProfile`, `leftTitle`, `leftItems: readonly string[]`, `rightTitle`, `rightItems: readonly string[]`, `leftIcon?: LucideIconName`, `rightIcon?: LucideIconName`, `cueFrames?`.
+- **`FeatureGrid`**: `palette`, `aspectProfile`, `cards: readonly { title: string; body: string; icon?: LucideIconName }[]`, `cueFrames?`.
 - **`CodeWindow`**: `palette`, `aspectProfile`, `codeFontFamily`, `code`, `language?`, `highlightRanges?: readonly (readonly [number, number])[]`, `cueFrames?`.
-- **`MetricBars`**: `palette`, `aspectProfile`, `bars: readonly { label, value, unit? }[]`, `cueFrames?`.
+- **`MetricBars`**: `palette`, `aspectProfile`, `bars: readonly { label: string; value: number; unit? }[]`, `cueFrames?`.
 - **`LucideGlyph`**: `name: LucideIconName`, `color?`, `size?`, `strokeWidth?`.
+
+> **Important:** `HeroCallout`, `FlowDiagram`, `ComparisonSplit`, and `FeatureGrid` render `LucideGlyph` internally from the plain `LucideIconName` string prop (`"cpu"`, `"layers"`, `"alert"`, `"check"`, etc.). Only render `<LucideGlyph name="..." />` directly when authoring custom JSX outside those component props.
 
 ## 4. Supported `LucideIconName` Values (8 Exact Names)
 

@@ -336,3 +336,58 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     ).read_text(encoding="utf-8")
     assert "https://remotion.dev/license" in pkg_json
     assert "https://remotion.dev/license" in design_md
+
+
+# Confirm _check_icons rejects JSX elements and invalid object-literal icon names.
+def test_remotion_linter_rejects_jsx_icon_props_and_bad_object_icons() -> None:
+    """Reject `<LucideGlyph />` inside icon props and invalid object-literal icon strings."""
+    bad_jsx_icons_tsx = (
+        "import React from 'react';\n"
+        "import { ComparisonSplit, FeatureGrid, FlowDiagram, HeroCallout, LucideGlyph, "
+        "StageFrame, createStringLookup } from './kit';\n"
+        "export const GeneratedScene = (props: any) => {\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  return (\n"
+        "    <StageFrame palette={props.palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} progress={0.5} "
+        "attributionFooter={props.attributionFooter}>\n"
+        "      <HeroCallout icon={<LucideGlyph name='cpu' />} title={t('k1')} />\n"
+        "      <ComparisonSplit leftIcon={<LucideGlyph name='alert' />} "
+        "rightIcon={<LucideGlyph name='check' />} leftTitle={t('k1')} rightTitle={t('k2')} />\n"
+        "      <FeatureGrid cards={[{ title: t('k1'), body: t('k2'), "
+        "icon: <LucideGlyph name='layers' /> }]} />\n"
+        "      <FlowDiagram nodes={[{ id: 'n1', label: t('k1'), "
+        "icon: <LucideGlyph name='database' /> }]} edges={[]} />\n"
+        "      <FeatureGrid cards={[{ title: t('k1'), body: t('k2'), icon: 'rocket' }]} />\n"
+        "    </StageFrame>\n"
+        "  );\n"
+        "};\n"
+    )
+    # Every JSX element icon prop and unknown object-literal icon must emit a diagnostic.
+    issues = lint_remotion_source(bad_jsx_icons_tsx, allowed_string_keys=("k1", "k2"))
+    joined = "\n".join(issues)
+    assert "Icon prop 'icon' expects a plain LucideIconName string" in joined
+    assert "Icon prop 'leftIcon' expects a plain LucideIconName string" in joined
+    assert "Icon prop 'rightIcon' expects a plain LucideIconName string" in joined
+    assert "Unknown Lucide icon 'rocket'" in joined
+    assert len([m for m in issues if "expects a plain LucideIconName string" in m]) == 5
+
+    # Valid string literal icon forms (attribute, JSX braced string, object property) still pass.
+    valid_tsx = (
+        "import React from 'react';\n"
+        "import { FeatureGrid, HeroCallout, StageFrame, createStringLookup } from './kit';\n"
+        "export const GeneratedScene = (props: any) => {\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  return (\n"
+        "    <StageFrame palette={props.palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} progress={0.5} "
+        "attributionFooter={props.attributionFooter}>\n"
+        "      <HeroCallout icon='cpu' title={t('k1')} />\n"
+        "      <HeroCallout icon={'clock'} title={t('k2')} />\n"
+        "      <FeatureGrid cards={[{ title: t('k1'), body: t('k2'), icon: 'layers' }]} />\n"
+        "    </StageFrame>\n"
+        "  );\n"
+        "};\n"
+    )
+    # Zero diagnostics on valid string-typed icon props.
+    assert lint_remotion_source(valid_tsx, allowed_string_keys=("k1", "k2")) == []

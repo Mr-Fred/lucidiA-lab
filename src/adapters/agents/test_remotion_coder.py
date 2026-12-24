@@ -479,6 +479,22 @@ def test_check_remotion_source_accepts_clean_and_flags_defects() -> None:
             "LINT_FAILED",
             "Unknown Lucide icon",
         ),
+        # Reject JSX elements passed directly into icon JSX props and card objects.
+        (
+            "import React from 'react';\nimport { HeroCallout, LucideGlyph } from './kit';\n"
+            "export const GeneratedScene = () => "
+            "<HeroCallout icon={<LucideGlyph name='cpu' />} title={t('b1_title')} />;\n",
+            "LINT_FAILED",
+            "NEVER pass <LucideGlyph",
+        ),
+        (
+            "import React from 'react';\nimport { FeatureGrid, LucideGlyph } from './kit';\n"
+            "export const GeneratedScene = () => "
+            "<FeatureGrid cards={[{ title: t('b1_title'), body: t('b1_sub'), "
+            "icon: <LucideGlyph name='layers' /> }]} />;\n",
+            "LINT_FAILED",
+            "LucideIconName",
+        ),
         (
             "import React from 'react';\nimport { StageFrame, HeroCallout } from './kit';\n"
             "export const GeneratedScene = () => "

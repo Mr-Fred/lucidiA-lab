@@ -106,6 +106,12 @@ def _build_remotion_fix_hints(source_code: str, issues: Sequence[str]) -> list[s
         hints.append(
             "Use disjoint `string_keys` for `<StageFrame header={t('<k1>')}>` and its body."
         )
+    if "expects a plain LucideIconName string" in joined:
+        hints.append(
+            "Pass plain string icon names (e.g. icon='cpu', leftIcon='alert', rightIcon='check', "
+            "or { title: t('k'), body: t('b'), icon: 'layers' }) — NEVER pass <LucideGlyph ... /> "
+            "JSX elements into icon/leftIcon/rightIcon props."
+        )
     if "Unknown Lucide icon" in joined:
         icons_csv = ", ".join(sorted(SUPPORTED_LUCIDE_ICONS))
         hints.append(f"Use only supported Lucide icon names: {icons_csv}.")

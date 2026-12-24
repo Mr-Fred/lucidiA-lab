@@ -43,5 +43,6 @@ Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late
 | `Bad key '...'` | Replace with an exact key from prompt `string_keys` (never a `beat_id`). |
 | `Hardcoded UI string` / `Hardcoded JSX text` | Replace prose literal with `t('<key>')` (including inside `cards`/`nodes`/`bars`). |
 | `Duplicate header-vs-body text` | Choose a different `string_keys` entry for `StageFrame header={t(...)}`. |
+| `Icon prop '...' expects a plain LucideIconName string` | Pass plain strings (`icon="cpu"`, `leftIcon="alert"`, `icon: "layers"`) — NEVER `<LucideGlyph ... />`. |
 | `Unknown Lucide icon` | Use one of `alert`, `arrow_right`, `check`, `clock`, `code`, `cpu`, `database`, `layers`. |
 | `Static Remotion scene detected` | Wrap beats in `<Sequence>` + `<StageFrame>` and a kit component or `spring`/`interpolate`. |
