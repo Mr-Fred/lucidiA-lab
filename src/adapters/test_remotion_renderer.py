@@ -277,7 +277,12 @@ def test_remotion_preview_final_portrait_and_chromium_hint(
     rem_cmd, rem_cwd, rem_env, rem_to = prev_runner.calls[0]
     assert rem_cwd == kit_dir
     assert rem_to == 60.0
-    assert rem_cmd[:4] == ["npx", "--no-install", "remotion", "render"]
+    # Match local binary when `npm ci` ran in repo kit; otherwise expect `npx --no-install`.
+    repo_local_bin = kit_dir / "node_modules" / ".bin" / "remotion"
+    if repo_local_bin.is_file():
+        assert rem_cmd[:2] == [str(repo_local_bin), "render"]
+    else:
+        assert rem_cmd[:4] == ["npx", "--no-install", "remotion", "render"]
     assert "--gl=swangle" in rem_cmd and "--scale=0.5" in rem_cmd and "--muted" in rem_cmd
 
     # 1b. When local `node_modules/.bin/remotion` exists, invoke it directly without npx.
@@ -300,6 +305,25 @@ def test_remotion_preview_final_portrait_and_chromium_hint(
         )
     )
     assert local_runner.calls[0][0][:2] == [str(local_bin), "render"]
+
+    # 1c. Isolated kit dir without `node_modules/.bin/remotion` always uses `npx --no-install`.
+    bare_kit = tmp_path / "kit_without_node_modules"
+    bare_kit.mkdir(parents=True, exist_ok=True)
+    (bare_kit / "tsconfig.json").write_text('{"compilerOptions":{}}\n', encoding="utf-8")
+    fallback_runner = _FakeRemotionRunner()
+    fallback_adp = RemotionRendererAdapter(runner=fallback_runner, kit_dir=bare_kit)
+    asyncio.run(
+        fallback_adp.render_scene(
+            _VALID_TSX,
+            bp_land,
+            pack_land,
+            track_land,
+            str(audio_file),
+            output_dir=str(out_root),
+            preview_quality=True,
+        )
+    )
+    assert fallback_runner.calls[0][0][:4] == ["npx", "--no-install", "remotion", "render"]
     assert set(rem_env.keys()) <= SAFE_SUBPROCESS_ENV_KEYS
     assert "GEMINI_API_KEY" not in rem_env
     props_prev = json.loads(
