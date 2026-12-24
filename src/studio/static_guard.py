@@ -12,6 +12,7 @@ import re
 
 from src.studio.exceptions import StaticGuardError
 from src.studio.models import VisualStyle
+from src.studio.remotion_linter import validate_remotion_imports
 
 # Top-level Python modules permitted inside clean-room Manim scene scripts.
 _ALLOWED_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
@@ -164,7 +165,10 @@ _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("dangerouslySetInnerHTML prop", re.compile(r"\bdangerouslySetInnerHTML\b")),
     (
         "dangerous document API access",
-        re.compile(r"\bdocument\s*(?:\?\s*)?\.\s*(?:cookie|write|createElement|location)\b"),
+        re.compile(
+            r"""\bdocument\s*(?:(?:\?\s*)?\.\s*(?:cookie|write|createElement|location)\b"""
+            r"""|(?:\?\s*\.\s*)?\[\s*['"`](?:cookie|write|createElement|location)['"`]\s*\])"""
+        ),
     ),
     (
         "dangerous window/self access",
@@ -345,8 +349,15 @@ def validate_scene_source(source: str, style: VisualStyle) -> None:
     if style == VisualStyle.MANIM_TECHNICAL:
         validate_manim_source(source)
         return
-    if style in {VisualStyle.CANVAS_THEATER, VisualStyle.REMOTION_MOTION}:
+    if style == VisualStyle.CANVAS_THEATER:
         validate_js_scene_source(source)
+        return
+    if style == VisualStyle.REMOTION_MOTION:
+        # Enforce both generic JS/DOM sandboxing and Remotion import/media allowlist.
+        validate_js_scene_source(source)
+        import_issues = validate_remotion_imports(source)
+        if import_issues:
+            raise StaticGuardError(import_issues[0])
         return
     raise StaticGuardError(f"Unsupported VisualStyle for static guard: {style!r}")
 

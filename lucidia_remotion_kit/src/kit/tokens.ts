@@ -3,10 +3,10 @@
  * and audio-first beat clock helpers for Lucidia Lab Remotion scenes.
  */
 
-// Supported video aspect profiles matching Python `AspectProfile`.
+/** Supported video aspect profiles matching Python `AspectProfile`. */
 export type AspectProfile = "LANDSCAPE_16X9" | "PORTRAIT_9X16";
 
-// Supported text directions matching `LocaleFontProfile.direction`.
+/** Supported text directions matching `LocaleFontProfile.direction`. */
 export type ScriptDirection = "LTR" | "RTL";
 
 /**

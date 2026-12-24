@@ -279,6 +279,7 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     """Block chained/re-exported/media imports, object prose, `>` prop quotes, and verify kit."""
     audit_bad_tsx = (
         "import React from 'react';\n"
+        "import * as R from 'remotion';\n"
         "import { Audio, IFrame, Img, OffthreadVideo, Video } from 'remotion';\n"
         "const x = 1; import evil from 'axios';\n"
         "import bad from './kit/..\\\\secret';\n"
@@ -296,6 +297,7 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     joined = "\n".join(issues)
     for media_sym in ("Audio", "IFrame", "Img", "OffthreadVideo", "Video"):
         assert f"Forbidden Remotion media import {media_sym!r}" in joined
+    assert "Namespace import from 'remotion' is forbidden" in joined
     assert "Disallowed import 'axios'" in joined
     assert "Disallowed import './kit/.." in joined and "secret'" in joined
     assert "Disallowed re-export '@remotion/cli'" in joined

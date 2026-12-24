@@ -237,6 +237,13 @@ def _check_imports(cleaned: str, mask: bytearray, issues: list[str]) -> None:
             continue
         if match.group("type_kw"):
             continue
+        # Block namespace imports from 'remotion' so `<R.Video />` cannot bypass media bans.
+        if spec == "remotion" and re.search(r"\*\s+as\b", match.group("clause")):
+            issues.append(
+                f"[L{ln}] Namespace import from 'remotion' is forbidden; "
+                "use explicit named imports so media components stay blocked."
+            )
+            continue
         brace_match = _NAMED_BRACES_RE.search(match.group("clause"))
         if brace_match is None:
             continue
@@ -513,5 +520,22 @@ def lint_remotion_source(
     return issues
 
 
+# Pure import/re-export/media allowlist validator reused by `static_guard`.
+def validate_remotion_imports(source_code: str) -> list[str]:
+    """Validate Remotion ESM imports, re-exports, `./kit` names, and media bans.
+
+    Args:
+        source_code: Candidate TypeScript/TSX scene source code.
+
+    Returns:
+        List of `[L<n>]` import violation strings, empty when all imports are allowed.
+    """
+    issues: list[str] = []
+    cleaned = _strip_ts_comments(source_code)
+    mask = _string_mask(cleaned)
+    _check_imports(cleaned, mask, issues)
+    return issues
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = ["REMOTION_KIT_EXPORTS", "lint_remotion_source"]
+__all__ = ["REMOTION_KIT_EXPORTS", "lint_remotion_source", "validate_remotion_imports"]

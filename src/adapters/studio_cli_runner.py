@@ -34,6 +34,10 @@ from src.adapters.ffmpeg_postprod import (
     synthesize_ambient_bgm_wav,
 )
 from src.adapters.manim_renderer_adapter import ManimRendererAdapter
+from src.adapters.remotion_renderer_adapter import (
+    RemotionRendererAdapter,
+    StyleDispatchRendererAdapter,
+)
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
 from src.adapters.studio_llm_adapter import StudioLlmAdapter
@@ -309,10 +313,16 @@ def _build_studio_orchestrator(
         ),
         transcription_port=LocalFasterWhisperAdapter(),
         coder_port=llm_adapter,
-        renderer_port=ManimRendererAdapter(
-            preview_flag=preview_flag,
-            postprod_config=postprod_cfg,
-            delivery_config=delivery_cfg,
+        renderer_port=StyleDispatchRendererAdapter(
+            manim=ManimRendererAdapter(
+                preview_flag=preview_flag,
+                postprod_config=postprod_cfg,
+                delivery_config=delivery_cfg,
+            ),
+            remotion=RemotionRendererAdapter(
+                postprod_config=postprod_cfg,
+                delivery_config=delivery_cfg,
+            ),
         ),
         vision_port=llm_adapter,
         budget_guard=budget_guard,
