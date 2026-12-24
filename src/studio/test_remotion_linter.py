@@ -1,0 +1,336 @@
+"""Co-located hermetic unit tests for `src.studio.remotion_linter` and kit parity."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import re
+from pathlib import Path
+
+from lucidia_manim_kit.palettes import EDITORIAL_LIGHT, STUDIO_DARK, SUPPORTED_LUCIDE_ICONS
+from src.adapters.fakes.fake_studio_ports import FakeArtifactStorePort
+from src.curation.content_models import ContentItem, ContentState, VideoFormat
+from src.curation.synthesis_brief import build_synthesis_brief
+from src.curation.triage_scoring import TriageEvaluation, TriageScores
+from src.studio import graph_artifacts
+from src.studio import graph_state as gs
+from src.studio.models import AspectProfile, VisualStyle
+from src.studio.remotion_linter import REMOTION_KIT_EXPORTS, lint_remotion_source
+from src.studio.scene_linter import lint_scene_candidate
+from src.studio.static_guard import validate_js_scene_source
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REMOTION_KIT_DIR = _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit"
+_DEFAULT_SCENE_PATH = _REPO_ROOT / "lucidia_remotion_kit" / "src" / "GeneratedScene.tsx"
+
+
+# Parse runtime value exports (excluding `export type`) from `kit/index.ts`.
+def _parse_kit_value_exports(index_ts: str) -> frozenset[str]:
+    """Extract all non-type runtime export identifiers from a TS barrel file.
+
+    Args:
+        index_ts: Raw source contents of `lucidia_remotion_kit/src/kit/index.ts`.
+
+    Returns:
+        Frozenset of runtime exported symbol names.
+    """
+    names: set[str] = set()
+    for match in re.finditer(r"^\s*export\s+(?!type\b)\{([^}]+)\}", index_ts, re.MULTILINE):
+        for item in match.group(1).split(","):
+            sym = item.strip()
+            if sym:
+                names.add(sym.split(" as ")[-1].strip())
+    return frozenset(names)
+
+
+# Parse a palette object literal from `tokens.ts` into a `{field: value}` mapping.
+def _parse_ts_palette(tokens_ts: str, const_name: str) -> dict[str, str]:
+    """Extract string field assignments for a named `LucidiaPalette` constant.
+
+    Args:
+        tokens_ts: Raw source contents of `lucidia_remotion_kit/src/kit/tokens.ts`.
+        const_name: Exported palette constant name (`EDITORIAL_LIGHT` or `STUDIO_DARK`).
+
+    Returns:
+        Dictionary mapping each palette field name to its string value.
+    """
+    block = re.search(
+        rf"export const {const_name}:\s*LucidiaPalette\s*=\s*\{{([^}}]+)\}};",
+        tokens_ts,
+    )
+    assert block is not None, f"Missing palette {const_name} in tokens.ts"
+    pairs = re.findall(r"""(\w+)\s*:\s*['"]([^'"]+)['"]""", block.group(1))
+    return dict(pairs)
+
+
+# Confirm valid multi-beat Remotion TSX and default kit scene both pass lint + guard.
+def test_remotion_linter_accepts_valid_and_default_generated_scene() -> None:
+    """Accept a valid TSX scene and real `GeneratedScene.tsx` through unified lint."""
+    valid_tsx = (
+        "// header='ignored inside comment'\n"
+        "/* title='ignored block comment' */\n"
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { StageFrame, HeroCallout, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} "
+        "header={t('b1_hdr')} progress={clock.progressAtFrame(frame)} "
+        "attributionFooter={props.attributionFooter}>\n"
+        "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+        "icon='cpu' title={t('b1_title')} subtitle={t('b1_sub')} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    report = lint_scene_candidate(
+        valid_tsx,
+        VisualStyle.REMOTION_MOTION,
+        allowed_string_keys=("b1_hdr", "b1_title", "b1_sub"),
+    )
+    assert report.passed, f"Unexpected issues: {report.issues}"
+
+    # Verify the checked-in kit entrypoint scene passes static guard and linter cleanly.
+    default_src = _DEFAULT_SCENE_PATH.read_text(encoding="utf-8")
+    validate_js_scene_source(default_src)
+    default_keys = (
+        "b1_badge",
+        "b1_title",
+        "b1_subtitle",
+        "b2_header",
+        "b2_c1_title",
+        "b2_c1_body",
+        "b2_c2_title",
+        "b2_c2_body",
+    )
+    default_rep = lint_scene_candidate(
+        default_src, VisualStyle.REMOTION_MOTION, allowed_string_keys=default_keys
+    )
+    assert default_rep.passed, f"Default GeneratedScene failed lint: {default_rep.issues}"
+
+
+# Confirm live parity between Python constants and `lucidia_remotion_kit/` TS sources.
+def test_remotion_kit_live_parity_exports_icons_and_palettes() -> None:
+    """Keep `REMOTION_KIT_EXPORTS`, `SUPPORTED_LUCIDE_ICONS`, and palettes in sync."""
+    # 1. Exact runtime export parity with `src/kit/index.ts`.
+    index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
+    assert _parse_kit_value_exports(index_ts) == REMOTION_KIT_EXPORTS
+
+    # 2. Exact Lucide icon union parity with `src/kit/icons.tsx`.
+    icons_ts = (_REMOTION_KIT_DIR / "icons.tsx").read_text(encoding="utf-8")
+    union_match = re.search(r"export type LucideIconName\s*=([^;]+);", icons_ts)
+    assert union_match is not None
+    ts_icons = frozenset(re.findall(r"""['"]([a-z_]+)['"]""", union_match.group(1)))
+    assert ts_icons == SUPPORTED_LUCIDE_ICONS
+
+    # 3. Exact 14-field palette parity with `lucidia_manim_kit/palettes.py`.
+    tokens_ts = (_REMOTION_KIT_DIR / "tokens.ts").read_text(encoding="utf-8")
+    for const_name, py_pal in (
+        ("EDITORIAL_LIGHT", EDITORIAL_LIGHT),
+        ("STUDIO_DARK", STUDIO_DARK),
+    ):
+        ts_pal = _parse_ts_palette(tokens_ts, const_name)
+        py_dict = dataclasses.asdict(py_pal)
+        assert ts_pal == py_dict, f"Palette drift on {const_name}: {ts_pal} != {py_dict}"
+
+
+# Confirm every Remotion linter rule catches invalid scenes with `[L<n>]` diagnostics.
+def test_remotion_linter_rejects_imports_exports_keys_prose_icons_motion_and_r3() -> None:
+    """Verify deterministic rejection across all 8 Remotion lint check categories."""
+    bad_tsx = (
+        "import React from 'react';\n"
+        "import axios from 'axios';\n"
+        "import '../secret';\n"
+        "import { FakeWidget } from './kit';\n"
+        "export const OtherName = () => {\n"
+        "  const a = props.strings['missing.key'];\n"
+        "  const b = strings.get('bad.get');\n"
+        "  const c = t('bad.t');\n"
+        "  return (\n"
+        "    <StageFrame header={t('dup_k')}>\n"
+        "      <HeroCallout title='Hardcoded Hero' icon='banana' subtitle={t('dup_k')} />\n"
+        "      <span>Raw JSX Prose</span>\n"
+        "    </StageFrame>\n"
+        "  ;\n"
+        "};\n"
+    )
+    # Confirm all 8 Remotion lint categories emit deterministic `[L<n>]` errors.
+    issues = lint_remotion_source(bad_tsx, allowed_string_keys=("dup_k",))
+    joined = "\n".join(issues)
+    assert "Disallowed import 'axios'" in joined
+    assert "Disallowed side-effect import '../secret'" in joined
+    assert "Unknown kit export 'FakeWidget'" in joined
+    assert "must export `GeneratedScene`" in joined
+    assert "Unmatched closing delimiter" in joined or "Unclosed delimiter" in joined
+    assert "Bad key 'missing.key'" in joined
+    assert "Bad key 'bad.get'" in joined
+    assert "Bad key 'bad.t'" in joined
+    assert "Hardcoded UI string 'Hardcoded Hero'" in joined
+    assert "Hardcoded JSX text 'Raw JSX Prose'" in joined
+    assert "Unknown Lucide icon 'banana'" in joined
+    assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
+
+    # Separate static scene lacking any motion token must fail motion presence check.
+    static_tsx = (
+        "import React from 'react';\nexport const GeneratedScene = () => { return <div />; };\n"
+    )
+    static_issues = lint_remotion_source(static_tsx, allowed_string_keys=())
+    assert any("Static Remotion scene detected" in msg for msg in static_issues)
+
+    # Disallowed JS security construct fails via static_guard before Remotion linter runs.
+    unsafe_tsx = "import { useCurrentFrame } from 'remotion';\nfetch('https://evil.example');\n"
+    unsafe_rep = lint_scene_candidate(unsafe_tsx, VisualStyle.REMOTION_MOTION)
+    assert not unsafe_rep.passed
+    assert any("fetch API call" in msg for msg in unsafe_rep.issues)
+
+
+# Confirm `graph_artifacts.snapshot_scene_coder` picks style-aware filename and MIME type.
+def test_graph_artifacts_snapshot_scene_coder_uses_style_extension() -> None:
+    """Persist `scene.tsx` for Remotion, `scene.js` for Canvas, and `scene.py` for Manim."""
+    cases = (
+        (VisualStyle.REMOTION_MOTION, "fr-FR/scene.tsx", "text/tsx", "export default () => null;"),
+        (VisualStyle.CANVAS_THEATER, "fr-FR/scene.js", "text/javascript", "export const x = 1;"),
+        (VisualStyle.MANIM_TECHNICAL, "fr-FR/scene.py", "text/x-python", "class S: pass\n"),
+    )
+
+    async def _run() -> None:
+        """Persist one snapshot per `VisualStyle` and verify ref metadata."""
+        # Build a minimal checksum-verified brief satisfying StudioRunState invariants.
+        item = ContentItem(
+            item_id="item-rem-1",
+            source_id="src-rem",
+            canonical_url="https://example.org/rem",
+            source_locale="en-US",
+            title="Remotion Demo",
+            lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS,
+            latest_content_sha256="a" * 64,
+            simhash_64="0" * 16,
+            attribution_text="Lucidia Lab (CC-BY-4.0)",
+            discovered_at="2026-12-23T00:00:00Z",
+            updated_at="2026-12-23T00:00:00Z",
+        )
+        ev = TriageEvaluation(
+            eval_id="eval-rem-1",
+            item_id="item-rem-1",
+            revision_id="rev-rem-1",
+            audience_profile_id="francophone_africa_v1",
+            scores=TriageScores(
+                conceptual_depth=85,
+                visual_explainability=90,
+                learner_relevance=85,
+                language_gap=80,
+                hook_strength=85,
+            ),
+            weighted_score=85.5,
+            recommended_format=VideoFormat.SHORT_ONLY,
+            next_state=ContentState.APPROVED_FOR_SYNTHESIS,
+            learner_angles_by_locale={"fr-FR": "Demo Remotion"},
+            rationale="Clear motion graphics topic.",
+            model_name="gemini-3.8-flash",
+            evaluated_at="2026-12-23T00:00:00Z",
+        )
+        brief = build_synthesis_brief(
+            brief_id="brief-art",
+            primary_item=item,
+            evaluation=ev,
+            clustered_items=(),
+            target_locales=("fr-FR",),
+            target_format=VideoFormat.SHORT_ONLY,
+            merged_source_markdown="Remotion motion graphics sample.",
+            preserved_tech_terms=("Remotion",),
+        )
+        # Assert each VisualStyle writes its matching filename and MIME type.
+        for style, expected_name, expected_mime, src in cases:
+            store = FakeArtifactStorePort()
+            run = gs.StudioRunState(
+                session_id=f"sess-{style.value.lower()}",
+                brief=brief,
+                reviews_dir="data/studio/reviews",
+                visual_style=style,
+                aspect_profile=AspectProfile.LANDSCAPE_16X9,
+                profile_id="local_l4_v2",
+            )
+            buf = gs.LocaleBuffer(locale="fr-FR")
+            await graph_artifacts.snapshot_scene_coder(
+                store, run, buf, source=src, attempt=1, status="generated"
+            )
+            assert len(buf.artifact_refs) == 1
+            ref = buf.artifact_refs[0]
+            assert ref.filename == expected_name
+            assert ref.mime_type == expected_mime
+            loaded = await store.load_bytes(session_id=run.session_id, filename=expected_name)
+            assert loaded == (src.encode("utf-8"), expected_mime)
+
+    asyncio.run(_run())
+
+
+# Regression tests for Zero-Trust audit findings in linter, kit, and license boundary.
+def test_remotion_zero_trust_audit_regressions() -> None:
+    """Block chained/re-exported/media imports, object prose, `>` prop quotes, and verify kit."""
+    audit_bad_tsx = (
+        "import React from 'react';\n"
+        "import { Audio, IFrame, Img, OffthreadVideo, Video } from 'remotion';\n"
+        "const x = 1; import evil from 'axios';\n"
+        "import bad from './kit/..\\\\secret';\n"
+        "export * from '@remotion/cli';\n"
+        "export const GeneratedScene = () => (\n"
+        "  <StageFrame attributionFooter='A -> B' header={t('dup_k')}>\n"
+        "    <FeatureGrid cards={[{ id: 'api_gateway_node', title: 'Hardcoded Title', "
+        "body: 'Hardcoded Body' }]} />\n"
+        "    <HeroCallout title={t('dup_k')} />\n"
+        "  </StageFrame>\n"
+        ");\n"
+    )
+    # Confirm every bypass vector from the audit emits a deterministic diagnostic.
+    issues = lint_remotion_source(audit_bad_tsx, allowed_string_keys=("dup_k",))
+    joined = "\n".join(issues)
+    for media_sym in ("Audio", "IFrame", "Img", "OffthreadVideo", "Video"):
+        assert f"Forbidden Remotion media import {media_sym!r}" in joined
+    assert "Disallowed import 'axios'" in joined
+    assert "Disallowed import './kit/.." in joined and "secret'" in joined
+    assert "Disallowed re-export '@remotion/cli'" in joined
+    assert "Hardcoded UI string 'Hardcoded Title' in object property title:" in joined
+    assert "Hardcoded UI string 'Hardcoded Body' in object property body:" in joined
+    assert "api_gateway_node" not in joined
+    assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
+
+    # Verify all 9 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    kit_root = _REPO_ROOT / "lucidia_remotion_kit"
+    ts_files = sorted(
+        p
+        for p in kit_root.rglob("*")
+        if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
+    )
+    assert len(ts_files) == 9
+    for ts_file in ts_files:
+        text = ts_file.read_text(encoding="utf-8")
+        assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
+        non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        cmt = sum(1 for ln in non_empty if ln.startswith(("//", "/*", "*", "*/", "{/*")))
+        assert cmt / len(non_empty) >= 0.05, f"{ts_file.name}: {cmt}/{len(non_empty)} < 5%"
+
+    # Verify NFC beat clock, LTR CodeWindow isolation, RTL FlowDiagram arrow, Shorts lift, license.
+    tokens_ts = (_REMOTION_KIT_DIR / "tokens.ts").read_text(encoding="utf-8")
+    assert '.normalize("NFC")' in tokens_ts
+    assert "wordFrameInBeat" in tokens_ts and "toLocalFrame" in tokens_ts
+    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    assert 'dir="ltr"' in comps_ts and 'unicodeBidi: "isolate"' in comps_ts
+    assert "scaleX(-1)" in comps_ts
+    stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
+    assert "bottomChromeOffset" in stage_ts
+    pkg_json = (kit_root / "package.json").read_text(encoding="utf-8")
+    design_md = (
+        _REPO_ROOT / "docs" / "designs" / "0011-phase3-remotion-motion-engine.md"
+    ).read_text(encoding="utf-8")
+    assert "https://remotion.dev/license" in pkg_json
+    assert "https://remotion.dev/license" in design_md

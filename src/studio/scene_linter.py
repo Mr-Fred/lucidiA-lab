@@ -16,6 +16,7 @@ import lucidia_manim_kit
 from src.studio import static_guard
 from src.studio.exceptions import StaticGuardError
 from src.studio.models import VisualStyle
+from src.studio.remotion_linter import lint_remotion_source
 from src.studio.scene_stage_lint import lint_stage_and_i18n
 
 
@@ -691,6 +692,11 @@ def lint_scene_candidate(
         static_guard.validate_scene_source(source_code, visual_style)
     except StaticGuardError as err:
         return SceneLintReport(passed=False, issues=(str(err),))
+    if visual_style == VisualStyle.REMOTION_MOTION:
+        # Dispatch Remotion TSX scenes through the pure deterministic TSX linter.
+        remotion_issues = lint_remotion_source(source_code, allowed_string_keys=allowed_string_keys)
+        deduped_rm = tuple(dict.fromkeys(remotion_issues))
+        return SceneLintReport(passed=len(deduped_rm) == 0, issues=deduped_rm)
     if visual_style != VisualStyle.MANIM_TECHNICAL:
         return SceneLintReport(passed=True, issues=())
     keys = frozenset(allowed_string_keys) if allowed_string_keys is not None else None

@@ -1,0 +1,22 @@
+{
+  "name": "@lucidia-lab/remotion-kit",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "licenseNotice": "Lucidia Lab source code is MIT-licensed. Remotion runtime packages (remotion, @remotion/cli) are governed by the Remotion License (https://remotion.dev/license): free for individuals and teams of up to 3 people; organizations with 4+ people require a Remotion Company License.",
+  "description": "Clean-room editorial motion graphics kit for Lucidia Lab Remotion scenes.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "render": "remotion render src/index.ts LucidiaScene"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.242",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.242"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.12",
+    "typescript": "5.7.3"
+  }
+}

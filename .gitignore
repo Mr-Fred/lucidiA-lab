@@ -29,3 +29,8 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Node / Remotion kit artifacts
+node_modules/
+lucidia_remotion_kit/out/
+*.tsbuildinfo
