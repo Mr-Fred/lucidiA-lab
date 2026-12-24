@@ -717,7 +717,7 @@ def test_live_kit_signatures_drift_guard_and_skill_hygiene() -> None:
 
     # Verify every SKILL.md follows ADK 2.16.1 folder==name frontmatter and <900-word budget.
     skill_files = sorted(agents_root.glob("*/skills/*/SKILL.md"))
-    assert len(skill_files) == 3
+    assert len(skill_files) == 4
     for skill_md in skill_files:
         text = skill_md.read_text(encoding="utf-8")
         assert len(text.split()) < 900
@@ -2153,6 +2153,11 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
             "scene_coder",
             "manim-scene-coder",
             ("references/spatial_composition.md", "references/repair_recipes.md"),
+        ),
+        (
+            "remotion_coder",
+            "remotion-scene-coder",
+            ("references/kit_components.md", "references/motion_patterns.md"),
         ),
     )
     for agent_name, skill_name, rel_paths in expected_refs:

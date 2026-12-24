@@ -15,6 +15,7 @@ from typing import Any
 from src.adapters.agent_runtime import build_default_shared_tool_registry, load_agent_bundle
 from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
 from src.adapters.agents.locale_translator.tools import build_translator_tools
+from src.adapters.agents.remotion_coder.tools import check_remotion_source
 from src.adapters.agents.scene_coder.tools import check_scene_source
 from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.locale_policy import resolve_locale_font_profile
@@ -135,7 +136,7 @@ def test_zero_cross_agent_imports() -> None:
     """Verify no agent folder under `src/adapters/agents/` imports any sibling slice."""
     dirs = _agent_dirs()
     names = [d.name for d in dirs]
-    assert len(names) == 4
+    assert len(names) == 5
     # Scan every non-test Python file inside each slice against every sibling package name.
     for slice_dir in dirs:
         siblings = [n for n in names if n != slice_dir.name]
@@ -201,7 +202,7 @@ def test_zero_manual_repair_loops_in_facade() -> None:
 def test_graceful_tool_failure_json_contracts() -> None:
     """Verify AST usage of graceful wrappers and structured ok=True/False tool outputs."""
     tool_files = sorted(_AGENTS_DIR.glob("*/tools.py"))
-    assert len(tool_files) == 3
+    assert len(tool_files) == 4
     for tf in tool_files:
         text = tf.read_text(encoding="utf-8")
         assert "graceful_tool_error" in text
@@ -265,6 +266,40 @@ def test_graceful_tool_failure_json_contracts() -> None:
     )
     assert bad_sc["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_sc)
     assert check_scene_source(clean_src, VisualStyle.MANIM_TECHNICAL, ("beat.1",))["ok"] is True
+
+    # Exercise remotion_coder harness checker with forbidden import and clean TSX.
+    # Keep imports strictly inside react, remotion, and ./kit with externalized t().
+    clean_tsx = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { HeroCallout, StageFrame, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1_intro_hook');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} "
+        "progress={clock.progressAtFrame(frame)} attributionFooter={props.attributionFooter}>\n"
+        "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+        "icon='cpu' title={t('beat.1')} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    # Disallowed @remotion/renderer import must fail closed with structured JSON hints.
+    bad_rc: dict[str, Any] = check_remotion_source(
+        "import { renderMedia } from '@remotion/renderer';\n", ("beat.1",)
+    )
+    assert bad_rc["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_rc)
+    # Valid GeneratedScene fixture must return ok=True with zero violations.
+    assert check_remotion_source(clean_tsx, ("beat.1",))["ok"] is True
 
 
 # Test 6: Zero-History Gate B strictness and zero Gemma 3 mixin regression.
