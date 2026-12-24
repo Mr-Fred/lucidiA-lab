@@ -299,8 +299,13 @@ async def finalize_rendered_media(
 
     final_mp4 = work_dir / f"{blueprint.scene_id}_{locale}.mp4"
     mux_cmd: list[str] = [ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", mux_audio_path]
-    if srt_text.strip():
+    has_srt = bool(srt_text.strip())
+    if has_srt:
         mux_cmd.extend(["-i", str(srt_path)])
+    # Map video from raw_mp4 and audio from mux_audio_path so container dummy tracks never win.
+    mux_cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+    if has_srt:
+        mux_cmd.extend(["-map", "2:s:0"])
     target_dur = float(alignment.total_duration_seconds)
     pad_delta = round(target_dur - video_dur, 6)
     fitted_overshoot = False

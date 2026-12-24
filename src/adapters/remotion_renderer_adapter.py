@@ -317,6 +317,7 @@ class RemotionRendererAdapter:
             str(raw_mp4),
             f"--props={props_path}",
             "--overwrite",
+            "--muted",
         ]
         # Pass --gl=swangle by default so headless Linux renders without a display server.
         if self._gl_backend:

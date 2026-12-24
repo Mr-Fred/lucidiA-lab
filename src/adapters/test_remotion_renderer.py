@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -254,7 +255,7 @@ def test_remotion_preview_final_portrait_and_chromium_hint(
     rem_cmd, rem_cwd, rem_env, rem_to = prev_runner.calls[0]
     assert rem_cwd == kit_dir
     assert rem_to == 60.0
-    assert "--gl=swangle" in rem_cmd and "--scale=0.5" in rem_cmd
+    assert "--gl=swangle" in rem_cmd and "--scale=0.5" in rem_cmd and "--muted" in rem_cmd
     assert set(rem_env.keys()) <= SAFE_SUBPROCESS_ENV_KEYS
     assert "GEMINI_API_KEY" not in rem_env
     props_prev = json.loads(
@@ -263,8 +264,12 @@ def test_remotion_preview_final_portrait_and_chromium_hint(
     assert props_prev["fps"] == 15 and props_prev["aspectProfile"] == "LANDSCAPE_16X9"
     assert res_prev.artifact.visual_style == VisualStyle.REMOTION_MOTION
     assert len(res_prev.frame_telemetry) == 2
-    # Confirm mux command applied tpad=stop_mode=clone and inline loudnorm.
+    # Confirm mux command maps explicit video/audio/srt streams and applies tpad + loudnorm.
     mux_cmd = prev_runner.calls[2][0]
+    mux_pairs = list(itertools.pairwise(mux_cmd))
+    assert ("-map", "0:v:0") in mux_pairs
+    assert ("-map", "1:a:0") in mux_pairs
+    assert ("-map", "2:s:0") in mux_pairs
     assert any("tpad=stop_mode=clone" in tok for tok in mux_cmd)
     assert any("loudnorm=" in tok for tok in mux_cmd)
     # Confirm shared repo GeneratedScene.tsx was never mutated.
@@ -293,7 +298,7 @@ def test_remotion_preview_final_portrait_and_chromium_hint(
         )
     )
     fin_cmd, _, _, fin_to = final_runner.calls[0]
-    assert fin_to == 180.0 and "--gl=swangle" in fin_cmd
+    assert fin_to == 180.0 and "--gl=swangle" in fin_cmd and "--muted" in fin_cmd
     assert not any(tok.startswith("--scale") for tok in fin_cmd)
     props_fin = json.loads(
         (out_root / bp_port.scene_id / "fr-FR" / "input_props.json").read_text(encoding="utf-8")
@@ -370,3 +375,10 @@ def test_style_dispatch_cli_fake_tsx_and_colab_notebook() -> None:
         "npm --prefix lucidia_remotion_kit ci && npm --prefix lucidia_remotion_kit run typecheck"
         in ci_yml
     )
+    # Verify StageFrame insets chrome horizontally and lifts bottom chrome for Gate A safety.
+    stage_tsx = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "StageFrame.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "left: 0" not in stage_tsx and "right: 0" not in stage_tsx
+    assert "left: safe.paddingX" in stage_tsx and "right: safe.paddingX" in stage_tsx
+    assert "Math.max(96," in stage_tsx and ": 60;" in stage_tsx

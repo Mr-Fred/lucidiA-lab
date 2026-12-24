@@ -44,13 +44,13 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   // Clamp normalized progress so bar width never overflows or reverses.
   const clampedProgress = Math.min(1, Math.max(0, progress));
 
-  // Lift Shorts footer & progress bar above the mobile bottom UI occlusion zone.
+  // Lift progress bar & footer inside Gate A's 4% safe margin (and clear Shorts UI in 9:16).
   const bottomChromeOffset = isPortrait
-    ? Math.max(0, safe.paddingBottom - safe.footerHeight - 12)
-    : 0;
+    ? Math.max(96, safe.paddingBottom - safe.footerHeight - 12)
+    : 60;
   const footerBottom = bottomChromeOffset;
   const progressBottom = footerBottom + safe.footerHeight;
-  const contentBottomPadding = isPortrait ? progressBottom + 24 : safe.paddingBottom;
+  const contentBottomPadding = progressBottom + 24;
 
   // Smooth spring entrance for the optional beat header bar.
   const headerEnter = spring({
@@ -136,15 +136,17 @@ export const StageFrame: React.FC<StageFrameProps> = ({
         </div>
       </div>
 
-      {/* Monotonic progress track positioned above the CC-BY-4.0 footer */}
+      {/* Monotonic progress track inset within horizontal safe margins */}
       <div
         style={{
           position: "absolute",
-          left: 0,
-          right: 0,
+          left: safe.paddingX,
+          right: safe.paddingX,
           bottom: progressBottom,
           height: 6,
           backgroundColor: palette.border,
+          borderRadius: 999,
+          overflow: "hidden",
         }}
       >
         <div
@@ -156,12 +158,12 @@ export const StageFrame: React.FC<StageFrameProps> = ({
         />
       </div>
 
-      {/* Persistent attribution footer lifted clear of portrait Shorts UI buttons */}
+      {/* Persistent attribution footer inset clear of Gate A safe margins and Shorts UI */}
       <div
         style={{
           position: "absolute",
-          left: 0,
-          right: 0,
+          left: safe.paddingX,
+          right: safe.paddingX,
           bottom: footerBottom,
           height: safe.footerHeight,
           backgroundColor: palette.footer_bg,
@@ -169,10 +171,11 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
-          paddingInline: safe.paddingX,
+          paddingInline: 24,
           fontSize: isPortrait ? 20 : 18,
           fontWeight: 500,
-          borderTop: `1px solid ${palette.border}`,
+          border: `1px solid ${palette.border}`,
+          borderRadius: 10,
         }}
       >
         <span>{attributionFooter}</span>
