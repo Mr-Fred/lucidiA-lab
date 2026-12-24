@@ -615,6 +615,8 @@ def test_p2_ec02_js_scene_static_guard_and_style_dispatch() -> None:
         "const es = new EventSource('https://evil.example');",
         "const w = new Worker('w.js');",
         "document.write('<p>x</p>');",
+        "const c2 = document['cookie'];",
+        "document['write']('<p>x</p>');",
         "self['fetch']('https://evil.example');",
         '<img src={"https://evil.example/a.png"} />',
         "<Img src={`https://evil.example/a.png`} />",

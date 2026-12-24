@@ -237,6 +237,13 @@ def _check_imports(cleaned: str, mask: bytearray, issues: list[str]) -> None:
             continue
         if match.group("type_kw"):
             continue
+        # Block namespace imports from 'remotion' so `<R.Video />` cannot bypass media bans.
+        if spec == "remotion" and re.search(r"\*\s+as\b", match.group("clause")):
+            issues.append(
+                f"[L{ln}] Namespace import from 'remotion' is forbidden; "
+                "use explicit named imports so media components stay blocked."
+            )
+            continue
         brace_match = _NAMED_BRACES_RE.search(match.group("clause"))
         if brace_match is None:
             continue

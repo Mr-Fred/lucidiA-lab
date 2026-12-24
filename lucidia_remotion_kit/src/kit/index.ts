@@ -12,6 +12,7 @@ export {
   HeroCallout,
   MetricBars,
 } from "./components";
+/** Component prop and item types for motion graphics UI primitives. */
 export type {
   CodeWindowProps,
   ComparisonSplitProps,
@@ -26,10 +27,12 @@ export type {
 
 // Inline SVG Lucide glyph component.
 export { LucideGlyph } from "./icons";
+/** Icon prop and name union types synchronized with Python `SUPPORTED_LUCIDE_ICONS`. */
 export type { LucideGlyphProps, LucideIconName } from "./icons";
 
 // Safe-zone stage chrome and progress footer.
 export { StageFrame } from "./StageFrame";
+/** Prop type accepted by `StageFrame`. */
 export type { StageFrameProps } from "./StageFrame";
 
 // Palettes, safe zones, beat clock, and localization helpers.
@@ -42,6 +45,7 @@ export {
   createStringLookup,
   resolvePalette,
 } from "./tokens";
+/** Token, palette, safe-zone, alignment, and beat-clock TypeScript types. */
 export type {
   AlignmentTrack,
   AspectProfile,

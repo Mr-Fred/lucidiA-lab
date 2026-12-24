@@ -164,7 +164,10 @@ _JS_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("dangerouslySetInnerHTML prop", re.compile(r"\bdangerouslySetInnerHTML\b")),
     (
         "dangerous document API access",
-        re.compile(r"\bdocument\s*(?:\?\s*)?\.\s*(?:cookie|write|createElement|location)\b"),
+        re.compile(
+            r"""\bdocument\s*(?:(?:\?\s*)?\.\s*(?:cookie|write|createElement|location)\b"""
+            r"""|(?:\?\s*\.\s*)?\[\s*['"`](?:cookie|write|createElement|location)['"`]\s*\])"""
+        ),
     ),
     (
         "dangerous window/self access",

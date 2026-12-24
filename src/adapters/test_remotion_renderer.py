@@ -363,3 +363,10 @@ def test_style_dispatch_cli_fake_tsx_and_colab_notebook() -> None:
     assert '"npm", "ci"' in c2 and '"remotion", "browser", "ensure"' in c2
     c5 = cells["cell-05-verification-gate"]
     assert '"node"' in c5 and '"npx"' in c5
+    assert '"remotion:typecheck"' in c5
+    # Verify GitHub Actions CI runs `npm ci` + `tsc --noEmit` on `lucidia_remotion_kit`.
+    ci_yml = (_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert (
+        "npm --prefix lucidia_remotion_kit ci && npm --prefix lucidia_remotion_kit run typecheck"
+        in ci_yml
+    )
