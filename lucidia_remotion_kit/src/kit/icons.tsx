@@ -33,6 +33,13 @@ export const LucideGlyph: React.FC<LucideGlyphProps> = ({
   size = 28,
   strokeWidth = 2.2,
 }) => {
+  // Fail loudly with an actionable diagnostic if a caller passes a JSX element instead of a string.
+  if (typeof name !== "string") {
+    throw new TypeError(
+      `LucideGlyph prop "name" must be a LucideIconName string (e.g. "cpu"), ` +
+        `received ${typeof name}; pass icon="cpu" instead of icon={<LucideGlyph ... />}.`,
+    );
+  }
   // Normalize kebab-case inputs to canonical snake_case glyph keys.
   const normalized = name.trim().toLowerCase().replace(/-/g, "_");
   // Share uniform crisp round-cap stroke properties across all glyphs.

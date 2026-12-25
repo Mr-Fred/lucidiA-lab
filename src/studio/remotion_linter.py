@@ -92,6 +92,15 @@ _JSX_TEXT_RE = re.compile(r"<[A-Za-z][^>]*>([^<>{}]+)</[A-Za-z]")
 _ICON_ATTR_RE = re.compile(
     r"""\b(?P<attr>icon|leftIcon|rightIcon)\s*=\s*(?:\{\s*)?['"](?P<val>[^'"]+)['"](?:\s*\})?"""
 )
+_ICON_OBJ_RE = re.compile(
+    r"""(?<!\w)(?P<attr>icon|leftIcon|rightIcon)\s*:\s*['"](?P<val>[^'"]+)['"]"""
+)
+_ICON_JSX_EXPR_RE = re.compile(
+    r"""\b(?P<attr>icon|leftIcon|rightIcon)\s*=\s*\{\s*(?:<|LucideGlyph\b|React\.createElement\b)"""
+)
+_ICON_OBJ_JSX_RE = re.compile(
+    r"""(?<!\w)(?P<attr>icon|leftIcon|rightIcon)\s*:\s*(?:<|LucideGlyph\b|React\.createElement\b)"""
+)
 _GLYPH_NAME_RE = re.compile(
     r"""<LucideGlyph\b[^>]*\bname\s*=\s*(?:\{\s*)?['"](?P<val>[^'"]+)['"](?:\s*\})?"""
 )
@@ -365,22 +374,42 @@ def _find_matching_brace(text: str, open_idx: int) -> int:
     return -1
 
 
-# Validate Lucide icon names against `SUPPORTED_LUCIDE_ICONS`.
-def _check_icons(cleaned: str, issues: list[str]) -> None:
-    """Flag unknown icon names passed to `icon`/`leftIcon`/`rightIcon`/`LucideGlyph`.
+# Validate Lucide icon names and reject JSX elements in string-typed icon props.
+def _check_icons(cleaned: str, mask: bytearray, issues: list[str]) -> None:
+    """Flag unknown icon names and JSX elements passed to string-typed icon props.
 
     Args:
         cleaned: Comment-stripped TSX source code.
+        mask: Bytearray mask from `_string_mask` flagging offsets inside strings.
         issues: Mutable diagnostic list receiving `[L<n>]` error entries.
     """
     valid_csv = ", ".join(sorted(SUPPORTED_LUCIDE_ICONS))
-    for pattern in (_ICON_ATTR_RE, _GLYPH_NAME_RE):
+    # Validate literal icon names on JSX attributes, LucideGlyph, and object literals.
+    for pattern, use_mask in (
+        (_ICON_ATTR_RE, False),
+        (_GLYPH_NAME_RE, False),
+        (_ICON_OBJ_RE, True),
+    ):
         for match in pattern.finditer(cleaned):
+            if use_mask and mask[match.start("attr")]:
+                continue
             raw = match.group("val").strip()
             norm = raw.lower().replace("-", "_")
             if norm not in SUPPORTED_LUCIDE_ICONS:
                 ln = _line_no(cleaned, match.start())
                 issues.append(f"[L{ln}] Unknown Lucide icon {raw!r}; valid icons are: {valid_csv}.")
+    # Reject JSX elements like `<LucideGlyph />` passed where a string name is required.
+    for pattern in (_ICON_JSX_EXPR_RE, _ICON_OBJ_JSX_RE):
+        for match in pattern.finditer(cleaned):
+            if mask[match.start("attr")]:
+                continue
+            attr = match.group("attr")
+            ln = _line_no(cleaned, match.start("attr"))
+            issues.append(
+                f"[L{ln}] Icon prop '{attr}' expects a plain LucideIconName string "
+                f"(e.g. icon='cpu'), NOT a JSX element like <LucideGlyph ... />; "
+                f"valid icons are: {valid_csv}."
+            )
 
 
 # Detect R3 header-vs-body string key duplication inside `<StageFrame>` blocks.
@@ -509,7 +538,7 @@ def lint_remotion_source(
             issues.append(
                 f"[L{ln}] Hardcoded JSX text {val!r}; use {{strings['<key>']}} or {{t('<key>')}}."
             )
-    _check_icons(cleaned, issues)
+    _check_icons(cleaned, mask, issues)
     # Require at least one Remotion motion or kit choreography token.
     if not any(re.search(rf"\b{tok}\b", cleaned) for tok in _MOTION_TOKENS):
         issues.append(
