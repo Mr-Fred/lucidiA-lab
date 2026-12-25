@@ -1,0 +1,334 @@
+"""Pure deterministic planner for Phase 3 Track B multi-modal enrichment.
+
+Defines immutable configuration and plan DTOs (`MediaEnrichmentConfig`,
+`PlannedVisualJob`, `MediaEnrichmentPlan`) plus `plan_media_enrichment(...)`
+implementing Option 1 prompt derivation grounded in `beat.visual_intent` and
+optional `beat.media_cue` art-direction hints. Zero network or disk I/O.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from src.ports.media_worker_port import (
+    DEFAULT_NEGATIVE_PROMPT,
+    OverlayMode,
+    SfxAssetRequest,
+    VideoClipRequest,
+    VisualAssetRequest,
+    derive_media_seed,
+)
+from src.ports.media_worker_profiles import get_media_worker_profile
+from src.studio.models import (
+    AlignmentTrack,
+    AspectProfile,
+    SceneBeatSpec,
+    SceneBlueprint,
+)
+
+# Visual archetypes eligible for automatic B-roll or keyframe enrichment.
+_ELIGIBLE_ARCHETYPES: frozenset[str | None] = frozenset(
+    {"diagram", "timeline", "comparison", "cards", None}
+)
+# Palette mood guidance matching editorial light and dark studio presets.
+_MOOD_SUFFIX: dict[str, str] = {
+    "editorial_light": (
+        "clean minimalist editorial illustration, warm off-white paper palette, subtle ink shadows"
+    ),
+    "studio_dark": (
+        "clean minimalist technical editorial render, deep slate background, subtle cyan highlights"
+    ),
+}
+# Aspect framing suffixes keeping focal subjects clear of overlay safe zones.
+_ASPECT_SUFFIX: dict[AspectProfile, str] = {
+    AspectProfile.LANDSCAPE_16X9: "wide 16:9 composition, uncluttered center focal point",
+    AspectProfile.PORTRAIT_9X16: "vertical 9:16 composition, centered upper-middle focal point",
+}
+# (keyframe_wh, broll_wh) tuples strictly divisible by 8 for diffusion workers.
+_DIMS_BY_ASPECT: dict[AspectProfile, tuple[tuple[int, int], tuple[int, int]]] = {
+    AspectProfile.LANDSCAPE_16X9: ((1024, 576), (832, 480)),
+    AspectProfile.PORTRAIT_9X16: ((576, 1024), (480, 832)),
+}
+# Cap automatic transition SFX cues and skip ultra-short beat spans.
+_MAX_SFX_CUES = 3
+_MIN_SPAN_SECONDS = 0.25
+
+
+# Validate non-bool finite float within inclusive `[lo, hi]` bounds.
+def _check_float(value: float, name: str, lo: float, hi: float) -> None:
+    """Raise `ValueError` when `value` is bool, non-finite, or outside `[lo, hi]`."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite float, got {value!r}.")
+    if value < lo or value > hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {value!r}.")
+
+
+# Opt-in configuration governing Track B enrichment modalities and worker profile.
+@dataclass(frozen=True)
+class MediaEnrichmentConfig:
+    """Immutable configuration controlling opt-in multi-modal enrichment."""
+
+    enabled: bool = False
+    worker_profile_id: str = "local_l4_v2"
+    enable_keyframes: bool = True
+    enable_broll: bool = False
+    enable_sfx: bool = False
+    max_visual_overlays: int = 2
+    palette_mood: Literal["editorial_light", "studio_dark"] = "editorial_light"
+    default_sfx_duration_seconds: float = 1.5
+    default_broll_duration_seconds: float = 4.0
+    worker_base_url_override: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate profile ID, overlay count bounds, durations, and palette mood.
+
+        Raises:
+            ModelRoutingError: If `worker_profile_id` is unknown.
+            ValueError: If numeric bounds or mood literal are invalid.
+        """
+        # Fail closed on unknown worker profile IDs before any planning executes.
+        get_media_worker_profile(self.worker_profile_id)
+        if (
+            isinstance(self.max_visual_overlays, bool)
+            or not isinstance(self.max_visual_overlays, int)
+            or not (1 <= self.max_visual_overlays <= 4)
+        ):
+            raise ValueError(
+                f"max_visual_overlays must be an int in [1, 4], got {self.max_visual_overlays!r}."
+            )
+        if self.palette_mood not in ("editorial_light", "studio_dark"):
+            raise ValueError(f"Unsupported palette_mood: {self.palette_mood!r}.")
+        _check_float(self.default_sfx_duration_seconds, "default_sfx_duration_seconds", 0.5, 5.0)
+        _check_float(
+            self.default_broll_duration_seconds, "default_broll_duration_seconds", 1.0, 10.0
+        )
+
+    @property
+    def has_active_modalities(self) -> bool:
+        """Return `True` when enrichment is enabled with at least one modality active."""
+        return self.enabled and (self.enable_keyframes or self.enable_broll or self.enable_sfx)
+
+
+# Planned visual overlay job paired with its typed image or video worker request.
+@dataclass(frozen=True)
+class PlannedVisualJob:
+    """Deterministic keyframe or B-roll job bound to a single beat window."""
+
+    beat_id: str
+    kind: Literal["keyframe", "broll"]
+    mode: OverlayMode
+    ken_burns: bool
+    opacity: float
+    start_seconds: float
+    end_seconds: float
+    visual_request: VisualAssetRequest | None = None
+    video_request: VideoClipRequest | None = None
+
+
+# Immutable enrichment plan produced before any network or disk I/O occurs.
+@dataclass(frozen=True)
+class MediaEnrichmentPlan:
+    """Pure deterministic batch of visual and SFX jobs for one scene run."""
+
+    brief_id: str
+    scene_id: str
+    worker_profile_id: str
+    visual_jobs: tuple[PlannedVisualJob, ...]
+    sfx_requests: tuple[SfxAssetRequest, ...]
+
+
+# Collapse multiline text and append grounded mood/aspect/no-text framing rules.
+def _compose_prompt(base_text: str, config: MediaEnrichmentConfig, aspect: AspectProfile) -> str:
+    """Combine beat intent or explicit cue text with palette mood and framing rules."""
+    cleaned = " ".join(base_text.split())
+    return f"{cleaned}. {_MOOD_SUFFIX[config.palette_mood]}, {_ASPECT_SUFFIX[aspect]}, no text."
+
+
+# Resolve `(start_seconds, end_seconds)` per beat, falling back to even slices.
+def _resolve_beat_spans(
+    beats: Sequence[SceneBeatSpec], alignment: AlignmentTrack
+) -> dict[str, tuple[float, float]]:
+    """Resolve timing windows per `beat_id`, falling back to equal duration slices."""
+    if alignment.beat_spans:
+        return {
+            s.beat_id: (float(s.start_seconds), float(s.end_seconds)) for s in alignment.beat_spans
+        }
+    # Distribute total narration duration evenly when explicit beat_spans are absent.
+    total = float(alignment.total_duration_seconds)
+    count = len(beats)
+    if count == 0 or total <= 0.0:
+        return {}
+    slice_s = total / count
+    return {
+        beat.beat_id: (round(idx * slice_s, 3), round((idx + 1) * slice_s, 3))
+        for idx, beat in enumerate(beats)
+    }
+
+
+# Select visual modality, overlay mode, and prompt source for one storyboard beat.
+def _select_visual_job(
+    idx: int,
+    beat: SceneBeatSpec,
+    blueprint: SceneBlueprint,
+    config: MediaEnrichmentConfig,
+    span: tuple[float, float],
+    kf_size: tuple[int, int],
+    br_size: tuple[int, int],
+    output_dir: str | None,
+) -> PlannedVisualJob | None:
+    """Build a `PlannedVisualJob` for one beat when eligible and enabled."""
+    start_s, end_s = span
+    cue = beat.media_cue
+    kind: Literal["keyframe", "broll"] | None = None
+    mode: OverlayMode = "pip_card"
+    ken_burns = False
+    opacity = 1.0
+    prompt_src = beat.visual_intent
+
+    # Explicit Stage A `media_cue` overrides automatic archetype selection.
+    if cue is not None and cue.kind in ("keyframe", "broll"):
+        allowed = (cue.kind == "keyframe" and config.enable_keyframes) or (
+            cue.kind == "broll" and config.enable_broll
+        )
+        if allowed:
+            kind, mode, ken_burns, opacity = cue.kind, cue.mode, cue.ken_burns, cue.opacity
+            prompt_src = cue.prompt
+    elif idx == 0 or beat.visual_archetype == "callout":
+        # Hook/callout beats always prefer a crisp static keyframe PiP card.
+        if config.enable_keyframes:
+            kind = "keyframe"
+    elif (
+        not beat.code_snippet
+        and not beat.math_tex
+        and beat.visual_archetype in _ELIGIBLE_ARCHETYPES
+    ):
+        # Narrative non-code beats prefer animated B-roll when enabled, else keyframe.
+        if config.enable_broll:
+            kind = "broll"
+        elif config.enable_keyframes:
+            kind = "keyframe"
+
+    if kind is None:
+        return None
+    seed = derive_media_seed(blueprint.brief_id, blueprint.scene_id, beat.beat_id)
+    prompt = _compose_prompt(prompt_src, config, blueprint.aspect_profile)
+    if kind == "keyframe":
+        req_v = VisualAssetRequest(
+            beat_id=beat.beat_id,
+            prompt=prompt,
+            aspect_profile=blueprint.aspect_profile,
+            width=kf_size[0],
+            height=kf_size[1],
+            seed=seed,
+            negative_prompt=DEFAULT_NEGATIVE_PROMPT,
+            output_dir=output_dir,
+        )
+        return PlannedVisualJob(
+            beat.beat_id, "keyframe", mode, ken_burns, opacity, start_s, end_s, req_v, None
+        )
+    # Clamp B-roll duration inside VideoClipRequest's valid `[1.0, 12.0]` interval.
+    dur = round(min(config.default_broll_duration_seconds, max(1.0, end_s - start_s)), 2)
+    dur = max(1.0, min(12.0, dur))
+    req_b = VideoClipRequest(
+        beat_id=beat.beat_id,
+        prompt=prompt,
+        aspect_profile=blueprint.aspect_profile,
+        width=br_size[0],
+        height=br_size[1],
+        duration_seconds=dur,
+        seed=seed,
+        fps=24,
+        negative_prompt=DEFAULT_NEGATIVE_PROMPT,
+        output_dir=output_dir,
+    )
+    return PlannedVisualJob(
+        beat.beat_id, "broll", mode, ken_burns, opacity, start_s, end_s, None, req_b
+    )
+
+
+# Pure deterministic planner implementing Approved Option 1 prompt derivation.
+def plan_media_enrichment(
+    blueprint: SceneBlueprint,
+    alignment: AlignmentTrack,
+    config: MediaEnrichmentConfig,
+    *,
+    output_dir: str | None = None,
+) -> MediaEnrichmentPlan:
+    """Build a deterministic, text-free `MediaEnrichmentPlan` without I/O.
+
+    Args:
+        blueprint: Language-neutral `SceneBlueprint` supplying beat intents and cues.
+        alignment: Locale-specific `AlignmentTrack` supplying beat timing spans.
+        config: Active `MediaEnrichmentConfig` controlling modalities and caps.
+        output_dir: Optional directory propagated into worker request DTOs.
+
+    Returns:
+        Frozen `MediaEnrichmentPlan` (empty when no modalities are active).
+    """
+    if not config.has_active_modalities:
+        return MediaEnrichmentPlan(
+            blueprint.brief_id, blueprint.scene_id, config.worker_profile_id, (), ()
+        )
+    spans = _resolve_beat_spans(blueprint.beats, alignment)
+    kf_size, br_size = _DIMS_BY_ASPECT[blueprint.aspect_profile]
+    visual_jobs: list[PlannedVisualJob] = []
+    sfx_reqs: list[SfxAssetRequest] = []
+
+    for idx, beat in enumerate(blueprint.beats):
+        span = spans.get(beat.beat_id)
+        if span is None or (span[1] - span[0]) < _MIN_SPAN_SECONDS:
+            continue
+        # Respect the per-scene overlay budget while walking beats in order.
+        if len(visual_jobs) < config.max_visual_overlays:
+            job = _select_visual_job(
+                idx, beat, blueprint, config, span, kf_size, br_size, output_dir
+            )
+            if job is not None:
+                visual_jobs.append(job)
+        # Schedule up to `_MAX_SFX_CUES` subtle cues anchored to beat transitions.
+        if config.enable_sfx and len(sfx_reqs) < _MAX_SFX_CUES:
+            cue = beat.media_cue
+            sfx_prompt = (
+                cue.prompt
+                if (cue is not None and cue.kind == "sfx")
+                else "subtle soft minimalist intro chime transition"
+                if idx == 0
+                else "subtle clean airy slide transition whoosh"
+                if idx <= 2
+                else None
+            )
+            if sfx_prompt is not None:
+                # Use variant=1 so SFX seed never collides with visual seed for same beat.
+                sfx_seed = derive_media_seed(
+                    blueprint.brief_id, blueprint.scene_id, beat.beat_id, variant=1
+                )
+                sfx_reqs.append(
+                    SfxAssetRequest(
+                        beat_id=beat.beat_id,
+                        prompt=sfx_prompt,
+                        duration_seconds=config.default_sfx_duration_seconds,
+                        seed=sfx_seed,
+                        cue_time_seconds=span[0],
+                        output_dir=output_dir,
+                    )
+                )
+
+    return MediaEnrichmentPlan(
+        brief_id=blueprint.brief_id,
+        scene_id=blueprint.scene_id,
+        worker_profile_id=config.worker_profile_id,
+        visual_jobs=tuple(visual_jobs),
+        sfx_requests=tuple(sfx_reqs),
+    )
+
+
+# Explicit alphabetically sorted exports required by Ruff RUF022.
+__all__ = [
+    "MediaEnrichmentConfig",
+    "MediaEnrichmentPlan",
+    "PlannedVisualJob",
+    "plan_media_enrichment",
+]

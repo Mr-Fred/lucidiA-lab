@@ -15,6 +15,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictFloat,
     ValidationInfo,
     field_validator,
@@ -273,6 +274,56 @@ class AlignmentTrack(BaseModel):
         )
 
 
+# Optional Stage A art-direction hint for Phase 3 Track B multi-modal enrichment.
+class BeatMediaCue(BaseModel):
+    """Optional media generation hint attached to a single storyboard beat."""
+
+    model_config = _STRICT_CONFIG
+
+    kind: Literal["keyframe", "broll", "sfx"]
+    prompt: str
+    mode: Literal["pip_card", "cutaway", "backdrop"] = "pip_card"
+    ken_burns: StrictBool = False
+    opacity: StrictFloat = Field(default=1.0, gt=0.0, le=1.0)
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt(cls, value: str) -> str:
+        """Strip and reject blank or oversized art-direction prompts.
+
+        Args:
+            value: Raw prompt string for the media worker.
+
+        Returns:
+            Stripped prompt string (`<= 400` chars).
+
+        Raises:
+            ValueError: If `value` is blank or exceeds 400 characters.
+        """
+        cleaned = _require_non_blank(value, "prompt")
+        if len(cleaned) > 400:
+            raise ValueError("BeatMediaCue.prompt must be <= 400 characters.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_cue_constraints(self) -> BeatMediaCue:
+        """Enforce backdrop opacity ceiling and disallow Ken Burns on SFX cues.
+
+        Returns:
+            Validated `BeatMediaCue` instance.
+
+        Raises:
+            ValueError: If backdrop opacity exceeds 0.5 or SFX enables `ken_burns`.
+        """
+        # Guard against opaque backdrops obscuring base rendered scenes.
+        if self.mode == "backdrop" and self.opacity > 0.5:
+            raise ValueError("BeatMediaCue backdrop opacity must be <= 0.5.")
+        # Ken Burns motion applies only to visual keyframes/cutaways, never audio SFX.
+        if self.kind == "sfx" and self.ken_burns:
+            raise ValueError("BeatMediaCue kind='sfx' cannot enable ken_burns.")
+        return self
+
+
 # Storyboard beat referencing localization keys rather than raw natural language.
 class SceneBeatSpec(BaseModel):
     """Single storyboard beat binding localized narration keys to visual intent."""
@@ -290,6 +341,8 @@ class SceneBeatSpec(BaseModel):
         | None
     ) = None
     camera_action: Literal["static", "focus_zoom", "dock_and_zoom", "step_reveal"] | None = None
+    # Optional Track B art-direction hint; None preserves existing blueprints unchanged.
+    media_cue: BeatMediaCue | None = None
 
     @field_validator("beat_id", "visual_intent")
     @classmethod
@@ -467,6 +520,7 @@ class SceneArtifact(BaseModel):
 __all__ = [
     "AlignmentTrack",
     "AspectProfile",
+    "BeatMediaCue",
     "BeatSpan",
     "SceneArtifact",
     "SceneBeatSpec",
