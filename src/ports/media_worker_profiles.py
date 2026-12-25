@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlparse
 
 from src.studio.exceptions import ModelRoutingError
 
@@ -92,6 +93,16 @@ class MediaWorkerEndpointSpec:
             raise ValueError("MediaWorkerEndpointSpec.model_name must not be blank.")
         if not self.base_url.strip():
             raise ValueError("MediaWorkerEndpointSpec.base_url must not be blank.")
+        # Enforce HTTP(S) scheme with hostname, and require HTTPS for non-local endpoints.
+        parsed = urlparse(self.base_url.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(
+                f"MediaWorkerEndpointSpec.base_url must be a valid HTTP(S) URL: {self.base_url!r}."
+            )
+        if not self.zero_cost_local and parsed.scheme != "https":
+            raise ValueError(
+                f"Non-local endpoint base_url must use https://, got {self.base_url!r}."
+            )
         if self.modality not in ("image", "video", "sfx"):
             raise ValueError(f"Unsupported modality: {self.modality!r}.")
         if self.provider not in ("local_http", "comfyui", "hf_inference"):

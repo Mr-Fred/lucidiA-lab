@@ -6,7 +6,9 @@ import ast
 import asyncio
 import hashlib
 import socket
+import struct
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -186,6 +188,22 @@ def test_media_worker_profiles_registry_and_endpoint_validation() -> None:
         with pytest.raises(ModelRoutingError):
             get_media_worker_profile(bad_id)
 
+    # Reject non-HTTP(S) schemes, missing hostnames, and plaintext non-local endpoints.
+    for bad_url, is_local in (
+        ("file:///etc/passwd", True),
+        ("http://", True),
+        ("http://router.huggingface.co/hf-inference/models", False),
+    ):
+        with pytest.raises(ValueError):
+            MediaWorkerEndpointSpec(
+                modality="image",
+                provider="local_http" if is_local else "hf_inference",
+                model_name="m",
+                base_url=bad_url,
+                zero_cost_local=is_local,
+                estimated_cost_usd=0.0 if is_local else 0.02,
+            )
+
     # Reject non-zero cost on zero_cost_local endpoints and invalid timeouts/byte caps.
     with pytest.raises(ValueError):
         MediaWorkerEndpointSpec(
@@ -314,8 +332,33 @@ def test_fake_media_worker_ports_magic_bytes_queues_and_modality_guards(tmp_path
         )
         img_bytes = Path(img1.image_path).read_bytes()
         assert img_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        # Parse every PNG chunk and verify CRC32s plus decompressible IDAT scanline.
+        chunks: dict[bytes, bytes] = {}
+        pos = 8
+        while pos < len(img_bytes):
+            c_len = struct.unpack(">I", img_bytes[pos : pos + 4])[0]
+            c_type = img_bytes[pos + 4 : pos + 8]
+            c_data = img_bytes[pos + 8 : pos + 8 + c_len]
+            c_crc = struct.unpack(">I", img_bytes[pos + 8 + c_len : pos + 12 + c_len])[0]
+            assert c_crc == (zlib.crc32(c_type + c_data) & 0xFFFFFFFF)
+            chunks[c_type] = c_data
+            pos += 12 + c_len
+        assert {b"IHDR", b"IDAT", b"IEND"} <= set(chunks)
+        assert zlib.decompress(chunks[b"IDAT"]) == bytes([0, 10, 0, 0])
         assert hashlib.sha256(img_bytes).hexdigest() == img1.sha256
         assert img1.sha256 != img2.sha256
+
+        # Confirm fallback temp dir is cached once per fake instance when dirs are omitted.
+        no_dir_fake = FakeVisualAssetPort()
+        f1 = await no_dir_fake.generate_visual(
+            VisualAssetRequest("b1_hook", "p", AspectProfile.LANDSCAPE_16X9, 512, 512, 1),
+            prof.image_endpoint,
+        )
+        f2 = await no_dir_fake.generate_visual(
+            VisualAssetRequest("b1_hook", "p", AspectProfile.LANDSCAPE_16X9, 512, 512, 2),
+            prof.image_endpoint,
+        )
+        assert Path(f1.image_path).parent == Path(f2.image_path).parent
 
         vid1 = await vid_fake.generate_video_clip(
             VideoClipRequest(

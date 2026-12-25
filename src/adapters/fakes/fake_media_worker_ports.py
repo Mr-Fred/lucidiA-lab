@@ -14,6 +14,7 @@ import logging
 import struct
 import tempfile
 import wave
+import zlib
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -56,13 +57,28 @@ def _require_modality(endpoint: MediaWorkerEndpointSpec, expected: MediaModality
         raise RenderError(f"Expected endpoint modality {expected!r}, got {endpoint.modality!r}.")
 
 
-# Build deterministic minimal PNG bytes whose SHA-256 depends on `seed`.
+# Pack a length-prefixed PNG chunk with its IEEE CRC32 trailer.
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    """Build a valid PNG chunk carrying a real CRC32 checksum."""
+    # IEEE CRC32 covers chunk type plus payload bytes (excludes 4-byte length).
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+# Build a valid 1x1 RGB PNG whose pixel color and SHA-256 depend on `seed`.
 def _fake_png_bytes(seed: int) -> bytes:
-    """Emit valid PNG signature + IHDR + deterministic seed trailer."""
+    """Emit a real 1x1 RGB PNG with valid `IHDR`, `IDAT`, `tEXt`, and `IEND` chunks."""
     ihdr_data = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    seed_bytes = struct.pack(">I", seed & 0xFFFFFFFF)
+    # Prefix scanline with PNG filter byte 0 (None) followed by deterministic RGB bytes.
+    raw_scanline = bytes([0, seed & 0xFF, (seed >> 8) & 0xFF, (seed >> 16) & 0xFF])
+    idat_data = zlib.compress(raw_scanline)
+    text_data = f"seed\x00{seed}".encode("ascii")
     return (
-        b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + seed_bytes
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr_data)
+        + _png_chunk(b"IDAT", idat_data)
+        + _png_chunk(b"tEXt", text_data)
+        + _png_chunk(b"IEND", b"")
     )
 
 
@@ -93,21 +109,28 @@ def _fake_wav_bytes(seed: int, duration_seconds: float) -> bytes:
     return buf.getvalue()
 
 
-# Resolve output target directory safely (request.output_dir -> default_dir -> tempdir).
+# Resolve output target directory safely (request.output_dir -> default_dir -> cached tempdir).
 def _write_fake_asset(
-    output_dir: str | None, default_dir: Path | None, filename: str, data: bytes
-) -> tuple[str, str]:
-    """Write fake asset bytes and return `(path_str, sha256_hex)`."""
+    output_dir: str | None,
+    default_dir: Path | None,
+    fallback_dir: Path | None,
+    filename: str,
+    data: bytes,
+) -> tuple[str, str, Path | None]:
+    """Write fake asset bytes and return `(path_str, sha256_hex, cached_fallback_dir)`."""
     if output_dir is not None:
         base = Path(output_dir)
     elif default_dir is not None:
         base = default_dir
     else:
-        base = Path(tempfile.mkdtemp(prefix="lucidia_fake_media_"))
+        # Lazily create and cache one fallback temp directory per fake instance.
+        if fallback_dir is None:
+            fallback_dir = Path(tempfile.mkdtemp(prefix="lucidia_fake_media_"))
+        base = fallback_dir
     base.mkdir(parents=True, exist_ok=True)
     target = base / filename
     target.write_bytes(data)
-    return str(target), hashlib.sha256(data).hexdigest()
+    return str(target), hashlib.sha256(data).hexdigest(), fallback_dir
 
 
 # Frozen call records supporting exact assertion checks in unit and pipeline tests.
@@ -148,12 +171,21 @@ class FakeVisualAssetPort:
         """Initialize optional scripted FIFO outcomes and default output directory."""
         self._queue: deque[VisualAssetResult | Exception] = deque(outcomes)
         self._default_dir = default_dir
+        self._fallback_dir: Path | None = None
         self.calls: list[VisualAssetCall] = []
 
     async def generate_visual(
         self, request: VisualAssetRequest, endpoint: MediaWorkerEndpointSpec
     ) -> VisualAssetResult:
-        """Record call, verify modality, and return scripted or synthetic PNG result."""
+        """Record call, verify modality, and return scripted or synthetic PNG result.
+
+        Args:
+            request: Immutable keyframe generation request.
+            endpoint: Target image worker endpoint specification.
+
+        Returns:
+            Scripted or synthetic `VisualAssetResult` with valid PNG bytes.
+        """
         _require_modality(endpoint, "image")
         self.calls.append(VisualAssetCall(request=request, endpoint=endpoint))
 
@@ -161,8 +193,8 @@ class FakeVisualAssetPort:
             """Synthesize valid seed-dependent PNG file and result DTO."""
             payload = _fake_png_bytes(request.seed)
             fname = f"keyframe_{request.beat_id}_{request.seed}.png"
-            out_path, digest = _write_fake_asset(
-                request.output_dir, self._default_dir, fname, payload
+            out_path, digest, self._fallback_dir = _write_fake_asset(
+                request.output_dir, self._default_dir, self._fallback_dir, fname, payload
             )
             return VisualAssetResult(
                 beat_id=request.beat_id,
@@ -192,12 +224,21 @@ class FakeVideoGeneratorPort:
         """Initialize optional scripted FIFO outcomes and default output directory."""
         self._queue: deque[VideoClipResult | Exception] = deque(outcomes)
         self._default_dir = default_dir
+        self._fallback_dir: Path | None = None
         self.calls: list[VideoClipCall] = []
 
     async def generate_video_clip(
         self, request: VideoClipRequest, endpoint: MediaWorkerEndpointSpec
     ) -> VideoClipResult:
-        """Record call, verify modality, and return scripted or synthetic MP4 result."""
+        """Record call, verify modality, and return scripted or synthetic MP4 result.
+
+        Args:
+            request: Immutable short B-roll video generation request.
+            endpoint: Target video worker endpoint specification.
+
+        Returns:
+            Scripted or synthetic `VideoClipResult` with valid MP4 `ftyp` bytes.
+        """
         _require_modality(endpoint, "video")
         self.calls.append(VideoClipCall(request=request, endpoint=endpoint))
 
@@ -205,8 +246,8 @@ class FakeVideoGeneratorPort:
             """Synthesize valid seed-dependent MP4 `ftyp` file and result DTO."""
             payload = _fake_mp4_bytes(request.seed)
             fname = f"broll_{request.beat_id}_{request.seed}.mp4"
-            out_path, digest = _write_fake_asset(
-                request.output_dir, self._default_dir, fname, payload
+            out_path, digest, self._fallback_dir = _write_fake_asset(
+                request.output_dir, self._default_dir, self._fallback_dir, fname, payload
             )
             return VideoClipResult(
                 beat_id=request.beat_id,
@@ -238,12 +279,21 @@ class FakeSfxGeneratorPort:
         """Initialize optional scripted FIFO outcomes and default output directory."""
         self._queue: deque[SfxAssetResult | Exception] = deque(outcomes)
         self._default_dir = default_dir
+        self._fallback_dir: Path | None = None
         self.calls: list[SfxAssetCall] = []
 
     async def generate_sfx(
         self, request: SfxAssetRequest, endpoint: MediaWorkerEndpointSpec
     ) -> SfxAssetResult:
-        """Record call, verify modality, and return scripted or synthetic WAV result."""
+        """Record call, verify modality, and return scripted or synthetic WAV result.
+
+        Args:
+            request: Immutable SFX generation request.
+            endpoint: Target audio SFX worker endpoint specification.
+
+        Returns:
+            Scripted or synthetic `SfxAssetResult` with valid PCM WAV bytes.
+        """
         _require_modality(endpoint, "sfx")
         self.calls.append(SfxAssetCall(request=request, endpoint=endpoint))
 
@@ -251,8 +301,8 @@ class FakeSfxGeneratorPort:
             """Synthesize valid seed-dependent PCM WAV file and result DTO."""
             payload = _fake_wav_bytes(request.seed, request.duration_seconds)
             fname = f"sfx_{request.beat_id}_{request.seed}.wav"
-            out_path, digest = _write_fake_asset(
-                request.output_dir, self._default_dir, fname, payload
+            out_path, digest, self._fallback_dir = _write_fake_asset(
+                request.output_dir, self._default_dir, self._fallback_dir, fname, payload
             )
             return SfxAssetResult(
                 beat_id=request.beat_id,

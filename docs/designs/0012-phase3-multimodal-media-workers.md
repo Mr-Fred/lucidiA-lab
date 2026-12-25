@@ -73,3 +73,7 @@ flowchart LR
 - **SSRF & Download Caps (PR B2):** Allow only loopback HTTP (`127.0.0.1`/`::1`) or public `https://`, reject private/link-local/metadata (`169.254.169.254`) IPs across redirects (`<= 3` hops), enforce `50 MB` default response cap, and validate binary magic bytes (PNG/JPEG/WebP, MP4 `ftyp`, WAV `RIFF`/`WAVE`).
 - **Budget Guard (PR B2):** Non-local calls (`zero_cost_local=False`) must pass `MonthlyBudgetGuard` (`$25` soft stop / `$30` hard cap) and record spend rows in `API_BUDGET_LEDGER`; local workers log `$0.00`.
 - **Subprocess Containment (PR B2):** FFmpeg compositing runs with `shell=False`, scrubbed environment, `work_dir` containment, and `<= 60s` timeout.
+
+### Model Weights Licensing
+- **Apache 2.0:** `Tongyi-MAI/Z-Image-Turbo`, `black-forest-labs/FLUX.2-klein-4B`, and `Wan-AI/Wan2.2-TI2V-5B-Diffusers` are Apache 2.0 licensed.
+- **Commercial Verification Required:** Confirm upstream model-weights licenses for `Lightricks/LTX-2.5` and `hkchengrex/MMAudio-*` prior to any commercial shipping.

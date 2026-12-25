@@ -333,7 +333,15 @@ class VisualAssetPort(Protocol):
     async def generate_visual(
         self, request: VisualAssetRequest, endpoint: MediaWorkerEndpointSpec
     ) -> VisualAssetResult:
-        """Generate one keyframe image matching `request` on `endpoint`."""
+        """Generate one keyframe image matching `request` on `endpoint`.
+
+        Args:
+            request: Immutable keyframe generation request.
+            endpoint: Target image worker endpoint specification.
+
+        Returns:
+            Verified local `VisualAssetResult` with SHA-256 digest.
+        """
         ...
 
 
@@ -345,7 +353,15 @@ class VideoGeneratorPort(Protocol):
     async def generate_video_clip(
         self, request: VideoClipRequest, endpoint: MediaWorkerEndpointSpec
     ) -> VideoClipResult:
-        """Generate one short B-roll video clip matching `request` on `endpoint`."""
+        """Generate one short B-roll video clip matching `request` on `endpoint`.
+
+        Args:
+            request: Immutable B-roll video generation request.
+            endpoint: Target video worker endpoint specification.
+
+        Returns:
+            Verified local `VideoClipResult` with SHA-256 digest.
+        """
         ...
 
 
@@ -357,7 +373,15 @@ class SfxGeneratorPort(Protocol):
     async def generate_sfx(
         self, request: SfxAssetRequest, endpoint: MediaWorkerEndpointSpec
     ) -> SfxAssetResult:
-        """Generate one WAV sound effect matching `request` on `endpoint`."""
+        """Generate one WAV sound effect matching `request` on `endpoint`.
+
+        Args:
+            request: Immutable sound effect generation request.
+            endpoint: Target SFX worker endpoint specification.
+
+        Returns:
+            Verified local `SfxAssetResult` with SHA-256 digest.
+        """
         ...
 
 
