@@ -1,4 +1,4 @@
-name = "scene_coder"
+name = "manim_coder"
 role = "SCENE_CODER_INITIAL"
 execution_pattern = "tool_loop"
 max_llm_calls = 10

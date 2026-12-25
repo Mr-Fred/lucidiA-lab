@@ -362,7 +362,7 @@ def test_attribution_footer_collision_and_lucide_icon_lint() -> None:
 # Verify barrier_split/mini_bar_chart Group recognition, helper tracing, and R3 repair hints.
 def test_living_beat_group_builders_helper_tracing_and_r3_fix_hints() -> None:
     """Confirm `scene_linter` handles new kit builders and `check_scene_source` emits R3 hints."""
-    from src.adapters.agents.scene_coder.tools import check_scene_source
+    from src.adapters.agents.manim_coder.tools import check_scene_source
 
     # 1. barrier_split and mini_bar_chart are recognized as _GROUP_BUILDERS (rejected by Create).
     # Passing either builder directly to Create(...) must trigger VMobject lint rejection.

@@ -27,7 +27,7 @@ from src.adapters.agent_runtime import (
 from src.adapters.agents import AgentRunContext
 from src.adapters.agents.blueprint_architect import run_blueprint_architect
 from src.adapters.agents.locale_translator import run_locale_translator
-from src.adapters.agents.scene_coder import run_scene_coder
+from src.adapters.agents.manim_coder import run_manim_coder
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_cli_runner import _load_verified_brief, build_smoke_brief
@@ -161,7 +161,7 @@ def bench_summary(rows: Sequence[BenchRow]) -> dict[str, dict[str, Any]]:
     return out
 
 
-# Build synthetic monotonic AlignmentTrack so scene_coder runs without Piper/Whisper latency.
+# Build synthetic monotonic AlignmentTrack so manim_coder runs without Piper/Whisper latency.
 def _synthetic_alignment(locale: str, narration_texts: Sequence[str]) -> AlignmentTrack:
     """Construct a deterministic `0.5s/word` `AlignmentTrack` from localized narration."""
     words_txt = [tok for line in narration_texts for tok in line.split() if tok.strip()] or ["cue"]
@@ -311,7 +311,7 @@ async def run_model_bench(
             metered.reset_stage()
             align = _synthetic_alignment(fp.locale, list(pack.narration_beats.values()))
             try:
-                await run_scene_coder(
+                await run_manim_coder(
                     blueprint=bp, script_pack=pack, alignment=align, endpoint=ep_sc, ctx=ctx
                 )
                 c, in_t, out_t, sec = metered.metrics()

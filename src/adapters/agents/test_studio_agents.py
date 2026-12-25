@@ -1,7 +1,7 @@
 """Co-located hermetic tests for Layer 2 vertical-slice agents (`src.adapters.agents`).
 
 Covers in-loop Graceful Tool Failure self-repair for `blueprint_architect`,
-`locale_translator`, and `scene_coder`, Zero-History Gate B `vision_critic`
+`locale_translator`, and `manim_coder`, Zero-History Gate B `vision_critic`
 execution, `live_kit_signatures.md` drift checking, SKILL.md hygiene, and
 macro<->micro HITL flows with real sockets blocked.
 """
@@ -35,8 +35,8 @@ from src.adapters.agent_runtime import (
 from src.adapters.agents import AgentRunContext
 from src.adapters.agents.blueprint_architect import run_blueprint_architect
 from src.adapters.agents.locale_translator import run_locale_translator
-from src.adapters.agents.scene_coder import run_scene_coder
-from src.adapters.agents.scene_coder.tools import check_scene_source, extract_python_block
+from src.adapters.agents.manim_coder import run_manim_coder
+from src.adapters.agents.manim_coder.tools import check_scene_source, extract_python_block
 from src.adapters.agents.vision_critic import run_vision_critic
 from src.adapters.fakes.fake_ports import FakeStorage
 from src.adapters.fakes.fake_studio_ports import (
@@ -526,7 +526,7 @@ def test_vision_critic_zero_history_multimodal_ledger_and_png_guards(tmp_path: P
 
 
 # 4. Scene Coder: plain-code fenced drafts, harness verification, and escalation.
-def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
+def test_manim_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
     """Verify fenced code extraction, harness lint repair, prose retry, 3-draft cap, escalate."""
     # Confirm extract_python_block handles fenced, py-fenced, unclosed, bare import, and prose.
     assert (
@@ -590,7 +590,7 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
         ]
     )
     code1 = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -619,7 +619,7 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
         ]
     )
     code2 = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -641,7 +641,7 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
     )
     with pytest.raises(StaticGuardError, match="no verified scene after 3 drafts"):
         asyncio.run(
-            run_scene_coder(
+            run_manim_coder(
                 blueprint=bp,
                 script_pack=pack,
                 alignment=align,
@@ -668,7 +668,7 @@ def test_scene_coder_in_loop_repair_blocked_submit_and_escalation() -> None:
     )
     with pytest.raises(HumanEscalationError, match="Group layout unresolvable"):
         asyncio.run(
-            run_scene_coder(
+            run_manim_coder(
                 blueprint=bp,
                 script_pack=pack,
                 alignment=align,
@@ -686,7 +686,7 @@ def test_live_kit_signatures_drift_guard_and_skill_hygiene() -> None:
     agents_root = Path(__file__).resolve().parent
     ref_path = (
         agents_root
-        / "scene_coder"
+        / "manim_coder"
         / "skills"
         / "manim-scene-coder"
         / "references"
@@ -880,7 +880,7 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
     assert len(architect_prompts) == 2
     assert "Clarify GPU memory budget" in architect_prompts[1]
 
-    # Approve Gate 2 -> scene_coder escalates on attempt 1 -> immediately AWAITING_HITL_RESCUE.
+    # Approve Gate 2 -> manim_coder escalates on attempt 1 -> immediately AWAITING_HITL_RESCUE.
     p_rescue = asyncio.run(
         orch.resume(
             session_id=p_g2.session_id,
@@ -936,7 +936,7 @@ def test_macro_micro_clarification_escalation_and_framework_switching(tmp_path: 
 
 # 7. Gemma 4 e4b ergonomics: translator defaults, coder kit hint, and critic anti-echo framing.
 def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
-    """Verify translator defaults, scene_coder kit hint, and vision_critic prompt framing."""
+    """Verify translator defaults, manim_coder kit hint, and vision_critic prompt framing."""
     from src.adapters.agents.locale_translator.tools import build_translator_tools
     from src.adapters.agents.vision_critic.schemas import build_critic_prompt
 
@@ -974,7 +974,7 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
         )
         assert array_ok["ok"] is True
 
-    # scene_coder lint feedback highlights both layout=layout and font_profile=font on kit calls.
+    # manim_coder lint feedback highlights both layout=layout and font_profile=font on kit calls.
     missing_kw_src = (
         "from __future__ import annotations\n"
         "from manim import FadeIn, Scene\n"
@@ -1147,12 +1147,12 @@ def test_gemma4_e4b_tool_failure_hints_and_critic_prompt_framing() -> None:
 
 
 # Verify Colab L4 regression fixes: max_llm_calls=10, beat_id hint, and candidate_source.
-def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() -> None:
-    """Confirm scene_coder allows 4-turn skill lookup, clarifies keys, and keeps last draft."""
+def test_manim_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() -> None:
+    """Confirm manim_coder allows 4-turn skill lookup, clarifies keys, and keeps last draft."""
     from src.adapters.agent_runtime import load_agent_bundle
-    from src.adapters.agents.scene_coder.tools import check_scene_source
+    from src.adapters.agents.manim_coder.tools import check_scene_source
 
-    sc_dir = Path(__file__).resolve().parent / "scene_coder"
+    sc_dir = Path(__file__).resolve().parent / "manim_coder"
     assert load_agent_bundle(sc_dir).config.max_llm_calls == 10
 
     # check_scene_source clarifies beat_id vs string_keys and omits load_skill hint on repairs.
@@ -1240,7 +1240,7 @@ def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() ->
         ]
     )
     out_code = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -1261,7 +1261,7 @@ def test_scene_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() ->
     )
     with pytest.raises(StaticGuardError) as exc_info:
         asyncio.run(
-            run_scene_coder(
+            run_manim_coder(
                 blueprint=bp,
                 script_pack=pack,
                 alignment=align,
@@ -1281,7 +1281,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     from src.adapters.agent_runtime import load_agent_bundle
     from src.adapters.agent_runtime.backends.google_adk.base_llm import StudioAdkBaseLlm
     from src.adapters.agents.locale_translator.tools import build_translator_tools
-    from src.adapters.agents.scene_coder.schemas import build_scene_coder_prompt
+    from src.adapters.agents.manim_coder.schemas import build_manim_coder_prompt
 
     brief = _make_brief()
     fp = resolve_locale_font_profile("en-US")
@@ -1413,7 +1413,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     )
     assert clean_res["ok"] is True
 
-    # scene_coder prompt embeds localized strings {text, length} and word_timings.
+    # manim_coder prompt embeds localized strings {text, length} and word_timings.
     pack = LocalizedScriptPack(
         brief_id=brief.brief_id,
         locale="en-US",
@@ -1444,7 +1444,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
         ),
         total_duration_seconds=2.0,
     )
-    sc_payload = json.loads(build_scene_coder_prompt(multi_bp, pack, align))
+    sc_payload = json.loads(build_manim_coder_prompt(multi_bp, pack, align))
     assert sc_payload["string_keys"] == ["b1_body", "b1_title", "b2_label"]
     assert sc_payload["strings"] == {
         "b1_body": {"text": "Fast attention reuse", "length": 20},
@@ -1456,10 +1456,10 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
         {"word": "WebGPU", "start": 0.6, "end": 1.1},
     ]
 
-    # scene_coder prompt/SKILL drop <= 120 line cap; blueprint_architect teaches slot naming.
+    # manim_coder prompt/SKILL drop <= 120 line cap; blueprint_architect teaches slot naming.
     agents_dir = Path(__file__).resolve().parent
-    sc_prompt = (agents_dir / "scene_coder" / "prompt.md").read_text(encoding="utf-8")
-    sc_skill = (agents_dir / "scene_coder" / "skills" / "manim-scene-coder" / "SKILL.md").read_text(
+    sc_prompt = (agents_dir / "manim_coder" / "prompt.md").read_text(encoding="utf-8")
+    sc_skill = (agents_dir / "manim_coder" / "skills" / "manim-scene-coder" / "SKILL.md").read_text(
         encoding="utf-8"
     )
     assert "<= 120" not in sc_prompt and "<= 120" not in sc_skill
@@ -1502,7 +1502,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
         max_resp.error_message
     )
 
-    # PR #28.2: scene_coder prompt & SKILL teach CameraStage, palettes, and forbid 3D/always_redraw.
+    # PR #28.2: manim_coder prompt & SKILL teach CameraStage, palettes, and forbid 3D/always_redraw.
     for doc_text in (sc_prompt, sc_skill):
         for required_tok in (
             "CameraStage",
@@ -1519,7 +1519,7 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
             "MultiCamera",
             "always_redraw",
         ):
-            assert required_tok in doc_text, f"Missing {required_tok!r} in scene_coder guidance"
+            assert required_tok in doc_text, f"Missing {required_tok!r} in manim_coder guidance"
     assert len(sc_skill.split()) < 900
 
 
@@ -1529,7 +1529,7 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
     from src.adapters.agent_runtime import build_default_shared_tool_registry
     from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
     from src.adapters.agents.locale_translator.tools import build_translator_tools
-    from src.adapters.agents.scene_coder.schemas import build_scene_coder_prompt
+    from src.adapters.agents.manim_coder.schemas import build_manim_coder_prompt
 
     brief = _make_brief()
     bp = _make_blueprint(brief.brief_id)
@@ -1537,7 +1537,7 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
 
     # R3: raw str attempted_fixes stays a single string in escalate_to_human & HumanEscalationError.
     shared = build_default_shared_tool_registry()
-    (esc_tool,) = shared.resolve(("escalate_to_human",), agent_name="scene_coder")
+    (esc_tool,) = shared.resolve(("escalate_to_human",), agent_name="manim_coder")
     esc_out = esc_tool.handler("Layout stuck", "tried moving card")
     assert esc_out["ok"] is True
     assert esc_out["attempted_fixes"] == ["tried moving card"]
@@ -1545,10 +1545,10 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
         "tried moving card",
     )
 
-    # R3: build_scene_coder_prompt omits redundant prior_source and bounds repair_feedback.
+    # R3: build_manim_coder_prompt omits redundant prior_source and bounds repair_feedback.
     long_fb = [f"Issue #{i} " + ("z" * 450) for i in range(15)]
     sc_prompt_json = json.loads(
-        build_scene_coder_prompt(
+        build_manim_coder_prompt(
             bp,
             LocalizedScriptPack(
                 brief_id=bp.brief_id,
@@ -1579,7 +1579,7 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
     assert len(sc_prompt_json["repair_feedback"]) <= 10
     assert sum(len(s) for s in sc_prompt_json["repair_feedback"]) <= 3200
 
-    # R3: run_scene_coder intercepts escalate_to_human when prior_source is present & retries.
+    # R3: run_manim_coder intercepts escalate_to_human when prior_source is present & retries.
     clean_scene = (
         "from __future__ import annotations\n"
         "from manim import Scene, Text\n\n"
@@ -1626,7 +1626,7 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
         ]
     )
     repaired_code = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -1645,7 +1645,7 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
     tr_all_esc = _ScriptedTransport([esc_call, esc_call, esc_call])
     with pytest.raises(StaticGuardError) as sg_err:
         asyncio.run(
-            run_scene_coder(
+            run_manim_coder(
                 blueprint=bp,
                 script_pack=pack,
                 alignment=align,
@@ -1753,7 +1753,7 @@ def test_phase2b_r3_r6_r7_agent_contracts() -> None:
 # Verify cap_repair_feedback retains only latest Human guidance and full icon lists.
 def test_cap_repair_feedback_category_caps_and_latest_human_guidance() -> None:
     """Ensure latest Human guidance wins (<=1200) and Lucide icon lists are not clipped at 400."""
-    from src.adapters.agents.scene_coder.schemas import cap_repair_feedback
+    from src.adapters.agents.manim_coder.schemas import cap_repair_feedback
 
     icon_err = (
         "RenderError: Unknown Lucide icon 'calendar'; expected "
@@ -1782,7 +1782,7 @@ def test_m3_topic_agnostic_skill_docs_and_r4_guardrails() -> None:
 
     agents_dir = Path(__file__).resolve().parent
     repo_root = agents_dir.parents[2]
-    sc_dir = agents_dir / "scene_coder"
+    sc_dir = agents_dir / "manim_coder"
     skill_dir = sc_dir / "skills" / "manim-scene-coder"
     patterns_path = skill_dir / "references" / "animation_patterns.md"
     sigs_path = skill_dir / "references" / "live_kit_signatures.md"
@@ -1855,7 +1855,7 @@ def test_m3_topic_agnostic_skill_docs_and_r4_guardrails() -> None:
     # prompt.md remains lean (<= 38 lines).
     assert len(prompt_txt.splitlines()) <= 38
 
-    # 3. R4 invariants: scene_coder/config.toml think=false & GPU-tier num_ctx preserved.
+    # 3. R4 invariants: manim_coder/config.toml think=false & GPU-tier num_ctx preserved.
     cfg_raw = tomllib.loads((sc_dir / "config.toml").read_text(encoding="utf-8"))
     assert cfg_raw["think"] is False
     assert load_agent_bundle(sc_dir).config.think is False
@@ -1899,7 +1899,7 @@ def test_m3_topic_agnostic_skill_docs_and_r4_guardrails() -> None:
 # Verify multi-fence Python extraction prefers complete Scene blocks & Try-1 resource recovery.
 def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery() -> None:
     """Select full Scene fence over snippet prefix and recover Try-1 RESOURCE_NOT_FOUND bail."""
-    from src.adapters.agents.scene_coder.tools import extract_python_block
+    from src.adapters.agents.manim_coder.tools import extract_python_block
 
     full_scene = (
         "from __future__ import annotations\n"
@@ -1962,7 +1962,7 @@ def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery
         ]
     )
     code = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -1977,7 +1977,7 @@ def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery
     tr_exhaust = _ScriptedTransport([res_esc, res_esc, res_esc])
     with pytest.raises(StaticGuardError):
         asyncio.run(
-            run_scene_coder(
+            run_manim_coder(
                 blueprint=bp,
                 script_pack=pack,
                 alignment=align,
@@ -1998,7 +1998,7 @@ def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery
     ok_resp = ChatResponse(text=f"```python\n{full_scene}```", stop_reason=StopReason.END_TURN)
     tr_ready = _ScriptedTransport([ready_esc, ok_resp])
     res_ready = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -2022,7 +2022,7 @@ def test_extract_python_block_multi_fence_and_skill_resource_escalation_recovery
     )
     with pytest.raises(HumanEscalationError, match="Contradictory brief"):
         asyncio.run(
-            run_scene_coder(
+            run_manim_coder(
                 blueprint=bp,
                 script_pack=pack,
                 alignment=align,
@@ -2103,7 +2103,7 @@ def test_submit_blueprint_archetype_string_key_budgets() -> None:
     )
     assert ok_res["ok"] is True
 
-    # Cross-beat string_keys reuse is rejected so scene_coder cannot be trapped by recycling lint.
+    # Cross-beat string_keys reuse is rejected so manim_coder cannot be trapped by recycling lint.
     dup_res = bp_tool.handler(
         "budget_dup",
         20.0,
@@ -2150,7 +2150,7 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
             ("references/spoken_narration_craft.md", "references/ui_microcopy_and_i18n.md"),
         ),
         (
-            "scene_coder",
+            "manim_coder",
             "manim-scene-coder",
             ("references/spatial_composition.md", "references/repair_recipes.md"),
         ),
@@ -2184,8 +2184,8 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
     for bad in banned_topics:
         assert bad not in vc_prompt.lower()
 
-    # Ensure scene_coder prompt stays lean (<= 38 lines) and names all 4 valid references only.
-    sc_prompt = (agents_dir / "scene_coder" / "prompt.md").read_text(encoding="utf-8")
+    # Ensure manim_coder prompt stays lean (<= 38 lines) and names all 4 valid references only.
+    sc_prompt = (agents_dir / "manim_coder" / "prompt.md").read_text(encoding="utf-8")
     assert len(sc_prompt.splitlines()) <= 38
     for ref in (
         "references/animation_patterns.md",
@@ -2216,7 +2216,7 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
     assert "2-column split" in playbook_txt
     spatial_txt = (
         agents_dir
-        / "scene_coder"
+        / "manim_coder"
         / "skills"
         / "manim-scene-coder"
         / "references"
@@ -2225,7 +2225,7 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
     assert "Closing Beat Vitality" in spatial_txt
     recipes_txt = (
         agents_dir
-        / "scene_coder"
+        / "manim_coder"
         / "skills"
         / "manim-scene-coder"
         / "references"
@@ -2308,7 +2308,7 @@ def test_check_scene_source_import_hints_and_prior_feedback_sanitization() -> No
     assert "from lucidia_manim_kit import CameraStage, EDITORIAL_LIGHT" in hints_joined
     assert "from manim import BLUE, Square" in hints_joined
 
-    # 2. run_scene_coder strips outer draft wrapper and `Offending lines:` on prior_source retry.
+    # 2. run_manim_coder strips outer draft wrapper and `Offending lines:` on prior_source retry.
     bp = _make_blueprint()
     fp = resolve_locale_font_profile("en-US")
     pack = LocalizedScriptPack(
@@ -2343,13 +2343,13 @@ def test_check_scene_source_import_hints_and_prior_feedback_sanitization() -> No
         [ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN)]
     )
     wrapped_fb = (
-        "scene_coder produced no verified scene after 3 drafts: "
+        "manim_coder produced no verified scene after 3 drafts: "
         "[L4] Bad key 'foo' | Offending lines: L4: bad_a() | L9: bad_b() | "
         "Keep cards centered",
         "Offending lines: L1: stale_line()",
     )
     code = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -2361,7 +2361,7 @@ def test_check_scene_source_import_hints_and_prior_feedback_sanitization() -> No
     )
     assert code == clean_scene.strip()
     t1_usr = next(m.content for m in tr.calls[0]["messages"] if m.role == "user")
-    assert "scene_coder produced no verified scene after 3 drafts:" not in t1_usr
+    assert "manim_coder produced no verified scene after 3 drafts:" not in t1_usr
     assert "Offending lines:" not in t1_usr
     assert "L4: bad_a()" not in t1_usr
     assert "L9: bad_b()" not in t1_usr
@@ -2374,13 +2374,13 @@ def test_check_scene_source_import_hints_and_prior_feedback_sanitization() -> No
         [ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN)]
     )
     pipe_fb = (
-        "scene_coder produced no verified scene after 3 drafts: "
+        "manim_coder produced no verified scene after 3 drafts: "
         "[L4] Bad key 'foo' | "
         "Offending lines: L4: stg = CameraStage(attribution_text='Src | CC-BY-4.0') | "
         "L9: bad_b() | Keep cards centered",
     )
     code_pipe = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,
@@ -2403,11 +2403,11 @@ def test_check_scene_source_import_hints_and_prior_feedback_sanitization() -> No
         [ChatResponse(text=f"```python\n{clean_scene}```", stop_reason=StopReason.END_TURN)]
     )
     union_fb = (
-        "scene_coder produced no verified scene after 3 drafts: "
+        "manim_coder produced no verified scene after 3 drafts: "
         "[L1] Bad key 'foo' | Offending lines: L1: x: int | str = 1 | Keep cards centered",
     )
     code_union = asyncio.run(
-        run_scene_coder(
+        run_manim_coder(
             blueprint=bp,
             script_pack=pack,
             alignment=align,

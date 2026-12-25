@@ -712,7 +712,7 @@ def test_audit_text_submobjects_footer_get_top_and_feature_cards_hint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify leaf Text glyph submobjects merge, footer uses `get_top()`, and hint fires."""
-    from src.adapters.agents.scene_coder.tools import check_scene_source
+    from src.adapters.agents.manim_coder.tools import check_scene_source
     from src.studio.models import VisualStyle
 
     mod = _install_geo_manim(monkeypatch)

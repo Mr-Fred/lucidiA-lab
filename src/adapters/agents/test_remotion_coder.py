@@ -682,7 +682,7 @@ def test_remotion_skill_hygiene_and_kit_reference_drift_guard() -> None:
         assert f"`{icon}`" in kit_ref, f"Missing icon {icon} in kit_components.md"
 
 
-# 6. Verify StudioLlmAdapter routes REMOTION_MOTION -> remotion_coder and MANIM -> scene_coder.
+# 6. Verify StudioLlmAdapter routes REMOTION_MOTION -> remotion_coder and MANIM -> manim_coder.
 def test_studio_llm_adapter_dispatches_by_visual_style() -> None:
     """Confirm deterministic Layer 3 dispatch preserves the 4-agent-per-run topology."""
     # Pair identical script/alignment fixtures with different VisualStyle values.
@@ -710,7 +710,7 @@ def test_studio_llm_adapter_dispatches_by_visual_style() -> None:
     assert "class GeneratedScene(Scene):" in py_out
     # System prompt identity proves the correct isolated Layer 2 slice executed.
     assert "remotion_coder" in tr.system_prompts[0]
-    assert "scene_coder" in tr.system_prompts[1]
+    assert "manim_coder" in tr.system_prompts[1]
 
 
 # Build a role-routing scripted transport for full ADK Stage A/B/C E2E tests.
