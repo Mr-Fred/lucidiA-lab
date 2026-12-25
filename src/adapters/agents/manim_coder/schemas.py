@@ -34,7 +34,7 @@ def cap_repair_feedback(
     """Deduplicate and bound `repair_feedback` while preserving latest human guidance.
 
     Args:
-        feedback: Diagnostic or guidance strings passed to `scene_coder`.
+        feedback: Diagnostic or guidance strings passed to `manim_coder`.
         max_items: Maximum number of feedback items retained.
         max_chars: Maximum total character budget across all retained items.
 
@@ -92,7 +92,7 @@ def cap_repair_feedback(
 
 
 # Assemble JSON user prompt carrying beats, string keys, duration, and line-numbered source.
-def build_scene_coder_prompt(
+def build_manim_coder_prompt(
     blueprint: sm.SceneBlueprint,
     script_pack: LocalizedScriptPack,
     alignment: sm.AlignmentTrack,
@@ -100,7 +100,7 @@ def build_scene_coder_prompt(
     prior_source: str | None = None,
     repair_feedback: Sequence[str] = (),
 ) -> str:
-    """Build the structured JSON user prompt for `scene_coder`.
+    """Build the structured JSON user prompt for `manim_coder`.
 
     Args:
         blueprint: Storyboard blueprint defining beats and visual intent.
@@ -128,7 +128,7 @@ def build_scene_coder_prompt(
         "attribution_footer": script_pack.cc_by_attribution_footer,
         "repair_feedback": cap_repair_feedback(repair_feedback),
     }
-    # Attach beat boundary timestamps when present so scene_coder avoids word guessing.
+    # Attach beat boundary timestamps when present so manim_coder avoids word guessing.
     if alignment.beat_spans:
         payload["beat_spans"] = [s.model_dump(mode="json") for s in alignment.beat_spans]
     # Attach 1-based line numbers only (omit duplicate unnumbered prior_source text).
@@ -141,4 +141,4 @@ def build_scene_coder_prompt(
 
 
 # Explicit sorted exports required by Ruff RUF022.
-__all__ = ["build_scene_coder_prompt", "cap_repair_feedback"]
+__all__ = ["build_manim_coder_prompt", "cap_repair_feedback"]

@@ -47,7 +47,7 @@ def extract_python_block(text: str) -> str | None:
     then the longest containing `def construct(`, then the longest non-empty fence.
 
     Args:
-        text: Raw model response text emitted by `scene_coder`.
+        text: Raw model response text emitted by `manim_coder`.
 
     Returns:
         Stripped Python source string when extractable and non-empty, else `None`.

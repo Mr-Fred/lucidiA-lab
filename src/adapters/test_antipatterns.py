@@ -15,8 +15,8 @@ from typing import Any
 from src.adapters.agent_runtime import build_default_shared_tool_registry, load_agent_bundle
 from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
 from src.adapters.agents.locale_translator.tools import build_translator_tools
+from src.adapters.agents.manim_coder.tools import check_scene_source
 from src.adapters.agents.remotion_coder.tools import check_remotion_source
-from src.adapters.agents.scene_coder.tools import check_scene_source
 from src.curation.content_models import ContentItem, ContentState, VideoFormat
 from src.curation.locale_policy import resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
@@ -253,7 +253,7 @@ def test_graceful_tool_failure_json_contracts() -> None:
         good = fn({"beat.1": "X1000X"}, {"b1_intro_hook": "X1000X"}, "Titre", "Desc")
         assert good["ok"] is True
 
-    # Exercise scene_coder harness checker with bad and clean Manim code.
+    # Exercise manim_coder harness checker with bad and clean Manim code.
     clean_src = (
         "from __future__ import annotations\n"
         "from manim import Scene, Text\n\n"

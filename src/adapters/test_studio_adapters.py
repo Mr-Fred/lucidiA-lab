@@ -1106,7 +1106,7 @@ def test_studio_llm_adapter_facade_delegates_all_ports(tmp_path: Path) -> None:
     )
     assert "KV-Cache" in pack.narration_beats["b1_intro_hook"]
     assert "WebGPU" in pack.narration_beats["b1_intro_hook"]
-    # 3. Verify generate_scene_code delegates through scene_coder and passes static guard.
+    # 3. Verify generate_scene_code delegates through manim_coder and passes static guard.
     align = AlignmentTrack(
         locale="fr-FR",
         words=(WordTiming(word="KV-Cache", start=0.0, end=2.0),),

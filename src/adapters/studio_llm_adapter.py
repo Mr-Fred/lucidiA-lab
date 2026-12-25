@@ -21,8 +21,8 @@ from src.adapters.agent_runtime import (
 from src.adapters.agents import AgentRunContext
 from src.adapters.agents.blueprint_architect import run_blueprint_architect
 from src.adapters.agents.locale_translator import run_locale_translator
+from src.adapters.agents.manim_coder import run_manim_coder
 from src.adapters.agents.remotion_coder import run_remotion_coder
-from src.adapters.agents.scene_coder import run_scene_coder
 from src.adapters.agents.vision_critic import run_vision_critic
 from src.curation.locale_policy import LocaleFontProfile
 from src.curation.synthesis_brief import SynthesisBrief
@@ -172,7 +172,7 @@ class StudioLlmAdapter:
         """Delegate scene authoring and self-repair by `blueprint.visual_style`.
 
         Routes `VisualStyle.REMOTION_MOTION` deterministically to `remotion_coder`
-        and all other styles to `scene_coder`, preserving the 4-agent-per-run cap.
+        and all other styles to `manim_coder`, preserving the 4-agent-per-run cap.
 
         Args:
             blueprint: Storyboard blueprint defining beats, style, and visual intent.
@@ -196,8 +196,8 @@ class StudioLlmAdapter:
                 repair_feedback=repair_feedback,
                 ctx=self._ctx(),
             )
-        # Delegate Manim generation and static_guard/linter self-repair to scene_coder.
-        return await run_scene_coder(
+        # Delegate Manim generation and static_guard/linter self-repair to manim_coder.
+        return await run_manim_coder(
             blueprint=blueprint,
             script_pack=script_pack,
             alignment=alignment,

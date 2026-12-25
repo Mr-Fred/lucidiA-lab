@@ -10,11 +10,11 @@ from pathlib import Path
 
 from src.adapters.agent_runtime import AgentBundle, AgentRequest, load_agent_bundle
 from src.adapters.agents import AgentRunContext, raise_on_control, run_slice
-from src.adapters.agents.scene_coder.schemas import (
-    build_scene_coder_prompt,
+from src.adapters.agents.manim_coder.schemas import (
+    build_manim_coder_prompt,
     cap_repair_feedback,
 )
-from src.adapters.agents.scene_coder.tools import check_scene_source, extract_python_block
+from src.adapters.agents.manim_coder.tools import check_scene_source, extract_python_block
 from src.studio import models as sm
 from src.studio.exceptions import HumanEscalationError, StaticGuardError
 from src.studio.locale_pack import LocalizedScriptPack
@@ -25,7 +25,7 @@ _BUNDLE_DIR = Path(__file__).resolve().parent
 _MAX_DRAFTS = 3
 # Pattern identifying line-numbered AST/lint diagnostics invalidated by a newer draft.
 _LINE_ISSUE_RE = re.compile(r"\[L\d+\]")
-_DRAFT_WRAPPER_RE = re.compile(r"^scene_coder produced no verified scene after \d+ drafts:\s*")
+_DRAFT_WRAPPER_RE = re.compile(r"^manim_coder produced no verified scene after \d+ drafts:\s*")
 _OFFENDING_LINE_SEG_RE = re.compile(r"^L\d+:\s")
 _BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Markers identifying recoverable skill-resource or premature readiness escalations.
@@ -93,7 +93,7 @@ def _is_python_code_fragment(text: str) -> bool:
 
 # Strip retry wrapper prefixes and `Offending lines:` blocks when seeding prior_source retries.
 def _sanitize_prior_feedback(feedback: Sequence[str]) -> list[str]:
-    """Unwrap `scene_coder` retry wrappers and drop `Offending lines:` blocks cleanly."""
+    """Unwrap `manim_coder` retry wrappers and drop `Offending lines:` blocks cleanly."""
     cleaned: list[str] = []
     for raw in feedback:
         text = str(raw).strip()
@@ -138,7 +138,7 @@ def _filter_non_line_feedback(feedback: Sequence[str]) -> list[str]:
     for item in feedback:
         text = str(item)
         if (
-            text.startswith("scene_coder produced no verified scene")
+            text.startswith("manim_coder produced no verified scene")
             or text.startswith("Offending lines:")
             or _LINE_ISSUE_RE.search(text)
         ):
@@ -150,12 +150,12 @@ def _filter_non_line_feedback(feedback: Sequence[str]) -> list[str]:
 # Cache immutable config.toml + prompt.md + skills/ bundle across coding retries.
 @functools.cache
 def _bundle() -> AgentBundle:
-    """Load and validate the `scene_coder` declarative agent bundle."""
+    """Load and validate the `manim_coder` declarative agent bundle."""
     return load_agent_bundle(_BUNDLE_DIR)
 
 
 # Execute Scene Coder with harness-side static_guard and scene_linter verification.
-async def run_scene_coder(
+async def run_manim_coder(
     *,
     blueprint: sm.SceneBlueprint,
     script_pack: LocalizedScriptPack,
@@ -165,7 +165,7 @@ async def run_scene_coder(
     repair_feedback: Sequence[str] = (),
     ctx: AgentRunContext,
 ) -> str:
-    """Run `scene_coder` plain-code drafts, verify locally, and return verified Python source.
+    """Run `manim_coder` plain-code drafts, verify locally, and return verified Python source.
 
     Args:
         blueprint: Storyboard blueprint defining beats and visual intent.
@@ -191,7 +191,7 @@ async def run_scene_coder(
     cur_src, cur_fb = prior_source, cap_repair_feedback(initial_fb)
     allowed_keys = tuple(script_pack.strings)
     for draft_idx in range(_MAX_DRAFTS):
-        prompt = build_scene_coder_prompt(
+        prompt = build_manim_coder_prompt(
             blueprint,
             script_pack,
             alignment,
@@ -245,11 +245,11 @@ async def run_scene_coder(
             [*_filter_non_line_feedback(cur_fb), *chk["issues"], *chk["fix_hints"]]
         )
     raise StaticGuardError(
-        f"scene_coder produced no verified scene after {_MAX_DRAFTS} drafts: "
+        f"manim_coder produced no verified scene after {_MAX_DRAFTS} drafts: "
         f"{' | '.join(str(x) for x in cur_fb[-5:])}",
         candidate_source=cur_src,
     )
 
 
 # Explicit sorted exports required by Ruff RUF022.
-__all__ = ["run_scene_coder"]
+__all__ = ["run_manim_coder"]
