@@ -39,6 +39,31 @@ from src.ports.llm_port import BatchTriageLlmPort
 logger = logging.getLogger("lucidia_tool")
 _DEFAULT_DB = "data/lucidia.db"
 
+# Shared Studio delivery, runtime, budget, and Phase 3 Track B enrichment flags.
+_STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
+    ("--agent-framework", {"default": "google_adk"}),
+    ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
+    ("--burn-captions", {"action": "store_true"}),
+    ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
+    ("--bgm-path", {"default": None}),
+    ("--bgm-volume-db", {"type": float, "default": -22.0}),
+    ("--openai-base-url", {"default": None}),
+    ("--billing-month", {"default": None}),
+    ("--allow-soft-override", {"action": "store_true"}),
+    ("--dry-run-studio", {"action": "store_true"}),
+    (
+        "--media-worker-profile",
+        {
+            "choices": ("local_t4_v2", "local_l4_v2", "local_a100_v2", "hf_inference_v1"),
+            "default": "local_l4_v2",
+        },
+    ),
+    ("--enable-keyframes", {"action": "store_true"}),
+    ("--enable-broll", {"action": "store_true"}),
+    ("--enable-sfx", {"action": "store_true"}),
+    ("--media-worker-url", {"default": None}),
+]
+
 # Per-command flags as data: (flag, argparse kwargs); every command also gets --db.
 _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
     "discover": [("--sources", {"default": ""})],
@@ -72,9 +97,6 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--session-db", {"default": "data/studio/adk_sessions.db"}),
         ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         ("--draft-audio", {"action": "store_true"}),
-        ("--agent-framework", {"default": "google_adk"}),
-        # Video delivery overrides (aspect, burned-in captions, mobile bitrate, optional BGM).
-        ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
         (
             "--aspect",
             {
@@ -82,14 +104,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
                 "default": "auto",
             },
         ),
-        ("--burn-captions", {"action": "store_true"}),
-        ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
-        ("--bgm-path", {"default": None}),
-        ("--bgm-volume-db", {"type": float, "default": -22.0}),
-        ("--openai-base-url", {"default": None}),
-        ("--billing-month", {"default": None}),
-        ("--allow-soft-override", {"action": "store_true"}),
-        ("--dry-run-studio", {"action": "store_true"}),
+        *_STUDIO_COMMON_FLAGS,
     ],
     "studio-resume": [
         ("--session-db", {"default": "data/studio/adk_sessions.db"}),
@@ -106,23 +121,12 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--notes", {"default": ""}),
         ("--skip-unclear", {"action": "store_true"}),
         ("--profile", {"default": "hybrid_ultra_v1"}),
-        ("--agent-framework", {"default": "google_adk"}),
-        ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
-        ("--burn-captions", {"action": "store_true"}),
-        ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
-        ("--bgm-path", {"default": None}),
-        ("--bgm-volume-db", {"type": float, "default": -22.0}),
-        ("--openai-base-url", {"default": None}),
-        ("--billing-month", {"default": None}),
-        ("--allow-soft-override", {"action": "store_true"}),
-        ("--dry-run-studio", {"action": "store_true"}),
+        *_STUDIO_COMMON_FLAGS,
     ],
     "studio-smoke": [
         ("--profile", {"default": "local_ollama_gpu_v1"}),
         ("--locales", {"default": "en-US"}),
         ("--style", {"default": "MANIM_TECHNICAL"}),
-        ("--agent-framework", {"default": "google_adk"}),
-        ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
         (
             "--aspect",
             {
@@ -130,15 +134,8 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
                 "default": "auto",
             },
         ),
-        ("--burn-captions", {"action": "store_true"}),
-        ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
-        ("--bgm-path", {"default": None}),
-        ("--bgm-volume-db", {"type": float, "default": -22.0}),
-        ("--openai-base-url", {"default": None}),
         ("--artifacts-dir", {"default": "data/studio/artifacts"}),
-        ("--billing-month", {"default": None}),
-        ("--allow-soft-override", {"action": "store_true"}),
-        ("--dry-run-studio", {"action": "store_true"}),
+        *_STUDIO_COMMON_FLAGS,
     ],
     "studio-bench": [
         ("--models", {"required": True}),
