@@ -26,13 +26,14 @@ _MAX_OVERLAYS = 8
 _MAX_TIMEOUT_SECONDS = 60.0
 _MAX_BACKDROP_OPACITY = 0.5
 
-# Canonical full-res canvas dimensions and reference PiP card geometry per aspect.
+# Canonical full-res canvas dimensions and non-overlapping top-right PiP geometry.
 _CANVAS_BY_ASPECT: dict[AspectProfile, tuple[int, int]] = {
     AspectProfile.LANDSCAPE_16X9: (1920, 1080),
     AspectProfile.PORTRAIT_9X16: (1080, 1920),
 }
 _PIP_BY_ASPECT: dict[AspectProfile, tuple[int, int, int, int]] = {
-    AspectProfile.LANDSCAPE_16X9: (688, 388, 1136, 152),
+    # 16:9 inset right-aligned to StageFrame 96px margin above centered hero/flow content.
+    AspectProfile.LANDSCAPE_16X9: (448, 252, 1376, 56),
     AspectProfile.PORTRAIT_9X16: (480, 480, 528, 252),
 }
 

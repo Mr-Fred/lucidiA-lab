@@ -661,7 +661,7 @@ def test_ffmpeg_broll_compositor_and_sfx_merge(
     assert args[args.index(str(key_png)) - 2] != "-loop"
     assert "zoompan=z='min(1+0.08*on/150,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'" in fc
     assert "d=150:s=1920x1080:fps=60,setpts=PTS+1.5/TB" in fc
-    assert "overlay=x=1136:y=152:enable='between(t,4.5,6.5)'" in fc
+    assert "overlay=x=1376:y=56:enable='between(t,4.5,6.5)'" in fc
     assert "colorchannelmixer=aa=0.85" in fc and "colorchannelmixer=aa=0.35" in fc
     assert "0:a?" in args and "copy" in args
 
@@ -675,7 +675,7 @@ def test_ffmpeg_broll_compositor_and_sfx_merge(
         canvas_size=(854, 480),
     )
     prev_fc = prev_args[prev_args.index("-filter_complex") + 1]
-    assert "scale=306:172" in prev_fc and "overlay=x=506:y=68" in prev_fc
+    assert "scale=200:112" in prev_fc and "overlay=x=612:y=24" in prev_fc
 
     # Portrait 9:16 uses stacked safe-zone PiP coordinates.
     p_args = build_broll_compositor_args(

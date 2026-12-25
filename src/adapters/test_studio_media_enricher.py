@@ -812,3 +812,87 @@ def test_colab_media_worker_server_loopback_and_dispatch() -> None:
         )[0]
         == 413
     )
+
+
+# 10. Verify Turbo diffusers kwargs and EnrichingRendererAdapter preview_quality=None/-qm.
+def test_turbo_kwargs_and_enricher_preview_resolution() -> None:
+    """Confirm Turbo models default to 9 steps / CFG 0.0 and None/-qm resolve accurately."""
+    from src.adapters.colab_media_worker_server import _build_image_generation_kwargs
+
+    turbo_kw = _build_image_generation_kwargs(
+        "Tongyi-MAI/Z-Image-Turbo",
+        {
+            "prompt": "clean editorial diagram",
+            "negative_prompt": "text",
+            "width": 1024,
+            "height": 576,
+        },
+        "gen",
+    )
+    assert turbo_kw["num_inference_steps"] == 9
+    assert turbo_kw["guidance_scale"] == 0.0
+    assert "negative_prompt" not in turbo_kw
+
+    std_kw = _build_image_generation_kwargs(
+        "black-forest-labs/FLUX.2-klein-4B",
+        {"prompt": "clean diagram", "negative_prompt": "text", "width": 1024, "height": 576},
+        "gen",
+    )
+    assert "num_inference_steps" not in std_kw
+    assert std_kw["negative_prompt"] == "text"
+
+    captured: list[tuple[int, tuple[int, int] | None]] = []
+
+    class _SpyEnricher:
+        """Minimal enricher spy capturing `(fps, canvas_size)` passed by the decorator."""
+
+        config = MediaEnrichmentConfig(enabled=True, enable_keyframes=True)
+
+        async def aclose(self) -> None:
+            """No-op shutdown hook matching `StudioMediaEnricher`."""
+            return None
+
+        async def enrich_rendered_video(
+            self,
+            base_video_path: str,
+            blueprint: Any,
+            alignment: Any,
+            *,
+            work_dir: Path,
+            audio_path: str | None = None,
+            base_postprod_config: Any = None,
+            fps: int = 60,
+            canvas_size: tuple[int, int] | None = None,
+            compose_video: bool = True,
+        ) -> Any:
+            """Record resolved fps/canvas_size and return unmodified base MP4 path."""
+            del blueprint, alignment, work_dir, audio_path, base_postprod_config, compose_video
+            captured.append((fps, canvas_size))
+            return type("R", (), {"composited_video_path": base_video_path})()
+
+    class _PreviewInner(FakeRendererPort):
+        """Fake renderer exposing `-qm` preview flags like `ManimRendererAdapter`."""
+
+        _preview_quality = True
+        _preview_flag = "-qm"
+
+    async def _run() -> None:
+        """Invoke `render_scene` with `preview_quality=None` to verify fallback resolution."""
+        wrapped = EnrichingRendererAdapter(
+            inner=_PreviewInner(),
+            enricher=_SpyEnricher(),  # type: ignore[arg-type]
+            skip_compositing_on_dry_run=True,
+        )
+        # Expect Manim -qm preview dimensions (1280x720) at 30fps when None is passed.
+        await wrapped.render_scene(
+            "ok",
+            _make_blueprint(),
+            _make_pack(),
+            _make_alignment(),
+            "/tmp/a.wav",
+            preview_quality=None,
+        )
+
+    # Confirm Turbo kwargs and None/-qm preview resolution match runtime expectations.
+    asyncio.run(_run())
+    assert captured == [(30, (1280, 720))]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import importlib
 import io
 import json
 import logging
@@ -168,12 +169,43 @@ def _flush_cuda_vram(torch_mod: Any) -> None:
         torch_mod.cuda.empty_cache()
 
 
+# Build diffusers image kwargs tuned for Turbo distilled vs standard CFG pipelines.
+def _build_image_generation_kwargs(
+    model_id: str, payload: dict[str, Any], generator: Any
+) -> dict[str, Any]:
+    """Assemble pipeline call kwargs with Turbo 9-step/CFG=0 defaults when appropriate.
+
+    Args:
+        model_id: Target diffusion model identifier.
+        payload: Validated JSON request body supplying prompt and dimensions.
+        generator: Seeded `torch.Generator` instance.
+
+    Returns:
+        Keyword arguments dict ready for `pipe(**kwargs)`.
+    """
+    kwargs: dict[str, Any] = {
+        "prompt": str(payload["prompt"]),
+        "width": int(payload["width"]),
+        "height": int(payload["height"]),
+        "generator": generator,
+    }
+    if "turbo" in model_id.lower():
+        # Distilled Turbo pipelines run in 9 steps with CFG disabled (negative_prompt unused).
+        kwargs["num_inference_steps"] = int(payload.get("num_inference_steps", 9))
+        kwargs["guidance_scale"] = float(payload.get("guidance_scale", 0.0))
+        if kwargs["guidance_scale"] > 0.0:
+            kwargs["negative_prompt"] = str(payload.get("negative_prompt", ""))
+    else:
+        kwargs["negative_prompt"] = str(payload.get("negative_prompt", ""))
+    return kwargs
+
+
 # Lazy-load diffusers image/video generators only when running live on a GPU host.
 def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerGeneratorFn]:
     """Lazily bind `diffusers`/`torch` image generator for `profile`."""
     try:
-        import diffusers  # type: ignore[import-not-found]
-        import torch  # type: ignore[import-not-found]
+        diffusers: Any = importlib.import_module("diffusers")
+        torch: Any = importlib.import_module("torch")
     except ImportError as err:
         raise RuntimeError(
             "Install optional GPU packages (`torch`, `diffusers`, `accelerate`) on Colab."
@@ -190,16 +222,15 @@ def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerG
             _flush_cuda_vram(torch)
             pipe = diffusers.AutoPipelineForText2Image.from_pretrained(
                 model_id, torch_dtype=torch.bfloat16
-            ).to("cuda")
+            )
+            if profile.max_vram_gb <= 24 and hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.enable_model_cpu_offload()
+            else:
+                pipe = pipe.to("cuda")
             active_state.update({"name": model_id, "pipe": pipe})
         gen = torch.Generator(device="cuda").manual_seed(int(payload.get("seed", 0)))
-        result = active_state["pipe"](
-            prompt=str(payload["prompt"]),
-            negative_prompt=str(payload.get("negative_prompt", "")),
-            width=int(payload["width"]),
-            height=int(payload["height"]),
-            generator=gen,
-        )
+        call_kwargs = _build_image_generation_kwargs(model_id, payload, gen)
+        result = active_state["pipe"](**call_kwargs)
         buf = io.BytesIO()
         result.images[0].save(buf, format="PNG")
         return buf.getvalue()

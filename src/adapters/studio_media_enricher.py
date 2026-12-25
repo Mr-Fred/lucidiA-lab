@@ -615,13 +615,27 @@ class EnrichingRendererAdapter:
         work_dir.mkdir(parents=True, exist_ok=True)
         # Skip FFmpeg compositing during dry-run smoke checks lacking real MP4 bytes.
         compose = (not self._skip_compositing_on_dry_run) and final_p.is_file()
-        fps = 15 if preview_quality is True else 60
+        # Resolve effective preview quality when caller leaves preview_quality=None.
+        if preview_quality is None:
+            delegate = getattr(
+                self._inner,
+                "remotion" if blueprint.visual_style == VisualStyle.REMOTION_MOTION else "manim",
+                self._inner,
+            )
+            use_preview = bool(getattr(delegate, "_preview_quality", False))
+        else:
+            use_preview = preview_quality
+        is_manim = blueprint.visual_style == VisualStyle.MANIM_TECHNICAL
+        is_qm = is_manim and use_preview and getattr(self._inner, "_preview_flag", "-ql") == "-qm"
+        fps = 30 if is_qm else (15 if use_preview else 60)
         canvas_size: tuple[int, int] | None = None
         # Match preview canvas dimensions to engine defaults for accurate PiP scaling.
-        if preview_quality is True:
+        if use_preview:
             is_portrait = blueprint.aspect_profile == AspectProfile.PORTRAIT_9X16
             if blueprint.visual_style == VisualStyle.REMOTION_MOTION:
                 canvas_size = (540, 960) if is_portrait else (960, 540)
+            elif is_qm:
+                canvas_size = (720, 1280) if is_portrait else (1280, 720)
             else:
                 canvas_size = (480, 854) if is_portrait else (854, 480)
         # Run asset prep, ArtifactStore persistence, and optional FFmpeg compositing.
