@@ -27,6 +27,7 @@ from src.studio.models import (
     AspectProfile,
     SceneBeatSpec,
     SceneBlueprint,
+    VisualStyle,
 )
 
 # Visual archetypes eligible for automatic B-roll or keyframe enrichment.
@@ -197,9 +198,20 @@ def _select_visual_job(
             kind, mode, ken_burns, opacity = cue.kind, cue.mode, cue.ken_burns, cue.opacity
             prompt_src = cue.prompt
     elif idx == 0 or beat.visual_archetype == "callout":
-        # Hook/callout beats always prefer a crisp static keyframe PiP card.
+        # Hook/callout beats prefer backdrop keyframes for Remotion, PiP cards for Manim.
         if config.enable_keyframes:
             kind = "keyframe"
+            if blueprint.visual_style == VisualStyle.REMOTION_MOTION:
+                mode, ken_burns, opacity = "backdrop", True, 0.38
+        elif (
+            config.enable_broll
+            and blueprint.visual_style == VisualStyle.REMOTION_MOTION
+            and not beat.code_snippet
+            and not beat.math_tex
+        ):
+            # Remotion BackdropMediaLayer supports muted B-roll when keyframes are off.
+            kind = "broll"
+            mode, ken_burns, opacity = "backdrop", True, 0.38
     elif (
         not beat.code_snippet
         and not beat.math_tex
@@ -210,6 +222,8 @@ def _select_visual_job(
             kind = "broll"
         elif config.enable_keyframes:
             kind = "keyframe"
+        if kind is not None and blueprint.visual_style == VisualStyle.REMOTION_MOTION:
+            mode, ken_burns, opacity = "pip_card", True, 1.0
 
     if kind is None:
         return None

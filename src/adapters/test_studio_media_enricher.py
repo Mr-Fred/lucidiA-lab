@@ -327,6 +327,9 @@ class _FakeFfmpegRunner:
         """
         del cwd, env, timeout_seconds, input_text
         self.commands.append(list(argv))
+        # Skip stub writes for FFmpeg null-sink outputs (e.g. blackdetect pass).
+        if argv[-1] == "-":
+            return SubprocessResult(returncode=0, stdout="", stderr="")
         out_path = Path(argv[-1])
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"fake-media-output")
@@ -568,6 +571,8 @@ def test_enrich_rendered_video_composites_and_muxes_sfx(tmp_path: Path) -> None:
         assert "-map 0:v:0 -map 1:a:0" in " ".join(runner.commands[2])
         assert "-map 0:s?" in " ".join(runner.commands[2])
         assert "-c:s copy" in " ".join(runner.commands[2])
+        assert "-ac 2" in " ".join(runner.commands[2])
+        assert "-shortest" not in runner.commands[2]
         assert "-ar 48000" in " ".join(runner.commands[2])
         assert "-movflags +faststart" in " ".join(runner.commands[2])
 
@@ -1098,9 +1103,11 @@ def test_audit_hardening_cues_sessions_mux_guards_and_aclose(tmp_path: Path) -> 
                 res = await super().run(
                     argv, cwd=cwd, env=env, timeout_seconds=timeout_seconds, input_text=input_text
                 )
-                if argv[-1].endswith("telemetry.gray"):
+                if "rawvideo" in argv:
                     # Emit 4 frames * 160 * 90 = 57600 bytes of non-black mid-gray luma.
-                    Path(argv[-1]).write_bytes(bytes([128]) * (160 * 90 * 4))
+                    Path(argv[argv.index("rawvideo") + 1]).write_bytes(
+                        bytes([128]) * (160 * 90 * 4)
+                    )
                     sheet_arg = next(tok for tok in argv if tok.endswith("_enriched_sheet.png"))
                     Path(sheet_arg).write_bytes(_fake_png_bytes(42))
                 return res
@@ -1176,3 +1183,669 @@ def test_audit_hardening_cues_sessions_mux_guards_and_aclose(tmp_path: Path) -> 
         assert closed == [True]
 
     asyncio.run(_run_audit_async())
+
+
+# Hermetic TSX scene passing static_guard, remotion_linter, and beatMedia prop checks.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_VALID_REMOTION_TSX = (
+    "import React from 'react';\n"
+    "import { Sequence, useCurrentFrame } from 'remotion';\n"
+    "import { HeroCallout, StageFrame, createBeatClock, createStringLookup, "
+    "resolvePalette } from './kit';\n"
+    "import type { SceneInputProps } from './kit';\n"
+    "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+    "  const frame = useCurrentFrame();\n"
+    "  const palette = resolvePalette(props.palette);\n"
+    "  const clock = createBeatClock(props.alignment, props.fps);\n"
+    "  const t = createStringLookup(props.strings);\n"
+    "  const b1 = clock.beatWindow('b1_intro_hook');\n"
+    "  return (\n"
+    "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+    "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+    "direction={props.direction} fontFamily={props.fontFamily} "
+    "progress={clock.progressAtFrame(frame)} attributionFooter={props.attributionFooter} "
+    'beatMedia={props.mediaAssets?.["b1_intro_hook"]}>\n'
+    "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+    "icon='cpu' title={t('k_title')} />\n"
+    "      </StageFrame>\n"
+    "    </Sequence>\n"
+    "  );\n"
+    "};\n"
+)
+
+
+# Hermetic SubprocessRunner simulating Remotion CLI, FFprobe, and FFmpeg stages.
+class _FakeRemotionPipelineRunner:
+    """Record Remotion/FFmpeg commands and emit stub outputs without real binaries."""
+
+    def __init__(self) -> None:
+        """Initialize empty command capture list."""
+        self.commands: list[list[str]] = []
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        input_text: str | None = None,
+    ) -> SubprocessResult:
+        """Record command argv and materialize minimal Remotion/FFmpeg stub files."""
+        del cwd, env, timeout_seconds, input_text
+        cmd = list(argv)
+        self.commands.append(cmd)
+        is_remotion = (
+            any("remotion" in Path(a).name.lower() for a in cmd[:3]) and "render" in cmd[1:4]
+        )
+        if is_remotion:
+            # Materialize dummy Remotion MP4 at the target positional output path.
+            out_mp4 = Path(cmd[cmd.index("render") + 3])
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            out_mp4.write_bytes(b"fake-remotion-mp4")
+            return SubprocessResult(0, "rendered", "")
+        exe = Path(cmd[0]).name
+        if "ffprobe" in exe:
+            # Return fixed 12.0s duration matching the multi-beat test alignment.
+            return SubprocessResult(0, "12.0\n", "")
+        if "ffmpeg" in exe and "rawvideo" in cmd:
+            # Emit stub contact-sheet PNG and non-blank grayscale frames for Gate A.
+            sheet_png = next((Path(a) for a in cmd if a.endswith(".png")), None)
+            if sheet_png is not None:
+                sheet_png.parent.mkdir(parents=True, exist_ok=True)
+                sheet_png.write_bytes(_fake_png_bytes(1))
+            gray_path = Path(cmd[cmd.index("rawvideo") + 1])
+            scale_tok = next(tok for tok in cmd if "scale=" in tok and "format=gray" in tok)
+            dims = scale_tok.split("scale=")[1].split(",")[0].split(":")
+            w, h = int(dims[0]), int(dims[1])
+            gray_path.parent.mkdir(parents=True, exist_ok=True)
+            gray_path.write_bytes(bytes([48] * (w * h * 4)))
+            return SubprocessResult(0, "", "")
+        if "ffmpeg" in exe:
+            # Write stub WAV or MP4 output for postprod, mux, or overlay commands.
+            out_path = Path(cmd[-1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"fake-ffmpeg-out")
+            return SubprocessResult(0, "", "")
+        return SubprocessResult(0, "", "")
+
+
+# 12. Verify planner defaults for REMOTION_MOTION vs MANIM_TECHNICAL and cue overrides.
+def test_plan_media_enrichment_remotion_vs_manim_defaults() -> None:
+    """Apply backdrop/Ken-Burns defaults for Remotion while preserving cues and Manim."""
+    beats = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k_title",),
+            visual_intent="Hero intro hook",
+            visual_archetype="callout",
+        ),
+        SceneBeatSpec(
+            beat_id="b2_callout_mid",
+            string_keys=("k_flow",),
+            visual_intent="Mid-video callout emphasis",
+            visual_archetype="callout",
+        ),
+        SceneBeatSpec(
+            beat_id="b3_narrative",
+            string_keys=("k_sum",),
+            visual_intent="Narrative data stream diagram",
+            visual_archetype="diagram",
+        ),
+    )
+    al = _make_alignment(
+        spans=(
+            BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=4.0),
+            BeatSpan(beat_id="b2_callout_mid", start_seconds=4.0, end_seconds=8.0),
+            BeatSpan(beat_id="b3_narrative", start_seconds=8.0, end_seconds=12.0),
+        ),
+        total_duration=12.0,
+    )
+    cfg = MediaEnrichmentConfig(
+        enabled=True, enable_keyframes=True, enable_broll=True, max_visual_overlays=3
+    )
+
+    # Remotion: Beat 0/callouts -> backdrop (0.38, ken_burns=True), narrative -> pip_card.
+    rem_plan = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats), al, cfg
+    )
+    assert [j.beat_id for j in rem_plan.visual_jobs] == [
+        "b1_intro_hook",
+        "b2_callout_mid",
+        "b3_narrative",
+    ]
+    b0, b1_callout, b2_narr = rem_plan.visual_jobs
+    # Both hook (idx=0) and mid-scene callout beats default to soft translucent backdrops.
+    assert (b0.mode, b0.opacity, b0.ken_burns) == ("backdrop", 0.38, True)
+    assert (b1_callout.mode, b1_callout.opacity, b1_callout.ken_burns) == ("backdrop", 0.38, True)
+    # Subsequent eligible narrative beats keep full-opacity pip_card with Ken Burns enabled.
+    assert (b2_narr.mode, b2_narr.opacity, b2_narr.ken_burns) == ("pip_card", 1.0, True)
+
+    # With keyframes off and broll on, Remotion Beat 0/callouts fall back to broll backdrop.
+    broll_only_cfg = MediaEnrichmentConfig(
+        enabled=True, enable_keyframes=False, enable_broll=True, max_visual_overlays=3
+    )
+    broll_only_plan = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats), al, broll_only_cfg
+    )
+    assert len(broll_only_plan.visual_jobs) == 3
+    for idx_b in (0, 1):
+        jb = broll_only_plan.visual_jobs[idx_b]
+        assert (jb.kind, jb.mode, jb.opacity, jb.ken_burns) == ("broll", "backdrop", 0.38, True)
+
+    # Explicit beat.media_cue overrides remain preserved on REMOTION_MOTION.
+    cue_beats = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k_title",),
+            visual_intent="Hook",
+            visual_archetype="callout",
+            media_cue=BeatMediaCue(
+                kind="keyframe",
+                prompt="Explicit PiP override",
+                mode="pip_card",
+                ken_burns=False,
+                opacity=0.9,
+            ),
+        ),
+        SceneBeatSpec(
+            beat_id="b2_flow",
+            string_keys=("k_flow",),
+            visual_intent="Flow",
+            visual_archetype="diagram",
+            media_cue=BeatMediaCue(
+                kind="broll",
+                prompt="Explicit cutaway",
+                mode="cutaway",
+                ken_burns=False,
+            ),
+        ),
+    )
+    cue_al = _make_alignment(
+        spans=(
+            BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=5.0),
+            BeatSpan(beat_id="b2_flow", start_seconds=5.0, end_seconds=10.0),
+        ),
+        total_duration=10.0,
+    )
+    cue_plan = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=cue_beats), cue_al, cfg
+    )
+    # Explicit Stage A media_cue fields override style-specific defaults cleanly.
+    assert (
+        cue_plan.visual_jobs[0].mode,
+        cue_plan.visual_jobs[0].ken_burns,
+        cue_plan.visual_jobs[0].opacity,
+    ) == ("pip_card", False, 0.9)
+    assert (cue_plan.visual_jobs[1].mode, cue_plan.visual_jobs[1].ken_burns) == ("cutaway", False)
+
+    # Manim defaults stay pip_card, ken_burns=False, opacity=1.0.
+    manim_plan = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.MANIM_TECHNICAL, beats=beats), al, cfg
+    )
+    # Confirm Manim post-render FFmpeg compositing defaults did not drift.
+    for job in manim_plan.visual_jobs:
+        assert (job.mode, job.ken_burns, job.opacity) == ("pip_card", False, 1.0)
+
+
+# 13. Verify REMOTION_MOTION fast-fails, safe copy staging, symlink/traversal blocks, collisions.
+def test_enriching_renderer_remotion_fast_fail_staging_and_collisions(tmp_path: Path) -> None:
+    """Guard against static/slug bypasses, symlinks, traversals, stale files, and collisions."""
+    from src.adapters.remotion_renderer_adapter import RemotionRendererAdapter
+    from src.ports.media_worker_port import VisualAssetResult
+
+    kit_dir = _REPO_ROOT / "lucidia_remotion_kit"
+    narr_wav = tmp_path / "narr.wav"
+    narr_wav.write_bytes(_fake_wav_bytes(1, 0.5))
+    pack = _make_pack()
+    al = _make_alignment()
+    cfg = MediaEnrichmentConfig(
+        enabled=True, enable_keyframes=True, enable_broll=True, enable_sfx=True
+    )
+
+    async def _run() -> None:
+        """Exercise pre-prepare_assets fast-fails and remotion_public staging invariants."""
+        # 1. StaticGuardError fast-fails BEFORE prepare_assets() runs (0 worker calls).
+        vis_guard = FakeVisualAssetPort()
+        vid_guard = FakeVideoGeneratorPort()
+        sfx_guard = FakeSfxGeneratorPort()
+        runner_guard = _FakeRemotionPipelineRunner()
+        rem_guard = RemotionRendererAdapter(runner=runner_guard, kit_dir=kit_dir)
+        wrapped_guard = EnrichingRendererAdapter(
+            inner=rem_guard,
+            enricher=StudioMediaEnricher(
+                cfg, visual_port=vis_guard, video_port=vid_guard, sfx_port=sfx_guard
+            ),
+        )
+        # Blocked TSX must abort prior to any image/video/SFX worker generation call.
+        with pytest.raises(StaticGuardError):
+            await wrapped_guard.render_scene(
+                "import { Video } from 'remotion';\nfetch('https://evil.example');\n",
+                _make_blueprint(style=VisualStyle.REMOTION_MOTION),
+                pack,
+                al,
+                str(narr_wav),
+                output_dir=str(tmp_path / "out_guard"),
+            )
+        assert vis_guard.calls == []
+        assert vid_guard.calls == []
+        assert sfx_guard.calls == []
+        assert runner_guard.commands == []
+
+        # 2. Unsafe blueprint.scene_id fast-fails with RenderError BEFORE prepare_assets().
+        # Traversal scene slugs must never reach prepare_assets() or subprocess execution.
+        with pytest.raises(RenderError, match="scene_id"):
+            await wrapped_guard.render_scene(
+                _VALID_REMOTION_TSX,
+                _make_blueprint(scene_id="../escape", style=VisualStyle.REMOTION_MOTION),
+                pack,
+                al,
+                str(narr_wav),
+                output_dir=str(tmp_path / "out_slug"),
+            )
+        assert vis_guard.calls == []
+        assert vid_guard.calls == []
+        assert sfx_guard.calls == []
+
+        # 3. Symlinked cue file and traversal basename are rejected during staging.
+        real_png = tmp_path / "real_asset.png"
+        real_png.write_bytes(_fake_png_bytes(7))
+        sym_png = tmp_path / "sym_asset.png"
+        sym_png.symlink_to(real_png)
+        # Construct symlinked and traversal-named results to verify staging containment.
+        sym_res = VisualAssetResult(
+            beat_id="b1_intro_hook",
+            image_path=str(sym_png),
+            mime_type="image/png",
+            width=1024,
+            height=576,
+            seed=1,
+            sha256="a" * 64,
+            model_name="fake-img",
+        )
+        trav_res = VisualAssetResult(
+            beat_id="b1_intro_hook",
+            image_path="..",
+            mime_type="image/png",
+            width=1024,
+            height=576,
+            seed=2,
+            sha256="b" * 64,
+            model_name="fake-img",
+        )
+        # Each unsafe asset path must fail with RenderError before launching Remotion.
+        for bad_res in (sym_res, trav_res):
+            bad_runner = _FakeRemotionPipelineRunner()
+            bad_rem = RemotionRendererAdapter(runner=bad_runner, kit_dir=kit_dir)
+            bad_wrapped = EnrichingRendererAdapter(
+                inner=bad_rem,
+                enricher=StudioMediaEnricher(
+                    MediaEnrichmentConfig(enabled=True, enable_keyframes=True),
+                    visual_port=FakeVisualAssetPort(outcomes=[bad_res]),
+                ),
+            )
+            with pytest.raises(RenderError):
+                await bad_wrapped.render_scene(
+                    _VALID_REMOTION_TSX,
+                    _make_blueprint(style=VisualStyle.REMOTION_MOTION),
+                    pack,
+                    al,
+                    str(narr_wav),
+                    output_dir=str(tmp_path / "out_bad_cue"),
+                )
+            assert bad_runner.commands == []
+
+        # 4. Copy staging cleans stale files and disambiguates basename collisions across cues.
+        src_a = tmp_path / "src_a" / "shared.png"
+        src_b = tmp_path / "src_b" / "shared.png"
+        src_a.parent.mkdir(parents=True, exist_ok=True)
+        src_b.parent.mkdir(parents=True, exist_ok=True)
+        bytes_a = _fake_png_bytes(10)
+        bytes_b = _fake_png_bytes(20)
+        src_a.write_bytes(bytes_a)
+        src_b.write_bytes(bytes_b)
+        # Both beats return different files sharing the identical basename "shared.png".
+        res_a = VisualAssetResult(
+            beat_id="b1_intro_hook",
+            image_path=str(src_a),
+            mime_type="image/png",
+            width=1024,
+            height=576,
+            seed=10,
+            sha256="c" * 64,
+            model_name="fake-img",
+        )
+        res_b = VisualAssetResult(
+            beat_id="b2_flow",
+            image_path=str(src_b),
+            mime_type="image/png",
+            width=1024,
+            height=576,
+            seed=20,
+            sha256="d" * 64,
+            model_name="fake-img",
+        )
+        out_col = tmp_path / "out_col"
+        work_col = (out_col / "scene-b3-1" / "fr-FR").resolve()
+        # Seed a stale artifact inside remotion_public/media to verify clean reset.
+        stale_file = work_col / "remotion_public" / "media" / "stale_old.png"
+        stale_file.parent.mkdir(parents=True, exist_ok=True)
+        stale_file.write_bytes(b"stale")
+
+        col_runner = _FakeRemotionPipelineRunner()
+        col_rem = RemotionRendererAdapter(runner=col_runner, kit_dir=kit_dir)
+        col_wrapped = EnrichingRendererAdapter(
+            inner=col_rem,
+            enricher=StudioMediaEnricher(
+                MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=False),
+                visual_port=FakeVisualAssetPort(outcomes=[res_a, res_b]),
+            ),
+        )
+        await col_wrapped.render_scene(
+            _VALID_REMOTION_TSX,
+            _make_blueprint(style=VisualStyle.REMOTION_MOTION),
+            pack,
+            al,
+            str(narr_wav),
+            output_dir=str(out_col),
+            preview_quality=True,
+        )
+        # Confirm stale files were removed and colliding basenames staged as unique copies.
+        assert not stale_file.exists()
+        props = json.loads((work_col / "input_props.json").read_text(encoding="utf-8"))
+        media_assets = props["mediaAssets"]
+        src1 = media_assets["b1_intro_hook"]["src"]
+        src2 = media_assets["b2_flow"]["src"]
+        assert src1.startswith("media/") and src2.startswith("media/")
+        assert src1 != src2
+        staged1 = work_col / "remotion_public" / src1
+        staged2 = work_col / "remotion_public" / src2
+        # Staged assets must be physical copies (never symlinks) matching original bytes.
+        assert staged1.is_file() and not staged1.is_symlink()
+        assert staged2.is_file() and not staged2.is_symlink()
+        assert staged1.read_bytes() == bytes_a
+        assert staged2.read_bytes() == bytes_b
+
+    asyncio.run(_run())
+
+
+# 14. Verify single-pass Remotion composition, dispatch, BGM preservation, SFX-only, and Manim.
+def test_enriching_renderer_remotion_native_single_pass_dispatch_bgm_and_sfx_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover StyleDispatch forwarding, zero overlay FFmpeg calls, BGM, SFX-only, and Manim."""
+    from src.adapters import _enriching_renderer_adapter as era_mod
+    from src.adapters import studio_media_enricher as sme_mod
+    from src.adapters.ffmpeg_postprod import AudioPostProdConfig
+    from src.adapters.manim_renderer_adapter import ManimRendererAdapter
+    from src.adapters.remotion_renderer_adapter import (
+        RemotionRendererAdapter,
+        StyleDispatchRendererAdapter,
+    )
+    from src.ports.studio_port import RenderResult
+    from src.studio.models import SceneArtifact
+
+    kit_dir = _REPO_ROOT / "lucidia_remotion_kit"
+    narr_wav = tmp_path / "narr.wav"
+    narr_wav.write_bytes(_fake_wav_bytes(1, 0.5))
+    bgm_wav = tmp_path / "bgm.wav"
+    bgm_wav.write_bytes(_fake_wav_bytes(9, 1.0))
+    pack = _make_pack()
+    al = _make_alignment()
+
+    async def _run() -> None:
+        """Run native dispatch, BGM preservation, SFX-only, dry-run, and Manim checks."""
+        # 1. Single-pass native composition through StyleDispatchRendererAdapter.remotion.
+        overlay_calls: list[str] = []
+
+        async def _forbid_overlay(*args: Any, **kwargs: Any) -> str:
+            """Fail test if post-render FFmpeg overlay compositor is invoked for Remotion."""
+            del args, kwargs
+            overlay_calls.append("compose_media_overlays")
+            raise AssertionError("compose_media_overlays must not run for REMOTION_MOTION")
+
+        async def _forbid_sfx_mux(*args: Any, **kwargs: Any) -> str:
+            """Fail test if post-render FFmpeg SFX mux is invoked for Remotion."""
+            del args, kwargs
+            overlay_calls.append("_mix_and_mux_sfx")
+            raise AssertionError("_mix_and_mux_sfx must not run for REMOTION_MOTION")
+
+        async def _forbid_refresh(*args: Any, **kwargs: Any) -> Any:
+            """Fail test if post-overlay QA refresh is invoked for Remotion."""
+            del args, kwargs
+            overlay_calls.append("_refresh_enriched_qa")
+            raise AssertionError("_refresh_enriched_qa must not run for REMOTION_MOTION")
+
+        # Poison post-render overlay/SFX/QA hooks to prove single-pass native composition.
+        monkeypatch.setattr(sme_mod, "compose_media_overlays", _forbid_overlay)
+        monkeypatch.setattr(sme_mod, "_mix_and_mux_sfx", _forbid_sfx_mux)
+        monkeypatch.setattr(era_mod, "_refresh_enriched_qa", _forbid_refresh)
+
+        dispatch_runner = _FakeRemotionPipelineRunner()
+        rem_inner = RemotionRendererAdapter(runner=dispatch_runner, kit_dir=kit_dir)
+        dispatcher = StyleDispatchRendererAdapter(manim=ManimRendererAdapter(), remotion=rem_inner)
+        wrapped_dispatch = EnrichingRendererAdapter(
+            inner=dispatcher,
+            enricher=StudioMediaEnricher(
+                MediaEnrichmentConfig(
+                    enabled=True, enable_keyframes=True, enable_broll=True, enable_sfx=True
+                ),
+                visual_port=FakeVisualAssetPort(),
+                video_port=FakeVideoGeneratorPort(),
+                sfx_port=FakeSfxGeneratorPort(),
+            ),
+        )
+        out_disp = tmp_path / "out_disp"
+        res_disp = await wrapped_dispatch.render_scene(
+            _VALID_REMOTION_TSX,
+            _make_blueprint(style=VisualStyle.REMOTION_MOTION),
+            pack,
+            al,
+            str(narr_wav),
+            output_dir=str(out_disp),
+            preview_quality=True,
+        )
+        # Confirm zero post-render FFmpeg overlay invocations and updated last_enrichment.
+        assert overlay_calls == []
+        assert not any("overlay=" in " ".join(cmd) for cmd in dispatch_runner.commands)
+        assert wrapped_dispatch.last_enrichment is not None
+        assert len(wrapped_dispatch.last_enrichment.overlay_cues) == 2
+        assert wrapped_dispatch.last_enrichment.composited_video_path == (
+            res_disp.artifact.final_mp4_path
+        )
+        # Verify relative mediaAssets, --public-dir, and SFX mix forwarded via dispatch.
+        work_disp = (out_disp / "scene-b3-1" / "fr-FR").resolve()
+        props_disp = json.loads((work_disp / "input_props.json").read_text(encoding="utf-8"))
+        assert props_disp["mediaAssets"]["b1_intro_hook"]["src"].startswith("media/")
+        assert props_disp["mediaAssets"]["b2_flow"]["src"].startswith("media/")
+        assert f"--public-dir={work_disp / 'remotion_public'}" in dispatch_runner.commands[0]
+        assert any("amix=inputs=" in " ".join(cmd) for cmd in dispatch_runner.commands)
+
+        # 2. Preserve RemotionRendererAdapter._postprod_config BGM when base=None, enable_sfx=False.
+        bgm_runner = _FakeRemotionPipelineRunner()
+        rem_bgm = RemotionRendererAdapter(
+            runner=bgm_runner,
+            kit_dir=kit_dir,
+            postprod_config=AudioPostProdConfig(bgm_path=str(bgm_wav)),
+        )
+        wrapped_bgm = EnrichingRendererAdapter(
+            inner=rem_bgm,
+            enricher=StudioMediaEnricher(
+                MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_sfx=False),
+                visual_port=FakeVisualAssetPort(),
+            ),
+            base_postprod_config=None,
+        )
+        await wrapped_bgm.render_scene(
+            _VALID_REMOTION_TSX,
+            _make_blueprint(style=VisualStyle.REMOTION_MOTION),
+            pack,
+            al,
+            str(narr_wav),
+            output_dir=str(tmp_path / "out_bgm"),
+            preview_quality=True,
+        )
+        # Adapter's preconfigured BGM path must remain active in FFmpeg post-production.
+        assert any(str(bgm_wav) in cmd for cmd in bgm_runner.commands)
+
+        # 3. SFX-only mode: media_assets=None, public_dir=None, postprod_config_override forwarded.
+        sfx_runner = _FakeRemotionPipelineRunner()
+        rem_sfx = RemotionRendererAdapter(runner=sfx_runner, kit_dir=kit_dir)
+        wrapped_sfx = EnrichingRendererAdapter(
+            inner=rem_sfx,
+            enricher=StudioMediaEnricher(
+                MediaEnrichmentConfig(
+                    enabled=True, enable_keyframes=False, enable_broll=False, enable_sfx=True
+                ),
+                sfx_port=FakeSfxGeneratorPort(),
+            ),
+        )
+        out_sfx = tmp_path / "out_sfx"
+        await wrapped_sfx.render_scene(
+            _VALID_REMOTION_TSX,
+            _make_blueprint(style=VisualStyle.REMOTION_MOTION),
+            pack,
+            al,
+            str(narr_wav),
+            output_dir=str(out_sfx),
+            preview_quality=True,
+        )
+        # SFX-only run omits mediaAssets and --public-dir while still mixing SFX cues.
+        work_sfx = (out_sfx / "scene-b3-1" / "fr-FR").resolve()
+        props_sfx = json.loads((work_sfx / "input_props.json").read_text(encoding="utf-8"))
+        assert "mediaAssets" not in props_sfx
+        assert not any(tok.startswith("--public-dir") for tok in sfx_runner.commands[0])
+        assert any("amix=inputs=" in " ".join(cmd) for cmd in sfx_runner.commands)
+
+        # 4. FakeRendererPort dry-run fallback works without polluting data/studio/renders/.
+        monkeypatch.chdir(tmp_path)
+        dry_wrapped = EnrichingRendererAdapter(
+            inner=FakeRendererPort(),
+            enricher=StudioMediaEnricher(
+                MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_sfx=True),
+                visual_port=FakeVisualAssetPort(default_dir=tmp_path / "dry_media"),
+                sfx_port=FakeSfxGeneratorPort(default_dir=tmp_path / "dry_media"),
+            ),
+            skip_compositing_on_dry_run=True,
+        )
+        dry_res = await dry_wrapped.render_scene(
+            _VALID_REMOTION_TSX,
+            _make_blueprint(style=VisualStyle.REMOTION_MOTION),
+            pack,
+            al,
+            str(narr_wav),
+        )
+        # Confirm dry-run returns REMOTION_MOTION result with zero CWD render dir pollution.
+        assert dry_res.artifact.visual_style == VisualStyle.REMOTION_MOTION
+        assert dry_wrapped.last_enrichment is not None
+        assert not (tmp_path / "data" / "studio" / "renders").exists()
+
+    asyncio.run(_run())
+
+    # 5. VisualStyle.MANIM_TECHNICAL still uses post-render FFmpeg compositing unchanged.
+    monkeypatch.undo()
+    manim_work = tmp_path / "out_manim" / "scene-b3-1" / "fr-FR"
+    manim_work.mkdir(parents=True, exist_ok=True)
+    base_manim_mp4 = manim_work / "base.mp4"
+    base_manim_mp4.write_bytes(b"manim-base-mp4")
+
+    class _ManimFileInner:
+        """Fake Manim inner renderer emitting an existing MP4 file."""
+
+        async def render_scene(
+            self,
+            source_code: str,
+            blueprint: SceneBlueprint,
+            script_pack: LocalizedScriptPack,
+            alignment: AlignmentTrack,
+            audio_path: str,
+            *,
+            output_dir: str | None = None,
+            preview_quality: bool | None = None,
+        ) -> RenderResult:
+            """Return synthetic Manim `RenderResult` referencing `base_manim_mp4`."""
+            del source_code, alignment, audio_path, output_dir, preview_quality
+            art = SceneArtifact(
+                scene_id=blueprint.scene_id,
+                locale=script_pack.locale,
+                visual_style=blueprint.visual_style,
+                source_code="ok",
+                preview_path=str(base_manim_mp4),
+                contact_sheet_path=str(manim_work / "old_sheet.png"),
+                final_mp4_path=str(base_manim_mp4),
+            )
+            return RenderResult(artifact=art, frame_telemetry=(), scene_duration_seconds=12.0)
+
+    manim_runner = _FakeRemotionPipelineRunner()
+    manim_wrapped = EnrichingRendererAdapter(
+        inner=_ManimFileInner(),
+        enricher=StudioMediaEnricher(
+            MediaEnrichmentConfig(enabled=True, enable_keyframes=True),
+            visual_port=FakeVisualAssetPort(),
+            compositor_runner=manim_runner,
+        ),
+    )
+    manim_res = asyncio.run(
+        manim_wrapped.render_scene(
+            "ok",
+            _make_blueprint(style=VisualStyle.MANIM_TECHNICAL),
+            pack,
+            al,
+            str(narr_wav),
+            output_dir=str(tmp_path / "out_manim"),
+            preview_quality=False,
+        )
+    )
+    # Confirm Manim still executes FFmpeg overlay filtergraph and refreshes QA sheet.
+    assert any("overlay=" in " ".join(cmd) for cmd in manim_runner.commands)
+    assert manim_res.artifact.contact_sheet_path is not None
+    assert manim_res.artifact.contact_sheet_path.endswith("_enriched_sheet.png")
+
+
+# 15. Regression tests for _stage_remotion_public_media symlink and 3-cue collision edge cases.
+def test_stage_remotion_public_media_rejects_internal_symlinks_and_nested_collisions(
+    tmp_path: Path,
+) -> None:
+    """Reject internal/dangling symlinks on staging dirs and prevent 3-cue overwrite collisions.
+
+    Args:
+        tmp_path: Pytest temporary directory for isolated staging workspaces.
+    """
+    from src.adapters._enriching_renderer_adapter import _stage_remotion_public_media
+    from src.ports.media_worker_port import MediaOverlayCue
+
+    # 1. Symlink at remotion_public pointing inside work_dir must be rejected before rmtree/copy.
+    work_sym = (tmp_path / "work_sym").resolve()
+    work_sym.mkdir(parents=True, exist_ok=True)
+    internal_target = work_sym / "internal_target"
+    internal_target.mkdir()
+    (work_sym / "remotion_public").symlink_to(internal_target)
+
+    src_ok = tmp_path / "asset.png"
+    src_ok.write_bytes(_fake_png_bytes(11))
+    cue_ok = MediaOverlayCue("b1_intro", "keyframe", str(src_ok), 0.0, 2.0)
+    with pytest.raises(RenderError, match="symlink"):
+        _stage_remotion_public_media(work_sym, (cue_ok,))
+
+    # 2. Disambiguating cue 3 to `a_shared.png` must not overwrite cue 2's `a_shared.png`.
+    work_col = (tmp_path / "work_col").resolve()
+    work_col.mkdir(parents=True, exist_ok=True)
+    f_x = tmp_path / "d1" / "shared.png"
+    f_y = tmp_path / "d2" / "a_shared.png"
+    f_a = tmp_path / "d3" / "shared.png"
+    for path, seed in ((f_x, 1), (f_y, 2), (f_a, 3)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(_fake_png_bytes(seed))
+
+    cues = (
+        MediaOverlayCue("x", "keyframe", str(f_x), 0.0, 1.0),
+        MediaOverlayCue("y", "keyframe", str(f_y), 1.0, 2.0),
+        MediaOverlayCue("a", "keyframe", str(f_a), 2.0, 3.0),
+    )
+    pub_dir, media_assets = _stage_remotion_public_media(work_col, cues)
+    assert pub_dir is not None
+    staged_srcs = [media_assets[b]["src"] for b in ("x", "y", "a")]
+    assert len(set(staged_srcs)) == 3
+    assert (pub_dir / media_assets["x"]["src"]).read_bytes() == _fake_png_bytes(1)
+    assert (pub_dir / media_assets["y"]["src"]).read_bytes() == _fake_png_bytes(2)
+    assert (pub_dir / media_assets["a"]["src"]).read_bytes() == _fake_png_bytes(3)

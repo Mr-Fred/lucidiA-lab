@@ -9,31 +9,44 @@ luma telemetry refresh so Gate A/B inspect the actual enriched frames) and
 from __future__ import annotations
 
 import argparse
+import inspect
 import logging
+import re
+import shutil
+import tempfile
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from src.adapters._media_enrichment_planner import MediaEnrichmentConfig
 from src.adapters.ffmpeg_frame_telemetry import (
+    append_blackdetect_telemetry,
     collect_gate_a_telemetry,
     compute_contact_sheet_plan,
 )
 from src.adapters.ffmpeg_media_finalizer import build_contact_sheet_cmd
 from src.adapters.ffmpeg_postprod import AudioPostProdConfig, PostProdRunner
 from src.adapters.manim_renderer_adapter import DefaultSubprocessRunner, build_scrubbed_env
+from src.adapters.remotion_renderer_adapter import RemotionRendererAdapter
+from src.curation.locale_policy import validate_bcp47_locale
+from src.ports.media_worker_port import MediaOverlayCue
 from src.ports.studio_port import (
     ArtifactStorePort,
     RendererPort,
     RenderResult,
     StudioBudgetGuardPort,
 )
+from src.studio import static_guard
 from src.studio.exceptions import RenderError
 from src.studio.locale_pack import LocalizedScriptPack
 from src.studio.models import AlignmentTrack, AspectProfile, SceneBlueprint, VisualStyle
 from src.studio.pixel_qa import FrameTelemetry
 
 _logger = logging.getLogger(__name__)
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+_SAFE_MEDIA_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALLOWED_PUBLIC_MEDIA_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".webp", ".mp4"})
 
 
 # Regenerate contact sheet PNG and Gate A luma telemetry from the enriched MP4.
@@ -117,7 +130,7 @@ async def _refresh_enriched_qa(
     if res.returncode != 0:
         telemetry_gray.unlink(missing_ok=True)
         raise RenderError(f"Enriched contact sheet failed (rc={res.returncode}): {res.stderr}")
-    # Merge refreshed luma/freeze hashes with any pre-existing mobject boxes.
+    # Merge refreshed luma/freeze hashes with pre-existing mobject boxes and blackdetect hits.
     frames = collect_gate_a_telemetry(
         work_dir=work_dir,
         scene_id=blueprint.scene_id,
@@ -127,7 +140,145 @@ async def _refresh_enriched_qa(
         duration_seconds=effective_dur,
         sample_times=None if plan.use_uniform_fps else plan.sample_times,
     )
+    frames = append_blackdetect_telemetry(frames, res.stderr or "")
     return str(sheet_png), frames
+
+
+# Validate Remotion inputs and resolve bounded workspace before calling media workers.
+def _prepare_remotion_context(
+    source_code: str,
+    blueprint: SceneBlueprint,
+    script_pack: LocalizedScriptPack,
+    audio_path: str,
+    output_dir: str | None,
+    remotion_target: Any,
+) -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+    """Fast-fail Remotion inputs and resolve a traversal-safe `work_dir`.
+
+    Args:
+        source_code: Candidate Remotion TSX scene source.
+        blueprint: Storyboard blueprint matching `source_code`.
+        script_pack: Localized script pack supplying the target locale.
+        audio_path: Path to synthesized narration audio.
+        output_dir: Optional bounded render root directory override.
+        remotion_target: Unwrapped Remotion renderer or fake double.
+
+    Returns:
+        Tuple of `(resolved_work_dir, optional_temp_dir_handle)`.
+
+    Raises:
+        StaticGuardError: If `source_code` fails Remotion static validation.
+        RenderError: If `audio_path`/`output_dir`/`scene_id` is invalid or escapes bounds.
+    """
+    # Enforce static JS/TS guard and input validation prior to worker invocation.
+    static_guard.validate_scene_source(source_code, VisualStyle.REMOTION_MOTION)
+    if not audio_path.strip():
+        raise RenderError("audio_path must not be blank.")
+    if _SAFE_SLUG_RE.fullmatch(blueprint.scene_id) is None or ".." in blueprint.scene_id:
+        raise RenderError(f"Unsafe scene_id for render workspace: {blueprint.scene_id!r}")
+    locale = validate_bcp47_locale(script_pack.locale)
+
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    if output_dir is not None:
+        cleaned_out = output_dir.strip()
+        if not cleaned_out:
+            raise RenderError("output_dir must not be blank.")
+        root_dir = Path(cleaned_out).resolve()
+    elif default_out := getattr(remotion_target, "_default_output_dir", None):
+        root_dir = Path(str(default_out).strip()).resolve()
+    else:
+        # Use an isolated temp workspace for FakeRendererPort dry-runs without default_output_dir.
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="lucidia_remotion_dry_")
+        root_dir = Path(tmp_ctx.name).resolve()
+
+    work_dir = (root_dir / blueprint.scene_id / locale).resolve()
+    if not work_dir.is_relative_to(root_dir):
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+        raise RenderError(f"Render workspace {work_dir} escapes root {root_dir}.")
+    return work_dir, tmp_ctx
+
+
+# Copy verified Track B visual cues into `<work_dir>/remotion_public/media/` without symlinks.
+def _stage_remotion_public_media(
+    work_dir: Path, overlay_cues: tuple[MediaOverlayCue, ...]
+) -> tuple[Path | None, dict[str, dict[str, Any]]]:
+    """Stage verified Track B visual assets for Remotion `staticFile()` serving.
+
+    Args:
+        work_dir: Traversal-safe per-scene workspace directory.
+        overlay_cues: Timed visual cues produced by `StudioMediaEnricher.prepare_assets`.
+
+    Returns:
+        Tuple of `(public_dir_or_none, media_assets_manifest_by_beat_id)`.
+
+    Raises:
+        RenderError: If any asset is a symlink, missing, unsafe, or escapes `work_dir`.
+    """
+    resolved_work = work_dir.resolve()
+    raw_public_dir = resolved_work / "remotion_public"
+    if raw_public_dir.is_symlink():
+        raise RenderError("Remotion public media directory must not be a symlink.")
+    public_dir = raw_public_dir.resolve()
+    if not public_dir.is_relative_to(resolved_work):
+        raise RenderError(f"Remotion public media directory escapes workspace {resolved_work}.")
+    raw_media_pub_dir = public_dir / "media"
+    if raw_media_pub_dir.is_symlink():
+        raise RenderError("Remotion public media directory must not be a symlink.")
+    media_pub_dir = raw_media_pub_dir.resolve()
+    if not media_pub_dir.is_relative_to(public_dir):
+        raise RenderError(f"Remotion public media directory escapes workspace {resolved_work}.")
+    # Clear stale staged files before copying current run cues (even for SFX-only runs).
+    if media_pub_dir.is_dir():
+        shutil.rmtree(media_pub_dir)
+    if not overlay_cues:
+        return None, {}
+
+    media_pub_dir.mkdir(parents=True, exist_ok=True)
+    media_assets: dict[str, dict[str, Any]] = {}
+    for cue in overlay_cues:
+        src_path = Path(cue.asset_path)
+        if src_path.is_symlink() or not src_path.is_file():
+            raise RenderError(
+                f"Remotion media cue asset must be a regular non-symlink file: {cue.asset_path!r}"
+            )
+        fname = src_path.name
+        if (
+            _SAFE_MEDIA_NAME_RE.fullmatch(fname) is None
+            or ".." in fname
+            or src_path.suffix.lower() not in _ALLOWED_PUBLIC_MEDIA_EXTS
+        ):
+            raise RenderError(f"Unsafe Remotion media filename or extension: {fname!r}")
+        staged_name = fname
+        dst_path = (media_pub_dir / staged_name).resolve()
+        # Disambiguate colliding basenames across cues using sanitized beat_id + counter.
+        if dst_path.exists():
+            safe_beat = re.sub(r"[^A-Za-z0-9._-]+", "_", cue.beat_id)
+            if _SAFE_MEDIA_NAME_RE.fullmatch(safe_beat) is None or ".." in safe_beat:
+                raise RenderError(f"Unsafe beat_id for Remotion media staging: {cue.beat_id!r}")
+            staged_name = f"{safe_beat}_{fname}"
+            if _SAFE_MEDIA_NAME_RE.fullmatch(staged_name) is None or len(staged_name) > 255:
+                raise RenderError(f"Unsafe staged Remotion media filename: {staged_name!r}")
+            dst_path = (media_pub_dir / staged_name).resolve()
+            counter = 2
+            while dst_path.exists():
+                staged_name = f"{safe_beat}_{counter}_{fname}"
+                if _SAFE_MEDIA_NAME_RE.fullmatch(staged_name) is None or len(staged_name) > 255:
+                    raise RenderError(f"Unsafe staged Remotion media filename: {staged_name!r}")
+                dst_path = (media_pub_dir / staged_name).resolve()
+                counter += 1
+        if not dst_path.is_relative_to(media_pub_dir):
+            raise RenderError(f"Staged Remotion media path {dst_path} escapes {media_pub_dir}.")
+        # Always copy bytes rather than symlinking so Chromium stays strictly sandboxed.
+        shutil.copyfile(src_path, dst_path)
+        media_assets[cue.beat_id] = {
+            "kind": cue.asset_kind,
+            "src": f"media/{staged_name}",
+            "mode": cue.mode,
+            "kenBurns": cue.ken_burns,
+            "opacity": cue.opacity,
+        }
+    return public_dir, media_assets
 
 
 # Decorating RendererPort applying opt-in Track B enrichment strictly post-render.
@@ -205,6 +356,85 @@ class EnrichingRendererAdapter:
             return fps, (720, 1280) if is_portrait else (1280, 720)
         return fps, (480, 854) if is_portrait else (854, 480)
 
+    async def _render_remotion_enriched(
+        self,
+        source_code: str,
+        blueprint: SceneBlueprint,
+        script_pack: LocalizedScriptPack,
+        alignment: AlignmentTrack,
+        audio_path: str,
+        *,
+        output_dir: str | None = None,
+        preview_quality: bool | None = None,
+    ) -> RenderResult:
+        """Prepare Track B assets, stage public media, and render natively via Remotion.
+
+        Args:
+            source_code: Statically validated Remotion TSX scene script.
+            blueprint: Storyboard blueprint matching `source_code`.
+            script_pack: Localized script pack for the target locale.
+            alignment: Monotonic word/beat alignment track.
+            audio_path: Narration WAV path.
+            output_dir: Optional bounded render workspace root.
+            preview_quality: Optional quality toggle (`True` preview, `False` final).
+
+        Returns:
+            `RenderResult` produced natively by Remotion and shared FFmpeg finalizer.
+        """
+        # Unwrap StyleDispatchRendererAdapter so native Remotion props can be forwarded directly.
+        remotion_target: Any = getattr(self._inner, "remotion", self._inner)
+        work_dir, tmp_ctx = _prepare_remotion_context(
+            source_code, blueprint, script_pack, audio_path, output_dir, remotion_target
+        )
+        try:
+            base_cfg = self._base_postprod_config or getattr(
+                remotion_target, "_postprod_config", None
+            )
+            prep = await self._enricher.prepare_assets(
+                blueprint,
+                alignment,
+                output_dir=str((work_dir / "media").resolve()),
+                base_postprod_config=base_cfg,
+            )
+            public_dir, media_assets = _stage_remotion_public_media(work_dir, prep.overlay_cues)
+            postprod_override = (
+                prep.postprod_config if (prep.sfx_results or base_cfg is not None) else None
+            )
+            # Fall back to standard inner RendererPort for dry-run doubles lacking native kwargs.
+            supports_native = isinstance(remotion_target, RemotionRendererAdapter) or (
+                "media_assets" in inspect.signature(remotion_target.render_scene).parameters
+            )
+            if supports_native:
+                rendered: RenderResult = await remotion_target.render_scene(
+                    source_code,
+                    blueprint,
+                    script_pack,
+                    alignment,
+                    audio_path,
+                    output_dir=output_dir,
+                    preview_quality=preview_quality,
+                    media_assets=media_assets or None,
+                    public_dir=public_dir if media_assets else None,
+                    postprod_config_override=postprod_override,
+                )
+            else:
+                rendered = await self._inner.render_scene(
+                    source_code,
+                    blueprint,
+                    script_pack,
+                    alignment,
+                    audio_path,
+                    output_dir=output_dir,
+                    preview_quality=preview_quality,
+                )
+            self.last_enrichment = replace(
+                prep, composited_video_path=rendered.artifact.final_mp4_path or ""
+            )
+            return rendered
+        finally:
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
+
     async def render_scene(
         self,
         source_code: str,
@@ -230,6 +460,21 @@ class EnrichingRendererAdapter:
         Returns:
             `RenderResult` updated with enriched MP4 path and refreshed QA artifacts.
         """
+        # Route active Remotion Track B enrichment natively into Remotion props + public dir.
+        if (
+            blueprint.visual_style == VisualStyle.REMOTION_MOTION
+            and self._enricher.config.has_active_modalities
+        ):
+            return await self._render_remotion_enriched(
+                source_code,
+                blueprint,
+                script_pack,
+                alignment,
+                audio_path,
+                output_dir=output_dir,
+                preview_quality=preview_quality,
+            )
+
         # Fast-fail on invalid scene code before invoking any diffusion worker.
         base = await self._inner.render_scene(
             source_code,

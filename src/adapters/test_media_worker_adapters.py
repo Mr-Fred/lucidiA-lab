@@ -662,6 +662,13 @@ def test_ffmpeg_broll_compositor_and_sfx_merge(
     assert "zoompan=z='min(1+0.08*on/150,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'" in fc
     assert "d=150:s=1920x1080:fps=60,setpts=PTS+1.5/TB" in fc
     assert "overlay=x=1376:y=56:enable='between(t,4.5,6.5)'" in fc
+    # Looped overlays cap with `:shortest=1`; finite Ken Burns omits it and global flag is gone.
+    assert "enable='between(t,1.5,4)':eof_action=pass[v1]" in fc
+    assert "enable='between(t,4.5,6.5)':eof_action=pass:shortest=1[v2]" in fc
+    assert "-shortest" not in args
+    assert args[args.index("-colorspace") + 1] == "bt709"
+    assert args[args.index("-color_primaries") + 1] == "bt709"
+    assert args[args.index("-color_trc") + 1] == "bt709"
     assert "colorchannelmixer=aa=0.85" in fc and "colorchannelmixer=aa=0.35" in fc
     assert "0:a?" in args and "copy" in args
     assert "0:s?" in args and "-c:s" in args

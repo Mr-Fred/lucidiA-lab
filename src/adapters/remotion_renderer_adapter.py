@@ -15,10 +15,16 @@ import logging
 import math
 import re
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from lucidia_manim_kit.layout import srt_from_alignment
-from src.adapters.ffmpeg_media_finalizer import atomic_write_text, finalize_rendered_media
+from src.adapters.ffmpeg_media_finalizer import (
+    atomic_write_text,
+    finalize_rendered_media,
+    probe_wav_duration_seconds,
+)
 from src.adapters.ffmpeg_postprod import AudioPostProdConfig, VideoDeliveryConfig
 from src.adapters.manim_renderer_adapter import (
     DefaultSubprocessRunner,
@@ -241,6 +247,9 @@ class RemotionRendererAdapter:
         *,
         output_dir: str | None = None,
         preview_quality: bool | None = None,
+        media_assets: Mapping[str, Mapping[str, Any]] | None = None,
+        public_dir: Path | None = None,
+        postprod_config_override: AudioPostProdConfig | None = None,
     ) -> RenderResult:
         """Validate, render via Remotion CLI, and finalize via shared FFmpeg pipeline.
 
@@ -252,6 +261,9 @@ class RemotionRendererAdapter:
             audio_path: Path to the synthesized narration audio file.
             output_dir: Optional bounded root directory for scene artifacts.
             preview_quality: Optional override (`True` preview `15fps`/`--scale=0.5`, else `60fps`).
+            media_assets: Optional per-beat Track B asset manifest injected via `input_props.json`.
+            public_dir: Optional Remotion `--public-dir` directory strictly inside `work_dir`.
+            postprod_config_override: Optional per-run audio post-production override.
 
         Returns:
             `RenderResult` carrying `SceneArtifact`, Gate A telemetry, and durations.
@@ -279,6 +291,14 @@ class RemotionRendererAdapter:
         work_dir = (root_dir / blueprint.scene_id / locale).resolve()
         if not work_dir.is_relative_to(root_dir):
             raise RenderError(f"Render workspace {work_dir} escapes root {root_dir}.")
+        # Validate optional --public-dir containment inside work_dir before staging.
+        resolved_pub: Path | None = None
+        if public_dir is not None:
+            resolved_pub = public_dir.resolve()
+            if not resolved_pub.is_relative_to(work_dir):
+                raise RenderError(
+                    f"Remotion public_dir {resolved_pub} escapes workspace {work_dir}."
+                )
 
         # Render preview at 15fps half-scale and final promoted output at 60fps full-res.
         use_preview = self._preview_quality if preview_quality is None else preview_quality
@@ -300,7 +320,12 @@ class RemotionRendererAdapter:
             else srt_from_alignment(alignment)
         )
         srt_path = atomic_write_text(work_dir / "captions.srt", work_dir, srt_text)
-        props_payload = {
+        alignment_payload = alignment.model_dump(mode="json")
+        # Extend Remotion metadata duration when actual WAV audio exceeds alignment end time.
+        wav_dur = probe_wav_duration_seconds(audio_path.strip())
+        if wav_dur is not None and wav_dur > float(alignment_payload["total_duration_seconds"]):
+            alignment_payload["total_duration_seconds"] = wav_dur
+        props_payload: dict[str, Any] = {
             "sceneId": blueprint.scene_id,
             "locale": locale,
             "direction": script_pack.script_direction,
@@ -310,9 +335,12 @@ class RemotionRendererAdapter:
             "palette": self._palette,
             "attributionFooter": script_pack.cc_by_attribution_footer,
             "strings": dict(script_pack.strings),
-            "alignment": alignment.model_dump(mode="json"),
+            "alignment": alignment_payload,
             "fps": fps,
         }
+        # Inject native Track B media asset descriptors only when present.
+        if media_assets:
+            props_payload["mediaAssets"] = {str(k): dict(v) for k, v in media_assets.items()}
         props_path = atomic_write_text(
             work_dir / "input_props.json",
             work_dir,
@@ -343,6 +371,8 @@ class RemotionRendererAdapter:
             argv.append(f"--gl={self._gl_backend}")
         if use_preview:
             argv.append("--scale=0.5")
+        if resolved_pub is not None and resolved_pub.is_dir():
+            argv.append(f"--public-dir={resolved_pub}")
 
         # Run Remotion inside kit_dir so node_modules resolves deterministically.
         render_cwd = self._kit_dir if self._kit_dir.is_dir() else work_dir
@@ -368,7 +398,7 @@ class RemotionRendererAdapter:
             srt_path=srt_path,
             srt_text=srt_text,
             luma_size=luma_size,
-            postprod_config=self._postprod_config,
+            postprod_config=postprod_config_override or self._postprod_config,
             delivery_config=self._delivery_config,
             runner=self._runner,
             env=env,

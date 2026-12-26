@@ -107,7 +107,8 @@ def _fmt_num(value: float) -> str:
 class AudioPostProdConfig:
     """Immutable configuration for EBU R128 `loudnorm`, BGM ducking, and SFX mixing."""
 
-    target_lufs: float = -16.0
+    # Default to YouTube broadcast target loudness (-14 LUFS) with -1.5 dBTP headroom.
+    target_lufs: float = -14.0
     true_peak_db: float = -1.5
     lra: float = 11.0
     bgm_path: str | None = None
@@ -160,7 +161,7 @@ def build_loudnorm_filter(config: AudioPostProdConfig | None = None) -> str:
     """Return the FFmpeg `loudnorm` filter expression for `config`.
 
     Args:
-        config: Optional `AudioPostProdConfig` (defaults to `-16 LUFS / -1.5 dBTP / 11 LRA`).
+        config: Optional `AudioPostProdConfig` (defaults to `-14 LUFS / -1.5 dBTP / 11 LRA`).
 
     Returns:
         FFmpeg `loudnorm=...` audio filter string.
@@ -253,11 +254,11 @@ def build_postprod_ffmpeg_args(
         filters.append(f"[mixed]{loudnorm_expr}[out]")
         argv.extend(["-filter_complex", ";".join(filters), "-map", "[out]"])
 
-    # Select PCM16 for intermediate WAV staging or AAC for compressed audio targets at 48 kHz.
+    # Select stereo PCM16 for WAV staging or stereo AAC for compressed targets at 48 kHz.
     codec_args = (
-        ["-c:a", "pcm_s16le", "-ar", "48000"]
+        ["-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000"]
         if out_path.suffix.lower() == ".wav"
-        else ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+        else ["-c:a", "aac", "-ac", "2", "-b:a", "192k", "-ar", "48000"]
     )
     return [*argv, *codec_args, str(out_path)]
 
@@ -498,6 +499,7 @@ def build_video_encoding_args(config: VideoDeliveryConfig | None = None) -> list
         List of explicit FFmpeg CLI arguments for video/audio encoding.
     """
     cfg = config or VideoDeliveryConfig()
+    # Tag HD BT.709 colorimetry explicitly so players never default to legacy SD bt470bg.
     if cfg.encoding_profile == "data_saver":
         # Tuned for crisp flat vector animation at low mobile bandwidth (~<= 900 kbps).
         return [
@@ -507,6 +509,12 @@ def build_video_encoding_args(config: VideoDeliveryConfig | None = None) -> list
             "main",
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-preset",
             "medium",
             "-tune",
@@ -521,6 +529,8 @@ def build_video_encoding_args(config: VideoDeliveryConfig | None = None) -> list
             "+faststart",
             "-c:a",
             "aac",
+            "-ac",
+            "2",
             "-b:a",
             "96k",
             "-ar",
@@ -531,10 +541,18 @@ def build_video_encoding_args(config: VideoDeliveryConfig | None = None) -> list
         "libx264",
         "-pix_fmt",
         "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
         "-movflags",
         "+faststart",
         "-c:a",
         "aac",
+        "-ac",
+        "2",
         "-ar",
         "48000",
     ]

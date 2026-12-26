@@ -12,12 +12,14 @@ import logging
 import math
 import os
 import tempfile
+import wave
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
 from src.adapters.ffmpeg_frame_telemetry import (
     ContactSheetPlan,
+    append_blackdetect_telemetry,
     collect_gate_a_telemetry,
     compute_contact_sheet_plan,
 )
@@ -63,6 +65,27 @@ class _FinalizerRunner(Protocol):
             Subprocess result carrying `returncode`, `stdout`, and `stderr`.
         """
         ...
+
+
+# Probe local PCM WAV duration without spawning an extra ffprobe subprocess.
+def probe_wav_duration_seconds(path: str | Path) -> float | None:
+    """Return exact duration in seconds for a valid local PCM WAV file, or `None`.
+
+    Args:
+        path: Local filesystem path to a candidate WAV audio file.
+
+    Returns:
+        Positive duration in seconds rounded to 6 decimals, or `None` if unavailable/invalid.
+    """
+    try:
+        with wave.open(str(path), "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+    except (OSError, wave.Error, EOFError):
+        return None
+    if frames <= 0 or rate <= 0:
+        return None
+    return round(frames / float(rate), 6)
 
 
 # Atomic UTF-8 writer verifying containment inside the per-scene workspace root.
@@ -158,6 +181,12 @@ def build_contact_sheet_cmd(
             "-f",
             "rawvideo",
             str(telemetry_gray),
+            "-vf",
+            "blackdetect=d=0.25:pix_th=0.10",
+            "-an",
+            "-f",
+            "null",
+            "-",
         ]
 
     # Select one frame at each beat midpoint timestamp using non-repeating edge triggers.
@@ -197,6 +226,12 @@ def build_contact_sheet_cmd(
         "-f",
         "rawvideo",
         str(telemetry_gray),
+        "-vf",
+        "blackdetect=d=0.25:pix_th=0.10",
+        "-an",
+        "-f",
+        "null",
+        "-",
     ]
 
 
@@ -306,7 +341,9 @@ async def finalize_rendered_media(
     mux_cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
     if has_srt:
         mux_cmd.extend(["-map", "2:s:0"])
-    target_dur = float(alignment.total_duration_seconds)
+    # Extend video target duration to cover the actual WAV length so speech is never cut.
+    probed_audio_dur = probe_wav_duration_seconds(mux_audio_path)
+    target_dur = max(float(alignment.total_duration_seconds), probed_audio_dur or 0.0)
     pad_delta = round(target_dur - video_dur, 6)
     fitted_overshoot = False
     vf_filters: list[str] = []
@@ -389,7 +426,7 @@ async def finalize_rendered_media(
         telemetry_gray.unlink(missing_ok=True)
         raise RenderError(f"ffmpeg sheet failed (rc={sheet_res.returncode}): {sheet_res.stderr}")
 
-    # Merge FFmpeg luma/freeze hashes with timestamp-aligned mobject boxes when present.
+    # Merge FFmpeg luma/freeze hashes with timestamp-aligned mobject boxes and blackdetect hits.
     frames = collect_gate_a_telemetry(
         work_dir=work_dir,
         scene_id=blueprint.scene_id,
@@ -399,6 +436,7 @@ async def finalize_rendered_media(
         duration_seconds=float(effective_dur),
         sample_times=None if plan.use_uniform_fps else plan.sample_times,
     )
+    frames = append_blackdetect_telemetry(frames, sheet_res.stderr or "")
     # Package final artifact metadata alongside sampled Gate A telemetry frames.
     artifact = SceneArtifact(
         scene_id=blueprint.scene_id,
@@ -423,4 +461,5 @@ __all__ = [
     "atomic_write_text",
     "build_contact_sheet_cmd",
     "finalize_rendered_media",
+    "probe_wav_duration_seconds",
 ]

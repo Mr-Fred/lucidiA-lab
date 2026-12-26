@@ -6,7 +6,15 @@
 import React from "react";
 import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import {
+  BackdropMediaLayer,
+  CutawayMediaPanel,
+  MediaAssetsContext,
+  SplitMediaPanel,
+  resolveBeatMedia,
+} from "./MediaLayer";
+import {
   AspectProfile,
+  BeatMediaAsset,
   LucidiaPalette,
   SAFE_ZONES,
   ScriptDirection,
@@ -21,6 +29,7 @@ export interface StageFrameProps {
   readonly header?: string;
   readonly progress: number;
   readonly attributionFooter: string;
+  readonly beatMedia?: BeatMediaAsset;
   readonly children: React.ReactNode;
 }
 
@@ -35,14 +44,18 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   header,
   progress,
   attributionFooter,
+  beatMedia,
   children,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
+  const mediaCtx = React.useContext(MediaAssetsContext);
   const safe = SAFE_ZONES[aspectProfile];
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   // Clamp normalized progress so bar width never overflows or reverses.
   const clampedProgress = Math.min(1, Math.max(0, progress));
+  // Resolve explicit or context-matched media asset for the active beat.
+  const activeMedia = resolveBeatMedia(beatMedia, clampedProgress, mediaCtx);
 
   // Lift progress bar & footer inside Gate A's 4% safe margin (and clear Shorts UI in 9:16).
   const bottomChromeOffset = isPortrait
@@ -71,11 +84,17 @@ export const StageFrame: React.FC<StageFrameProps> = ({
         overflow: "hidden",
       }}
     >
+      {/* Full-bleed backdrop media & legibility scrim sitting underneath foreground chrome */}
+      {activeMedia?.mode === "backdrop" ? (
+        <BackdropMediaLayer asset={activeMedia} palette={palette} />
+      ) : null}
+
       {/* Safe-zone content container keeping visuals clear of header and footer chrome */}
       <div
         style={{
           position: "absolute",
           inset: 0,
+          zIndex: 2,
           display: "flex",
           flexDirection: "column",
           paddingLeft: safe.paddingX,
@@ -122,24 +141,76 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           </div>
         ) : null}
 
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            justifyContent: "center",
-            alignItems: "stretch",
-            minHeight: 0,
-          }}
-        >
-          {children}
-        </div>
+        {activeMedia?.mode === "pip_card" ? (
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: isPortrait ? "column" : "row",
+              gap: isPortrait ? 28 : 36,
+              minHeight: 0,
+            }}
+          >
+            <div
+              style={{
+                flex: isPortrait ? "1 1 56%" : "1.25 1 0%",
+                minWidth: 0,
+                minHeight: 0,
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "center",
+                ...(isPortrait ? { width: "100%" } : {}),
+              }}
+            >
+              {children}
+            </div>
+            <div
+              style={{
+                flex: isPortrait ? "0 0 40%" : "0.85 1 0%",
+                minWidth: 0,
+                minHeight: 0,
+                ...(isPortrait ? { width: "100%" } : {}),
+              }}
+            >
+              <SplitMediaPanel
+                asset={activeMedia}
+                palette={palette}
+                aspectProfile={aspectProfile}
+                direction={direction}
+              />
+            </div>
+          </div>
+        ) : activeMedia?.mode === "cutaway" ? (
+          <div
+            style={{
+              flex: 1,
+              width: "100%",
+              minHeight: 0,
+            }}
+          >
+            <CutawayMediaPanel asset={activeMedia} palette={palette} />
+          </div>
+        ) : (
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "center",
+              alignItems: "stretch",
+              minHeight: 0,
+            }}
+          >
+            {children}
+          </div>
+        )}
       </div>
 
       {/* Monotonic progress track inset within horizontal safe margins */}
       <div
         style={{
           position: "absolute",
+          zIndex: 2,
           left: safe.paddingX,
           right: safe.paddingX,
           bottom: progressBottom,
@@ -162,6 +233,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
       <div
         style={{
           position: "absolute",
+          zIndex: 2,
           left: safe.paddingX,
           right: safe.paddingX,
           bottom: footerBottom,

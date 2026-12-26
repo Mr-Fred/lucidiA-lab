@@ -50,6 +50,7 @@ export type {
   AlignmentTrack,
   AspectProfile,
   BeatClock,
+  BeatMediaAsset,
   BeatSpan,
   LucidiaPalette,
   SceneInputProps,
