@@ -1057,6 +1057,7 @@ def test_audit_hardening_cues_sessions_mux_guards_and_aclose(tmp_path: Path) -> 
 
         sanitized = _derive_scene_session_id("///brief:a", "scene/1")
         assert re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", sanitized)
+        assert ".." not in _derive_scene_session_id("a..b", "c..d")
 
         # Default session_id isolates distinct scenes using AdkArtifactStoreAdapter-safe IDs.
         store = FakeArtifactStorePort()
@@ -1150,6 +1151,7 @@ def test_audit_hardening_cues_sessions_mux_guards_and_aclose(tmp_path: Path) -> 
         assert enriched_res.artifact.contact_sheet_path is not None
         assert enriched_res.artifact.contact_sheet_path.endswith("_enriched_sheet.png")
         assert len(enriched_res.frame_telemetry) >= 1
+        assert len(sheet_runner.commands) == 2
 
         # Public StudioGraphOrchestrator.aclose() delegates cleanly to renderer.aclose().
         closed: list[bool] = []

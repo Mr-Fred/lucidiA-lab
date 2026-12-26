@@ -63,6 +63,7 @@ _LEADING_NON_ALNUM_RE = re.compile(r"^[^A-Za-z0-9]+")
 def _derive_scene_session_id(brief_id: str, scene_id: str) -> str:
     """Build a sanitized, scene-isolated artifact session identifier (`<= 128` chars)."""
     raw = _SAFE_SESSION_CHARS_RE.sub("_", f"{brief_id}__{scene_id}")
+    raw = re.sub(r"\.{2,}", "_", raw)
     cleaned = _LEADING_NON_ALNUM_RE.sub("", raw) or "s"
     return cleaned[:128]
 

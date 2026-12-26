@@ -112,7 +112,7 @@ async def _refresh_enriched_qa(
             include_drawtext=False,
         )
         # Execute contact sheet extraction inside bounded work_dir with scrubbed env.
-    res = await runner.run(cmd, cwd=work_dir.resolve(), env=env, timeout_seconds=60.0)
+        res = await runner.run(cmd, cwd=work_dir.resolve(), env=env, timeout_seconds=60.0)
     # Fail closed if both labeled and label-free contact sheet runs failed.
     if res.returncode != 0:
         telemetry_gray.unlink(missing_ok=True)
