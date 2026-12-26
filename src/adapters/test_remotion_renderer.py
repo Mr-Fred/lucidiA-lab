@@ -13,7 +13,7 @@ import pytest
 import lucidia_tool
 from src.adapters.fakes.fake_ports import FakeStorage
 from src.adapters.fakes.fake_studio_ports import FakeSceneCoderPort
-from src.adapters.ffmpeg_postprod import VideoDeliveryConfig
+from src.adapters.ffmpeg_postprod import AudioPostProdConfig, VideoDeliveryConfig
 from src.adapters.manim_renderer_adapter import (
     SAFE_SUBPROCESS_ENV_KEYS,
     ManimRendererAdapter,
@@ -450,3 +450,115 @@ def test_style_dispatch_cli_fake_tsx_and_colab_notebook() -> None:
     assert "left: 0" not in stage_tsx and "right: 0" not in stage_tsx
     assert "left: safe.paddingX" in stage_tsx and "right: safe.paddingX" in stage_tsx
     assert "Math.max(96," in stage_tsx and ": 60;" in stage_tsx
+
+
+# Confirm media_assets, bounded public_dir, and postprod_config_override forwarding.
+def test_remotion_renderer_media_assets_public_dir_and_postprod_override(tmp_path: Path) -> None:
+    """Verify `mediaAssets` JSON serialization, `public_dir` bounds, and postprod override."""
+    kit_dir = _REPO_ROOT / "lucidia_remotion_kit"
+    out_root = tmp_path / "out"
+    audio_file = tmp_path / "narration.wav"
+    audio_file.write_bytes(b"wav")
+    sfx_wav = tmp_path / "chime.wav"
+    sfx_wav.write_bytes(b"sfx-wav")
+    bp, pack, track = _make_fixtures(scene_id="rem-media-01")
+    work_dir = (out_root / bp.scene_id / pack.locale).resolve()
+
+    # 1. None and empty {} media_assets omit `"mediaAssets"` and `--public-dir`.
+    empty_options: tuple[Mapping[str, Mapping[str, object]] | None, ...] = (None, {})
+    for empty_media in empty_options:
+        runner_empty = _FakeRemotionRunner()
+        adp_empty = RemotionRendererAdapter(runner=runner_empty, kit_dir=kit_dir)
+        asyncio.run(
+            adp_empty.render_scene(
+                _VALID_TSX,
+                bp,
+                pack,
+                track,
+                str(audio_file),
+                output_dir=str(out_root),
+                preview_quality=True,
+                media_assets=empty_media,
+                public_dir=None,
+            )
+        )
+        props = json.loads((work_dir / "input_props.json").read_text(encoding="utf-8"))
+        assert "mediaAssets" not in props
+        assert not any(tok.startswith("--public-dir") for tok in runner_empty.calls[0][0])
+
+    # 2. Non-empty media_assets + existing public_dir inside work_dir serialize + forward flags.
+    pub_dir = work_dir / "remotion_public"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    media_assets = {
+        "b1_intro": {
+            "kind": "keyframe",
+            "src": "media/keyframe_b1_intro.png",
+            "mode": "backdrop",
+            "kenBurns": True,
+            "opacity": 0.38,
+        }
+    }
+    runner_ok = _FakeRemotionRunner()
+    adp_ok = RemotionRendererAdapter(runner=runner_ok, kit_dir=kit_dir)
+    asyncio.run(
+        adp_ok.render_scene(
+            _VALID_TSX,
+            bp,
+            pack,
+            track,
+            str(audio_file),
+            output_dir=str(out_root),
+            preview_quality=True,
+            media_assets=media_assets,
+            public_dir=pub_dir,
+        )
+    )
+    props_ok = json.loads((work_dir / "input_props.json").read_text(encoding="utf-8"))
+    assert props_ok["mediaAssets"] == media_assets
+    assert f"--public-dir={pub_dir.resolve()}" in runner_ok.calls[0][0]
+
+    # 3. public_dir escaping work_dir (sibling or traversal) fails closed with RenderError.
+    outside_pub = tmp_path / "outside_pub"
+    outside_pub.mkdir(parents=True, exist_ok=True)
+    traversal_pub = work_dir / ".." / "outside_pub"
+    for bad_pub in (outside_pub, traversal_pub):
+        runner_bad = _FakeRemotionRunner()
+        adp_bad = RemotionRendererAdapter(runner=runner_bad, kit_dir=kit_dir)
+        with pytest.raises(RenderError):
+            asyncio.run(
+                adp_bad.render_scene(
+                    _VALID_TSX,
+                    bp,
+                    pack,
+                    track,
+                    str(audio_file),
+                    output_dir=str(out_root),
+                    preview_quality=True,
+                    public_dir=bad_pub,
+                )
+            )
+        assert runner_bad.calls == []
+
+    # 4. postprod_config_override forwards custom SFX/loudnorm config to finalize_rendered_media.
+    override_cfg = AudioPostProdConfig(target_lufs=-14.0, sfx_events=((str(sfx_wav), 0.5),))
+    runner_ov = _FakeRemotionRunner()
+    adp_ov = RemotionRendererAdapter(runner=runner_ov, kit_dir=kit_dir)
+    asyncio.run(
+        adp_ov.render_scene(
+            _VALID_TSX,
+            bp,
+            pack,
+            track,
+            str(audio_file),
+            output_dir=str(out_root),
+            preview_quality=True,
+            postprod_config_override=override_cfg,
+        )
+    )
+    # Expect dedicated postprocess_audio FFmpeg step containing the override SFX and -14 LUFS.
+    assert any(
+        "amix=inputs=2" in " ".join(cmd)
+        and str(sfx_wav) in cmd
+        and "loudnorm=I=-14" in " ".join(cmd)
+        for cmd, _, _, _ in runner_ov.calls
+    )
