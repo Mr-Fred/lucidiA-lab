@@ -41,6 +41,7 @@ from src.adapters.remotion_renderer_adapter import (
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
 from src.adapters.studio_llm_adapter import StudioLlmAdapter
+from src.adapters.studio_media_enricher import build_enriching_renderer_from_cli
 from src.curation.exceptions import LucidiaError, SchemaValidationError
 from src.curation.locale_policy import resolve_target_locales
 from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
@@ -256,19 +257,26 @@ def _build_studio_orchestrator(
     routing = get_model_routing_profile(args.profile)
     # Return fake ports in dry-run mode so offline smoke runs touch zero APIs.
     if args.dry_run_studio:
+        dry_store = artifact_store or FakeArtifactStorePort()
+        dry_renderer = build_enriching_renderer_from_cli(
+            args,
+            FakeRendererPort(),
+            dry_run=True,
+            artifact_store=dry_store,
+        )
         return StudioGraphOrchestrator(
             routing=routing,
             script_port=FakeScriptSynthesisPort(),
             tts_port=FakeTtsPort(),
             transcription_port=_seed_dry_run_asr(state),
             coder_port=FakeSceneCoderPort(),
-            renderer_port=FakeRendererPort(),
+            renderer_port=dry_renderer,
             vision_port=FakeVisionCriticPort(),
             budget_guard=None,
             billing_month_fn=month_fn,
             allow_soft_override=bool(args.allow_soft_override),
             session_service=session_service,
-            artifact_store=artifact_store or FakeArtifactStorePort(),
+            artifact_store=dry_store,
         )
     # Wire concrete Phase 2 adapters, active framework backend, and MonthlyBudgetGuard.
     budget_guard = MonthlyBudgetGuard(repo)
@@ -305,6 +313,29 @@ def _build_studio_orchestrator(
     )
     art_loc = getattr(args, "artifacts_dir", "data/studio/artifacts") or "data/studio/artifacts"
     store = artifact_store or _open_artifact_store(art_loc)
+    base_renderer = StyleDispatchRendererAdapter(
+        manim=ManimRendererAdapter(
+            preview_flag=preview_flag,
+            postprod_config=postprod_cfg,
+            delivery_config=delivery_cfg,
+        ),
+        remotion=RemotionRendererAdapter(
+            postprod_config=postprod_cfg,
+            delivery_config=delivery_cfg,
+        ),
+    )
+    # Decorate renderer only when Track B CLI flags are explicitly enabled.
+    renderer = build_enriching_renderer_from_cli(
+        args,
+        base_renderer,
+        dry_run=False,
+        artifact_store=store,
+        base_postprod_config=postprod_cfg,
+        storage=repo,
+        budget_guard=budget_guard,
+        billing_month_fn=month_fn,
+        allow_soft_override=allow_soft,
+    )
     return StudioGraphOrchestrator(
         routing=routing,
         script_port=llm_adapter,
@@ -313,17 +344,7 @@ def _build_studio_orchestrator(
         ),
         transcription_port=LocalFasterWhisperAdapter(),
         coder_port=llm_adapter,
-        renderer_port=StyleDispatchRendererAdapter(
-            manim=ManimRendererAdapter(
-                preview_flag=preview_flag,
-                postprod_config=postprod_cfg,
-                delivery_config=delivery_cfg,
-            ),
-            remotion=RemotionRendererAdapter(
-                postprod_config=postprod_cfg,
-                delivery_config=delivery_cfg,
-            ),
-        ),
+        renderer_port=renderer,
         vision_port=llm_adapter,
         budget_guard=budget_guard,
         billing_month_fn=month_fn,
@@ -332,6 +353,13 @@ def _build_studio_orchestrator(
         promote_final=True,
         artifact_store=store,
     )
+
+
+# Close optional pooled HTTP resources via StudioGraphOrchestrator's public aclose().
+async def _close_orchestrator_resources(orch: Any) -> None:
+    """Close pooled resources held by `orch` when it exposes a public `aclose()`."""
+    if orch is not None and hasattr(orch, "aclose"):
+        await orch.aclose()
 
 
 # Construct shared Studio chat transport honoring optional --openai-base-url override.
@@ -369,7 +397,8 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
             billing_month=args.billing_month,
         )
     finally:
-        # Flush Stage A Ollama VRAM before pausing for HITL Gate 2.
+        # Flush Stage A Ollama VRAM and close any pooled media worker client.
+        await _close_orchestrator_resources(orch)
         if chat_transport is not None:
             await chat_transport.flush_active_ollama_model()
     pending = result.pending_interrupt
@@ -430,7 +459,8 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
             response=response,
         )
     finally:
-        # Reclaim VRAM cleanly when the CLI resume process exits.
+        # Reclaim VRAM and close pooled media worker client on CLI exit.
+        await _close_orchestrator_resources(orch)
         if chat_transport is not None:
             await chat_transport.flush_active_ollama_model()
     pending = result.pending_interrupt
@@ -519,6 +549,8 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
         )
         # Share one transport across draft & resume orchestrators so model transitions flush VRAM.
         chat_transport = _make_chat_transport(args)
+        draft_orch: Any = None
+        resume_orch: Any = None
         try:
             draft_orch = _build_studio_orchestrator(
                 args,
@@ -557,6 +589,8 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 response={"decision": "approve", "human_notes": ""},
             )
         finally:
+            await _close_orchestrator_resources(draft_orch)
+            await _close_orchestrator_resources(resume_orch)
             if chat_transport is not None:
                 await chat_transport.flush_active_ollama_model()
         if render.pending_interrupt is not None and render.pending_interrupt.kind == "rescue":

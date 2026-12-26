@@ -44,6 +44,8 @@ class BlueprintBeatSubmission(BaseModel):
         "cards", "dag", "code", "equation", "timeline", "diagram", "callout", "comparison"
     ]
     camera_action: Literal["focus_zoom", "dock_and_zoom", "step_reveal"]
+    # Optional Track B art-direction hint forwarded when present.
+    media_cue: sm.BeatMediaCue | None = None
 
     @field_validator("beat_id", "visual_intent")
     @classmethod
@@ -196,6 +198,7 @@ def materialize_blueprint(
             math_tex=b.math_tex,
             visual_archetype=b.visual_archetype,
             camera_action=b.camera_action,
+            media_cue=b.media_cue,
         )
         for b in submission.beats
     )

@@ -2,8 +2,8 @@
 id: "0012"
 title: "Phase 3 Track B — Multi-Modal Visual, Video & SFX Workers"
 tier: full
-status: draft
-branch: feat/multimodal-media-worker-ports
+status: implemented
+branch: feat/studio-multimodal-enrichment-pipeline
 owner: opatesttest100976-lang
 ---
 
@@ -77,3 +77,23 @@ flowchart LR
 ### Model Weights Licensing
 - **Apache 2.0:** `Tongyi-MAI/Z-Image-Turbo`, `black-forest-labs/FLUX.2-klein-4B`, and `Wan-AI/Wan2.2-TI2V-5B-Diffusers` are Apache 2.0 licensed.
 - **Commercial Verification Required:** Confirm upstream model-weights licenses for `Lightricks/LTX-2.5` and `hkchengrex/MMAudio-*` prior to any commercial shipping.
+
+---
+
+## 5. Colab L4 Sidecar Quickstart
+
+Start the loopback-only worker sidecar on the GPU runtime (`127.0.0.1:8090`, never bound to `0.0.0.0`):
+
+```bash
+python -m src.adapters.colab_media_worker_server --profile local_l4_v2 --port 8090
+```
+
+Then run an enriched Studio smoke check with opt-in flags (all default off so existing runs stay unchanged). The built-in diffusers sidecar loads image keyframes; B-roll video and SFX sidecar generators are pluggable or can be served via `--media-worker-profile hf_inference_v1`:
+
+```bash
+python lucidia_tool.py studio-smoke \
+  --style REMOTION_MOTION \
+  --profile local_l4_v2 \
+  --enable-keyframes \
+  --media-worker-profile local_l4_v2
+```

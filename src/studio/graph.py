@@ -315,6 +315,7 @@ class StudioGraphOrchestrator:
         self._billing_month_fn = billing_month_fn or (lambda: datetime.now(UTC).strftime("%Y-%m"))
         self._sessions: BaseSessionService = session_service or InMemorySessionService()
         self._artifact_store = artifact_store
+        self._renderer_port = renderer_port
         self._steps = StudioStageSteps(
             routing=routing,
             script_port=script_port,
@@ -328,6 +329,15 @@ class StudioGraphOrchestrator:
             promote_final=promote_final,
             artifact_store=artifact_store,
         )
+
+    async def aclose(self) -> None:
+        """Close optional pooled resources owned by the configured renderer port.
+
+        Delegates cleanup cleanly via `aclose()` when the bound `RendererPort`
+        exposes an async teardown hook (e.g., `EnrichingRendererAdapter`).
+        """
+        if hasattr(self._renderer_port, "aclose"):
+            await self._renderer_port.aclose()
 
     async def start(
         self,
