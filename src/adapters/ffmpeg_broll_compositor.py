@@ -258,7 +258,7 @@ def build_broll_compositor_args(
         )
         cur_label = next_label
 
-    # Strictly preserve base video's audio stream (0:a?) and ignore any B-roll audio.
+    # Preserve base video's audio (0:a?) and soft mov_text subtitles (0:s?), ignoring B-roll audio.
     argv.extend(
         [
             "-filter_complex",
@@ -267,11 +267,15 @@ def build_broll_compositor_args(
             cur_label,
             "-map",
             "0:a?",
+            "-map",
+            "0:s?",
             "-c:v",
             "libx264",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
+            "copy",
+            "-c:s",
             "copy",
             "-shortest",
             str(resolved_out),

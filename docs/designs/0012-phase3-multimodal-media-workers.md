@@ -88,13 +88,12 @@ Start the loopback-only worker sidecar on the GPU runtime (`127.0.0.1:8090`, nev
 python -m src.adapters.colab_media_worker_server --profile local_l4_v2 --port 8090
 ```
 
-Then run an enriched Studio smoke check with opt-in flags (all default off so existing runs stay unchanged):
+Then run an enriched Studio smoke check with opt-in flags (all default off so existing runs stay unchanged). The built-in diffusers sidecar loads image keyframes; B-roll video and SFX sidecar generators are pluggable or can be served via `--media-worker-profile hf_inference_v1`:
 
 ```bash
 python lucidia_tool.py studio-smoke \
   --style REMOTION_MOTION \
   --profile local_l4_v2 \
   --enable-keyframes \
-  --enable-sfx \
   --media-worker-profile local_l4_v2
 ```

@@ -355,12 +355,11 @@ def _build_studio_orchestrator(
     )
 
 
-# Close optional pooled HTTP resources attached to an orchestrator renderer port.
+# Close optional pooled HTTP resources via StudioGraphOrchestrator's public aclose().
 async def _close_orchestrator_resources(orch: Any) -> None:
-    """Close `orch`'s renderer HTTP client when an `aclose()` hook exists."""
-    renderer = getattr(getattr(orch, "_steps", None), "_renderer_port", None)
-    if renderer is not None and hasattr(renderer, "aclose"):
-        await renderer.aclose()
+    """Close pooled resources held by `orch` when it exposes a public `aclose()`."""
+    if orch is not None and hasattr(orch, "aclose"):
+        await orch.aclose()
 
 
 # Construct shared Studio chat transport honoring optional --openai-base-url override.

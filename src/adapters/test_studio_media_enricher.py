@@ -264,7 +264,14 @@ def _make_alignment(
 
 # Helper building a matching minimal `LocalizedScriptPack`.
 def _make_pack(locale: str = "fr-FR") -> LocalizedScriptPack:
-    """Construct a minimal `LocalizedScriptPack` matching `_make_blueprint`."""
+    """Construct a minimal `LocalizedScriptPack` matching `_make_blueprint`.
+
+    Args:
+        locale: Canonical BCP-47 locale tag.
+
+    Returns:
+        Frozen validated `LocalizedScriptPack`.
+    """
     # Resolve canonical font profile matching the selected BCP-47 locale tag.
     fp = resolve_locale_font_profile(locale)
     return LocalizedScriptPack(
@@ -453,7 +460,11 @@ def test_plan_media_enrichment_rules_seeds_and_fallback() -> None:
 
 # 3. Verify master asset caching across retries/locales + ArtifactStore persistence.
 def test_studio_media_enricher_caches_across_locales_and_persists_media(tmp_path: Path) -> None:
-    """Generate assets once, re-time cues per locale, and persist `media/*` metadata."""
+    """Generate assets once, re-time cues per locale, and persist `media/*` metadata.
+
+    Args:
+        tmp_path: Pytest temporary directory for generated media assets.
+    """
 
     async def _run() -> None:
         """Exercise `fr-FR`, retry `fr-FR`, and shifted `en-US` spans."""
@@ -512,7 +523,11 @@ def test_studio_media_enricher_caches_across_locales_and_persists_media(tmp_path
 
 # 4. Verify live-style FFmpeg overlay compositing and SFX postprod + mux flow.
 def test_enrich_rendered_video_composites_and_muxes_sfx(tmp_path: Path) -> None:
-    """Confirm `compose_media_overlays`, `canvas_size`, and SFX mux argv."""
+    """Confirm `compose_media_overlays`, `canvas_size`, and SFX mux argv.
+
+    Args:
+        tmp_path: Pytest temporary directory holding synthetic input/output media.
+    """
 
     async def _run() -> None:
         """Run `enrich_rendered_video` with a fake subprocess runner."""
@@ -551,6 +566,10 @@ def test_enrich_rendered_video_composites_and_muxes_sfx(tmp_path: Path) -> None:
         assert "-map 0:a?" in overlay_cmd
         assert "amix=inputs=" in " ".join(runner.commands[1])
         assert "-map 0:v:0 -map 1:a:0" in " ".join(runner.commands[2])
+        assert "-map 0:s?" in " ".join(runner.commands[2])
+        assert "-c:s copy" in " ".join(runner.commands[2])
+        assert "-ar 48000" in " ".join(runner.commands[2])
+        assert "-movflags +faststart" in " ".join(runner.commands[2])
 
     asyncio.run(_run())
 
@@ -603,7 +622,14 @@ def test_enricher_missing_port_fails_closed() -> None:
 def test_adk_orchestrator_dry_run_with_enrichment(
     style: VisualStyle, aspect: AspectProfile, locales: list[str], tmp_path: Path
 ) -> None:
-    """Run Stage A -> Gate 2 -> Stage B -> Stage C with Track B enrichment enabled."""
+    """Run Stage A -> Gate 2 -> Stage B -> Stage C with Track B enrichment enabled.
+
+    Args:
+        style: Target visual rendering style.
+        aspect: Target video aspect ratio profile.
+        locales: Target BCP-47 locale list.
+        tmp_path: Pytest temporary directory for Gate 2 review sheets and outputs.
+    """
 
     async def _run() -> None:
         """Execute ADK `start()` and `resume()` verifying `media/*` artifacts."""
@@ -678,7 +704,12 @@ def test_adk_orchestrator_dry_run_with_enrichment(
 def test_cli_media_enrichment_flags_and_smoke(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Confirm parser flags exist on Studio commands and dry-run smoke completes."""
+    """Confirm parser flags exist on Studio commands and dry-run smoke completes.
+
+    Args:
+        tmp_path: Pytest temporary directory for the smoke SQLite DB.
+        capsys: Pytest stdout/stderr capture fixture.
+    """
     parser = lucidia_tool.build_parser()
     for cmd in ("studio-draft", "studio-resume", "studio-smoke"):
         extra = (
@@ -742,7 +773,9 @@ def test_colab_media_worker_server_loopback_and_dispatch() -> None:
 
     st, ct, body = dispatch_worker_request("GET", "/health", b"", profile=profile, generators=gens)
     assert (st, ct) == (200, "application/json")
-    assert json.loads(body)["profile_id"] == "local_l4_v2"
+    health = json.loads(body)
+    assert health["profile_id"] == "local_l4_v2"
+    assert health["loaded_modalities"] == ["image", "sfx", "video"]
 
     # Valid image, video, and SFX requests return proper MIME types and magic bytes.
     st_i, ct_i, b_i = dispatch_worker_request(
@@ -865,7 +898,22 @@ def test_turbo_kwargs_and_enricher_preview_resolution() -> None:
             canvas_size: tuple[int, int] | None = None,
             compose_video: bool = True,
         ) -> Any:
-            """Record resolved fps/canvas_size and return unmodified base MP4 path."""
+            """Record resolved fps/canvas_size and return unmodified base MP4 path.
+
+            Args:
+                base_video_path: Input rendered MP4 path.
+                blueprint: Ignored storyboard blueprint.
+                alignment: Ignored alignment track.
+                work_dir: Ignored workspace directory.
+                audio_path: Ignored narration WAV path.
+                base_postprod_config: Ignored audio postprod config.
+                fps: Captured target frame rate.
+                canvas_size: Captured preview canvas dimensions.
+                compose_video: Ignored compositing toggle.
+
+            Returns:
+                Lightweight stub carrying `composited_video_path`.
+            """
             del blueprint, alignment, work_dir, audio_path, base_postprod_config, compose_video
             captured.append((fps, canvas_size))
             return type("R", (), {"composited_video_path": base_video_path})()
@@ -880,7 +928,7 @@ def test_turbo_kwargs_and_enricher_preview_resolution() -> None:
         """Invoke `render_scene` with `preview_quality=None` to verify fallback resolution."""
         wrapped = EnrichingRendererAdapter(
             inner=_PreviewInner(),
-            enricher=_SpyEnricher(),  # type: ignore[arg-type]
+            enricher=_SpyEnricher(),
             skip_compositing_on_dry_run=True,
         )
         # Expect Manim -qm preview dimensions (1280x720) at 30fps when None is passed.
@@ -896,3 +944,233 @@ def test_turbo_kwargs_and_enricher_preview_resolution() -> None:
     # Confirm Turbo kwargs and None/-qm preview resolution match runtime expectations.
     asyncio.run(_run())
     assert captured == [(30, (1280, 720))]
+
+
+# 11. Verify soft subtitle preservation, two-pass cue priority, session isolation, and guards.
+def test_audit_hardening_cues_sessions_mux_guards_and_aclose(tmp_path: Path) -> None:
+    """Cover PR #39 Zero-Trust audit fixes across planner, enricher, QA, sidecar, and graph.
+
+    Args:
+        tmp_path: Pytest temporary directory for synthetic media and telemetry files.
+    """
+    import re
+
+    from src.adapters.ffmpeg_postprod import AudioPostProdConfig
+    from src.adapters.studio_media_enricher import _mix_and_mux_sfx
+    from src.ports.studio_port import RenderResult
+    from src.studio.models import SceneArtifact
+
+    # Two-pass planner reserves late explicit Beat 4 visual & SFX cues before Beat 2/3 defaults.
+    beats = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="Hook",
+            visual_archetype="callout",
+        ),
+        SceneBeatSpec(
+            beat_id="b2_flow",
+            string_keys=("k2",),
+            visual_intent="Flow",
+            visual_archetype="diagram",
+        ),
+        SceneBeatSpec(
+            beat_id="b3_cards",
+            string_keys=("k3",),
+            visual_intent="Cards",
+            visual_archetype="cards",
+        ),
+        SceneBeatSpec(
+            beat_id="b4_late_cue",
+            string_keys=("k4",),
+            visual_intent="Late",
+            visual_archetype="diagram",
+            media_cue=BeatMediaCue(kind="keyframe", prompt="Explicit late keyframe"),
+        ),
+        SceneBeatSpec(
+            beat_id="b5_late_sfx",
+            string_keys=("k5",),
+            visual_intent="Outro",
+            visual_archetype="diagram",
+            media_cue=BeatMediaCue(kind="sfx", prompt="Explicit late chime"),
+        ),
+    )
+    al5 = _make_alignment(
+        spans=(
+            BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=2.0),
+            BeatSpan(beat_id="b2_flow", start_seconds=2.0, end_seconds=4.0),
+            BeatSpan(beat_id="b3_cards", start_seconds=4.0, end_seconds=6.0),
+            BeatSpan(beat_id="b4_late_cue", start_seconds=6.0, end_seconds=8.0),
+            BeatSpan(beat_id="b5_late_sfx", start_seconds=8.0, end_seconds=10.0),
+        ),
+        total_duration=10.0,
+    )
+    cfg = MediaEnrichmentConfig(
+        enabled=True, enable_keyframes=True, enable_sfx=True, max_visual_overlays=2
+    )
+    plan = plan_media_enrichment(_make_blueprint(beats=beats), al5, cfg)
+    # Explicit Beat 4 stays ordered after Beat 1 backfill.
+    assert [j.beat_id for j in plan.visual_jobs] == ["b1_intro_hook", "b4_late_cue"]
+    # Explicit Beat 5 SFX is reserved before Beat 3 default whoosh.
+    assert [r.beat_id for r in plan.sfx_requests] == ["b1_intro_hook", "b2_flow", "b5_late_sfx"]
+
+    # Sidecar validates optional seed, num_inference_steps, and guidance_scale fail-closed.
+    profile = get_media_worker_profile("local_l4_v2")
+    gens = {"image": lambda p: _fake_png_bytes(int(p.get("seed", 1)))}
+    for bad_extra in (
+        {"seed": -1},
+        {"seed": True},
+        {"num_inference_steps": 99},
+        {"guidance_scale": 25.0},
+        {"guidance_scale": -0.5},
+    ):
+        body = json.dumps({"prompt": "ok", "width": 512, "height": 512, **bad_extra}).encode()
+        assert (
+            dispatch_worker_request(
+                "POST", "/generate/image", body, profile=profile, generators=gens
+            )[0]
+            == 400
+        )
+
+    # _mix_and_mux_sfx rejects blank, leading '-', protocol URLs, and self-collision paths.
+    async def _run_audit_async() -> None:
+        """Exercise async guards, scene session isolation, QA refresh, and aclose."""
+        runner = _FakeFfmpegRunner()
+        for bad_vid, bad_aud in (
+            ("   ", "/tmp/a.wav"),
+            ("-evil.mp4", "/tmp/a.wav"),
+            ("https://example.com/v.mp4", "/tmp/a.wav"),
+            (str(tmp_path / "base.mp4"), "ftp://example.com/a.wav"),
+        ):
+            with pytest.raises(RenderError):
+                await _mix_and_mux_sfx(
+                    video_path=bad_vid,
+                    audio_path=bad_aud,
+                    work_dir=tmp_path,
+                    postprod_config=AudioPostProdConfig(),
+                    runner=runner,
+                    ffmpeg_bin="ffmpeg",
+                )
+
+        # Sanitizer normalizes unsafe chars into AdkArtifactStoreAdapter-safe session IDs.
+        from src.adapters.studio_media_enricher import _derive_scene_session_id
+
+        sanitized = _derive_scene_session_id("///brief:a", "scene/1")
+        assert re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", sanitized)
+
+        # Default session_id isolates distinct scenes using AdkArtifactStoreAdapter-safe IDs.
+        store = FakeArtifactStorePort()
+        enricher = StudioMediaEnricher(
+            MediaEnrichmentConfig(enabled=True, enable_keyframes=True),
+            visual_port=FakeVisualAssetPort(),
+            artifact_store=store,
+        )
+        bp_a = _make_blueprint(brief_id="brief-a", scene_id="scene-1")
+        bp_b = _make_blueprint(brief_id="brief-b", scene_id="scene-2")
+        ra = await enricher.prepare_assets(bp_a, _make_alignment(), output_dir=str(tmp_path / "m"))
+        rb = await enricher.prepare_assets(bp_b, _make_alignment(), output_dir=str(tmp_path / "m"))
+        sid_a, sid_b = ra.artifact_refs[0].session_id, rb.artifact_refs[0].session_id
+        assert sid_a != sid_b
+        assert re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", sid_a)
+        assert re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", sid_b)
+
+        # EnrichingRendererAdapter refreshes contact_sheet_path and frame_telemetry post-overlay.
+        base_mp4 = tmp_path / "scene-b3-1" / "fr-FR" / "base.mp4"
+        base_mp4.parent.mkdir(parents=True, exist_ok=True)
+        base_mp4.write_bytes(b"base-mp4")
+        narr_wav = tmp_path / "narr.wav"
+        narr_wav.write_bytes(_fake_wav_bytes(1, 0.5))
+
+        class _SheetRunner(_FakeFfmpegRunner):
+            """Extends fake FFmpeg runner to emit raw 160x90 grayscale telemetry bytes."""
+
+            async def run(
+                self,
+                argv: Sequence[str],
+                *,
+                cwd: Path,
+                env: Mapping[str, str],
+                timeout_seconds: float,
+                input_text: str | None = None,
+            ) -> SubprocessResult:
+                """Write fake PNG sheet and 160x90 gray bytes when invoked for contact sheet."""
+                res = await super().run(
+                    argv, cwd=cwd, env=env, timeout_seconds=timeout_seconds, input_text=input_text
+                )
+                if argv[-1].endswith("telemetry.gray"):
+                    # Emit 4 frames * 160 * 90 = 57600 bytes of non-black mid-gray luma.
+                    Path(argv[-1]).write_bytes(bytes([128]) * (160 * 90 * 4))
+                    sheet_arg = next(tok for tok in argv if tok.endswith("_enriched_sheet.png"))
+                    Path(sheet_arg).write_bytes(_fake_png_bytes(42))
+                return res
+
+        class _FileInner:
+            """Fake inner renderer returning an existing base MP4 path."""
+
+            async def render_scene(
+                self,
+                source_code: str,
+                blueprint: SceneBlueprint,
+                script_pack: LocalizedScriptPack,
+                alignment: AlignmentTrack,
+                audio_path: str,
+                *,
+                output_dir: str | None = None,
+                preview_quality: bool | None = None,
+            ) -> RenderResult:
+                """Return synthetic `RenderResult` referencing `base_mp4`."""
+                del source_code, alignment, audio_path, output_dir, preview_quality
+                art = SceneArtifact(
+                    scene_id=blueprint.scene_id,
+                    locale=script_pack.locale,
+                    visual_style=blueprint.visual_style,
+                    source_code="ok",
+                    preview_path=str(base_mp4),
+                    contact_sheet_path=str(base_mp4.parent / "old_sheet.png"),
+                    final_mp4_path=str(base_mp4),
+                )
+                return RenderResult(artifact=art, frame_telemetry=(), scene_duration_seconds=12.0)
+
+        sheet_runner = _SheetRunner()
+        qa_enricher = StudioMediaEnricher(
+            MediaEnrichmentConfig(enabled=True, enable_keyframes=True),
+            visual_port=FakeVisualAssetPort(),
+            compositor_runner=sheet_runner,
+        )
+        wrapped = EnrichingRendererAdapter(inner=_FileInner(), enricher=qa_enricher)
+        enriched_res = await wrapped.render_scene(
+            "ok",
+            _make_blueprint(),
+            _make_pack(),
+            _make_alignment(),
+            str(narr_wav),
+            output_dir=str(tmp_path),
+            preview_quality=False,
+        )
+        assert enriched_res.artifact.contact_sheet_path is not None
+        assert enriched_res.artifact.contact_sheet_path.endswith("_enriched_sheet.png")
+        assert len(enriched_res.frame_telemetry) >= 1
+
+        # Public StudioGraphOrchestrator.aclose() delegates cleanly to renderer.aclose().
+        closed: list[bool] = []
+
+        class _ClosableRenderer(FakeRendererPort):
+            """Fake renderer recording async `aclose()` invocations."""
+
+            async def aclose(self) -> None:
+                """Mark renderer closed."""
+                closed.append(True)
+
+        orch = StudioGraphOrchestrator(
+            routing=get_model_routing_profile("local_l4_v2"),
+            script_port=FakeScriptSynthesisPort(),
+            tts_port=FakeTtsPort(),
+            transcription_port=_seed_dry_run_asr(None),
+            coder_port=FakeSceneCoderPort(),
+            renderer_port=_ClosableRenderer(),
+            vision_port=FakeVisionCriticPort(),
+        )
+        await orch.aclose()
+        assert closed == [True]
+
+    asyncio.run(_run_audit_async())

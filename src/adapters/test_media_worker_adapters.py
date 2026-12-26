@@ -664,6 +664,7 @@ def test_ffmpeg_broll_compositor_and_sfx_merge(
     assert "overlay=x=1376:y=56:enable='between(t,4.5,6.5)'" in fc
     assert "colorchannelmixer=aa=0.85" in fc and "colorchannelmixer=aa=0.35" in fc
     assert "0:a?" in args and "copy" in args
+    assert "0:s?" in args and "-c:s" in args
 
     # Proportional even-aligned PiP scaling on 854x480 preview canvas.
     prev_args = build_broll_compositor_args(

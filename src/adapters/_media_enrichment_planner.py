@@ -274,27 +274,59 @@ def plan_media_enrichment(
         )
     spans = _resolve_beat_spans(blueprint.beats, alignment)
     kf_size, br_size = _DIMS_BY_ASPECT[blueprint.aspect_profile]
-    visual_jobs: list[PlannedVisualJob] = []
-    sfx_reqs: list[SfxAssetRequest] = []
-
+    eligible_beats: list[tuple[int, SceneBeatSpec, tuple[float, float]]] = []
     for idx, beat in enumerate(blueprint.beats):
         span = spans.get(beat.beat_id)
-        if span is None or (span[1] - span[0]) < _MIN_SPAN_SECONDS:
-            continue
-        # Respect the per-scene overlay budget while walking beats in order.
-        if len(visual_jobs) < config.max_visual_overlays:
+        if span is not None and (span[1] - span[0]) >= _MIN_SPAN_SECONDS:
+            eligible_beats.append((idx, beat, span))
+
+    # Two-pass visual selection: reserve explicit Stage A cues before heuristic backfill.
+    selected_visual: dict[int, PlannedVisualJob] = {}
+    for idx, beat, span in eligible_beats:
+        if len(selected_visual) >= config.max_visual_overlays:
+            break
+        if beat.media_cue is not None and beat.media_cue.kind in ("keyframe", "broll"):
             job = _select_visual_job(
                 idx, beat, blueprint, config, span, kf_size, br_size, output_dir
             )
             if job is not None:
-                visual_jobs.append(job)
-        # Schedule up to `_MAX_SFX_CUES` subtle cues anchored to beat transitions.
-        if config.enable_sfx and len(sfx_reqs) < _MAX_SFX_CUES:
+                selected_visual[idx] = job
+    for idx, beat, span in eligible_beats:
+        if len(selected_visual) >= config.max_visual_overlays:
+            break
+        if idx in selected_visual:
+            continue
+        job = _select_visual_job(idx, beat, blueprint, config, span, kf_size, br_size, output_dir)
+        if job is not None:
+            selected_visual[idx] = job
+    visual_jobs = [selected_visual[i] for i in sorted(selected_visual)]
+
+    # Two-pass SFX selection: reserve explicit Stage A SFX cues before transition defaults.
+    selected_sfx: dict[int, SfxAssetRequest] = {}
+    if config.enable_sfx:
+        for idx, beat, span in eligible_beats:
+            if len(selected_sfx) >= _MAX_SFX_CUES:
+                break
             cue = beat.media_cue
+            if cue is not None and cue.kind == "sfx":
+                sfx_seed = derive_media_seed(
+                    blueprint.brief_id, blueprint.scene_id, beat.beat_id, variant=1
+                )
+                selected_sfx[idx] = SfxAssetRequest(
+                    beat_id=beat.beat_id,
+                    prompt=cue.prompt,
+                    duration_seconds=config.default_sfx_duration_seconds,
+                    seed=sfx_seed,
+                    cue_time_seconds=span[0],
+                    output_dir=output_dir,
+                )
+        for idx, beat, span in eligible_beats:
+            if len(selected_sfx) >= _MAX_SFX_CUES:
+                break
+            if idx in selected_sfx:
+                continue
             sfx_prompt = (
-                cue.prompt
-                if (cue is not None and cue.kind == "sfx")
-                else "subtle soft minimalist intro chime transition"
+                "subtle soft minimalist intro chime transition"
                 if idx == 0
                 else "subtle clean airy slide transition whoosh"
                 if idx <= 2
@@ -305,16 +337,15 @@ def plan_media_enrichment(
                 sfx_seed = derive_media_seed(
                     blueprint.brief_id, blueprint.scene_id, beat.beat_id, variant=1
                 )
-                sfx_reqs.append(
-                    SfxAssetRequest(
-                        beat_id=beat.beat_id,
-                        prompt=sfx_prompt,
-                        duration_seconds=config.default_sfx_duration_seconds,
-                        seed=sfx_seed,
-                        cue_time_seconds=span[0],
-                        output_dir=output_dir,
-                    )
+                selected_sfx[idx] = SfxAssetRequest(
+                    beat_id=beat.beat_id,
+                    prompt=sfx_prompt,
+                    duration_seconds=config.default_sfx_duration_seconds,
+                    seed=sfx_seed,
+                    cue_time_seconds=span[0],
+                    output_dir=output_dir,
                 )
+    sfx_reqs = [selected_sfx[i] for i in sorted(selected_sfx)]
 
     return MediaEnrichmentPlan(
         brief_id=blueprint.brief_id,

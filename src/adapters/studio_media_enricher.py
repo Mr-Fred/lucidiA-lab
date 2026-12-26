@@ -8,13 +8,16 @@ renders via sandboxed FFmpeg.
 
 from __future__ import annotations
 
-import argparse
 import logging
-from collections.abc import Callable
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from src.adapters._enriching_renderer_adapter import (
+    EnrichingRendererAdapter,
+    build_enriching_renderer_from_cli,
+)
 from src.adapters._media_enrichment_planner import (
     MediaEnrichmentConfig,
     MediaEnrichmentPlan,
@@ -41,16 +44,9 @@ from src.ports.media_worker_profiles import (
     MediaWorkerEndpointSpec,
     get_media_worker_profile,
 )
-from src.ports.studio_port import (
-    ArtifactRef,
-    ArtifactStorePort,
-    RendererPort,
-    RenderResult,
-    StudioBudgetGuardPort,
-)
+from src.ports.studio_port import ArtifactRef, ArtifactStorePort
 from src.studio.exceptions import RenderError
-from src.studio.locale_pack import LocalizedScriptPack
-from src.studio.models import AlignmentTrack, AspectProfile, SceneBlueprint, VisualStyle
+from src.studio.models import AlignmentTrack, AspectProfile, SceneBlueprint
 
 _logger = logging.getLogger(__name__)
 # Map verified image MIME types to canonical artifact filename extensions.
@@ -59,6 +55,29 @@ _EXT_BY_MIME: dict[str, str] = {
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
 }
+_SAFE_SESSION_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_LEADING_NON_ALNUM_RE = re.compile(r"^[^A-Za-z0-9]+")
+
+
+# Derive an AdkArtifactStoreAdapter-safe scene-scoped session ID (`^[A-Za-z0-9]...{0,127}$`).
+def _derive_scene_session_id(brief_id: str, scene_id: str) -> str:
+    """Build a sanitized, scene-isolated artifact session identifier (`<= 128` chars)."""
+    raw = _SAFE_SESSION_CHARS_RE.sub("_", f"{brief_id}__{scene_id}")
+    cleaned = _LEADING_NON_ALNUM_RE.sub("", raw) or "s"
+    return cleaned[:128]
+
+
+# Reject blank strings, CLI option injection (`-...`), and remote protocol prefixes.
+def _validate_local_media_path(raw: str, label: str) -> str:
+    """Validate that a local FFmpeg input path cannot inject flags or remote URLs."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise RenderError(f"{label} must not be blank.")
+    if cleaned.startswith("-"):
+        raise RenderError(f"{label} must not start with '-': {raw!r}.")
+    if "://" in cleaned:
+        raise RenderError(f"{label} must be a local path, not a URL/protocol: {raw!r}.")
+    return cleaned
 
 
 # Immutable outcome returned after generation, artifact persistence, and compositing.
@@ -99,7 +118,7 @@ def _artifact_meta(
     }
 
 
-# Mix SFX cues over narration and stream-copy video onto a new MP4 inside work_dir.
+# Mix SFX cues over narration and stream-copy video/subtitles onto a new MP4 inside work_dir.
 async def _mix_and_mux_sfx(
     *,
     video_path: str,
@@ -110,42 +129,62 @@ async def _mix_and_mux_sfx(
     ffmpeg_bin: str,
 ) -> str:
     """Mix generated SFX into narration WAV and mux cleanly onto `video_path`."""
+    # Validate inputs against flag/protocol injection before resolving paths.
+    vid_raw = _validate_local_media_path(video_path, "video_path")
+    aud_raw = _validate_local_media_path(audio_path, "audio_path")
+    root = work_dir.resolve()
+    video_abs = Path(vid_raw).resolve()
+    audio_abs = Path(aud_raw).resolve()
+    sfx_wav = (root / f"{video_abs.stem}_sfx_mix.wav").resolve()
+    muxed_out = (root / f"{video_abs.stem}_sfx.mp4").resolve()
+    # Enforce workspace containment and prevent in-place input/output collision.
+    if not sfx_wav.is_relative_to(root) or not muxed_out.is_relative_to(root):
+        raise RenderError(f"SFX mux output escapes work_dir {root}.")
+    if muxed_out == video_abs:
+        raise RenderError("SFX mux output path must not collide with video_path.")
+
     # Mix narration + SFX cues to an intermediate WAV inside work_dir first.
     env = build_scrubbed_env()
-    sfx_wav = work_dir / f"{Path(video_path).stem}_sfx_mix.wav"
     mixed_wav = await postprocess_audio(
-        audio_path,
+        str(audio_abs),
         sfx_wav,
-        work_dir=work_dir,
+        work_dir=root,
         config=postprod_config,
         runner=runner,
         env=env,
         ffmpeg_bin=ffmpeg_bin,
     )
-    muxed_out = work_dir / f"{Path(video_path).stem}_sfx.mp4"
-    # Stream-copy video and map mixed audio explicitly so silent tracks never win.
+    # Stream-copy video and soft mov_text subtitles while replacing audio with 48 kHz AAC.
     cmd = [
         ffmpeg_bin,
         "-y",
         "-i",
-        video_path,
+        str(video_abs),
         "-i",
         str(mixed_wav),
         "-map",
         "0:v:0",
         "-map",
         "1:a:0",
+        "-map",
+        "0:s?",
         "-c:v",
         "copy",
         "-c:a",
         "aac",
         "-b:a",
         "192k",
+        "-ar",
+        "48000",
+        "-c:s",
+        "copy",
+        "-movflags",
+        "+faststart",
         "-shortest",
         str(muxed_out),
     ]
     # Execute FFmpeg with scrubbed env and strict 60s timeout cap.
-    res = await runner.run(cmd, cwd=work_dir.resolve(), env=env, timeout_seconds=60.0)
+    res = await runner.run(cmd, cwd=root, env=env, timeout_seconds=60.0)
     if res.returncode != 0:
         _logger.warning("FFmpeg SFX mux failed (rc=%d)", res.returncode)
         raise RenderError(f"FFmpeg SFX mux failed (rc={res.returncode}): {res.stderr[-300:]}")
@@ -169,7 +208,7 @@ class StudioMediaEnricher:
         artifact_store: ArtifactStorePort | None = None,
         compositor_runner: PostProdRunner | None = None,
         ffmpeg_bin: str = "ffmpeg",
-        session_id: str = "studio-enrichment",
+        session_id: str | None = None,
         http_client: Any | None = None,
     ) -> None:
         """Bind worker ports, optional artifact store, and FFmpeg runner seam.
@@ -205,6 +244,16 @@ class StudioMediaEnricher:
     def config(self) -> MediaEnrichmentConfig:
         """Return immutable `MediaEnrichmentConfig`."""
         return self._config
+
+    @property
+    def compositor_runner(self) -> PostProdRunner | None:
+        """Return configured FFmpeg subprocess runner seam, if any."""
+        return self._compositor_runner
+
+    @property
+    def ffmpeg_bin(self) -> str:
+        """Return configured FFmpeg executable name or path."""
+        return self._ffmpeg_bin
 
     # Release pooled HTTP client sockets when the enricher or decorator shuts down.
     async def aclose(self) -> None:
@@ -391,7 +440,9 @@ class StudioMediaEnricher:
         """
         # Derive deterministic plan without touching network or filesystem.
         plan = plan_media_enrichment(blueprint, alignment, self._config, output_dir=output_dir)
-        active_sid = session_id or self._session_id
+        active_sid = (
+            session_id or self._session_id or _derive_scene_session_id(plan.brief_id, plan.scene_id)
+        )
         vis_res: list[VisualAssetResult] = []
         vid_res: list[VideoClipResult] = []
         sfx_res: list[SfxAssetResult] = []
@@ -518,246 +569,6 @@ class StudioMediaEnricher:
                 ffmpeg_bin=self._ffmpeg_bin,
             )
         return replace(prep, composited_video_path=current_path)
-
-
-# Decorating RendererPort applying opt-in Track B enrichment strictly post-render.
-class EnrichingRendererAdapter:
-    """Wrap any `RendererPort` with post-render `StudioMediaEnricher` execution."""
-
-    def __init__(
-        self,
-        *,
-        inner: RendererPort,
-        enricher: StudioMediaEnricher,
-        base_postprod_config: AudioPostProdConfig | None = None,
-        skip_compositing_on_dry_run: bool = False,
-    ) -> None:
-        """Initialize the enriching renderer decorator.
-
-        Args:
-            inner: Underlying `RendererPort` (Manim, Remotion, dispatch, or fake).
-            enricher: Configured `StudioMediaEnricher` instance.
-            base_postprod_config: Optional existing BGM/loudnorm config.
-            skip_compositing_on_dry_run: When True, generate assets without FFmpeg.
-        """
-        self._inner = inner
-        self._enricher = enricher
-        self._base_postprod_config = base_postprod_config
-        self._skip_compositing_on_dry_run = skip_compositing_on_dry_run
-        self.last_enrichment: MediaEnrichmentResult | None = None
-
-    # Forward private inspection hooks used by CLI configuration tests.
-    @property
-    def _preview_flag(self) -> Any:
-        """Forward inner renderer's preview flag for CLI inspection parity."""
-        return getattr(self._inner, "_preview_flag", None)
-
-    @property
-    def _postprod_config(self) -> Any:
-        """Forward inner renderer's audio postprod config for CLI inspection parity."""
-        return getattr(self._inner, "_postprod_config", self._base_postprod_config)
-
-    @property
-    def _delivery_config(self) -> Any:
-        """Forward inner renderer's delivery config for CLI inspection parity."""
-        return getattr(self._inner, "_delivery_config", None)
-
-    # Release pooled HTTP client sockets when the enricher or decorator shuts down.
-    async def aclose(self) -> None:
-        """Close underlying enricher resources (e.g. pooled HTTP client)."""
-        await self._enricher.aclose()
-
-    async def render_scene(
-        self,
-        source_code: str,
-        blueprint: SceneBlueprint,
-        script_pack: LocalizedScriptPack,
-        alignment: AlignmentTrack,
-        audio_path: str,
-        *,
-        output_dir: str | None = None,
-        preview_quality: bool | None = None,
-    ) -> RenderResult:
-        """Render base scene first, then enrich with Track B assets and overlays.
-
-        Args:
-            source_code: Statically validated scene script.
-            blueprint: Storyboard blueprint matching `source_code`.
-            script_pack: Localized script pack for the target locale.
-            alignment: Monotonic word/beat alignment track.
-            audio_path: Narration WAV path.
-            output_dir: Optional bounded render workspace root.
-            preview_quality: Optional quality toggle (`True` preview, `False` final).
-
-        Returns:
-            `RenderResult` updated with the composited MP4 path when enriched.
-        """
-        # Fast-fail on invalid scene code before invoking any diffusion worker.
-        base = await self._inner.render_scene(
-            source_code,
-            blueprint,
-            script_pack,
-            alignment,
-            audio_path,
-            output_dir=output_dir,
-            preview_quality=preview_quality,
-        )
-        # Short-circuit cleanly when disabled or when inner returned no final MP4.
-        final_str = base.artifact.final_mp4_path
-        if not self._enricher.config.has_active_modalities or final_str is None:
-            return base
-        final_p = Path(final_str)
-        work_dir = (
-            (Path(output_dir).resolve() / blueprint.scene_id / script_pack.locale)
-            if output_dir
-            else final_p.parent
-        )
-        work_dir.mkdir(parents=True, exist_ok=True)
-        # Skip FFmpeg compositing during dry-run smoke checks lacking real MP4 bytes.
-        compose = (not self._skip_compositing_on_dry_run) and final_p.is_file()
-        # Resolve effective preview quality when caller leaves preview_quality=None.
-        if preview_quality is None:
-            delegate = getattr(
-                self._inner,
-                "remotion" if blueprint.visual_style == VisualStyle.REMOTION_MOTION else "manim",
-                self._inner,
-            )
-            use_preview = bool(getattr(delegate, "_preview_quality", False))
-        else:
-            use_preview = preview_quality
-        is_manim = blueprint.visual_style == VisualStyle.MANIM_TECHNICAL
-        is_qm = is_manim and use_preview and getattr(self._inner, "_preview_flag", "-ql") == "-qm"
-        fps = 30 if is_qm else (15 if use_preview else 60)
-        canvas_size: tuple[int, int] | None = None
-        # Match preview canvas dimensions to engine defaults for accurate PiP scaling.
-        if use_preview:
-            is_portrait = blueprint.aspect_profile == AspectProfile.PORTRAIT_9X16
-            if blueprint.visual_style == VisualStyle.REMOTION_MOTION:
-                canvas_size = (540, 960) if is_portrait else (960, 540)
-            elif is_qm:
-                canvas_size = (720, 1280) if is_portrait else (1280, 720)
-            else:
-                canvas_size = (480, 854) if is_portrait else (854, 480)
-        # Run asset prep, ArtifactStore persistence, and optional FFmpeg compositing.
-        enrichment = await self._enricher.enrich_rendered_video(
-            final_str,
-            blueprint,
-            alignment,
-            work_dir=work_dir,
-            audio_path=audio_path,
-            base_postprod_config=self._base_postprod_config,
-            fps=fps,
-            canvas_size=canvas_size,
-            compose_video=compose,
-        )
-        self.last_enrichment = enrichment
-        if enrichment.composited_video_path == final_str:
-            return base
-        # Preserve original Gate A telemetry and durations on the enriched result.
-        return RenderResult(
-            artifact=base.artifact.model_copy(
-                update={"final_mp4_path": enrichment.composited_video_path}
-            ),
-            frame_telemetry=base.frame_telemetry,
-            scene_duration_seconds=base.scene_duration_seconds,
-            raw_duration_seconds=base.raw_duration_seconds,
-        )
-
-
-# Wrap CLI-constructed RendererPort only when at least one Track B flag is enabled.
-def build_enriching_renderer_from_cli(
-    args: argparse.Namespace,
-    inner: RendererPort,
-    *,
-    dry_run: bool,
-    artifact_store: ArtifactStorePort | None = None,
-    base_postprod_config: AudioPostProdConfig | None = None,
-    storage: Any | None = None,
-    budget_guard: StudioBudgetGuardPort | None = None,
-    billing_month_fn: Callable[[], str] | None = None,
-    allow_soft_override: bool = False,
-) -> RendererPort:
-    """Optionally decorate `inner` with `EnrichingRendererAdapter` from CLI flags.
-
-    Args:
-        args: Parsed CLI namespace carrying Track B flags.
-        inner: Base `RendererPort` returned unchanged when all flags are off.
-        dry_run: When True, binds hermetic fakes and skips FFmpeg compositing.
-        artifact_store: Optional `ArtifactStorePort` persisting `media/*` blobs.
-        base_postprod_config: Optional existing audio post-production config.
-        storage: Optional `StoragePort` for HTTP adapter budget ledger logging.
-        budget_guard: Optional `StudioBudgetGuardPort` enforcing monthly caps.
-        billing_month_fn: Optional callable returning active `YYYY-MM` period.
-        allow_soft_override: Whether paid requests may exceed the soft USD stop.
-
-    Returns:
-        Original `inner` when disabled, else wrapped `EnrichingRendererAdapter`.
-    """
-    # Return inner untouched when no Track B flags are enabled (zero overhead).
-    enable_kf = bool(getattr(args, "enable_keyframes", False))
-    enable_br = bool(getattr(args, "enable_broll", False))
-    enable_sfx = bool(getattr(args, "enable_sfx", False))
-    if not (enable_kf or enable_br or enable_sfx):
-        return inner
-    # Build validated enrichment config honoring optional profile and URL overrides.
-    profile_id = str(getattr(args, "media_worker_profile", "local_l4_v2") or "local_l4_v2")
-    raw_url = getattr(args, "media_worker_url", None)
-    cfg = MediaEnrichmentConfig(
-        enabled=True,
-        worker_profile_id=profile_id,
-        enable_keyframes=enable_kf,
-        enable_broll=enable_br,
-        enable_sfx=enable_sfx,
-        worker_base_url_override=str(raw_url).strip() if raw_url else None,
-    )
-    if dry_run:
-        # Use hermetic fakes with zero sockets or FFmpeg during dry-run smoke checks.
-        from src.adapters.fakes.fake_media_worker_ports import (
-            FakeSfxGeneratorPort,
-            FakeVideoGeneratorPort,
-            FakeVisualAssetPort,
-        )
-
-        enricher = StudioMediaEnricher(
-            cfg,
-            visual_port=FakeVisualAssetPort(),
-            video_port=FakeVideoGeneratorPort(),
-            sfx_port=FakeSfxGeneratorPort(),
-            artifact_store=artifact_store,
-        )
-        return EnrichingRendererAdapter(
-            inner=inner,
-            enricher=enricher,
-            base_postprod_config=base_postprod_config,
-            skip_compositing_on_dry_run=True,
-        )
-    # Bind one pooled SSRF/budget-guarded HTTP client closed via `aclose()`.
-    from src.adapters.media_worker_http_adapter import (
-        HttpSfxGeneratorAdapter,
-        HttpVideoGeneratorAdapter,
-        HttpVisualAssetAdapter,
-        MediaWorkerHttpClient,
-    )
-
-    client = MediaWorkerHttpClient(
-        storage=storage,
-        budget_guard=budget_guard,
-        billing_month_fn=billing_month_fn,
-        allow_soft_override=allow_soft_override,
-    )
-    enricher = StudioMediaEnricher(
-        cfg,
-        visual_port=HttpVisualAssetAdapter(client),
-        video_port=HttpVideoGeneratorAdapter(client),
-        sfx_port=HttpSfxGeneratorAdapter(client),
-        artifact_store=artifact_store,
-        http_client=client,
-    )
-    return EnrichingRendererAdapter(
-        inner=inner,
-        enricher=enricher,
-        base_postprod_config=base_postprod_config,
-    )
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.

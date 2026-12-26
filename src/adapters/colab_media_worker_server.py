@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import math
+import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -89,6 +90,25 @@ def _validate_payload(modality: str, payload: Any) -> tuple[dict[str, Any] | Non
             or dur > 15.0
         ):
             return None, "'duration_seconds' must be a finite number in (0, 15.0]."
+    # Bound optional sampling parameters to prevent invalid or abusive GPU requests.
+    seed = payload.get("seed")
+    if seed is not None and (
+        isinstance(seed, bool) or not isinstance(seed, int) or not (0 <= seed <= 0x7FFFFFFF)
+    ):
+        return None, "'seed' must be an int in [0, 2147483647]."
+    steps = payload.get("num_inference_steps")
+    if steps is not None and (
+        isinstance(steps, bool) or not isinstance(steps, int) or not (1 <= steps <= 50)
+    ):
+        return None, "'num_inference_steps' must be an int in [1, 50]."
+    guidance = payload.get("guidance_scale")
+    if guidance is not None and (
+        isinstance(guidance, bool)
+        or not isinstance(guidance, (int, float))
+        or not math.isfinite(guidance)
+        or not (0.0 <= float(guidance) <= 20.0)
+    ):
+        return None, "'guidance_scale' must be a finite number in [0.0, 20.0]."
     return payload, None
 
 
@@ -127,6 +147,7 @@ def dispatch_worker_request(
             {
                 "status": "ok",
                 "profile_id": profile.profile_id,
+                "loaded_modalities": sorted(generators),
                 "models": {
                     "image": profile.image_endpoint.model_name,
                     "video": profile.video_endpoint.model_name,
@@ -211,26 +232,42 @@ def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerG
             "Install optional GPU packages (`torch`, `diffusers`, `accelerate`) on Colab."
         ) from err
 
-    # Cache only one active GPU pipeline at a time to fit within L4/T4 VRAM.
+    # Cache only one active GPU pipeline at a time and serialize CUDA access across threads.
     active_state: dict[str, Any] = {"name": None, "pipe": None}
+    gpu_lock = threading.Lock()
 
     def _gen_image(payload: dict[str, Any]) -> bytes:
-        """Synthesize a PNG keyframe via `diffusers.AutoPipelineForText2Image`."""
+        """Synthesize a PNG keyframe safely with serialized CUDA/CPU pipeline loading."""
         model_id = profile.image_endpoint.model_name
-        if active_state["name"] != model_id:
-            active_state["pipe"] = None
-            _flush_cuda_vram(torch)
-            pipe = diffusers.AutoPipelineForText2Image.from_pretrained(
-                model_id, torch_dtype=torch.bfloat16
-            )
-            if profile.max_vram_gb <= 24 and hasattr(pipe, "enable_model_cpu_offload"):
-                pipe.enable_model_cpu_offload()
-            else:
-                pipe = pipe.to("cuda")
-            active_state.update({"name": model_id, "pipe": pipe})
-        gen = torch.Generator(device="cuda").manual_seed(int(payload.get("seed", 0)))
-        call_kwargs = _build_image_generation_kwargs(model_id, payload, gen)
-        result = active_state["pipe"](**call_kwargs)
+        use_cuda = bool(torch.cuda.is_available())
+        device = "cuda" if use_cuda else "cpu"
+        # Pick bfloat16 on Ampere+/L4, float16 on T4, and float32 on CPU fallback.
+        if use_cuda and torch.cuda.is_bf16_supported():
+            dtype = torch.bfloat16
+        elif use_cuda:
+            dtype = torch.float16
+        else:
+            dtype = torch.float32
+        # Prefer ZImagePipeline directly for Z-Image models to avoid kolors/torch.jit import bugs.
+        pipe_cls = (
+            diffusers.ZImagePipeline
+            if ("z-image" in model_id.lower() and hasattr(diffusers, "ZImagePipeline"))
+            else diffusers.AutoPipelineForText2Image
+        )
+        with gpu_lock:
+            if active_state["name"] != model_id:
+                active_state["pipe"] = None
+                _flush_cuda_vram(torch)
+                pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
+                if use_cuda:
+                    if profile.max_vram_gb <= 24 and hasattr(pipe, "enable_model_cpu_offload"):
+                        pipe.enable_model_cpu_offload()
+                    else:
+                        pipe = pipe.to("cuda")
+                active_state.update({"name": model_id, "pipe": pipe})
+            gen = torch.Generator(device=device).manual_seed(int(payload.get("seed", 0)))
+            call_kwargs = _build_image_generation_kwargs(model_id, payload, gen)
+            result = active_state["pipe"](**call_kwargs)
         buf = io.BytesIO()
         result.images[0].save(buf, format="PNG")
         return buf.getvalue()
@@ -302,7 +339,12 @@ def build_worker_server(
             self._respond("POST")
 
         def log_message(self, format: str, *args: Any) -> None:
-            """Route stdlib HTTP access logs through lazy `%`-formatted logger."""
+            """Route stdlib HTTP access logs through lazy `%`-formatted logger.
+
+            Args:
+                format: Printf-style log format string supplied by `BaseHTTPRequestHandler`.
+                *args: Positional arguments interpolated into `format`.
+            """
             _logger.info("media_worker: %s", format % args if args else format)
 
     return ThreadingHTTPServer((safe_host, port), _Handler)
