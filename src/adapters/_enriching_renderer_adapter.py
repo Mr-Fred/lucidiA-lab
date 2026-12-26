@@ -21,6 +21,7 @@ from typing import Any
 
 from src.adapters._media_enrichment_planner import MediaEnrichmentConfig
 from src.adapters.ffmpeg_frame_telemetry import (
+    append_blackdetect_telemetry,
     collect_gate_a_telemetry,
     compute_contact_sheet_plan,
 )
@@ -129,7 +130,7 @@ async def _refresh_enriched_qa(
     if res.returncode != 0:
         telemetry_gray.unlink(missing_ok=True)
         raise RenderError(f"Enriched contact sheet failed (rc={res.returncode}): {res.stderr}")
-    # Merge refreshed luma/freeze hashes with any pre-existing mobject boxes.
+    # Merge refreshed luma/freeze hashes with pre-existing mobject boxes and blackdetect hits.
     frames = collect_gate_a_telemetry(
         work_dir=work_dir,
         scene_id=blueprint.scene_id,
@@ -139,6 +140,7 @@ async def _refresh_enriched_qa(
         duration_seconds=effective_dur,
         sample_times=None if plan.use_uniform_fps else plan.sample_times,
     )
+    frames = append_blackdetect_telemetry(frames, res.stderr or "")
     return str(sheet_png), frames
 
 

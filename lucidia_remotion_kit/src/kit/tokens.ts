@@ -211,17 +211,23 @@ export function createBeatClock(
     return Math.max(0, Math.round(seconds * safeFps));
   };
 
-  // Resolve `[from, durationInFrames)` window for one named beat span.
+  // Resolve contiguous `[from, durationInFrames)` window bridging inter-beat pauses.
   const beatWindow = (
     beatId: string,
   ): { readonly from: number; readonly durationInFrames: number } => {
     const spans = alignment.beat_spans ?? [];
-    const match = spans.find((span) => span.beat_id === beatId);
-    if (!match) {
+    const matchIdx = spans.findIndex((span) => span.beat_id === beatId);
+    if (matchIdx < 0) {
       return { from: 0, durationInFrames: totalFrames };
     }
-    const from = Math.min(totalFrames - 1, secToFrame(match.start_seconds));
-    const end = Math.max(from + 1, Math.min(totalFrames, secToFrame(match.end_seconds)));
+    const match = spans[matchIdx];
+    const from = matchIdx === 0 ? 0 : Math.min(totalFrames - 1, secToFrame(match.start_seconds));
+    // Bridge inter-beat TTS silence to the next beat start; keep final beat through tail silence.
+    const rawEnd =
+      matchIdx < spans.length - 1
+        ? Math.max(secToFrame(match.end_seconds), secToFrame(spans[matchIdx + 1].start_seconds))
+        : totalFrames;
+    const end = Math.max(from + 1, Math.min(totalFrames, rawEnd));
     return { from, durationInFrames: Math.max(1, end - from) };
   };
 

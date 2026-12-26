@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from lucidia_manim_kit.layout import srt_from_alignment
-from src.adapters.ffmpeg_media_finalizer import atomic_write_text, finalize_rendered_media
+from src.adapters.ffmpeg_media_finalizer import (
+    atomic_write_text,
+    finalize_rendered_media,
+    probe_wav_duration_seconds,
+)
 from src.adapters.ffmpeg_postprod import AudioPostProdConfig, VideoDeliveryConfig
 from src.adapters.manim_renderer_adapter import (
     DefaultSubprocessRunner,
@@ -316,6 +320,11 @@ class RemotionRendererAdapter:
             else srt_from_alignment(alignment)
         )
         srt_path = atomic_write_text(work_dir / "captions.srt", work_dir, srt_text)
+        alignment_payload = alignment.model_dump(mode="json")
+        # Extend Remotion metadata duration when actual WAV audio exceeds alignment end time.
+        wav_dur = probe_wav_duration_seconds(audio_path.strip())
+        if wav_dur is not None and wav_dur > float(alignment_payload["total_duration_seconds"]):
+            alignment_payload["total_duration_seconds"] = wav_dur
         props_payload: dict[str, Any] = {
             "sceneId": blueprint.scene_id,
             "locale": locale,
@@ -326,7 +335,7 @@ class RemotionRendererAdapter:
             "palette": self._palette,
             "attributionFooter": script_pack.cc_by_attribution_footer,
             "strings": dict(script_pack.strings),
-            "alignment": alignment.model_dump(mode="json"),
+            "alignment": alignment_payload,
             "fps": fps,
         }
         # Inject native Track B media asset descriptors only when present.

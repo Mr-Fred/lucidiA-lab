@@ -28,6 +28,12 @@ _logger = logging.getLogger(__name__)
 _BLANK_PIXEL_RATIO = 0.001
 # Match ANSI CSI escape codes and standard Python exception headers for stderr compaction.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Match FFmpeg blackdetect filter log lines reporting sustained black intervals.
+_BLACKDETECT_RE = re.compile(
+    r"black_start:\s*([0-9]+(?:\.[0-9]+)?)"
+    r"\s+black_end:\s*([0-9]+(?:\.[0-9]+)?)"
+    r"\s+black_duration:\s*([0-9]+(?:\.[0-9]+)?)"
+)
 _ERROR_LINE_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SyntaxError)\b.*:")
 _RICH_CODE_LINE_RE = re.compile(r"^(?:❱|\d+\s)")
 
@@ -538,13 +544,72 @@ def collect_gate_a_telemetry(
     return tuple(merged)
 
 
+# Parse sustained black-frame intervals from FFmpeg blackdetect stderr logs.
+def parse_blackdetect_stderr(stderr: str) -> tuple[tuple[float, float, float], ...]:
+    """Extract positive-duration `(start, end, duration)` intervals from `blackdetect`.
+
+    Args:
+        stderr: Raw FFmpeg stderr output captured during contact-sheet extraction.
+
+    Returns:
+        Tuple of `(start_seconds, end_seconds, duration_seconds)` tuples.
+    """
+    intervals: list[tuple[float, float, float]] = []
+    # Keep only finite positive-duration blackout intervals.
+    for match in _BLACKDETECT_RE.finditer(stderr or ""):
+        start_s, end_s, dur_s = (
+            float(match.group(1)),
+            float(match.group(2)),
+            float(match.group(3)),
+        )
+        if math.isfinite(start_s) and math.isfinite(end_s) and math.isfinite(dur_s) and dur_s > 0.0:
+            intervals.append((start_s, end_s, dur_s))
+    return tuple(intervals)
+
+
+# Append synthetic blank FrameTelemetry entries for any FFmpeg blackdetect hits.
+def append_blackdetect_telemetry(
+    frames: tuple[FrameTelemetry, ...],
+    stderr: str,
+) -> tuple[FrameTelemetry, ...]:
+    """Append blank `FrameTelemetry` markers for each detected blackout interval.
+
+    Args:
+        frames: Existing sampled Gate A `FrameTelemetry` tuple.
+        stderr: Raw FFmpeg stderr output containing optional `blackdetect` lines.
+
+    Returns:
+        Original `frames` unchanged when clean, or extended tuple with `is_blank=True`
+        entries at each blackout midpoint so `evaluate_gate_a()` rejects inter-beat gaps.
+    """
+    hits = parse_blackdetect_stderr(stderr)
+    if not hits:
+        return frames
+    # Append blank telemetry entries with unique frame indices and blackout-tagged hashes.
+    base_idx = len(frames)
+    additions = tuple(
+        FrameTelemetry(
+            frame_index=base_idx + idx,
+            timestamp_seconds=round(max(0.0, (start_s + end_s) / 2.0), 6),
+            boxes=(),
+            is_blank=True,
+            frame_hash=f"blackdetect-{idx}-{round(dur_s, 3)}",
+            active_pixel_ratio=0.0,
+        )
+        for idx, (start_s, end_s, dur_s) in enumerate(hits)
+    )
+    return (*frames, *additions)
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "ContactSheetPlan",
     "analyze_raw_luma_frames",
+    "append_blackdetect_telemetry",
     "build_fallback_frame_telemetry",
     "collect_gate_a_telemetry",
     "compute_contact_sheet_plan",
+    "parse_blackdetect_stderr",
     "resolve_manim_aspect_args",
     "summarize_manim_stderr",
 ]

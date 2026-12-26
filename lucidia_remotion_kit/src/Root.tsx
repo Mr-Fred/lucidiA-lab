@@ -4,9 +4,9 @@
  */
 
 import React from "react";
-import { Composition } from "remotion";
+import { AbsoluteFill, Composition } from "remotion";
 import { GeneratedScene } from "./GeneratedScene";
-import { ASPECT_DIMENSIONS, SceneInputProps } from "./kit";
+import { ASPECT_DIMENSIONS, SceneInputProps, resolvePalette } from "./kit";
 import { MediaAssetsProvider } from "./kit/MediaLayer";
 
 // Default production framerate matching Manim `-qh` output (1080p60).
@@ -44,16 +44,20 @@ const DEFAULT_PROPS: SceneInputProps = {
   fps: DEFAULT_FPS,
 };
 
-// Internal composition wrapper injecting `MediaAssetsProvider` above `GeneratedScene`.
+// Internal composition wrapper keeping a persistent palette background and media context.
 const SceneWithMediaContext: React.FC<SceneInputProps> = (props) => {
+  // Paint the palette canvas outside beat `<Sequence>` blocks so pauses never flash black.
+  const palette = resolvePalette(props.palette);
   return (
-    <MediaAssetsProvider
-      mediaAssets={props.mediaAssets}
-      alignment={props.alignment}
-      fps={props.fps}
-    >
-      <GeneratedScene {...props} />
-    </MediaAssetsProvider>
+    <AbsoluteFill style={{ backgroundColor: palette.background }}>
+      <MediaAssetsProvider
+        mediaAssets={props.mediaAssets}
+        alignment={props.alignment}
+        fps={props.fps}
+      >
+        <GeneratedScene {...props} />
+      </MediaAssetsProvider>
+    </AbsoluteFill>
   );
 };
 

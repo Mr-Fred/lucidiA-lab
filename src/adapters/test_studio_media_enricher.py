@@ -327,6 +327,9 @@ class _FakeFfmpegRunner:
         """
         del cwd, env, timeout_seconds, input_text
         self.commands.append(list(argv))
+        # Skip stub writes for FFmpeg null-sink outputs (e.g. blackdetect pass).
+        if argv[-1] == "-":
+            return SubprocessResult(returncode=0, stdout="", stderr="")
         out_path = Path(argv[-1])
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"fake-media-output")
@@ -568,6 +571,8 @@ def test_enrich_rendered_video_composites_and_muxes_sfx(tmp_path: Path) -> None:
         assert "-map 0:v:0 -map 1:a:0" in " ".join(runner.commands[2])
         assert "-map 0:s?" in " ".join(runner.commands[2])
         assert "-c:s copy" in " ".join(runner.commands[2])
+        assert "-ac 2" in " ".join(runner.commands[2])
+        assert "-shortest" not in runner.commands[2]
         assert "-ar 48000" in " ".join(runner.commands[2])
         assert "-movflags +faststart" in " ".join(runner.commands[2])
 
@@ -1098,9 +1103,11 @@ def test_audit_hardening_cues_sessions_mux_guards_and_aclose(tmp_path: Path) -> 
                 res = await super().run(
                     argv, cwd=cwd, env=env, timeout_seconds=timeout_seconds, input_text=input_text
                 )
-                if argv[-1].endswith("telemetry.gray"):
+                if "rawvideo" in argv:
                     # Emit 4 frames * 160 * 90 = 57600 bytes of non-black mid-gray luma.
-                    Path(argv[-1]).write_bytes(bytes([128]) * (160 * 90 * 4))
+                    Path(argv[argv.index("rawvideo") + 1]).write_bytes(
+                        bytes([128]) * (160 * 90 * 4)
+                    )
                     sheet_arg = next(tok for tok in argv if tok.endswith("_enriched_sheet.png"))
                     Path(sheet_arg).write_bytes(_fake_png_bytes(42))
                 return res
@@ -1247,7 +1254,7 @@ class _FakeRemotionPipelineRunner:
             if sheet_png is not None:
                 sheet_png.parent.mkdir(parents=True, exist_ok=True)
                 sheet_png.write_bytes(_fake_png_bytes(1))
-            gray_path = Path(cmd[-1])
+            gray_path = Path(cmd[cmd.index("rawvideo") + 1])
             scale_tok = next(tok for tok in cmd if "scale=" in tok and "format=gray" in tok)
             dims = scale_tok.split("scale=")[1].split(",")[0].split(":")
             w, h = int(dims[0]), int(dims[1])

@@ -124,10 +124,16 @@ def _make_fixtures(
 class _FakeRemotionRunner:
     """Hermetic `SubprocessRunner` simulating Remotion, FFprobe, and FFmpeg."""
 
-    def __init__(self, *, fail_remotion_stderr: str | None = None) -> None:
-        """Initialize the fake runner with optional forced Remotion stderr failure."""
+    def __init__(
+        self,
+        *,
+        fail_remotion_stderr: str | None = None,
+        probed_duration: str = "3.2",
+    ) -> None:
+        """Initialize the fake runner with optional stderr failure and probed duration."""
         self.calls: list[tuple[list[str], Path, dict[str, str], float]] = []
         self._fail_stderr = fail_remotion_stderr
+        self._probed_duration = probed_duration
 
     async def run(
         self,
@@ -153,11 +159,11 @@ class _FakeRemotionRunner:
             out_mp4.write_bytes(b"raw-mp4")
             return SubprocessResult(0, "rendered", "")
         if "ffprobe" in Path(cmd[0]).name:
-            # Return shorter video duration so tpad=stop_mode=clone activates.
-            return SubprocessResult(0, "3.2\n", "")
+            # Return configurable probed duration so tpad=stop_mode=clone activates.
+            return SubprocessResult(0, f"{self._probed_duration}\n", "")
         if "ffmpeg" in Path(cmd[0]).name and "rawvideo" in cmd:
-            # Write 2 non-blank grayscale frames matching the last output path.
-            gray_path = Path(cmd[-1])
+            # Write 2 non-blank grayscale frames to the explicit rawvideo output path.
+            gray_path = Path(cmd[cmd.index("rawvideo") + 1])
             scale_tok = next(tok for tok in cmd if "scale=" in tok and "format=gray" in tok)
             dims = scale_tok.split("scale=")[1].split(",")[0].split(":")
             w, h = int(dims[0]), int(dims[1])
@@ -540,7 +546,7 @@ def test_remotion_renderer_media_assets_public_dir_and_postprod_override(tmp_pat
         assert runner_bad.calls == []
 
     # 4. postprod_config_override forwards custom SFX/loudnorm config to finalize_rendered_media.
-    override_cfg = AudioPostProdConfig(target_lufs=-14.0, sfx_events=((str(sfx_wav), 0.5),))
+    override_cfg = AudioPostProdConfig(target_lufs=-15.0, sfx_events=((str(sfx_wav), 0.5),))
     runner_ov = _FakeRemotionRunner()
     adp_ov = RemotionRendererAdapter(runner=runner_ov, kit_dir=kit_dir)
     asyncio.run(
@@ -555,10 +561,130 @@ def test_remotion_renderer_media_assets_public_dir_and_postprod_override(tmp_pat
             postprod_config_override=override_cfg,
         )
     )
-    # Expect dedicated postprocess_audio FFmpeg step containing the override SFX and -14 LUFS.
+    # Expect dedicated postprocess_audio FFmpeg step containing the override SFX and -15 LUFS.
     assert any(
         "amix=inputs=2" in " ".join(cmd)
         and str(sfx_wav) in cmd
-        and "loudnorm=I=-14" in " ".join(cmd)
+        and "loudnorm=I=-15" in " ".join(cmd)
         for cmd, _, _, _ in runner_ov.calls
+    )
+
+
+# Verify anti-blackout canvas, motion contrast, WAV duration extension, and blackdetect QA.
+def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_path: Path) -> None:
+    """Confirm persistent canvas, legible cards, WAV duration padding, and blackdetect Gate A."""
+    import wave
+
+    from src.adapters.ffmpeg_frame_telemetry import append_blackdetect_telemetry
+    from src.studio.pixel_qa import evaluate_gate_a
+
+    # 1. Root.tsx wraps GeneratedScene inside a persistent palette AbsoluteFill backdrop.
+    root_tsx = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "Root.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "AbsoluteFill style={{ backgroundColor: palette.background }}" in root_tsx
+    assert "resolvePalette(props.palette)" in root_tsx
+
+    # 2. tokens.ts bridges inter-beat TTS pauses and keeps final beat through totalFrames.
+    tokens_ts = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "tokens.ts").read_text(
+        encoding="utf-8"
+    )
+    assert "spans[matchIdx + 1].start_seconds" in tokens_ts
+    assert ": totalFrames;" in tokens_ts
+
+    # 3. components.tsx removes ghosted 0.22 / 0.25 opacities and keeps ambient motion active.
+    comps_ts = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "components.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "[0.22, 1]" not in comps_ts and "[0.25, 1]" not in comps_ts
+    assert "interpolate(enter, [0, 1], [0.62, 1])" in comps_ts
+
+    # 4. Longer real PCM WAV extends input_props alignment duration and tpad delta.
+    long_wav = tmp_path / "long_narr.wav"
+    with wave.open(str(long_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 8000 * 10)  # 10.0s WAV > 8.0s alignment track.
+
+    kit_dir = _REPO_ROOT / "lucidia_remotion_kit"
+    out_root = tmp_path / "out_wav"
+    bp, pack, track = _make_fixtures(scene_id="rem-wav-pad")
+    wav_runner = _FakeRemotionRunner(probed_duration="7.50")
+    wav_adp = RemotionRendererAdapter(runner=wav_runner, kit_dir=kit_dir)
+    asyncio.run(
+        wav_adp.render_scene(
+            _VALID_TSX,
+            bp,
+            pack,
+            track,
+            str(long_wav),
+            output_dir=str(out_root),
+            preview_quality=True,
+        )
+    )
+    props = json.loads(
+        (out_root / bp.scene_id / "fr-FR" / "input_props.json").read_text(encoding="utf-8")
+    )
+    assert props["alignment"]["total_duration_seconds"] == pytest.approx(10.0)
+    mux_cmd = wav_runner.calls[2][0]
+    assert any("tpad=stop_mode=clone:stop_duration=2.500000" in tok for tok in mux_cmd)
+    # Contact-sheet command attaches single-pass blackdetect null output.
+    sheet_cmd = wav_runner.calls[3][0]
+    assert "blackdetect=d=0.25:pix_th=0.10" in sheet_cmd
+
+    # 5. blackdetect stderr appends blank FrameTelemetry that trips Gate A deterministically.
+    class _BlackoutRunner(_FakeRemotionRunner):
+        """Fake runner emitting an inter-beat blackdetect line from the sheet FFmpeg step."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            """Return normal outputs plus a 0.45s blackdetect hit on contact-sheet step."""
+            res = await super().run(
+                argv, cwd=cwd, env=env, timeout_seconds=timeout_seconds, input_text=input_text
+            )
+            if "blackdetect=d=0.25:pix_th=0.10" in argv:
+                return SubprocessResult(
+                    returncode=0,
+                    stdout=res.stdout,
+                    stderr=(
+                        "[blackdetect @ 0x1] black_start:4.85 black_end:5.30 black_duration:0.45"
+                    ),
+                )
+            return res
+
+    blk_runner = _BlackoutRunner(probed_duration="8.00")
+    blk_adp = RemotionRendererAdapter(runner=blk_runner, kit_dir=kit_dir)
+    blk_res = asyncio.run(
+        blk_adp.render_scene(
+            _VALID_TSX,
+            bp,
+            pack,
+            track,
+            str(long_wav),
+            output_dir=str(tmp_path / "out_blk"),
+            preview_quality=True,
+        )
+    )
+    assert any(
+        f.is_blank and (f.frame_hash or "").startswith("blackdetect-")
+        for f in blk_res.frame_telemetry
+    )
+    qa = evaluate_gate_a(
+        blk_res.frame_telemetry,
+        scene_duration_seconds=blk_res.scene_duration_seconds,
+        alignment_duration_seconds=10.0,
+    )
+    assert not qa.passed
+    assert any("blank" in v.lower() for v in qa.violations)
+    # Clean stderr leaves telemetry untouched.
+    assert (
+        append_blackdetect_telemetry(blk_res.frame_telemetry[:1], "") == blk_res.frame_telemetry[:1]
     )

@@ -252,13 +252,15 @@ def build_broll_compositor_args(
         if cue.opacity < 1.0 or cue.mode == "backdrop":
             chain += f",format=rgba,colorchannelmixer=aa={_fmt_num(cue.opacity)}"
         filters.append(f"[{idx}:v]{chain}{prep_label}")
+        # Cap only infinite looped overlay inputs; finite Ken Burns clips must never cut [0:v].
+        shortest_opt = ":shortest=1" if not is_ken_burns else ""
         filters.append(
             f"{cur_label}{prep_label}overlay=x={ox}:y={oy}"
-            f":enable='between(t,{start_s},{end_s})':eof_action=pass{next_label}"
+            f":enable='between(t,{start_s},{end_s})':eof_action=pass{shortest_opt}{next_label}"
         )
         cur_label = next_label
 
-    # Preserve base video's audio (0:a?) and soft mov_text subtitles (0:s?), ignoring B-roll audio.
+    # Preserve base audio (0:a?) and subtitles (0:s?) with BT.709 tags; omit global -shortest.
     argv.extend(
         [
             "-filter_complex",
@@ -273,11 +275,16 @@ def build_broll_compositor_args(
             "libx264",
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-c:a",
             "copy",
             "-c:s",
             "copy",
-            "-shortest",
             str(resolved_out),
         ]
     )

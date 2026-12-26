@@ -50,9 +50,11 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
-  // Gentle spring scale-in creates focal momentum without jitter.
+  // Gentle spring scale-in plus subtle ambient breath prevents static frozen frames.
   const enter = spring({ frame, fps, config: { damping: 16, stiffness: 120 } });
-  const scale = interpolate(enter, [0, 1], [0.92, 1]);
+  const tSec = frame / Math.max(1, fps);
+  const breath = 1 + 0.006 * Math.sin(tSec * Math.PI * 1.2);
+  const scale = interpolate(enter, [0, 1], [0.92, 1]) * breath;
 
   // Centered surface card framing the hero icon, optional pill badge, title, and subtitle.
   return (
@@ -82,6 +84,7 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
+          transform: `translateY(${Math.sin(tSec * Math.PI * 1.5) * 3}px)`,
         }}
       >
         <LucideGlyph name={icon} color={palette.accent_primary} size={isPortrait ? 48 : 54} />
@@ -184,12 +187,16 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
         const isCurrent = idx === activeIdx;
         const hasNextEdge =
           idx < nodes.length - 1 && edgeSet.has(`${node.id}->${nodes[idx + 1].id}`);
+        // Drive continuous subtle pulse on the active node and directional connector nudge.
+        const tSec = frame / Math.max(1, fps);
+        const activePulse = isCurrent ? 1 + 0.015 * Math.sin(tSec * Math.PI * 2) : 1;
+        const flowNudge = isCurrent ? Math.sin(tSec * Math.PI * 3) * 4 : 0;
         // Rotate arrow down in portrait Shorts; mirror horizontally in RTL landscape.
         const arrowTransform = isPortrait
-          ? "rotate(90deg)"
+          ? `translateY(${flowNudge}px) rotate(90deg)`
           : isRtlLandscape
-            ? "scaleX(-1)"
-            : undefined;
+            ? `translateX(${-flowNudge}px) scaleX(-1)`
+            : `translateX(${flowNudge}px)`;
 
         return (
           <React.Fragment key={node.id}>
@@ -202,13 +209,16 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
                 borderRadius: 20,
                 backgroundColor: palette.surface,
                 border: `3px solid ${isCurrent ? palette.accent_primary : palette.border}`,
+                boxShadow: isCurrent
+                  ? "0 14px 32px rgba(37, 99, 235, 0.16)"
+                  : "0 6px 18px rgba(15, 23, 42, 0.05)",
                 display: "flex",
                 flexDirection: isPortrait ? "row" : "column",
                 alignItems: "center",
                 justifyContent: "center",
                 gap: 16,
-                opacity: interpolate(enter, [0, 1], [0.22, 1]),
-                transform: `scale(${interpolate(enter, [0, 1], [0.94, isCurrent ? 1.04 : 1])})`,
+                opacity: interpolate(enter, [0, 1], [0.62, 1]),
+                transform: `scale(${interpolate(enter, [0, 1], [0.96, isCurrent ? 1.03 : 1]) * activePulse})`,
               }}
             >
               {node.icon ? (
@@ -233,7 +243,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
               <div
                 style={{
                   transform: arrowTransform,
-                  opacity: interpolate(enter, [0, 1], [0.2, 1]),
+                  opacity: interpolate(enter, [0, 1], [0.55, 1]),
                 }}
               >
                 <LucideGlyph
@@ -396,6 +406,10 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
           config: { damping: 18, stiffness: 140 },
         });
         const isSpot = idx === activeIdx;
+        // Keep inactive cards legible (0.62) and add subtle continuous spotlight elevation.
+        const tSec = frame / Math.max(1, fps);
+        const spotScale = isSpot ? 1.015 + 0.008 * Math.sin(tSec * Math.PI * 1.8) : 1;
+        const hasBody = card.body.trim().length > 0;
         return (
           <div
             key={`${card.title}-${idx}`}
@@ -404,11 +418,15 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
               border: `3px solid ${isSpot ? palette.accent_primary : palette.border}`,
               borderRadius: 22,
               padding: isPortrait ? 28 : 34,
+              boxShadow: isSpot
+                ? "0 16px 36px rgba(37, 99, 235, 0.14)"
+                : "0 6px 18px rgba(15, 23, 42, 0.05)",
               display: "flex",
               flexDirection: "column",
-              gap: 14,
-              opacity: interpolate(enter, [0, 1], [0.25, 1]),
-              transform: `scale(${interpolate(enter, [0, 1], [0.95, 1])})`,
+              justifyContent: hasBody ? "flex-start" : "center",
+              gap: hasBody ? 14 : 0,
+              opacity: interpolate(enter, [0, 1], [0.62, 1]),
+              transform: `translateY(${isSpot ? -3 : 0}px) scale(${interpolate(enter, [0, 1], [0.96, 1]) * spotScale})`,
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
@@ -429,15 +447,17 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
                 {card.title}
               </span>
             </div>
-            <div
-              style={{
-                fontSize: isPortrait ? 25 : 23,
-                lineHeight: 1.4,
-                color: palette.text_secondary,
-              }}
-            >
-              {card.body}
-            </div>
+            {hasBody ? (
+              <div
+                style={{
+                  fontSize: isPortrait ? 25 : 23,
+                  lineHeight: 1.4,
+                  color: palette.text_secondary,
+                }}
+              >
+                {card.body}
+              </div>
+            ) : null}
           </div>
         );
       })}
@@ -533,7 +553,7 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
                 borderRadius: 6,
                 backgroundColor:
                   activeRange && highlighted ? "rgba(56, 189, 248, 0.16)" : "transparent",
-                opacity: highlighted ? 1 : 0.35,
+                opacity: highlighted ? 1 : 0.55,
                 whiteSpace: "pre-wrap",
                 wordBreak: "break-word",
               }}
