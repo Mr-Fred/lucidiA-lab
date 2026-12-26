@@ -122,9 +122,12 @@ def test_remotion_linter_accepts_valid_and_default_generated_scene() -> None:
 # Confirm live parity between Python constants and `lucidia_remotion_kit/` TS sources.
 def test_remotion_kit_live_parity_exports_icons_and_palettes() -> None:
     """Keep `REMOTION_KIT_EXPORTS`, `SUPPORTED_LUCIDE_ICONS`, and palettes in sync."""
-    # 1. Exact runtime export parity with `src/kit/index.ts`.
+    # 1. Exact runtime export parity with `src/kit/index.ts` (15 symbols; BeatMediaAsset type-only).
     index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
     assert _parse_kit_value_exports(index_ts) == REMOTION_KIT_EXPORTS
+    assert len(REMOTION_KIT_EXPORTS) == 15
+    assert "BeatMediaAsset" not in REMOTION_KIT_EXPORTS
+    assert "BeatMediaAsset" in index_ts
 
     # 2. Exact Lucide icon union parity with `src/kit/icons.tsx`.
     icons_ts = (_REMOTION_KIT_DIR / "icons.tsx").read_text(encoding="utf-8")
@@ -306,14 +309,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "api_gateway_node" not in joined
     assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
 
-    # Verify all 9 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    # Verify all 10 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
     kit_root = _REPO_ROOT / "lucidia_remotion_kit"
     ts_files = sorted(
         p
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 9
+    assert len(ts_files) == 10
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
@@ -391,3 +394,64 @@ def test_remotion_linter_rejects_jsx_icon_props_and_bad_object_icons() -> None:
     )
     # Zero diagnostics on valid string-typed icon props.
     assert lint_remotion_source(valid_tsx, allowed_string_keys=("k1", "k2")) == []
+
+
+# Confirm generated TSX can pass beatMedia on StageFrame while Remotion media tags stay blocked.
+def test_remotion_beat_media_prop_allowed_while_media_imports_stay_blocked() -> None:
+    """Allow `beatMedia={props.mediaAssets?.["beat_1"]}` + type import; block Remotion media."""
+    import pytest
+
+    from src.studio.exceptions import StaticGuardError
+    from src.studio.static_guard import validate_scene_source
+
+    media_prop_tsx = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { StageFrame, HeroCallout, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        'import type { BeatMediaAsset, SceneInputProps } from "./kit";\n'
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('beat_1');\n"
+        '  const cue: BeatMediaAsset | undefined = props.mediaAssets?.["beat_1"];\n'
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} "
+        "header={t('b1_hdr')} progress={clock.progressAtFrame(frame)} "
+        'attributionFooter={props.attributionFooter} beatMedia={props.mediaAssets?.["beat_1"]}>\n'
+        "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+        "icon='cpu' title={cue ? t('b1_title') : t('b1_title')} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    validate_scene_source(media_prop_tsx, VisualStyle.REMOTION_MOTION)
+    report = lint_scene_candidate(
+        media_prop_tsx,
+        VisualStyle.REMOTION_MOTION,
+        allowed_string_keys=("b1_hdr", "b1_title"),
+    )
+    assert report.passed, f"Unexpected diagnostics: {report.issues}"
+
+    # Verify `_FORBIDDEN_REMOTION_MEDIA` imports remain rejected in generated scenes.
+    for media_sym in ("Img", "OffthreadVideo", "Video", "Audio", "IFrame"):
+        bad_media_tsx = (
+            "import React from 'react';\n"
+            f"import {{ {media_sym}, useCurrentFrame }} from 'remotion';\n"
+            "import { StageFrame } from './kit';\n"
+            "export const GeneratedScene = () => {\n"
+            "  const frame = useCurrentFrame();\n"
+            f"  void {media_sym};\n"
+            "  return <StageFrame progress={frame} />;\n"
+            "};\n"
+        )
+        with pytest.raises(StaticGuardError, match=media_sym):
+            validate_scene_source(bad_media_tsx, VisualStyle.REMOTION_MOTION)
+        issues = lint_remotion_source(bad_media_tsx, allowed_string_keys=())
+        assert any(f"Forbidden Remotion media import {media_sym!r}" in msg for msg in issues)
+        assert not lint_scene_candidate(bad_media_tsx, VisualStyle.REMOTION_MOTION).passed

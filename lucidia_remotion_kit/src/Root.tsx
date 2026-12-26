@@ -7,6 +7,7 @@ import React from "react";
 import { Composition } from "remotion";
 import { GeneratedScene } from "./GeneratedScene";
 import { ASPECT_DIMENSIONS, SceneInputProps } from "./kit";
+import { MediaAssetsProvider } from "./kit/MediaLayer";
 
 // Default production framerate matching Manim `-qh` output (1080p60).
 const DEFAULT_FPS = 60;
@@ -43,6 +44,19 @@ const DEFAULT_PROPS: SceneInputProps = {
   fps: DEFAULT_FPS,
 };
 
+// Internal composition wrapper injecting `MediaAssetsProvider` above `GeneratedScene`.
+const SceneWithMediaContext: React.FC<SceneInputProps> = (props) => {
+  return (
+    <MediaAssetsProvider
+      mediaAssets={props.mediaAssets}
+      alignment={props.alignment}
+      fps={props.fps}
+    >
+      <GeneratedScene {...props} />
+    </MediaAssetsProvider>
+  );
+};
+
 /**
  * Root composition component wiring dynamic width, height, fps, and duration.
  */
@@ -51,7 +65,7 @@ export const LucidiaRoot: React.FC = () => {
   return (
     <Composition
       id="LucidiaScene"
-      component={GeneratedScene as unknown as React.FC<Record<string, unknown>>}
+      component={SceneWithMediaContext as unknown as React.FC<Record<string, unknown>>}
       defaultProps={DEFAULT_PROPS as unknown as Record<string, unknown>}
       fps={DEFAULT_FPS}
       width={ASPECT_DIMENSIONS.LANDSCAPE_16X9.width}

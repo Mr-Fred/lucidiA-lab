@@ -22,9 +22,17 @@ Exact contract synced with `lucidia_remotion_kit/src/kit/{index.ts,tokens.ts,ico
 | `MetricBars` | component | Animated horizontal bar chart scaled relative to the largest value. |
 | `LucideGlyph` | component | Inline `<svg>` vector glyph (zero remote URLs). |
 
-## 2. `SceneInputProps` & `BeatClock`
+## 2. `SceneInputProps`, `BeatMediaAsset` & `BeatClock`
 
 ```ts
+export interface BeatMediaAsset {
+  readonly kind: "keyframe" | "broll";
+  readonly src: string;
+  readonly mode: "pip_card" | "cutaway" | "backdrop";
+  readonly kenBurns?: boolean;
+  readonly opacity?: number;
+}
+
 export interface SceneInputProps {
   readonly sceneId: string;
   readonly locale: string;
@@ -37,8 +45,11 @@ export interface SceneInputProps {
   readonly strings: Readonly<Record<string, string>>;
   readonly alignment: AlignmentTrack;
   readonly fps: number;
+  readonly mediaAssets?: Readonly<Record<string, BeatMediaAsset>>;
 }
 ```
+
+Import types with `import type { BeatMediaAsset, LucidiaPalette, SceneInputProps } from "./kit";`. Generated TSX MUST NEVER import `Img`, `OffthreadVideo`, `Video`, `Audio`, or `IFrame` from `"remotion"` — `StageFrame` handles all media safely internally.
 
 `BeatClock` methods returned by `createBeatClock(props.alignment, props.fps)`:
 - `fps: number` and `totalFrames: number`
@@ -51,7 +62,7 @@ export interface SceneInputProps {
 
 ## 3. Component Prop Signatures
 
-- **`StageFrame`**: `palette`, `aspectProfile`, `direction`, `fontFamily`, `header?`, `progress`, `attributionFooter`, `children`.
+- **`StageFrame`**: `palette`, `aspectProfile`, `direction`, `fontFamily`, `header?`, `progress`, `attributionFooter`, `beatMedia?: BeatMediaAsset` (optional — e.g. `beatMedia={props.mediaAssets?.["<beat_id>"]}`; when omitted, `StageFrame` auto-resolves active beat media from `MediaAssetsContext`), `children`.
 - **`HeroCallout`**: `palette`, `aspectProfile`, `title`, `subtitle?`, `icon?: LucideIconName` (string, e.g. `"cpu"` — NEVER `<LucideGlyph />`), `badge?`.
 - **`FlowDiagram`**: `palette`, `aspectProfile`, `nodes: readonly { id: string; label: string; icon?: LucideIconName }[]`, `edges: readonly (readonly [string, string])[]`, `cueFrames?`, `direction?`.
 - **`ComparisonSplit`**: `palette`, `aspectProfile`, `leftTitle`, `leftItems: readonly string[]`, `rightTitle`, `rightItems: readonly string[]`, `leftIcon?: LucideIconName`, `rightIcon?: LucideIconName`, `cueFrames?`.

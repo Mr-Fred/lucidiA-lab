@@ -146,6 +146,15 @@ export interface AlignmentTrack {
   readonly beat_spans?: readonly BeatSpan[];
 }
 
+/** Visual media asset (keyframe image or muted b-roll video) bound to a beat. */
+export interface BeatMediaAsset {
+  readonly kind: "keyframe" | "broll";
+  readonly src: string;
+  readonly mode: "pip_card" | "cutaway" | "backdrop";
+  readonly kenBurns?: boolean;
+  readonly opacity?: number;
+}
+
 /** Runtime JSON props injected by `RemotionRendererAdapter` via `input_props.json`. */
 export interface SceneInputProps {
   readonly sceneId: string;
@@ -159,6 +168,7 @@ export interface SceneInputProps {
   readonly strings: Readonly<Record<string, string>>;
   readonly alignment: AlignmentTrack;
   readonly fps: number;
+  readonly mediaAssets?: Readonly<Record<string, BeatMediaAsset>>;
 }
 
 /** Frame-converted timing helpers for synchronizing Remotion choreography to audio. */
