@@ -9,9 +9,11 @@ containment and `<= 60s` timeout enforcement (`src.adapters.ffmpeg_postprod`).
 from __future__ import annotations
 
 import io
+import json
 import logging
 import math
 import os
+import re
 import struct
 import tempfile
 import wave
@@ -28,6 +30,14 @@ _MAX_TIMEOUT_SECONDS = 60.0
 # Mirror allowlisted child environment keys so post-prod subprocesses never see secrets.
 _SAFE_ENV_KEYS: frozenset[str] = frozenset(
     {"PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH"}
+)
+_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+_LOUDNORM_REQUIRED_KEYS: tuple[str, ...] = (
+    "input_i",
+    "input_lra",
+    "input_tp",
+    "input_thresh",
+    "target_offset",
 )
 
 
@@ -116,6 +126,7 @@ class AudioPostProdConfig:
     sfx_events: tuple[tuple[str, float], ...] = ()
     duck_threshold: float = 0.03
     duck_ratio: float = 4.0
+    transition_sfx_path: str | None = None
 
     def __post_init__(self) -> None:
         """Validate loudness targets, sidechain ducking ratios, and optional asset paths.
@@ -136,6 +147,11 @@ class AudioPostProdConfig:
         cleaned_bgm = None if self.bgm_path is None else self.bgm_path.strip()
         if self.bgm_path is not None and not cleaned_bgm:
             raise RenderError("bgm_path must not be blank when provided.")
+        cleaned_trans = (
+            None if self.transition_sfx_path is None else self.transition_sfx_path.strip()
+        )
+        if self.transition_sfx_path is not None and not cleaned_trans:
+            raise RenderError("transition_sfx_path must not be blank when provided.")
         cleaned_sfx: list[tuple[str, float]] = []
         for sfx_path, delay_s in self.sfx_events:
             cleaned_path = str(sfx_path).strip()
@@ -151,27 +167,82 @@ class AudioPostProdConfig:
             "sfx_events": tuple(cleaned_sfx),
             "duck_threshold": thresh,
             "duck_ratio": ratio,
+            "transition_sfx_path": cleaned_trans,
         }
         for attr, val in updates.items():
             object.__setattr__(self, attr, val)
 
 
+# Parse trailing FFmpeg EBU R128 loudnorm JSON stats for accurate two-pass normalization.
+def parse_loudnorm_stats(stderr: str) -> dict[str, str] | None:
+    """Extract finite loudnorm measurement fields from Pass-1 FFmpeg `stderr`.
+
+    Args:
+        stderr: Raw UTF-8 stderr text emitted by FFmpeg `loudnorm=print_format=json`.
+
+    Returns:
+        Dict containing `input_i`, `input_lra`, `input_tp`, `input_thresh`, and
+        `target_offset` string values, or `None` if absent or non-finite.
+    """
+    matches = _LOUDNORM_JSON_RE.findall(stderr or "")
+    if not matches:
+        return None
+    try:
+        parsed = json.loads(matches[-1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    stats: dict[str, str] = {}
+    for key in _LOUDNORM_REQUIRED_KEYS:
+        raw_val = parsed.get(key)
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
+        try:
+            num = float(str(raw_val).strip())
+        except ValueError:
+            return None
+        if not math.isfinite(num):
+            return None
+        stats[key] = f"{num:.2f}"
+    return stats
+
+
 # Build the canonical EBU R128 loudnorm filter specification string.
-def build_loudnorm_filter(config: AudioPostProdConfig | None = None) -> str:
+def build_loudnorm_filter(
+    config: AudioPostProdConfig | None = None,
+    *,
+    measured_stats: Mapping[str, str] | None = None,
+    print_json: bool = False,
+) -> str:
     """Return the FFmpeg `loudnorm` filter expression for `config`.
 
     Args:
         config: Optional `AudioPostProdConfig` (defaults to `-14 LUFS / -1.5 dBTP / 11 LRA`).
+        measured_stats: Optional Pass-1 stats dict enabling linear Pass-2 normalization.
+        print_json: When True, emit Pass-1 JSON measurement summary to stderr.
 
     Returns:
         FFmpeg `loudnorm=...` audio filter string.
     """
     cfg = config or AudioPostProdConfig()
-    return (
+    base = (
         f"loudnorm=I={_fmt_num(cfg.target_lufs)}"
         f":TP={_fmt_num(cfg.true_peak_db)}"
         f":LRA={_fmt_num(cfg.lra)}"
     )
+    if measured_stats is not None:
+        return (
+            f"{base}:linear=true"
+            f":measured_I={measured_stats['input_i']}"
+            f":measured_LRA={measured_stats['input_lra']}"
+            f":measured_TP={measured_stats['input_tp']}"
+            f":measured_thresh={measured_stats['input_thresh']}"
+            f":offset={measured_stats['target_offset']}"
+        )
+    if print_json:
+        return f"{base}:print_format=json"
+    return base
 
 
 # Construct shell=False FFmpeg argv for loudness normalization, BGM ducking, and SFX mixing.
@@ -182,6 +253,8 @@ def build_postprod_ffmpeg_args(
     *,
     ffmpeg_bin: str = "ffmpeg",
     work_dir: Path | None = None,
+    measured_stats: Mapping[str, str] | None = None,
+    null_pass: bool = False,
 ) -> list[str]:
     """Build explicit `shell=False` FFmpeg arguments for audio post-production.
 
@@ -191,6 +264,8 @@ def build_postprod_ffmpeg_args(
         config: Optional `AudioPostProdConfig` controlling loudness, BGM, and SFX.
         ffmpeg_bin: FFmpeg executable name or path.
         work_dir: Optional bounded workspace root enforcing `output_audio_path` containment.
+        measured_stats: Optional Pass-1 loudnorm JSON measurements for linear Pass 2.
+        null_pass: When True, emit a Pass-1 analysis command outputting `-f null -`.
 
     Returns:
         Explicit `argv` list suitable for `subprocess.run(..., shell=False)`.
@@ -216,7 +291,7 @@ def build_postprod_ffmpeg_args(
         out_path = resolved_out
 
     argv: list[str] = [bin_str, "-y", "-i", narr_str]
-    loudnorm_expr = build_loudnorm_filter(cfg)
+    loudnorm_expr = build_loudnorm_filter(cfg, measured_stats=measured_stats, print_json=null_pass)
     # Fast single-input path when neither BGM ducking nor SFX overlays are configured.
     if cfg.bgm_path is None and not cfg.sfx_events:
         argv.extend(["-af", loudnorm_expr])
@@ -229,11 +304,11 @@ def build_postprod_ffmpeg_args(
             argv.extend(["-stream_loop", "-1", "-i", cfg.bgm_path])
             filters.extend(
                 [
-                    "[0:a]asplit=2[voice][sc]",
+                    "[0:a]aformat=channel_layouts=stereo,asplit=2[voice][sc]",
                     f"[{next_idx}:a]volume={_fmt_num(cfg.bgm_volume_db)}dB[bgm_lvl]",
                     "[bgm_lvl][sc]sidechaincompress="
                     f"threshold={_fmt_num(cfg.duck_threshold)}"
-                    f":ratio={_fmt_num(cfg.duck_ratio)}:attack=20:release=250[bgm_duck]",
+                    f":ratio={_fmt_num(cfg.duck_ratio)}:attack=20:release=180[bgm_duck]",
                 ]
             )
             mix_inputs.extend(["[voice]", "[bgm_duck]"])
@@ -254,7 +329,9 @@ def build_postprod_ffmpeg_args(
         filters.append(f"[mixed]{loudnorm_expr}[out]")
         argv.extend(["-filter_complex", ";".join(filters), "-map", "[out]"])
 
-    # Select stereo PCM16 for WAV staging or stereo AAC for compressed targets at 48 kHz.
+    # Emit null sink for Pass-1 measurement, else stereo PCM16/AAC at 48 kHz.
+    if null_pass:
+        return [*argv, "-f", "null", "-"]
     codec_args = (
         ["-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000"]
         if out_path.suffix.lower() == ".wav"
@@ -308,10 +385,30 @@ async def postprocess_audio(
             )
         clean_env = {str(k): str(v) for k, v in env.items()}
 
-    # Build shell=False argv with work_dir containment, then run via SubprocessRunner.
+    # Run Pass 1 loudnorm JSON analysis, then Pass 2 (linear when measured stats parse cleanly).
     base = work_dir.resolve()
+    pass1_argv = build_postprod_ffmpeg_args(
+        narration_path,
+        output_audio_path,
+        config,
+        ffmpeg_bin=ffmpeg_bin,
+        work_dir=base,
+        null_pass=True,
+    )
+    pass1_res = await runner.run(pass1_argv, cwd=base, env=clean_env, timeout_seconds=timeout)
+    measured = parse_loudnorm_stats(pass1_res.stderr or "") if pass1_res.returncode == 0 else None
+    if pass1_res.returncode != 0:
+        _logger.warning(
+            "FFmpeg loudnorm pass 1 failed (rc=%d); falling back to single-pass.",
+            pass1_res.returncode,
+        )
     argv = build_postprod_ffmpeg_args(
-        narration_path, output_audio_path, config, ffmpeg_bin=ffmpeg_bin, work_dir=base
+        narration_path,
+        output_audio_path,
+        config,
+        ffmpeg_bin=ffmpeg_bin,
+        work_dir=base,
+        measured_stats=measured,
     )
     resolved_out = Path(argv[-1]).resolve()
     resolved_out.parent.mkdir(parents=True, exist_ok=True)
@@ -324,7 +421,49 @@ async def postprocess_audio(
     return resolved_out
 
 
-# Synthesize a warm, clean-room loopable ambient editorial pad WAV using pure stdlib.
+# Atomic WAV writer ensuring output containment and clean temp-file removal on error.
+def _write_wav_atomic(
+    output_path: Path | str,
+    *,
+    channels: int,
+    sample_rate: int,
+    pcm_bytes: bytes,
+    prefix: str,
+    label: str,
+    work_dir: Path | None = None,
+) -> Path:
+    """Atomically write PCM16 RIFF WAV bytes strictly inside optional `work_dir`."""
+    out_str = str(output_path).strip()
+    if not out_str:
+        raise RenderError("output_path must not be blank.")
+    out_path = Path(out_str).resolve()
+    if work_dir is not None and not out_path.is_relative_to(work_dir.resolve()):
+        raise RenderError(f"{label} path {out_path} escapes workspace {work_dir.resolve()}.")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    wav_bytes = buf.getvalue()
+    tmp_name: str | None = None
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=out_path.parent, prefix=prefix, delete=False
+        ) as tmp:
+            tmp_name = tmp.name
+            tmp.write(wav_bytes)
+            tmp.flush()
+        os.replace(tmp_name, out_path)
+    except OSError as err:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+        raise RenderError(f"Failed writing {label} WAV {out_path}: {err}") from err
+    return out_path
+
+
+# Synthesize a warm, clean-room loopable stereo ambient editorial pad WAV using pure stdlib.
 def synthesize_ambient_bgm_wav(
     output_path: Path | str,
     *,
@@ -332,7 +471,7 @@ def synthesize_ambient_bgm_wav(
     sample_rate: int = 24000,
     work_dir: Path | None = None,
 ) -> Path:
-    """Generate a seamless low-peak ambient PCM16 RIFF WAV bed for ducked BGM mixing.
+    """Generate a seamless warm stereo PCM16 RIFF WAV pad for ducked BGM mixing.
 
     Args:
         output_path: Target `.wav` file path.
@@ -349,54 +488,121 @@ def synthesize_ambient_bgm_wav(
     dur = _require_finite(duration_seconds, "duration_seconds", lo=0.0, lo_inc=False)
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate < 8000:
         raise RenderError(f"sample_rate must be an integer >= 8000, got {sample_rate!r}.")
-    out_str = str(output_path).strip()
-    if not out_str:
-        raise RenderError("output_path must not be blank.")
-    out_path = Path(out_str).resolve()
-    if work_dir is not None and not out_path.is_relative_to(work_dir.resolve()):
-        raise RenderError(f"Ambient BGM path {out_path} escapes workspace {work_dir.resolve()}.")
 
     n_samples = max(1, round(dur * sample_rate))
-    # Two calm editorial chords (Cmaj9 -> Am9) with raised-cosine crossfade for smooth looping.
-    chord_a = (130.81, 196.00, 246.94, 293.66)
-    chord_b = (110.00, 164.81, 196.00, 246.94)
-    pcm = bytearray(n_samples * 2)
+    # Gentle evolving Cmaj9 -> Am9 -> Fmaj9 -> G6 pad with mellow low-order harmonics.
+    chords: tuple[tuple[float, ...], ...] = (
+        (130.81, 196.00, 246.94, 293.66),
+        (110.00, 164.81, 196.00, 246.94),
+        (87.31, 130.81, 164.81, 220.00),
+        (98.00, 146.83, 196.00, 246.94),
+    )
+    pcm = bytearray(n_samples * 4)
     two_pi = 2.0 * math.pi
     inv_sr = 1.0 / sample_rate
+    num_chords = len(chords)
+    fade_len = min(n_samples // 8, round(sample_rate * 0.25))
     for i in range(n_samples):
         t = i * inv_sr
-        phase = t / dur
-        # Smoothly blend chord A and chord B across the loop cycle with gentle breath.
-        blend = 0.5 - 0.5 * math.cos(two_pi * phase)
-        breath = 0.72 + 0.28 * math.sin(two_pi * phase * 2.0)
-        sig_a = sum(math.sin(two_pi * freq * t) for freq in chord_a) / len(chord_a)
-        sig_b = sum(math.sin(two_pi * freq * t) for freq in chord_b) / len(chord_b)
-        sample = max(-0.18, min(0.18, 0.16 * breath * ((1.0 - blend) * sig_a + blend * sig_b)))
-        struct.pack_into("<h", pcm, i * 2, round(sample * 32767.0))
+        pos = (t / dur) * num_chords
+        idx_a = int(pos) % num_chords
+        idx_b = (idx_a + 1) % num_chords
+        frac = pos - math.floor(pos)
+        blend = 0.5 - 0.5 * math.cos(math.pi * frac)
+        breath = 0.78 + 0.22 * math.sin(two_pi * (t / dur))
+        # Subtle edge envelope ensures click-free loop boundaries.
+        edge = 1.0
+        if fade_len > 0:
+            if i < fade_len:
+                edge = i / fade_len
+            elif i >= n_samples - fade_len:
+                edge = (n_samples - 1 - i) / fade_len
+        # Accumulate left/right channels with tiny stereo detuning for editorial warmth.
+        left_a = right_a = left_b = right_b = 0.0
+        for freq in chords[idx_a]:
+            left_a += math.sin(two_pi * (freq - 0.35) * t) + 0.22 * math.sin(
+                two_pi * 2.0 * freq * t
+            )
+            right_a += math.sin(two_pi * (freq + 0.35) * t) + 0.18 * math.sin(
+                two_pi * 2.0 * freq * t
+            )
+        for freq in chords[idx_b]:
+            left_b += math.sin(two_pi * (freq - 0.35) * t) + 0.22 * math.sin(
+                two_pi * 2.0 * freq * t
+            )
+            right_b += math.sin(two_pi * (freq + 0.35) * t) + 0.18 * math.sin(
+                two_pi * 2.0 * freq * t
+            )
+        scale = 0.15 * breath * edge / 4.8
+        s_l = max(-0.18, min(0.18, scale * ((1.0 - blend) * left_a + blend * left_b)))
+        s_r = max(-0.18, min(0.18, scale * ((1.0 - blend) * right_a + blend * right_b)))
+        struct.pack_into("<hh", pcm, i * 4, round(s_l * 32767.0), round(s_r * 32767.0))
 
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(bytes(pcm))
-    wav_bytes = buf.getvalue()
+    return _write_wav_atomic(
+        output_path,
+        channels=2,
+        sample_rate=sample_rate,
+        pcm_bytes=bytes(pcm),
+        prefix=".tmp-bgm-",
+        label="Ambient BGM",
+        work_dir=work_dir,
+    )
 
-    tmp_name: str | None = None
-    try:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "wb", dir=out_path.parent, prefix=".tmp-bgm-", delete=False
-        ) as tmp:
-            tmp_name = tmp.name
-            tmp.write(wav_bytes)
-            tmp.flush()
-        os.replace(tmp_name, out_path)
-    except OSError as err:
-        if tmp_name is not None:
-            Path(tmp_name).unlink(missing_ok=True)
-        raise RenderError(f"Failed writing ambient BGM WAV {out_path}: {err}") from err
-    return out_path
+
+# Synthesize a subtle soft stereo editorial transition chime/swell WAV using pure stdlib.
+def synthesize_transition_sfx_wav(
+    output_path: Path | str,
+    *,
+    duration_seconds: float = 0.28,
+    sample_rate: int = 24000,
+    work_dir: Path | None = None,
+) -> Path:
+    """Generate a soft 0.28s stereo harmonic transition chime WAV for beat boundaries.
+
+    Args:
+        output_path: Target `.wav` file path.
+        duration_seconds: Chime length in seconds (`> 0.0`, default `0.28`).
+        sample_rate: Output sample rate in Hz (`>= 8000`, default `24000`).
+        work_dir: Optional bounded directory that `output_path` must stay inside.
+
+    Returns:
+        Resolved written `Path`.
+
+    Raises:
+        RenderError: If parameters are invalid, path escapes `work_dir`, or write fails.
+    """
+    dur = _require_finite(duration_seconds, "duration_seconds", lo=0.0, lo_inc=False)
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate < 8000:
+        raise RenderError(f"sample_rate must be an integer >= 8000, got {sample_rate!r}.")
+
+    n_samples = max(1, round(dur * sample_rate))
+    attack_s = min(0.035, dur * 0.25)
+    pcm = bytearray(n_samples * 4)
+    two_pi = 2.0 * math.pi
+    inv_sr = 1.0 / sample_rate
+    # Soft G4 / D5 / G5 harmonic triad with gentle exponential tail.
+    voices = ((392.00, 0.50), (587.33, 0.32), (783.99, 0.18))
+    for i in range(n_samples):
+        t = i * inv_sr
+        if t < attack_s and attack_s > 0.0:
+            env = 0.5 - 0.5 * math.cos(math.pi * (t / attack_s))
+        else:
+            env = math.exp(-7.5 * max(0.0, t - attack_s) / max(dur, 1e-6))
+        val_l = sum(amp * math.sin(two_pi * (freq - 0.5) * t) for freq, amp in voices)
+        val_r = sum(amp * math.sin(two_pi * (freq + 0.5) * t) for freq, amp in voices)
+        s_l = max(-0.14, min(0.14, 0.12 * env * val_l))
+        s_r = max(-0.14, min(0.14, 0.12 * env * val_r))
+        struct.pack_into("<hh", pcm, i * 4, round(s_l * 32767.0), round(s_r * 32767.0))
+
+    return _write_wav_atomic(
+        output_path,
+        channels=2,
+        sample_rate=sample_rate,
+        pcm_bytes=bytes(pcm),
+        prefix=".tmp-sfx-",
+        label="Transition SFX",
+        work_dir=work_dir,
+    )
 
 
 # Immutable video delivery settings controlling burned-in captions and H.264 bitrate profile.
@@ -567,6 +773,8 @@ __all__ = [
     "build_loudnorm_filter",
     "build_postprod_ffmpeg_args",
     "build_video_encoding_args",
+    "parse_loudnorm_stats",
     "postprocess_audio",
     "synthesize_ambient_bgm_wav",
+    "synthesize_transition_sfx_wav",
 ]

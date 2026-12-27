@@ -41,8 +41,8 @@ from src.studio.models import AlignmentTrack, AspectProfile, SceneBlueprint, Vis
 
 _logger = logging.getLogger(__name__)
 _MAX_SUBPROCESS_TIMEOUT_SECONDS = 60.0
-_MAX_PROMOTION_TIMEOUT_SECONDS = 300.0
-_DEFAULT_PROMOTION_TIMEOUT_SECONDS = 180.0
+_MAX_PROMOTION_TIMEOUT_SECONDS = 600.0
+_DEFAULT_PROMOTION_TIMEOUT_SECONDS = 480.0
 _ALLOWED_GL_BACKENDS: frozenset[str] = frozenset(
     {"", "angle", "angle-egl", "egl", "swangle", "swiftshader", "vulkan"}
 )
@@ -92,8 +92,10 @@ def _summarize_remotion_stderr(stderr: str) -> str:
         Compact single-line diagnostic summary with optional apt install hint.
     """
     cleaned = _ANSI_ESCAPE_RE.sub("", stderr or "").strip()
-    # Keep only the final 8 non-empty lines so RenderError stays compact.
-    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    # Keep non-stack diagnostic lines so TypeError/ReferenceError headlines never truncate.
+    raw_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    non_stack = [ln for ln in raw_lines if not (ln.startswith("at ") and "bundle.js" in ln)]
+    lines = non_stack if non_stack else raw_lines
     tail = " | ".join(lines[-8:])[:600] if lines else "no stderr output"
     low = cleaned.lower()
     # Append Ubuntu 24.04 Chromium library install hint when dlopen errors appear.
@@ -188,7 +190,7 @@ class RemotionRendererAdapter:
             preview_quality: When True, render preview (`fps=15`, `--scale=0.5`); else `fps=60`.
             timeout_seconds: Timeout cap for preview renders and FFmpeg/FFprobe (`(0, 60]`).
             promotion_timeout_seconds: Timeout cap for final `1080p60` Remotion renders
-                (`(0, 300]`).
+                (`(0, 600]`).
             npx_bin: Executable name/path for `npx`.
             ffprobe_bin: Executable name/path for FFprobe.
             ffmpeg_bin: Executable name/path for FFmpeg.
@@ -201,7 +203,7 @@ class RemotionRendererAdapter:
         Raises:
             RenderError: If `timeout_seconds` or `promotion_timeout_seconds` is invalid.
         """
-        # Guard preview and production promotion timeouts separately (<= 60s vs <= 300s).
+        # Guard preview and production promotion timeouts separately (<= 60s vs <= 600s).
         if (
             isinstance(timeout_seconds, bool)
             or not math.isfinite(timeout_seconds)
@@ -214,7 +216,7 @@ class RemotionRendererAdapter:
             or not (0.0 < promotion_timeout_seconds <= _MAX_PROMOTION_TIMEOUT_SECONDS)
         ):
             raise RenderError(
-                f"promotion_timeout_seconds must be in (0, 300], got {promotion_timeout_seconds!r}."
+                f"promotion_timeout_seconds must be in (0, 600], got {promotion_timeout_seconds!r}."
             )
         # Reject unrecognized `--gl` backend names before saving configuration.
         cleaned_gl = gl_backend.strip()

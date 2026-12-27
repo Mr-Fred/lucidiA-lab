@@ -182,7 +182,7 @@ def build_contact_sheet_cmd(
             "rawvideo",
             str(telemetry_gray),
             "-vf",
-            "blackdetect=d=0.25:pix_th=0.10",
+            "blackdetect=d=0.05:pix_th=0.10",
             "-an",
             "-f",
             "null",
@@ -227,7 +227,7 @@ def build_contact_sheet_cmd(
         "rawvideo",
         str(telemetry_gray),
         "-vf",
-        "blackdetect=d=0.25:pix_th=0.10",
+        "blackdetect=d=0.05:pix_th=0.10",
         "-an",
         "-f",
         "null",
@@ -314,9 +314,25 @@ async def finalize_rendered_media(
     if not math.isfinite(video_dur) or video_dur <= 0.0:
         raise RenderError(f"ffprobe duration must be finite and > 0.0, got {video_dur!r}.")
 
-    # 2. Run optional BGM/SFX post-prod, then mux video + audio (with loudnorm) + .srt.
-    # Run dedicated BGM/SFX mix pass when configured; otherwise pass narration through.
-    needs_mix = postprod_config.bgm_path is not None or bool(postprod_config.sfx_events)
+    # 2. Expand transition chimes across beat boundaries, then mix or pass narration through.
+    effective_cfg = postprod_config
+    if postprod_config.transition_sfx_path and len(alignment.beat_spans) > 1:
+        chime_events = tuple(
+            (postprod_config.transition_sfx_path, max(0.0, float(span.start_seconds)))
+            for span in alignment.beat_spans[1:]
+        )
+        effective_cfg = AudioPostProdConfig(
+            target_lufs=postprod_config.target_lufs,
+            true_peak_db=postprod_config.true_peak_db,
+            lra=postprod_config.lra,
+            bgm_path=postprod_config.bgm_path,
+            bgm_volume_db=postprod_config.bgm_volume_db,
+            sfx_events=(*postprod_config.sfx_events, *chime_events),
+            duck_threshold=postprod_config.duck_threshold,
+            duck_ratio=postprod_config.duck_ratio,
+            transition_sfx_path=postprod_config.transition_sfx_path,
+        )
+    needs_mix = effective_cfg.bgm_path is not None or bool(effective_cfg.sfx_events)
     if needs_mix:
         postprod_wav = work_dir / f"{blueprint.scene_id}_{locale}_postprod.wav"
         mux_audio_path = str(
@@ -324,7 +340,7 @@ async def finalize_rendered_media(
                 audio_path.strip(),
                 postprod_wav,
                 work_dir=work_dir,
-                config=postprod_config,
+                config=effective_cfg,
                 runner=runner,
                 env=env,
                 timeout_seconds=timeout_seconds,

@@ -14,10 +14,10 @@ import logging
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from src.adapters._media_enrichment_planner import MediaEnrichmentConfig
 from src.adapters.ffmpeg_frame_telemetry import (
@@ -292,6 +292,7 @@ class EnrichingRendererAdapter:
         enricher: Any,
         base_postprod_config: AudioPostProdConfig | None = None,
         skip_compositing_on_dry_run: bool = False,
+        pre_enrichment_hook: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Initialize the enriching renderer decorator.
 
@@ -300,11 +301,13 @@ class EnrichingRendererAdapter:
             enricher: Configured `StudioMediaEnricher` instance.
             base_postprod_config: Optional existing BGM/loudnorm config.
             skip_compositing_on_dry_run: When True, generate assets without FFmpeg.
+            pre_enrichment_hook: Optional async hook unloading LLM VRAM before diffusion.
         """
         self._inner = inner
         self._enricher = enricher
         self._base_postprod_config = base_postprod_config
         self._skip_compositing_on_dry_run = skip_compositing_on_dry_run
+        self._pre_enrichment_hook = pre_enrichment_hook
         self.last_enrichment: Any = None
 
     # Forward private inspection hooks used by CLI configuration tests.
@@ -390,6 +393,8 @@ class EnrichingRendererAdapter:
             base_cfg = self._base_postprod_config or getattr(
                 remotion_target, "_postprod_config", None
             )
+            if self._pre_enrichment_hook is not None:
+                await self._pre_enrichment_hook()
             prep = await self._enricher.prepare_assets(
                 blueprint,
                 alignment,
@@ -499,6 +504,8 @@ class EnrichingRendererAdapter:
         # Skip FFmpeg compositing during dry-run smoke checks lacking real MP4 bytes.
         compose = (not self._skip_compositing_on_dry_run) and final_p.is_file()
         fps, canvas_size = self._resolve_preview_geometry(blueprint, preview_quality)
+        if self._pre_enrichment_hook is not None:
+            await self._pre_enrichment_hook()
         enrichment = await self._enricher.enrich_rendered_video(
             final_str,
             blueprint,
@@ -549,6 +556,8 @@ def build_enriching_renderer_from_cli(
     budget_guard: StudioBudgetGuardPort | None = None,
     billing_month_fn: Callable[[], str] | None = None,
     allow_soft_override: bool = False,
+    palette_mood: Literal["editorial_light", "studio_dark"] = "editorial_light",
+    pre_enrichment_hook: Callable[[], Awaitable[None]] | None = None,
 ) -> RendererPort:
     """Optionally decorate `inner` with `EnrichingRendererAdapter` from CLI flags.
 
@@ -562,6 +571,8 @@ def build_enriching_renderer_from_cli(
         budget_guard: Optional `StudioBudgetGuardPort` enforcing monthly caps.
         billing_month_fn: Optional callable returning active `YYYY-MM` period.
         allow_soft_override: Whether paid requests may exceed the soft USD stop.
+        palette_mood: Active visual palette forwarded to the media planner.
+        pre_enrichment_hook: Optional async hook unloading LLM VRAM before diffusion.
 
     Returns:
         Original `inner` when disabled, else wrapped `EnrichingRendererAdapter`.
@@ -583,6 +594,7 @@ def build_enriching_renderer_from_cli(
         enable_keyframes=enable_kf,
         enable_broll=enable_br,
         enable_sfx=enable_sfx,
+        palette_mood=palette_mood,
         worker_base_url_override=str(raw_url).strip() if raw_url else None,
     )
     if dry_run:
@@ -605,6 +617,7 @@ def build_enriching_renderer_from_cli(
             enricher=enricher,
             base_postprod_config=base_postprod_config,
             skip_compositing_on_dry_run=True,
+            pre_enrichment_hook=pre_enrichment_hook,
         )
     # Bind one pooled SSRF/budget-guarded HTTP client closed via `aclose()`.
     from src.adapters.media_worker_http_adapter import (
@@ -632,6 +645,7 @@ def build_enriching_renderer_from_cli(
         inner=inner,
         enricher=enricher,
         base_postprod_config=base_postprod_config,
+        pre_enrichment_hook=pre_enrichment_hook,
     )
 
 

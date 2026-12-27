@@ -192,7 +192,7 @@ def test_remotion_protocol_guard_and_timeout_bounds(tmp_path: Path) -> None:
     for bad_cmd, bad_to in (
         (["npx", "--no-install", "remotion", "render", "a", "b", "c", "--scale=0.5"], 61.0),
         (["/tmp/kit/node_modules/.bin/remotion", "render", "a", "b", "c", "--scale=0.5"], 61.0),
-        (["npx", "--no-install", "remotion", "render", "a", "b", "c"], 301.0),
+        (["npx", "--no-install", "remotion", "render", "a", "b", "c"], 601.0),
     ):
         with pytest.raises(RenderError):
             _validate_subprocess_args(bad_cmd, scrubbed, bad_to)
@@ -206,7 +206,7 @@ def test_remotion_protocol_guard_and_timeout_bounds(tmp_path: Path) -> None:
     for bad_val in (0.0, -1.0, 61.0, True, float("nan")):
         with pytest.raises(RenderError):
             RemotionRendererAdapter(timeout_seconds=bad_val)
-    for bad_promo in (0.0, -1.0, 301.0, True, float("inf")):
+    for bad_promo in (0.0, -1.0, 601.0, True, float("inf")):
         with pytest.raises(RenderError):
             RemotionRendererAdapter(promotion_timeout_seconds=bad_promo)
 
@@ -631,7 +631,7 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
     assert any("tpad=stop_mode=clone:stop_duration=2.500000" in tok for tok in mux_cmd)
     # Contact-sheet command attaches single-pass blackdetect null output.
     sheet_cmd = wav_runner.calls[3][0]
-    assert "blackdetect=d=0.25:pix_th=0.10" in sheet_cmd
+    assert "blackdetect=d=0.05:pix_th=0.10" in sheet_cmd
 
     # 5. blackdetect stderr appends blank FrameTelemetry that trips Gate A deterministically.
     class _BlackoutRunner(_FakeRemotionRunner):
@@ -650,7 +650,7 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
             res = await super().run(
                 argv, cwd=cwd, env=env, timeout_seconds=timeout_seconds, input_text=input_text
             )
-            if "blackdetect=d=0.25:pix_th=0.10" in argv:
+            if "blackdetect=d=0.05:pix_th=0.10" in argv:
                 return SubprocessResult(
                     returncode=0,
                     stdout=res.stdout,
@@ -710,3 +710,73 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
     )
     assert tel[0].boxes == () and tel[0].frame_hash is not None and not tel[0].is_blank
     assert len(tel[1].boxes) == 1 and tel[1].boxes[0].clips_margin(0.04)
+
+    # 7. Remotion promotion timeout defaults to 480s (cap 600s) and expands transition chimes.
+    from src.adapters.ffmpeg_postprod import AudioPostProdConfig
+    from src.adapters.manim_renderer_adapter import _validate_subprocess_args
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator
+    from src.studio.models import BeatSpan
+
+    rem_def = RemotionRendererAdapter()
+    assert rem_def._promotion_timeout_seconds == 480.0
+    with pytest.raises(RenderError, match="600"):
+        RemotionRendererAdapter(promotion_timeout_seconds=601.0)
+    _, _, ok_rem = _validate_subprocess_args(
+        ["remotion", "render", "entry.ts", "LucidiaScene", "out.mp4"],
+        build_scrubbed_env(),
+        480.0,
+    )
+    assert ok_rem == 480.0
+    # Verify CLI --bgm-path none opts out cleanly and --palette/--remotion-gl forward.
+    parser = lucidia_tool.build_parser()
+    opt_out_args = parser.parse_args(
+        [
+            "studio-draft",
+            "brief.json",
+            "--profile",
+            "local_l4_v2",
+            "--bgm-path",
+            "none",
+            "--palette",
+            "studio_dark",
+            "--remotion-gl",
+            "angle-egl",
+        ]
+    )
+    orch_off = _build_studio_orchestrator(
+        opt_out_args,
+        FakeStorage(),  # type: ignore[arg-type]
+        enable_default_soundscape=True,
+    )
+    rem_inst = orch_off._steps._renderer_port.remotion
+    assert rem_inst._postprod_config.bgm_path is None
+    assert rem_inst._palette == "studio_dark"
+    assert rem_inst._gl_backend == "angle-egl"
+    # Verify finalize_rendered_media expands transition_sfx_path across beat_spans[1:].
+    chime_runner = _FakeRemotionRunner(probed_duration="8.00")
+    chime_adp = RemotionRendererAdapter(
+        runner=chime_runner,
+        kit_dir=kit_dir,
+        postprod_config=AudioPostProdConfig(transition_sfx_path="/tmp/chime.wav"),
+    )
+    track_spans = track.model_copy(
+        update={
+            "beat_spans": (
+                BeatSpan(beat_id="b1", start_seconds=0.0, end_seconds=4.0),
+                BeatSpan(beat_id="b2", start_seconds=4.0, end_seconds=8.0),
+            )
+        }
+    )
+    asyncio.run(
+        chime_adp.render_scene(
+            _VALID_TSX,
+            bp,
+            pack,
+            track_spans,
+            str(long_wav),
+            output_dir=str(tmp_path / "out_chime"),
+            preview_quality=True,
+        )
+    )
+    mix_cmds = [c[0] for c in chime_runner.calls if "amix=" in " ".join(c[0])]
+    assert mix_cmds and any("adelay=4000|4000" in tok for tok in mix_cmds[-1])

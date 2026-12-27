@@ -46,6 +46,7 @@ SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
 )
 _MAX_SUBPROCESS_TIMEOUT_SECONDS = 60.0
 _MAX_PROMOTION_TIMEOUT_SECONDS = 300.0
+_MAX_REMOTION_PROMOTION_TIMEOUT_SECONDS = 600.0
 _DEFAULT_PROMOTION_TIMEOUT_SECONDS = 180.0
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
@@ -133,7 +134,7 @@ def _validate_subprocess_args(
 
     Raises:
         RenderError: If `argv` is invalid, `timeout_seconds` exceeds the command's
-            cap (`60s` general, `300s` for `manim -qh` and final Remotion renders),
+            cap (`60s` general, `300s` for `manim -qh`, `600s` for final Remotion renders),
             or `env` contains disallowed keys.
     """
     if isinstance(argv, (str, bytes)) or not argv or any(not str(a) for a in argv):
@@ -146,8 +147,10 @@ def _validate_subprocess_args(
         and not any(str(a).startswith("--scale") for a in argv[1:])
     )
     max_timeout = (
-        _MAX_PROMOTION_TIMEOUT_SECONDS
-        if (is_manim_qh or is_remotion_final)
+        _MAX_REMOTION_PROMOTION_TIMEOUT_SECONDS
+        if is_remotion_final
+        else _MAX_PROMOTION_TIMEOUT_SECONDS
+        if is_manim_qh
         else _MAX_SUBPROCESS_TIMEOUT_SECONDS
     )
     # Guard against bool, NaN/inf, and out-of-range timeouts before spawning.

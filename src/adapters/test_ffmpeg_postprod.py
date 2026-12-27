@@ -247,7 +247,7 @@ def test_postprocess_audio_runner_guards(tmp_path: Path, monkeypatch: pytest.Mon
             seen.append((list(argv), cwd, dict(env), timeout_seconds))
             return SubprocessResult(self._rc, "", "boom" if self._rc else "")
 
-    # Verify scrubbed env, zero-exit execution, and fail-closed error paths.
+    # Verify scrubbed env, two-pass execution (empty-stderr fallback), and fail-closed paths.
     res_path = asyncio.run(
         postprocess_audio(
             narr,
@@ -259,9 +259,52 @@ def test_postprocess_audio_runner_guards(tmp_path: Path, monkeypatch: pytest.Mon
         )
     )
     assert res_path == out_wav.resolve()
-    assert len(seen) == 1
+    assert len(seen) == 2
+    assert seen[0][0][-2:] == ["-f", "null"] or seen[0][0][-3:] == ["-f", "null", "-"]
+    assert "print_format=json" in seen[0][0][seen[0][0].index("-af") + 1]
     assert set(seen[0][2].keys()) <= SAFE_SUBPROCESS_ENV_KEYS
     assert "GEMINI_API_KEY" not in seen[0][2]
+
+    # Realistic Pass-1 FFmpeg JSON stderr triggers linear two-pass normalization.
+    tp_seen: list[list[str]] = []
+    fake_json_stderr = (
+        "[Parsed_loudnorm_0 @ 0x1] {\n"
+        '\t"input_i" : "-18.42",\n'
+        '\t"input_tp" : "-2.10",\n'
+        '\t"input_lra" : "6.30",\n'
+        '\t"input_thresh" : "-28.80",\n'
+        '\t"target_offset" : "0.15"\n'
+        "}\n"
+    )
+
+    class _TwoPassLoudnormRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            tp_seen.append(list(argv))
+            return SubprocessResult(0, "", fake_json_stderr if argv[-1] == "-" else "")
+
+    asyncio.run(
+        postprocess_audio(
+            narr,
+            out_wav,
+            work_dir=work,
+            config=AudioPostProdConfig(),
+            runner=_TwoPassLoudnormRunner(),
+            timeout_seconds=30.0,
+        )
+    )
+    assert len(tp_seen) == 2
+    pass2_af = tp_seen[1][tp_seen[1].index("-af") + 1]
+    assert "linear=true:measured_I=-18.42:measured_LRA=6.30" in pass2_af
+    assert "measured_TP=-2.10:measured_thresh=-28.80:offset=0.15" in pass2_af
 
     # Reject > 60s timeout, unscrubbed env keys, and non-zero FFmpeg exit status.
     with pytest.raises(RenderError, match="timeout"):
@@ -370,12 +413,21 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
         ),
     )
     asyncio.run(ren_mix.render_scene(_CLEAN_MANIM_CODE, bp, pack, align, str(audio_file)))
-    assert [cmd[0] for cmd in recorded] == ["manim", "ffprobe", "ffmpeg", "ffmpeg", "ffmpeg"]
-    assert "-filter_complex" in recorded[2]
-    assert "sidechaincompress=" in recorded[2][recorded[2].index("-filter_complex") + 1]
-    assert recorded[3][recorded[3].index("-i", 4) + 1].endswith("pp-scene-1_en-US_postprod.wav")
-    assert recorded[3][recorded[3].index("-ar") + 1] == "48000"
-    assert "-af" not in recorded[3]
+    # Expect 6 commands: manim, ffprobe, loudnorm pass1 (-f null), pass2 mix, mux, contact sheet.
+    assert [cmd[0] for cmd in recorded] == [
+        "manim",
+        "ffprobe",
+        "ffmpeg",
+        "ffmpeg",
+        "ffmpeg",
+        "ffmpeg",
+    ]
+    assert recorded[2][-3:] == ["-f", "null", "-"]
+    assert "-filter_complex" in recorded[3]
+    assert "sidechaincompress=" in recorded[3][recorded[3].index("-filter_complex") + 1]
+    assert recorded[4][recorded[4].index("-i", 4) + 1].endswith("pp-scene-1_en-US_postprod.wav")
+    assert recorded[4][recorded[4].index("-ar") + 1] == "48000"
+    assert "-af" not in recorded[4]
 
 
 # Verify pure-stdlib ambient BGM WAV synthesis, containment, and ducked FFmpeg integration.
@@ -391,10 +443,26 @@ def test_synthesize_ambient_bgm_wav_and_sidechain_ducking(tmp_path: Path) -> Non
     )
     assert written == out_wav.resolve() and written.is_file()
     with wave.open(str(written), "rb") as wf:
-        assert wf.getnchannels() == 1
+        assert wf.getnchannels() == 2
         assert wf.getsampwidth() == 2
         assert wf.getframerate() == 24000
         assert wf.getnframes() == 48000
+
+    # Pure-stdlib transition chime emits valid stereo PCM16 WAV bounded in work_dir.
+    from src.adapters.ffmpeg_postprod import synthesize_transition_sfx_wav
+
+    sfx_wav = tmp_path / "chime.wav"
+    written_sfx = synthesize_transition_sfx_wav(
+        sfx_wav, duration_seconds=0.28, sample_rate=24000, work_dir=tmp_path
+    )
+    assert written_sfx == sfx_wav.resolve() and written_sfx.is_file()
+    with wave.open(str(written_sfx), "rb") as wf_s:
+        assert wf_s.getnchannels() == 2
+        assert wf_s.getsampwidth() == 2
+        assert wf_s.getframerate() == 24000
+        assert wf_s.getnframes() == round(0.28 * 24000)
+    with pytest.raises(RenderError):
+        synthesize_transition_sfx_wav(tmp_path.parent / "escape_sfx.wav", work_dir=tmp_path)
 
     # Escape outside work_dir fails closed with RenderError.
     with pytest.raises(RenderError):

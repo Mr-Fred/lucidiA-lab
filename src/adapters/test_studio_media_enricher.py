@@ -585,19 +585,20 @@ def test_enrich_rendered_video_composites_and_muxes_sfx(tmp_path: Path) -> None:
         # Confirm compositor output path, SFX postprod merge, and explicit `-map` flags.
         assert res.composited_video_path.endswith("_enriched_sfx.mp4")
         assert len(res.postprod_config.sfx_events) == 3
-        # Expect 3 FFmpeg steps: overlay compositor, SFX postprod mix, final audio mux.
-        assert len(runner.commands) == 3
+        # Expect 4 FFmpeg steps: overlay compositor, loudnorm pass1, SFX mix, final audio mux.
+        assert len(runner.commands) == 4
         overlay_cmd = " ".join(runner.commands[0])
         assert "overlay=" in overlay_cmd
         assert "-map 0:a?" in overlay_cmd
-        assert "amix=inputs=" in " ".join(runner.commands[1])
-        assert "-map 0:v:0 -map 1:a:0" in " ".join(runner.commands[2])
-        assert "-map 0:s?" in " ".join(runner.commands[2])
-        assert "-c:s copy" in " ".join(runner.commands[2])
-        assert "-ac 2" in " ".join(runner.commands[2])
-        assert "-shortest" not in runner.commands[2]
-        assert "-ar 48000" in " ".join(runner.commands[2])
-        assert "-movflags +faststart" in " ".join(runner.commands[2])
+        assert runner.commands[1][-3:] == ["-f", "null", "-"]
+        assert "amix=inputs=" in " ".join(runner.commands[2])
+        assert "-map 0:v:0 -map 1:a:0" in " ".join(runner.commands[3])
+        assert "-map 0:s?" in " ".join(runner.commands[3])
+        assert "-c:s copy" in " ".join(runner.commands[3])
+        assert "-ac 2" in " ".join(runner.commands[3])
+        assert "-shortest" not in runner.commands[3]
+        assert "-ar 48000" in " ".join(runner.commands[3])
+        assert "-movflags +faststart" in " ".join(runner.commands[3])
 
     asyncio.run(_run())
 
@@ -1285,12 +1286,76 @@ class _FakeRemotionPipelineRunner:
             gray_path.write_bytes(bytes([48] * (w * h * 4)))
             return SubprocessResult(0, "", "")
         if "ffmpeg" in exe:
+            # Skip stub writes for FFmpeg null-sink outputs (e.g. loudnorm Pass 1).
+            if cmd[-1] == "-":
+                return SubprocessResult(0, "", "")
             # Write stub WAV or MP4 output for postprod, mux, or overlay commands.
             out_path = Path(cmd[-1])
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(b"fake-ffmpeg-out")
             return SubprocessResult(0, "", "")
         return SubprocessResult(0, "", "")
+
+
+# 11b. Verify explicit Flux2KleinPipeline resolution, negative_prompt guard, and distilled defaults.
+def test_colab_worker_flux2klein_and_negative_prompt_filter() -> None:
+    """Confirm `Flux2KleinPipeline` selection, kwarg filtering, and distilled step/CFG defaults."""
+    from types import SimpleNamespace
+
+    from src.adapters.colab_media_worker_server import (
+        _filter_pipe_call_kwargs,
+        _resolve_diffusers_pipeline_cls,
+    )
+
+    # Verify explicit pipeline resolution avoids AutoPipeline kolors/jit crashes.
+    class _FakeDiffusers:
+        Flux2KleinPipeline = object()
+        ZImagePipeline = object()
+        AutoPipelineForText2Image = object()
+
+    assert (
+        _resolve_diffusers_pipeline_cls(_FakeDiffusers, "black-forest-labs/FLUX.2-klein-4B")
+        is _FakeDiffusers.Flux2KleinPipeline
+    )
+    assert (
+        _resolve_diffusers_pipeline_cls(_FakeDiffusers, "Tongyi-MAI/Z-Image-Turbo")
+        is _FakeDiffusers.ZImagePipeline
+    )
+    assert (
+        _resolve_diffusers_pipeline_cls(_FakeDiffusers, "stabilityai/sdxl-turbo")
+        is _FakeDiffusers.AutoPipelineForText2Image
+    )
+
+    # Drop negative_prompt on pipelines lacking it or **kwargs; keep when **kwargs accepted.
+    class _StrictPipe:
+        def __call__(self, prompt: str, width: int, height: int) -> Any:
+            return (prompt, width, height)
+
+    class _VarKwPipe:
+        def __call__(self, prompt: str, **kwargs: Any) -> Any:
+            return (prompt, kwargs)
+
+    # Distilled pipelines (e.g. FLUX.2-klein-4B) default to 4 steps / CFG 1.0 when unset.
+    class _DistilledPipe:
+        config = SimpleNamespace(is_distilled=True)
+
+        def __call__(
+            self,
+            prompt: str,
+            width: int,
+            height: int,
+            num_inference_steps: int = 50,
+            guidance_scale: float = 4.0,
+        ) -> Any:
+            return (prompt, width, height, num_inference_steps, guidance_scale)
+
+    raw_kw = {"prompt": "hi", "width": 512, "height": 512, "negative_prompt": "bad"}
+    assert "negative_prompt" not in _filter_pipe_call_kwargs(_StrictPipe(), raw_kw)
+    assert "negative_prompt" in _filter_pipe_call_kwargs(_VarKwPipe(), raw_kw)
+    distilled_kw = _filter_pipe_call_kwargs(_DistilledPipe(), raw_kw)
+    assert "negative_prompt" not in distilled_kw
+    assert distilled_kw["num_inference_steps"] == 4
+    assert distilled_kw["guidance_scale"] == 1.0
 
 
 # 12. Verify planner defaults for REMOTION_MOTION vs MANIM_TECHNICAL and cue overrides.

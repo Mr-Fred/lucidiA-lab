@@ -141,6 +141,7 @@ def merge_sfx_into_postprod_config(
         sfx_events=merged_events,
         duck_threshold=cfg.duck_threshold,
         duck_ratio=cfg.duck_ratio,
+        transition_sfx_path=cfg.transition_sfx_path,
     )
 
 
