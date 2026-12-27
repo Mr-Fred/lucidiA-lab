@@ -12,11 +12,14 @@ from __future__ import annotations
 import argparse
 import gc
 import importlib
+import inspect
 import io
 import json
 import logging
 import math
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -190,6 +193,60 @@ def _flush_cuda_vram(torch_mod: Any) -> None:
         torch_mod.cuda.empty_cache()
 
 
+# Unload any active loopback Ollama model before diffusion allocates GPU VRAM.
+def _unload_local_ollama_models(base_url: str = "http://127.0.0.1:11434") -> None:
+    """Best-effort loopback request freeing Ollama GPU memory before diffusers load."""
+    try:
+        with urllib.request.urlopen(f"{base_url}/api/ps", timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for entry in data.get("models", ()):
+            name = str(entry.get("name", "")).strip()
+            if not name:
+                continue
+            body = json.dumps({"model": name, "keep_alive": 0}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/api/generate",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as _:
+                pass
+            _logger.info("Unloaded Ollama model before diffusion: %s", name)
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+
+
+# Resolve the explicit diffusers pipeline class to bypass AutoPipeline kolors/jit crashes.
+def _resolve_diffusers_pipeline_cls(diffusers_mod: Any, model_id: str) -> Any:
+    """Pick `Flux2KleinPipeline`, `ZImagePipeline`, or `AutoPipelineForText2Image`."""
+    low = model_id.lower()
+    if "flux" in low and "klein" in low and hasattr(diffusers_mod, "Flux2KleinPipeline"):
+        return diffusers_mod.Flux2KleinPipeline
+    if "z-image" in low and hasattr(diffusers_mod, "ZImagePipeline"):
+        return diffusers_mod.ZImagePipeline
+    return diffusers_mod.AutoPipelineForText2Image
+
+
+# Drop unsupported kwargs (such as negative_prompt) and set distilled Flux2Klein defaults.
+def _filter_pipe_call_kwargs(pipe: Any, call_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter `call_kwargs` against `pipe.__call__` and apply distilled step/CFG defaults."""
+    resolved = dict(call_kwargs)
+    try:
+        params = inspect.signature(pipe.__call__).parameters
+    except (TypeError, ValueError):
+        return resolved
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if bool(getattr(getattr(pipe, "config", None), "is_distilled", False)):
+        if accepts_var_kw or "num_inference_steps" in params:
+            resolved.setdefault("num_inference_steps", 4)
+        if accepts_var_kw or "guidance_scale" in params:
+            resolved.setdefault("guidance_scale", 1.0)
+    if accepts_var_kw:
+        return resolved
+    return {k: v for k, v in resolved.items() if k in params}
+
+
 # Build diffusers image kwargs tuned for Turbo distilled vs standard CFG pipelines.
 def _build_image_generation_kwargs(
     model_id: str, payload: dict[str, Any], generator: Any
@@ -248,15 +305,13 @@ def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerG
             dtype = torch.float16
         else:
             dtype = torch.float32
-        # Prefer ZImagePipeline directly for Z-Image models to avoid kolors/torch.jit import bugs.
-        pipe_cls = (
-            diffusers.ZImagePipeline
-            if ("z-image" in model_id.lower() and hasattr(diffusers, "ZImagePipeline"))
-            else diffusers.AutoPipelineForText2Image
-        )
+        # Resolve explicit pipeline class (Flux2Klein / ZImage) to avoid kolors/torch.jit bugs.
+        pipe_cls = _resolve_diffusers_pipeline_cls(diffusers, model_id)
         with gpu_lock:
             if active_state["name"] != model_id:
                 active_state["pipe"] = None
+                if use_cuda:
+                    _unload_local_ollama_models()
                 _flush_cuda_vram(torch)
                 pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
                 if use_cuda:
@@ -266,8 +321,11 @@ def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerG
                         pipe = pipe.to("cuda")
                 active_state.update({"name": model_id, "pipe": pipe})
             gen = torch.Generator(device=device).manual_seed(int(payload.get("seed", 0)))
-            call_kwargs = _build_image_generation_kwargs(model_id, payload, gen)
+            raw_kwargs = _build_image_generation_kwargs(model_id, payload, gen)
+            call_kwargs = _filter_pipe_call_kwargs(active_state["pipe"], raw_kwargs)
             result = active_state["pipe"](**call_kwargs)
+            if use_cuda:
+                _flush_cuda_vram(torch)
         buf = io.BytesIO()
         result.images[0].save(buf, format="PNG")
         return buf.getvalue()

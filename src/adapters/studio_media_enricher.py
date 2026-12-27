@@ -173,6 +173,8 @@ async def _mix_and_mux_sfx(
         "copy",
         "-c:a",
         "aac",
+        "-ac",
+        "2",
         "-b:a",
         "192k",
         "-ar",
@@ -181,7 +183,6 @@ async def _mix_and_mux_sfx(
         "copy",
         "-movflags",
         "+faststart",
-        "-shortest",
         str(muxed_out),
     ]
     # Execute FFmpeg with scrubbed env and strict 60s timeout cap.

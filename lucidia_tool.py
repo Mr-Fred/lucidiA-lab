@@ -46,7 +46,18 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     ("--burn-captions", {"action": "store_true"}),
     ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
     ("--bgm-path", {"default": None}),
-    ("--bgm-volume-db", {"type": float, "default": -22.0}),
+    ("--bgm-volume-db", {"type": float, "default": None}),
+    (
+        "--palette",
+        {"choices": ("editorial_light", "studio_dark"), "default": "editorial_light"},
+    ),
+    (
+        "--remotion-gl",
+        {
+            "choices": ("swangle", "angle-egl", "angle", "egl", "swiftshader", "vulkan"),
+            "default": "swangle",
+        },
+    ),
     ("--openai-base-url", {"default": None}),
     ("--billing-month", {"default": None}),
     ("--allow-soft-override", {"action": "store_true"}),

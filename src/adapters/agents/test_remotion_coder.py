@@ -376,7 +376,7 @@ class _FakeRemotionPipelineRunner:
             sheet_png = next(Path(a) for a in cmd if a.endswith(".png"))
             sheet_png.parent.mkdir(parents=True, exist_ok=True)
             sheet_png.write_bytes(_make_png_bytes())
-            gray_path = Path(cmd[-1])
+            gray_path = Path(cmd[cmd.index("rawvideo") + 1])
             scale_tok = next(tok for tok in cmd if "scale=" in tok and "format=gray" in tok)
             dims = scale_tok.split("scale=")[1].split(",")[0].split(":")
             w, h = int(dims[0]), int(dims[1])

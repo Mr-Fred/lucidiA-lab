@@ -1,12 +1,14 @@
 /**
  * @fileoverview Root Remotion composition registering `LucidiaScene` with dynamic
- * aspect-ratio dimensions and audio-driven duration metadata.
+ * aspect-ratio dimensions, persistent palette background, media context, and kinetic captions.
  */
 
 import React from "react";
-import { Composition } from "remotion";
+import { AbsoluteFill, Composition } from "remotion";
 import { GeneratedScene } from "./GeneratedScene";
-import { ASPECT_DIMENSIONS, SceneInputProps } from "./kit";
+import { ASPECT_DIMENSIONS, SceneInputProps, resolvePalette } from "./kit";
+import { KineticCaptions } from "./kit/KineticCaptions";
+import { MediaAssetsProvider } from "./kit/MediaLayer";
 
 // Default production framerate matching Manim `-qh` output (1080p60).
 const DEFAULT_FPS = 60;
@@ -20,7 +22,7 @@ const DEFAULT_PROPS: SceneInputProps = {
   codeFontFamily: "DejaVu Sans Mono, monospace",
   aspectProfile: "LANDSCAPE_16X9",
   palette: "editorial_light",
-  attributionFooter: "Lucidia Lab • CC-BY-4.0",
+  attributionFooter: "Source: Lucidia Lab · CC-BY-4.0",
   strings: {
     b1_badge: "Studio",
     b1_title: "Lucidia Motion",
@@ -43,6 +45,29 @@ const DEFAULT_PROPS: SceneInputProps = {
   fps: DEFAULT_FPS,
 };
 
+// Internal composition wrapper keeping a persistent palette background, media context, and captions.
+const SceneWithMediaContext: React.FC<SceneInputProps> = (props) => {
+  // Paint the palette canvas outside beat `<Sequence>` blocks so pauses never flash black.
+  const palette = resolvePalette(props.palette);
+  return (
+    <AbsoluteFill style={{ backgroundColor: palette.background }}>
+      <MediaAssetsProvider
+        mediaAssets={props.mediaAssets}
+        alignment={props.alignment}
+        fps={props.fps}
+      >
+        <GeneratedScene {...props} />
+        <KineticCaptions
+          words={props.alignment?.words ?? []}
+          aspectProfile={props.aspectProfile}
+          direction={props.direction}
+          fontFamily={props.fontFamily}
+        />
+      </MediaAssetsProvider>
+    </AbsoluteFill>
+  );
+};
+
 /**
  * Root composition component wiring dynamic width, height, fps, and duration.
  */
@@ -51,7 +76,7 @@ export const LucidiaRoot: React.FC = () => {
   return (
     <Composition
       id="LucidiaScene"
-      component={GeneratedScene as unknown as React.FC<Record<string, unknown>>}
+      component={SceneWithMediaContext as unknown as React.FC<Record<string, unknown>>}
       defaultProps={DEFAULT_PROPS as unknown as Record<string, unknown>}
       fps={DEFAULT_FPS}
       width={ASPECT_DIMENSIONS.LANDSCAPE_16X9.width}

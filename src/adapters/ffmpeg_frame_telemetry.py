@@ -28,6 +28,12 @@ _logger = logging.getLogger(__name__)
 _BLANK_PIXEL_RATIO = 0.001
 # Match ANSI CSI escape codes and standard Python exception headers for stderr compaction.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Match FFmpeg blackdetect filter log lines reporting sustained black intervals.
+_BLACKDETECT_RE = re.compile(
+    r"black_start:\s*([0-9]+(?:\.[0-9]+)?)"
+    r"\s+black_end:\s*([0-9]+(?:\.[0-9]+)?)"
+    r"\s+black_duration:\s*([0-9]+(?:\.[0-9]+)?)"
+)
 _ERROR_LINE_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SyntaxError)\b.*:")
 _RICH_CODE_LINE_RE = re.compile(r"^(?:❱|\d+\s)")
 
@@ -159,6 +165,7 @@ def analyze_raw_luma_frames(
     duration_seconds: float,
     luma_threshold: int = 16,
     sample_times: Sequence[float] | None = None,
+    backdrop_beat_indices: frozenset[int] = frozenset(),
 ) -> tuple[FrameTelemetry, ...]:
     """Extract real SHA-256 hashes, blank ratios, and bounding boxes from grayscale frames.
 
@@ -169,6 +176,8 @@ def analyze_raw_luma_frames(
         duration_seconds: Effective scene duration in seconds (`> 0.0`).
         luma_threshold: Minimum luma delta from corner background to count as foreground.
         sample_times: Optional explicit timestamps in seconds for each emitted frame.
+        backdrop_beat_indices: Optional frame indices carrying full-bleed backdrop artwork
+            (retaining hash/blank/freeze checks while skipping outer-4% border clipping box).
 
     Returns:
         Tuple of `FrameTelemetry` records derived from actual rendered pixel buffers.
@@ -213,8 +222,8 @@ def analyze_raw_luma_frames(
 
         ratio = round(active / float(frame_size), 6)
         boxes: tuple[BoundingBox, ...] = ()
-        # Emit normalized [0, 1] bounding box enclosing all active foreground pixels.
-        if active > 0:
+        # Exempt intentional full-bleed backdrop beats from outer-4% luma border clipping.
+        if active > 0 and idx not in backdrop_beat_indices:
             boxes = (
                 BoundingBox(
                     x_min=round(min_x / float(width), 6),
@@ -457,6 +466,7 @@ def collect_gate_a_telemetry(
     luma_h: int,
     duration_seconds: float,
     sample_times: Sequence[float] | None = None,
+    backdrop_beat_indices: frozenset[int] = frozenset(),
 ) -> tuple[FrameTelemetry, ...]:
     """Merge FFmpeg luma/freeze hashes with timestamp-aligned Manim mobject boxes.
 
@@ -468,6 +478,7 @@ def collect_gate_a_telemetry(
         luma_h: Expected raw grayscale height in pixels.
         duration_seconds: Effective final MP4 duration in seconds.
         sample_times: Optional explicit sample timestamps for multi-beat frames.
+        backdrop_beat_indices: Optional frame indices exempted from luma border-clipping box.
 
     Returns:
         Tuple of `FrameTelemetry` records ready for `evaluate_gate_a`.
@@ -489,6 +500,7 @@ def collect_gate_a_telemetry(
             height=luma_h,
             duration_seconds=duration_seconds,
             sample_times=sample_times,
+            backdrop_beat_indices=backdrop_beat_indices,
         )
     else:
         telemetry_gray.unlink(missing_ok=True)
@@ -538,13 +550,72 @@ def collect_gate_a_telemetry(
     return tuple(merged)
 
 
+# Parse sustained black-frame intervals from FFmpeg blackdetect stderr logs.
+def parse_blackdetect_stderr(stderr: str) -> tuple[tuple[float, float, float], ...]:
+    """Extract positive-duration `(start, end, duration)` intervals from `blackdetect`.
+
+    Args:
+        stderr: Raw FFmpeg stderr output captured during contact-sheet extraction.
+
+    Returns:
+        Tuple of `(start_seconds, end_seconds, duration_seconds)` tuples.
+    """
+    intervals: list[tuple[float, float, float]] = []
+    # Keep only finite positive-duration blackout intervals.
+    for match in _BLACKDETECT_RE.finditer(stderr or ""):
+        start_s, end_s, dur_s = (
+            float(match.group(1)),
+            float(match.group(2)),
+            float(match.group(3)),
+        )
+        if math.isfinite(start_s) and math.isfinite(end_s) and math.isfinite(dur_s) and dur_s > 0.0:
+            intervals.append((start_s, end_s, dur_s))
+    return tuple(intervals)
+
+
+# Append synthetic blank FrameTelemetry entries for any FFmpeg blackdetect hits.
+def append_blackdetect_telemetry(
+    frames: tuple[FrameTelemetry, ...],
+    stderr: str,
+) -> tuple[FrameTelemetry, ...]:
+    """Append blank `FrameTelemetry` markers for each detected blackout interval.
+
+    Args:
+        frames: Existing sampled Gate A `FrameTelemetry` tuple.
+        stderr: Raw FFmpeg stderr output containing optional `blackdetect` lines.
+
+    Returns:
+        Original `frames` unchanged when clean, or extended tuple with `is_blank=True`
+        entries at each blackout midpoint so `evaluate_gate_a()` rejects inter-beat gaps.
+    """
+    hits = parse_blackdetect_stderr(stderr)
+    if not hits:
+        return frames
+    # Append blank telemetry entries with unique frame indices and blackout-tagged hashes.
+    base_idx = len(frames)
+    additions = tuple(
+        FrameTelemetry(
+            frame_index=base_idx + idx,
+            timestamp_seconds=round(max(0.0, (start_s + end_s) / 2.0), 6),
+            boxes=(),
+            is_blank=True,
+            frame_hash=f"blackdetect-{idx}-{round(dur_s, 3)}",
+            active_pixel_ratio=0.0,
+        )
+        for idx, (start_s, end_s, dur_s) in enumerate(hits)
+    )
+    return (*frames, *additions)
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "ContactSheetPlan",
     "analyze_raw_luma_frames",
+    "append_blackdetect_telemetry",
     "build_fallback_frame_telemetry",
     "collect_gate_a_telemetry",
     "compute_contact_sheet_plan",
+    "parse_blackdetect_stderr",
     "resolve_manim_aspect_args",
     "summarize_manim_stderr",
 ]

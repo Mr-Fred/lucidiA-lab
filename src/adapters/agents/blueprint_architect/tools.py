@@ -50,7 +50,8 @@ def build_submit_blueprint_tool(
             target_duration_seconds: Positive target runtime in seconds.
             beats: Ordered list of beat dicts starting with `b1_intro_hook`, each with
                 required `beat_id`, `string_keys`, `visual_intent`, `visual_archetype`,
-                and non-static `camera_action`, plus optional `code_snippet` and `math_tex`.
+                and non-static `camera_action`, plus optional `code_snippet`, `math_tex`,
+                and topic-grounded `media_cue`.
 
         Returns:
             Terminal submission payload or Graceful Tool Failure error JSON.
@@ -134,7 +135,7 @@ def build_submit_blueprint_tool(
         description=(
             "Validate and submit the complete SceneBlueprint JSON (Beat 1 must be "
             "b1_intro_hook; every beat requires visual_archetype and non-static camera_action; "
-            "beats also support optional code_snippet and math_tex)."
+            "beats also support optional code_snippet, math_tex, and topic-grounded media_cue)."
         ),
         handler=wrap_graceful_tool(_submit, catch=(ValueError, StudioError, SchemaValidationError)),
         is_terminal=True,

@@ -13,16 +13,17 @@
 
 ## 2. Beat-Local Cue Timing Inside `<Sequence>`
 
-Inside `<Sequence from={b.from} durationInFrames={b.durationInFrames}>`, `useCurrentFrame()` resets to `0`. Always pass **beat-local** frames into `cueFrames`:
+Inside `<Sequence from={b.from} durationInFrames={bDur}>`, `useCurrentFrame()` resets to `0`. Always pass **beat-local** frames into `cueFrames` and pass `beatDurationInFrames={bDur}` to `<StageFrame>` (using `b.durationInFrames + 10` on Beats `1..N-1` for smooth crossfades, and `b.durationInFrames` on final Beat `N`):
 
 ```tsx
 const b2 = clock.beatWindow("b2_flow");
+const b2Dur = b2.durationInFrames + 10;
 const cue0 = 0;
 const cue1 = Math.max(12, clock.wordFrameInBeat("b2_flow", "next"));
 const cue2 = Math.max(cue1 + 12, Math.round(b2.durationInFrames * 0.6));
 ```
 
-Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late beats would wait past the end of the sequence or appear already finished. Use `clock.progressAtFrame(frame)` computed **outside** `<Sequence>` for the monotonic `<StageFrame progress={progress}>` bar.
+Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late beats would wait past the end of the sequence or appear already finished. Keep `ComparisonSplit` second-column cues tightly staggered (`<= Math.round(props.fps * 0.6)`), never write `Math.sin` / `Math.cos` ambient wobble, and use `clock.progressAtFrame(frame)` computed **outside** `<Sequence>` for the monotonic `<StageFrame progress={progress}>` bar.
 
 ## 3. Dual-Aspect (`16:9` / `9:16`) & RTL Rules
 

@@ -1456,7 +1456,7 @@ def test_live_render_polish_portrait_9x16_real_luma_telemetry_piper_locales_and_
             if cmd[0] == "ffprobe":
                 return SubprocessResult(0, "2.00\n", "")
             if cmd[0] == "ffmpeg" and "rawvideo" in cmd:
-                Path(cmd[-1]).write_bytes(current_seq)
+                Path(cmd[cmd.index("rawvideo") + 1]).write_bytes(current_seq)
             if cmd[0] == "piper":
                 Path(cmd[cmd.index("--output_file") + 1]).write_bytes(_make_wav_bytes(2.0))
             return SubprocessResult(0, "", "")
@@ -2006,7 +2006,7 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
                 if fail_drawtext_once and any("drawtext=" in a for a in cmd):
                     fail_drawtext_once = False
                     return SubprocessResult(1, "", "No such filter: 'drawtext'")
-                gray_path = Path(cmd[-1])
+                gray_path = Path(cmd[cmd.index("rawvideo") + 1])
                 gray_bytes = b"".join(
                     bytes([20 + idx * 15]) * (160 * 45) + bytes([220 - idx * 10]) * (160 * 45)
                     for idx in range(7)
@@ -2326,7 +2326,7 @@ def test_manim_promotion_timeout_validation_and_routing(tmp_path: Path) -> None:
             if cmd[0] == "ffprobe":
                 return SubprocessResult(0, "2.00\n", "")
             if cmd[0] == "ffmpeg" and "rawvideo" in cmd:
-                Path(cmd[-1]).write_bytes(bytes([128] * (4 * 8 * 8)))
+                Path(cmd[cmd.index("rawvideo") + 1]).write_bytes(bytes([128] * (4 * 8 * 8)))
             return SubprocessResult(0, "", "")
 
     audio_file = tmp_path / "narration.wav"
@@ -2496,7 +2496,7 @@ def test_manim_renderer_optional_qm_preview_flag(tmp_path: Path) -> None:
             if cmd[0] == "ffprobe":
                 return SubprocessResult(0, "2.00\n", "")
             if cmd[0] == "ffmpeg" and "rawvideo" in cmd:
-                Path(cmd[-1]).write_bytes(bytes([128] * (4 * 8 * 8)))
+                Path(cmd[cmd.index("rawvideo") + 1]).write_bytes(bytes([128] * (4 * 8 * 8)))
             return SubprocessResult(0, "", "")
 
     audio_file = tmp_path / "narration.wav"

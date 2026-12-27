@@ -32,6 +32,7 @@ from src.adapters.ffmpeg_postprod import (
     AudioPostProdConfig,
     VideoDeliveryConfig,
     synthesize_ambient_bgm_wav,
+    synthesize_transition_sfx_wav,
 )
 from src.adapters.manim_renderer_adapter import ManimRendererAdapter
 from src.adapters.remotion_renderer_adapter import (
@@ -217,6 +218,28 @@ def _seed_dry_run_asr(state: Mapping[str, Any] | None) -> FakeAudioTranscription
     return FakeAudioTranscriptionPort(outcomes=outcomes)
 
 
+# Synthesize default warm stereo ambient bed and beat-transition chime inside audio_dir.
+def _build_default_soundscape_config(
+    audio_dir: str | Path, *, volume_db: float = -14.0
+) -> AudioPostProdConfig:
+    """Create the default ducked editorial ambient BGM + transition chime config."""
+    audio_root = Path(audio_dir).resolve()
+    ambient_wav = audio_root / ".bgm_ambient_v2.wav"
+    chime_wav = audio_root / ".sfx_transition_v1.wav"
+    if not ambient_wav.is_file():
+        synthesize_ambient_bgm_wav(ambient_wav, work_dir=audio_root)
+    if not chime_wav.is_file():
+        synthesize_transition_sfx_wav(chime_wav, work_dir=audio_root)
+    return AudioPostProdConfig(
+        true_peak_db=-2.8,
+        bgm_path=str(ambient_wav),
+        bgm_volume_db=volume_db,
+        duck_threshold=0.02,
+        duck_ratio=4.0,
+        transition_sfx_path=str(chime_wav),
+    )
+
+
 # Lazily import ADK 2.16.1 orchestrator and wire dry-run or live Studio adapters.
 def _build_studio_orchestrator(
     args: argparse.Namespace,
@@ -227,6 +250,7 @@ def _build_studio_orchestrator(
     session_service: Any | None = None,
     chat_transport: DefaultStudioChatTransport | None = None,
     artifact_store: ArtifactStorePort | None = None,
+    enable_default_soundscape: bool = False,
 ) -> Any:
     """Lazily import `StudioGraphOrchestrator` and wire dry-run or concrete Studio ports.
 
@@ -238,6 +262,8 @@ def _build_studio_orchestrator(
         session_service: Optional ADK `BaseSessionService` (e.g., `SqliteSessionService`).
         chat_transport: Optional shared `DefaultStudioChatTransport` for VRAM flushing.
         artifact_store: Optional explicit `ArtifactStorePort` override.
+        enable_default_soundscape: When True, synthesize warm ambient BGM + transition chime
+            unless `--bgm-path` disables (`none`/`off`) or overrides it.
 
     Returns:
         Configured `StudioGraphOrchestrator` instance.
@@ -292,21 +318,28 @@ def _build_studio_orchestrator(
     preview_flag: Literal["-ql", "-qm"] = (
         "-qm" if getattr(args, "preview_quality", "low") == "medium" else "-ql"
     )
-    # Resolve optional ambient/custom BGM bed with sidechain ducking via ffmpeg_postprod.
+    # Resolve ambient/custom BGM bed with sidechain ducking and explicit none/off opt-out.
     raw_bgm = str(getattr(args, "bgm_path", None) or "").strip()
-    bgm_vol = float(getattr(args, "bgm_volume_db", -22.0))
+    raw_vol = getattr(args, "bgm_volume_db", None)
+    default_vol = -14.0 if enable_default_soundscape else -22.0
+    bgm_vol = float(default_vol if raw_vol is None else raw_vol)
     postprod_cfg: AudioPostProdConfig | None = None
-    if raw_bgm.lower() == "ambient":
-        audio_root = Path(audio_dir).resolve()
-        ambient_wav = audio_root / ".bgm_ambient.wav"
-        if not ambient_wav.is_file():
-            synthesize_ambient_bgm_wav(ambient_wav, work_dir=audio_root)
-        postprod_cfg = AudioPostProdConfig(bgm_path=str(ambient_wav), bgm_volume_db=bgm_vol)
+    if raw_bgm.lower() in {"none", "off"}:
+        postprod_cfg = None
+    elif raw_bgm.lower() == "ambient":
+        postprod_cfg = _build_default_soundscape_config(audio_dir, volume_db=bgm_vol)
     elif raw_bgm:
         bgm_file = Path(raw_bgm).resolve()
         if not bgm_file.is_file():
             raise StudioError(f"Configured --bgm-path does not exist: {raw_bgm}")
         postprod_cfg = AudioPostProdConfig(bgm_path=str(bgm_file), bgm_volume_db=bgm_vol)
+    elif enable_default_soundscape:
+        postprod_cfg = _build_default_soundscape_config(audio_dir, volume_db=bgm_vol)
+    raw_palette = str(getattr(args, "palette", None) or "editorial_light").strip()
+    palette_mood: Literal["editorial_light", "studio_dark"] = (
+        "studio_dark" if raw_palette == "studio_dark" else "editorial_light"
+    )
+    remotion_gl = str(getattr(args, "remotion_gl", None) or "swangle").strip()
     delivery_cfg = VideoDeliveryConfig(
         burn_captions=bool(getattr(args, "burn_captions", False)),
         encoding_profile=getattr(args, "encoding_profile", "standard") or "standard",
@@ -320,11 +353,14 @@ def _build_studio_orchestrator(
             delivery_config=delivery_cfg,
         ),
         remotion=RemotionRendererAdapter(
+            gl_backend=remotion_gl,
+            palette=palette_mood,
             postprod_config=postprod_cfg,
             delivery_config=delivery_cfg,
         ),
     )
     # Decorate renderer only when Track B CLI flags are explicitly enabled.
+    pre_hook = chat_transport.flush_active_ollama_model if chat_transport is not None else None
     renderer = build_enriching_renderer_from_cli(
         args,
         base_renderer,
@@ -335,6 +371,8 @@ def _build_studio_orchestrator(
         budget_guard=budget_guard,
         billing_month_fn=month_fn,
         allow_soft_override=allow_soft,
+        palette_mood=palette_mood,
+        pre_enrichment_hook=pre_hook,
     )
     return StudioGraphOrchestrator(
         routing=routing,
@@ -383,8 +421,14 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
     style = VisualStyle[args.style.strip().upper()]
     svc = _open_session_service(args.session_db)
     chat_transport = _make_chat_transport(args)
+    audio_root = str(Path(args.output_dir).resolve().parent / "audio")
     orch = _build_studio_orchestrator(
-        args, repo, session_service=svc, chat_transport=chat_transport
+        args,
+        repo,
+        audio_dir=audio_root,
+        session_service=svc,
+        chat_transport=chat_transport,
+        enable_default_soundscape=True,
     )
     try:
         result = await orch.start(
@@ -449,8 +493,15 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
         response = {"answer": args.notes, "skip_unclear_items": bool(args.skip_unclear)}
 
     chat_transport = _make_chat_transport(args)
+    audio_root = str(Path(args.session_db).resolve().parent / "audio")
     orch = _build_studio_orchestrator(
-        args, repo, state=state, session_service=svc, chat_transport=chat_transport
+        args,
+        repo,
+        state=state,
+        audio_dir=audio_root,
+        session_service=svc,
+        chat_transport=chat_transport,
+        enable_default_soundscape=True,
     )
     try:
         result = await orch.resume(
@@ -559,6 +610,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 session_service=svc,
                 chat_transport=chat_transport,
                 artifact_store=art_store,
+                enable_default_soundscape=True,
             )
             draft = await draft_orch.start(
                 brief=brief,
@@ -582,6 +634,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 session_service=svc,
                 chat_transport=chat_transport,
                 artifact_store=art_store,
+                enable_default_soundscape=True,
             )
             render = await resume_orch.resume(
                 session_id=draft.session_id,

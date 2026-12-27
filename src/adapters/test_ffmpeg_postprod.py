@@ -1,6 +1,6 @@
 """Hermetic unit tests for `ffmpeg_postprod` and two-pass `ManimRendererAdapter`.
 
-Covers `AudioPostProdConfig`, `build_postprod_ffmpeg_args` (`loudnorm=I=-16:TP=-1.5:LRA=11`,
+Covers `AudioPostProdConfig`, `build_postprod_ffmpeg_args` (`loudnorm=I=-14:TP=-1.5:LRA=11`,
 `sidechaincompress` BGM ducking, `adelay`/`amix` SFX overlays), `postprocess_audio`
 containment/env/timeout checks, inline `loudnorm` vs separate BGM/SFX mixing,
 `preview_quality` per-call overrides, and `-ql`/`-qh` `raw_mp4` selection without
@@ -167,18 +167,19 @@ def _make_pack(locale: str = "en-US") -> LocalizedScriptPack:
 def test_ffmpeg_postprod_config_and_filtergraph_args(tmp_path: Path) -> None:
     """Verify `build_loudnorm_filter` and `build_postprod_ffmpeg_args` filtergraphs."""
     cfg = AudioPostProdConfig()
-    assert build_loudnorm_filter(cfg) == "loudnorm=I=-16:TP=-1.5:LRA=11"
+    assert build_loudnorm_filter(cfg) == "loudnorm=I=-14:TP=-1.5:LRA=11"
 
     work = tmp_path / "work"
     work.mkdir()
     narr = tmp_path / "narration.wav"
     out_wav = work / "mixed.wav"
 
-    # Loudnorm-only path emits `-af loudnorm=...` without filter_complex.
+    # Loudnorm-only path emits `-af loudnorm=...` without filter_complex and upmixes stereo.
     simple_argv = build_postprod_ffmpeg_args(narr, out_wav, cfg, work_dir=work)
     assert "-af" in simple_argv
-    assert simple_argv[simple_argv.index("-af") + 1] == "loudnorm=I=-16:TP=-1.5:LRA=11"
+    assert simple_argv[simple_argv.index("-af") + 1] == "loudnorm=I=-14:TP=-1.5:LRA=11"
     assert "-c:a" in simple_argv and "pcm_s16le" in simple_argv
+    assert simple_argv[simple_argv.index("-ac") + 1] == "2"
     assert simple_argv[simple_argv.index("-ar") + 1] == "48000"
 
     # BGM + SFX path builds sidechaincompress ducking + adelay + amix + loudnorm.
@@ -198,8 +199,9 @@ def test_ffmpeg_postprod_config_and_filtergraph_args(tmp_path: Path) -> None:
     assert "adelay=1250|1250[sfx0]" in fc
     assert "adelay=3500|3500[sfx1]" in fc
     assert "amix=inputs=4:duration=first:normalize=0[mixed]" in fc
-    assert "[mixed]loudnorm=I=-16:TP=-1.5:LRA=11[out]" in fc
+    assert "[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[out]" in fc
     assert "-c:a" in mix_argv and "aac" in mix_argv
+    assert mix_argv[mix_argv.index("-ac") + 1] == "2"
     assert mix_argv[mix_argv.index("-ar") + 1] == "48000"
 
     # Reject invalid numeric/path configs and escaping outputs fail-closed.
@@ -245,7 +247,7 @@ def test_postprocess_audio_runner_guards(tmp_path: Path, monkeypatch: pytest.Mon
             seen.append((list(argv), cwd, dict(env), timeout_seconds))
             return SubprocessResult(self._rc, "", "boom" if self._rc else "")
 
-    # Verify scrubbed env, zero-exit execution, and fail-closed error paths.
+    # Verify scrubbed env, two-pass execution (empty-stderr fallback), and fail-closed paths.
     res_path = asyncio.run(
         postprocess_audio(
             narr,
@@ -257,9 +259,52 @@ def test_postprocess_audio_runner_guards(tmp_path: Path, monkeypatch: pytest.Mon
         )
     )
     assert res_path == out_wav.resolve()
-    assert len(seen) == 1
+    assert len(seen) == 2
+    assert seen[0][0][-2:] == ["-f", "null"] or seen[0][0][-3:] == ["-f", "null", "-"]
+    assert "print_format=json" in seen[0][0][seen[0][0].index("-af") + 1]
     assert set(seen[0][2].keys()) <= SAFE_SUBPROCESS_ENV_KEYS
     assert "GEMINI_API_KEY" not in seen[0][2]
+
+    # Realistic Pass-1 FFmpeg JSON stderr triggers linear two-pass normalization.
+    tp_seen: list[list[str]] = []
+    fake_json_stderr = (
+        "[Parsed_loudnorm_0 @ 0x1] {\n"
+        '\t"input_i" : "-18.42",\n'
+        '\t"input_tp" : "-2.10",\n'
+        '\t"input_lra" : "6.30",\n'
+        '\t"input_thresh" : "-28.80",\n'
+        '\t"target_offset" : "0.15"\n'
+        "}\n"
+    )
+
+    class _TwoPassLoudnormRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            tp_seen.append(list(argv))
+            return SubprocessResult(0, "", fake_json_stderr if argv[-1] == "-" else "")
+
+    asyncio.run(
+        postprocess_audio(
+            narr,
+            out_wav,
+            work_dir=work,
+            config=AudioPostProdConfig(),
+            runner=_TwoPassLoudnormRunner(),
+            timeout_seconds=30.0,
+        )
+    )
+    assert len(tp_seen) == 2
+    pass2_af = tp_seen[1][tp_seen[1].index("-af") + 1]
+    assert "linear=true:measured_I=-18.42:measured_LRA=6.30" in pass2_af
+    assert "measured_TP=-2.10:measured_thresh=-28.80:offset=0.15" in pass2_af
 
     # Reject > 60s timeout, unscrubbed env keys, and non-zero FFmpeg exit status.
     with pytest.raises(RenderError, match="timeout"):
@@ -339,7 +384,7 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
     assert len(recorded) == 4
     assert "-ql" in recorded[0]
     assert "480p15/KvCacheScene.mp4" in (res_ql.artifact.preview_path or "")
-    assert "loudnorm=I=-16:TP=-1.5:LRA=11" in recorded[2][recorded[2].index("-af") + 1]
+    assert "loudnorm=I=-14:TP=-1.5:LRA=11" in recorded[2][recorded[2].index("-af") + 1]
     assert recorded[2][recorded[2].index("-ar") + 1] == "48000"
 
     # Second call with preview_quality=False MUST select 1080p60 even though 480p15 exists.
@@ -368,12 +413,21 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
         ),
     )
     asyncio.run(ren_mix.render_scene(_CLEAN_MANIM_CODE, bp, pack, align, str(audio_file)))
-    assert [cmd[0] for cmd in recorded] == ["manim", "ffprobe", "ffmpeg", "ffmpeg", "ffmpeg"]
-    assert "-filter_complex" in recorded[2]
-    assert "sidechaincompress=" in recorded[2][recorded[2].index("-filter_complex") + 1]
-    assert recorded[3][recorded[3].index("-i", 4) + 1].endswith("pp-scene-1_en-US_postprod.wav")
-    assert recorded[3][recorded[3].index("-ar") + 1] == "48000"
-    assert "-af" not in recorded[3]
+    # Expect 6 commands: manim, ffprobe, loudnorm pass1 (-f null), pass2 mix, mux, contact sheet.
+    assert [cmd[0] for cmd in recorded] == [
+        "manim",
+        "ffprobe",
+        "ffmpeg",
+        "ffmpeg",
+        "ffmpeg",
+        "ffmpeg",
+    ]
+    assert recorded[2][-3:] == ["-f", "null", "-"]
+    assert "-filter_complex" in recorded[3]
+    assert "sidechaincompress=" in recorded[3][recorded[3].index("-filter_complex") + 1]
+    assert recorded[4][recorded[4].index("-i", 4) + 1].endswith("pp-scene-1_en-US_postprod.wav")
+    assert recorded[4][recorded[4].index("-ar") + 1] == "48000"
+    assert "-af" not in recorded[4]
 
 
 # Verify pure-stdlib ambient BGM WAV synthesis, containment, and ducked FFmpeg integration.
@@ -389,10 +443,26 @@ def test_synthesize_ambient_bgm_wav_and_sidechain_ducking(tmp_path: Path) -> Non
     )
     assert written == out_wav.resolve() and written.is_file()
     with wave.open(str(written), "rb") as wf:
-        assert wf.getnchannels() == 1
+        assert wf.getnchannels() == 2
         assert wf.getsampwidth() == 2
         assert wf.getframerate() == 24000
         assert wf.getnframes() == 48000
+
+    # Pure-stdlib transition chime emits valid stereo PCM16 WAV bounded in work_dir.
+    from src.adapters.ffmpeg_postprod import synthesize_transition_sfx_wav
+
+    sfx_wav = tmp_path / "chime.wav"
+    written_sfx = synthesize_transition_sfx_wav(
+        sfx_wav, duration_seconds=0.28, sample_rate=24000, work_dir=tmp_path
+    )
+    assert written_sfx == sfx_wav.resolve() and written_sfx.is_file()
+    with wave.open(str(written_sfx), "rb") as wf_s:
+        assert wf_s.getnchannels() == 2
+        assert wf_s.getsampwidth() == 2
+        assert wf_s.getframerate() == 24000
+        assert wf_s.getnframes() == round(0.28 * 24000)
+    with pytest.raises(RenderError):
+        synthesize_transition_sfx_wav(tmp_path.parent / "escape_sfx.wav", work_dir=tmp_path)
 
     # Escape outside work_dir fails closed with RenderError.
     with pytest.raises(RenderError):
@@ -422,13 +492,21 @@ def test_video_delivery_burn_captions_and_mobile_data_saver_mux(tmp_path: Path) 
     with pytest.raises(RenderError):
         VideoDeliveryConfig(encoding_profile="ultra")  # type: ignore[arg-type]
 
-    # Standard vs mobile data-saver H.264/AAC delivery flags.
+    # Standard vs mobile data-saver H.264/AAC delivery flags with BT.709 colorimetry and stereo.
     std_args = build_video_encoding_args(VideoDeliveryConfig())
     assert "-pix_fmt" in std_args and "yuv420p" in std_args
+    assert std_args[std_args.index("-colorspace") + 1] == "bt709"
+    assert std_args[std_args.index("-color_primaries") + 1] == "bt709"
+    assert std_args[std_args.index("-color_trc") + 1] == "bt709"
+    assert std_args[std_args.index("-ac") + 1] == "2"
     assert "-movflags" in std_args and "+faststart" in std_args
     assert std_args[std_args.index("-ar") + 1] == "48000"
 
     saver_args = build_video_encoding_args(VideoDeliveryConfig(encoding_profile="data_saver"))
+    assert saver_args[saver_args.index("-colorspace") + 1] == "bt709"
+    assert saver_args[saver_args.index("-color_primaries") + 1] == "bt709"
+    assert saver_args[saver_args.index("-color_trc") + 1] == "bt709"
+    assert saver_args[saver_args.index("-ac") + 1] == "2"
     assert saver_args[saver_args.index("-tune") + 1] == "animation"
     assert saver_args[saver_args.index("-crf") + 1] == "28"
     assert saver_args[saver_args.index("-maxrate") + 1] == "900k"

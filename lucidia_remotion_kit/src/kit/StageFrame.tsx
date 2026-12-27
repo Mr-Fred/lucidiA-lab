@@ -1,12 +1,22 @@
 /**
- * @fileoverview Editorial layout frame applying palette backdrop, LTR/RTL direction,
- * safe-zone insets, animated header, progress bar, and CC-BY-4.0 footer.
+ * @fileoverview Editorial layout frame applying transparent crossfade layering, LTR/RTL
+ * direction, safe-zone insets, beat-local media slots, caption clearance, progress bar,
+ * and a steady two-column brand/attribution footer.
  */
 
 import React from "react";
 import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import {
+  BackdropMediaLayer,
+  CutawayMediaPanel,
+  MediaAssetsContext,
+  SplitMediaPanel,
+  SplitPaneContext,
+  resolveBeatMediaAndDuration,
+} from "./MediaLayer";
+import {
   AspectProfile,
+  BeatMediaAsset,
   LucidiaPalette,
   SAFE_ZONES,
   ScriptDirection,
@@ -21,11 +31,15 @@ export interface StageFrameProps {
   readonly header?: string;
   readonly progress: number;
   readonly attributionFooter: string;
+  readonly beatMedia?: BeatMediaAsset;
+  readonly beatDurationInFrames?: number;
+  readonly transitionFrames?: number;
+  readonly hasBottomCaption?: boolean;
   readonly children: React.ReactNode;
 }
 
 /**
- * Wrap one beat's visual component inside consistent brand chrome and safe margins.
+ * Wrap one beat's visual component inside consistent brand chrome, crossfades, and safe margins.
  */
 export const StageFrame: React.FC<StageFrameProps> = ({
   palette,
@@ -35,14 +49,49 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   header,
   progress,
   attributionFooter,
+  beatMedia,
+  beatDurationInFrames,
+  transitionFrames = 14,
+  hasBottomCaption = true,
   children,
 }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const mediaCtx = React.useContext(MediaAssetsContext);
   const safe = SAFE_ZONES[aspectProfile];
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   // Clamp normalized progress so bar width never overflows or reverses.
   const clampedProgress = Math.min(1, Math.max(0, progress));
+  // Resolve explicit or context-matched media asset and beat-local duration together.
+  const resolved = resolveBeatMediaAndDuration(
+    beatMedia,
+    beatDurationInFrames,
+    clampedProgress,
+    mediaCtx,
+  );
+  const activeMedia = resolved.asset;
+  const beatDur = Math.max(1, resolved.durationInFrames ?? compDuration);
+
+  // Guard opening & closing beats against fading dark palettes into blackdetect frames.
+  const totalFrames = Math.max(1, mediaCtx.clock?.totalFrames ?? compDuration);
+  const estGlobalFrame = Math.round(clampedProgress * totalFrames);
+  const seqStart = Math.max(0, estGlobalFrame - frame);
+  const isOpeningBeat = seqStart <= 1;
+  const isClosingBeat = seqStart + beatDur >= totalFrames - 1;
+  const tf = Math.max(1, Math.min(transitionFrames, Math.max(1, Math.floor(beatDur / 3))));
+  const fadeIn = isOpeningBeat
+    ? 1
+    : interpolate(frame, [0, tf], [0, 1], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      });
+  const fadeOut = isClosingBeat
+    ? 1
+    : interpolate(frame, [Math.max(0, beatDur - tf), beatDur], [1, 0], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      });
+  const contentOpacity = beatDur <= 2 ? 1 : Math.min(fadeIn, fadeOut);
 
   // Lift progress bar & footer inside Gate A's 4% safe margin (and clear Shorts UI in 9:16).
   const bottomChromeOffset = isPortrait
@@ -50,7 +99,12 @@ export const StageFrame: React.FC<StageFrameProps> = ({
     : 60;
   const footerBottom = bottomChromeOffset;
   const progressBottom = footerBottom + safe.footerHeight;
-  const contentBottomPadding = progressBottom + 24;
+  // Reserve clean vertical room for the floating kinetic caption pill on both aspects.
+  const contentBottomPadding = isPortrait
+    ? hasBottomCaption
+      ? 380
+      : progressBottom + 24
+    : progressBottom + (hasBottomCaption ? 104 : 24);
 
   // Smooth spring entrance for the optional beat header bar.
   const headerEnter = spring({
@@ -65,81 +119,152 @@ export const StageFrame: React.FC<StageFrameProps> = ({
     <AbsoluteFill
       dir={dirAttr}
       style={{
-        backgroundColor: palette.background,
+        backgroundColor: "transparent",
         color: palette.text_primary,
         fontFamily,
         overflow: "hidden",
       }}
     >
-      {/* Safe-zone content container keeping visuals clear of header and footer chrome */}
-      <div
-        style={{
-          position: "absolute",
-          inset: 0,
-          display: "flex",
-          flexDirection: "column",
-          paddingLeft: safe.paddingX,
-          paddingRight: safe.paddingX,
-          paddingTop: safe.paddingTop,
-          paddingBottom: contentBottomPadding,
-          boxSizing: "border-box",
-          gap: isPortrait ? 28 : 24,
-        }}
-      >
-        {header ? (
-          <div
-            style={{
-              minHeight: safe.headerHeight,
-              display: "flex",
-              alignItems: "center",
-              borderBottom: `2px solid ${palette.border}`,
-              paddingBottom: 14,
-              opacity: headerEnter,
-              transform: `translateY(${headerY}px)`,
-            }}
-          >
-            {/* Logical inline-end margin flips cleanly between LTR and RTL */}
-            <div
-              style={{
-                width: 8,
-                height: isPortrait ? 48 : 42,
-                borderRadius: 4,
-                backgroundColor: palette.accent_primary,
-                marginInlineEnd: 18,
-                flexShrink: 0,
-              }}
-            />
-            <span
-              style={{
-                fontSize: isPortrait ? 42 : 38,
-                fontWeight: 700,
-                letterSpacing: -0.6,
-                lineHeight: 1.15,
-              }}
-            >
-              {header}
-            </span>
-          </div>
+      {/* Fading beat media & content layer enabling smooth overlapping crossfades */}
+      <AbsoluteFill style={{ opacity: contentOpacity }}>
+        {/* Full-bleed backdrop media & radial scrim sitting underneath foreground chrome */}
+        {activeMedia?.mode === "backdrop" ? (
+          <BackdropMediaLayer
+            asset={activeMedia}
+            palette={palette}
+            beatDurationInFrames={beatDur}
+          />
         ) : null}
 
+        {/* Safe-zone content container keeping visuals clear of header, captions, and footer */}
         <div
           style={{
-            flex: 1,
+            position: "absolute",
+            inset: 0,
+            zIndex: 2,
             display: "flex",
             flexDirection: "column",
-            justifyContent: "center",
-            alignItems: "stretch",
-            minHeight: 0,
+            paddingLeft: safe.paddingX,
+            paddingRight: safe.paddingX,
+            paddingTop: safe.paddingTop,
+            paddingBottom: contentBottomPadding,
+            boxSizing: "border-box",
+            gap: isPortrait ? 28 : 24,
           }}
         >
-          {children}
-        </div>
-      </div>
+          {header ? (
+            <div
+              style={{
+                minHeight: safe.headerHeight,
+                display: "flex",
+                alignItems: "center",
+                borderBottom: `2px solid ${palette.border}`,
+                paddingBottom: 14,
+                opacity: headerEnter,
+                transform: `translateY(${headerY}px)`,
+              }}
+            >
+              {/* Logical inline-end margin flips cleanly between LTR and RTL */}
+              <div
+                style={{
+                  width: 8,
+                  height: isPortrait ? 48 : 42,
+                  borderRadius: 4,
+                  backgroundColor: palette.accent_primary,
+                  marginInlineEnd: 18,
+                  flexShrink: 0,
+                }}
+              />
+              <span
+                style={{
+                  fontSize: isPortrait ? 42 : 38,
+                  fontWeight: 700,
+                  letterSpacing: -0.6,
+                  lineHeight: 1.15,
+                }}
+              >
+                {header}
+              </span>
+            </div>
+          ) : null}
 
-      {/* Monotonic progress track inset within horizontal safe margins */}
+          {activeMedia?.mode === "pip_card" ? (
+            <div
+              style={{
+                flex: 1,
+                display: "flex",
+                flexDirection: isPortrait ? "column" : "row",
+                gap: isPortrait ? 28 : 36,
+                minHeight: 0,
+              }}
+            >
+              <div
+                style={{
+                  flex: isPortrait ? "1 1 56%" : "1.12 1 0%",
+                  minWidth: 0,
+                  minHeight: 0,
+                  overflow: "hidden",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "center",
+                  ...(isPortrait ? { width: "100%" } : {}),
+                }}
+              >
+                <SplitPaneContext.Provider value={true}>{children}</SplitPaneContext.Provider>
+              </div>
+              <div
+                style={{
+                  flex: isPortrait ? "0 0 40%" : "0.95 1 0%",
+                  minWidth: 0,
+                  minHeight: 0,
+                  ...(isPortrait ? { width: "100%" } : {}),
+                }}
+              >
+                <SplitMediaPanel
+                  asset={activeMedia}
+                  palette={palette}
+                  aspectProfile={aspectProfile}
+                  direction={direction}
+                  beatDurationInFrames={beatDur}
+                />
+              </div>
+            </div>
+          ) : activeMedia?.mode === "cutaway" ? (
+            <div
+              style={{
+                flex: 1,
+                width: "100%",
+                minHeight: 0,
+              }}
+            >
+              <CutawayMediaPanel
+                asset={activeMedia}
+                palette={palette}
+                beatDurationInFrames={beatDur}
+              />
+            </div>
+          ) : (
+            <div
+              style={{
+                flex: 1,
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "center",
+                alignItems: "stretch",
+                minHeight: 0,
+              }}
+            >
+              {children}
+            </div>
+          )}
+        </div>
+      </AbsoluteFill>
+
+      {/* Steady monotonic progress track outside the fading wrapper */}
       <div
         style={{
           position: "absolute",
+          zIndex: 5,
           left: safe.paddingX,
           right: safe.paddingX,
           bottom: progressBottom,
@@ -158,10 +283,11 @@ export const StageFrame: React.FC<StageFrameProps> = ({
         />
       </div>
 
-      {/* Persistent attribution footer inset clear of Gate A safe margins and Shorts UI */}
+      {/* Steady two-column brand & attribution footer inset clear of Gate A safe margins */}
       <div
         style={{
           position: "absolute",
+          zIndex: 5,
           left: safe.paddingX,
           right: safe.paddingX,
           bottom: footerBottom,
@@ -170,7 +296,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           color: palette.footer_text,
           display: "flex",
           alignItems: "center",
-          justifyContent: "center",
+          justifyContent: "space-between",
+          gap: 16,
           paddingInline: 24,
           fontSize: isPortrait ? 20 : 18,
           fontWeight: 500,
@@ -178,7 +305,20 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           borderRadius: 10,
         }}
       >
-        <span>{attributionFooter}</span>
+        <span style={{ fontWeight: 700, flexShrink: 0, letterSpacing: -0.2 }}>
+          Lucidia Lab
+        </span>
+        <span
+          style={{
+            opacity: 0.88,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            minWidth: 0,
+          }}
+        >
+          {attributionFooter}
+        </span>
       </div>
     </AbsoluteFill>
   );
