@@ -256,6 +256,7 @@ async def finalize_rendered_media(
     timeout_seconds: float,
     ffprobe_bin: str,
     ffmpeg_bin: str,
+    backdrop_beat_indices: frozenset[int] = frozenset(),
 ) -> RenderResult:
     """Probe, normalize/mix audio, mux captions, and emit Gate A contact-sheet telemetry.
 
@@ -278,6 +279,7 @@ async def finalize_rendered_media(
         timeout_seconds: Bounded execution timeout (`<= 60.0`).
         ffprobe_bin: Executable name/path for FFprobe.
         ffmpeg_bin: Executable name/path for FFmpeg.
+        backdrop_beat_indices: Optional frame indices carrying full-bleed backdrop artwork.
 
     Returns:
         `RenderResult` carrying `SceneArtifact`, Gate A `FrameTelemetry`, and durations.
@@ -435,6 +437,7 @@ async def finalize_rendered_media(
         luma_h=luma_h,
         duration_seconds=float(effective_dur),
         sample_times=None if plan.use_uniform_fps else plan.sample_times,
+        backdrop_beat_indices=backdrop_beat_indices,
     )
     frames = append_blackdetect_telemetry(frames, sheet_res.stderr or "")
     # Package final artifact metadata alongside sampled Gate A telemetry frames.

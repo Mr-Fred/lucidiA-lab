@@ -385,6 +385,29 @@ class RemotionRendererAdapter:
             detail = _summarize_remotion_stderr(render_res.stderr or render_res.stdout)
             raise RenderError(f"Remotion render failed (rc={render_res.returncode}): {detail}")
 
+        # Identify full-bleed backdrop beat indices so Gate A skips their outer-4% luma box.
+        backdrop_beat_ids = {
+            str(k)
+            for k, v in (media_assets or {}).items()
+            if isinstance(v, Mapping) and v.get("mode") == "backdrop"
+        }
+        if backdrop_beat_ids and alignment.beat_spans:
+            backdrop_beat_indices = frozenset(
+                idx
+                for idx, span in enumerate(alignment.beat_spans)
+                if span.beat_id in backdrop_beat_ids
+            )
+        elif backdrop_beat_ids and blueprint.beats:
+            num_beats = len(blueprint.beats)
+            backdrop_beat_indices = frozenset(
+                idx
+                for idx in range(4)
+                if blueprint.beats[min(num_beats - 1, (idx * num_beats) // 4)].beat_id
+                in backdrop_beat_ids
+            )
+        else:
+            backdrop_beat_indices = frozenset()
+
         # Share ffprobe, tpad/setpts, loudnorm/BGM, captions, and Gate A sheet finalization.
         return await finalize_rendered_media(
             raw_mp4=raw_mp4,
@@ -405,6 +428,7 @@ class RemotionRendererAdapter:
             timeout_seconds=self._timeout_seconds,
             ffprobe_bin=self._ffprobe_bin,
             ffmpeg_bin=self._ffmpeg_bin,
+            backdrop_beat_indices=backdrop_beat_indices,
         )
 
 

@@ -428,7 +428,7 @@ def test_plan_media_enrichment_rules_seeds_and_fallback() -> None:
     assert plan_new.visual_jobs[0].visual_request is not None
     assert plan_new.visual_jobs[0].visual_request.seed != plan.visual_jobs[0].visual_request.seed
 
-    # Portrait 9:16 swaps dimensions and falls back to equal slices when beat_spans is empty.
+    # Portrait 9:16 uses slot-matched 896x640 pip_card dims and 576x1024 backdrop dims.
     bp_port = _make_blueprint(aspect=AspectProfile.PORTRAIT_9X16)
     al_empty = _make_alignment(spans=(), total_duration=16.0)
     plan_p = plan_media_enrichment(bp_port, al_empty, cfg)
@@ -437,12 +437,29 @@ def test_plan_media_enrichment_rules_seeds_and_fallback() -> None:
         plan_p.visual_jobs[0].visual_request.width,
         plan_p.visual_jobs[0].visual_request.height,
     ) == (
-        576,
-        1024,
+        896,
+        640,
     )
     assert (plan_p.visual_jobs[0].start_seconds, plan_p.visual_jobs[0].end_seconds) == (0.0, 4.0)
 
-    # Explicit beat.media_cue overrides default archetype selection and prompt text.
+    # Remotion 16:9 uses 1024x576 backdrop and slot-matched 768x768 pip_card dimensions.
+    rem_dims_plan = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, aspect=AspectProfile.LANDSCAPE_16X9),
+        al,
+        MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=False),
+    )
+    assert rem_dims_plan.visual_jobs[0].visual_request is not None
+    assert (
+        rem_dims_plan.visual_jobs[0].visual_request.width,
+        rem_dims_plan.visual_jobs[0].visual_request.height,
+    ) == (1024, 576)
+    assert rem_dims_plan.visual_jobs[1].visual_request is not None
+    assert (
+        rem_dims_plan.visual_jobs[1].visual_request.width,
+        rem_dims_plan.visual_jobs[1].visual_request.height,
+    ) == (768, 768)
+
+    # Explicit beat.media_cue overrides default archetype selection and sanitizes prompt tokens.
     cue_beats = (
         SceneBeatSpec(
             beat_id="b1_intro_hook",
@@ -450,7 +467,10 @@ def test_plan_media_enrichment_rules_seeds_and_fallback() -> None:
             visual_intent="Ignored intent",
             visual_archetype="callout",
             media_cue=BeatMediaCue(
-                kind="keyframe", prompt="Custom prism art", mode="cutaway", ken_burns=True
+                kind="keyframe",
+                prompt='Browser inspector "Agentic Era" 58/42 split card footer',
+                mode="cutaway",
+                ken_burns=True,
             ),
         ),
     )
@@ -458,7 +478,10 @@ def test_plan_media_enrichment_rules_seeds_and_fallback() -> None:
     assert plan_c.visual_jobs[0].mode == "cutaway"
     assert plan_c.visual_jobs[0].ken_burns is True
     assert plan_c.visual_jobs[0].visual_request is not None
-    assert plan_c.visual_jobs[0].visual_request.prompt.startswith("Custom prism art.")
+    sanitized_p = plan_c.visual_jobs[0].visual_request.prompt
+    assert sanitized_p.startswith("Browser inspector.")
+    for leaked in ('"Agentic Era"', "58/42", " split", " card", " footer"):
+        assert leaked not in sanitized_p
 
 
 # 3. Verify master asset caching across retries/locales + ArtifactStore persistence.
@@ -1315,9 +1338,9 @@ def test_plan_media_enrichment_remotion_vs_manim_defaults() -> None:
         "b3_narrative",
     ]
     b0, b1_callout, b2_narr = rem_plan.visual_jobs
-    # Both hook (idx=0) and mid-scene callout beats default to soft translucent backdrops.
-    assert (b0.mode, b0.opacity, b0.ken_burns) == ("backdrop", 0.38, True)
-    assert (b1_callout.mode, b1_callout.opacity, b1_callout.ken_burns) == ("backdrop", 0.38, True)
+    # Both hook (idx=0) and mid-scene callout beats default to 0.92 backdrop under radial scrim.
+    assert (b0.mode, b0.opacity, b0.ken_burns) == ("backdrop", 0.92, True)
+    assert (b1_callout.mode, b1_callout.opacity, b1_callout.ken_burns) == ("backdrop", 0.92, True)
     # Subsequent eligible narrative beats keep full-opacity pip_card with Ken Burns enabled.
     assert (b2_narr.mode, b2_narr.opacity, b2_narr.ken_burns) == ("pip_card", 1.0, True)
 
@@ -1331,7 +1354,7 @@ def test_plan_media_enrichment_remotion_vs_manim_defaults() -> None:
     assert len(broll_only_plan.visual_jobs) == 3
     for idx_b in (0, 1):
         jb = broll_only_plan.visual_jobs[idx_b]
-        assert (jb.kind, jb.mode, jb.opacity, jb.ken_burns) == ("broll", "backdrop", 0.38, True)
+        assert (jb.kind, jb.mode, jb.opacity, jb.ken_burns) == ("broll", "backdrop", 0.92, True)
 
     # Explicit beat.media_cue overrides remain preserved on REMOTION_MOTION.
     cue_beats = (

@@ -165,6 +165,7 @@ def analyze_raw_luma_frames(
     duration_seconds: float,
     luma_threshold: int = 16,
     sample_times: Sequence[float] | None = None,
+    backdrop_beat_indices: frozenset[int] = frozenset(),
 ) -> tuple[FrameTelemetry, ...]:
     """Extract real SHA-256 hashes, blank ratios, and bounding boxes from grayscale frames.
 
@@ -175,6 +176,8 @@ def analyze_raw_luma_frames(
         duration_seconds: Effective scene duration in seconds (`> 0.0`).
         luma_threshold: Minimum luma delta from corner background to count as foreground.
         sample_times: Optional explicit timestamps in seconds for each emitted frame.
+        backdrop_beat_indices: Optional frame indices carrying full-bleed backdrop artwork
+            (retaining hash/blank/freeze checks while skipping outer-4% border clipping box).
 
     Returns:
         Tuple of `FrameTelemetry` records derived from actual rendered pixel buffers.
@@ -219,8 +222,8 @@ def analyze_raw_luma_frames(
 
         ratio = round(active / float(frame_size), 6)
         boxes: tuple[BoundingBox, ...] = ()
-        # Emit normalized [0, 1] bounding box enclosing all active foreground pixels.
-        if active > 0:
+        # Exempt intentional full-bleed backdrop beats from outer-4% luma border clipping.
+        if active > 0 and idx not in backdrop_beat_indices:
             boxes = (
                 BoundingBox(
                     x_min=round(min_x / float(width), 6),
@@ -463,6 +466,7 @@ def collect_gate_a_telemetry(
     luma_h: int,
     duration_seconds: float,
     sample_times: Sequence[float] | None = None,
+    backdrop_beat_indices: frozenset[int] = frozenset(),
 ) -> tuple[FrameTelemetry, ...]:
     """Merge FFmpeg luma/freeze hashes with timestamp-aligned Manim mobject boxes.
 
@@ -474,6 +478,7 @@ def collect_gate_a_telemetry(
         luma_h: Expected raw grayscale height in pixels.
         duration_seconds: Effective final MP4 duration in seconds.
         sample_times: Optional explicit sample timestamps for multi-beat frames.
+        backdrop_beat_indices: Optional frame indices exempted from luma border-clipping box.
 
     Returns:
         Tuple of `FrameTelemetry` records ready for `evaluate_gate_a`.
@@ -495,6 +500,7 @@ def collect_gate_a_telemetry(
             height=luma_h,
             duration_seconds=duration_seconds,
             sample_times=sample_times,
+            backdrop_beat_indices=backdrop_beat_indices,
         )
     else:
         telemetry_gray.unlink(missing_ok=True)

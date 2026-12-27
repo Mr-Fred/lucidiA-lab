@@ -34,6 +34,70 @@ _INTRO_HOOK_BEAT_ID = "b1_intro_hook"
 _INTRO_HOOK_MAX_CHARS = 300
 _INTRO_HOOK_MAX_SENTENCES = 2
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_URL_RE = re.compile(r"https?://\S+")
+_LEADING_SOURCE_RE = re.compile(r"^\s*sources?\s*:\s*", re.IGNORECASE)
+_PAREN_LICENSE_RE = re.compile(r"\(([^()]+)\)")
+_SNAKE_SLUG_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+# Human-readable brand mappings for known Context A source_id slugs.
+_SOURCE_SLUG_LABELS: dict[str, str] = {
+    "android_ai": "Android Developers",
+    "android_dev": "Android Developers",
+    "chrome_blog": "Chrome for Developers",
+    "chrome_new": "Chrome for Developers",
+    "google_dev": "Google Developers Blog",
+    "google_developers_blog": "Google Developers Blog",
+}
+
+
+# Normalize raw attribution lines into a clean human-readable footer without URLs or slugs.
+def format_attribution_footer(lines: Sequence[str]) -> str:
+    """Format raw attribution lines into a clean, compact video footer string.
+
+    Strips raw URLs, converts known ``snake_case`` source slugs to brand names
+    (falling back to Title Case for unknown slugs), turns parenthesized license
+    labels like ``(CC-BY-4.0)`` into ``· CC-BY-4.0``, deduplicates entries in
+    order, and prefixes with ``Source: ``.
+
+    Args:
+        lines: Raw attribution strings from ``SynthesisBrief.cc_by_attribution_lines``.
+
+    Returns:
+        Compact single-line footer string suitable for persistent stage chrome.
+    """
+    cleaned_parts: list[str] = []
+    seen: set[str] = set()
+    for raw_line in lines:
+        text = normalize_unicode_nfc(raw_line).strip()
+        if not text:
+            continue
+        # Remove redundant leading "Source:" prefixes and raw HTTP(S) URLs.
+        text = _LEADING_SOURCE_RE.sub("", text)
+        text = _URL_RE.sub("", text)
+
+        # Convert parenthesized license labels (e.g. "(CC-BY-4.0)") into dot separators.
+        def _replace_license(match: re.Match[str]) -> str:
+            inner = match.group(1).strip()
+            return f" \u00b7 {inner}" if inner else ""
+
+        text = _PAREN_LICENSE_RE.sub(_replace_license, text)
+
+        # Replace known source_id slugs with clean names; Title-Case unknown snake_case slugs.
+        def _replace_slug(match: re.Match[str]) -> str:
+            slug = match.group(1)
+            return _SOURCE_SLUG_LABELS.get(slug, slug.replace("_", " ").title())
+
+        text = _SNAKE_SLUG_RE.sub(_replace_slug, text)
+        # Collapse stray separator punctuation and extra whitespace cleanly.
+        text = re.sub(r"\s*[\u2014\u2013|•]+\s*", " ", text)
+        text = re.sub(r"\s*\u00b7\s*", " \u00b7 ", text)
+        text = re.sub(r"\s+", " ", text).strip(" \u00b7-|,;:")
+        if text and text.casefold() not in seen:
+            seen.add(text.casefold())
+            cleaned_parts.append(text)
+
+    if not cleaned_parts:
+        return "Source: CC-BY-4.0"
+    return f"Source: {' | '.join(cleaned_parts)}"
 
 
 # Restore valid placeholders for budget/dedup validation without mutating submission.
@@ -315,8 +379,8 @@ def assemble_pack(
         title=_restore_field(submission.title),
         description=_restore_field(submission.description),
         hashtags=tuple(_restore_field(tag) for tag in submission.hashtags),
-        # Preserve mandatory CC-BY-4.0 attribution line on the final script pack.
-        cc_by_attribution_footer=" | ".join(brief.cc_by_attribution_lines),
+        # Format clean human-readable CC-BY-4.0 attribution footer without URLs or slugs.
+        cc_by_attribution_footer=format_attribution_footer(brief.cc_by_attribution_lines),
     )
 
 
@@ -325,5 +389,6 @@ __all__ = [
     "TranslationSubmission",
     "assemble_pack",
     "build_translator_prompt",
+    "format_attribution_footer",
     "verify_submission",
 ]

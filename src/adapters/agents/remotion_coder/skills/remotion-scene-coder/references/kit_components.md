@@ -62,7 +62,7 @@ Import types with `import type { BeatMediaAsset, LucidiaPalette, SceneInputProps
 
 ## 3. Component Prop Signatures
 
-- **`StageFrame`**: `palette`, `aspectProfile`, `direction`, `fontFamily`, `header?`, `progress`, `attributionFooter`, `beatMedia?: BeatMediaAsset` (optional — e.g. `beatMedia={props.mediaAssets?.["<beat_id>"]}`; when omitted, `StageFrame` auto-resolves active beat media from `MediaAssetsContext`), `children`.
+- **`StageFrame`**: `palette`, `aspectProfile`, `direction`, `fontFamily`, `header?`, `progress`, `attributionFooter`, `beatMedia?: BeatMediaAsset` (pass `beatMedia={props.mediaAssets?.["<beat_id>"]}` explicitly on every beat; also auto-resolves from `MediaAssetsContext`), `beatDurationInFrames?: number` (pass matching `<Sequence>` duration including the `10`-frame overlap on Beats `1..N-1`), `transitionFrames?: number` (default `14`), `hasBottomCaption?: boolean` (default `true`), `children`.
 - **`HeroCallout`**: `palette`, `aspectProfile`, `title`, `subtitle?`, `icon?: LucideIconName` (string, e.g. `"cpu"` — NEVER `<LucideGlyph />`), `badge?`.
 - **`FlowDiagram`**: `palette`, `aspectProfile`, `nodes: readonly { id: string; label: string; icon?: LucideIconName }[]`, `edges: readonly (readonly [string, string])[]`, `cueFrames?`, `direction?`.
 - **`ComparisonSplit`**: `palette`, `aspectProfile`, `leftTitle`, `leftItems: readonly string[]`, `rightTitle`, `rightItems: readonly string[]`, `leftIcon?: LucideIconName`, `rightIcon?: LucideIconName`, `cueFrames?`.

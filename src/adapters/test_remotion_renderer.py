@@ -688,3 +688,25 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
     assert (
         append_blackdetect_telemetry(blk_res.frame_telemetry[:1], "") == blk_res.frame_telemetry[:1]
     )
+
+    # 6. Full-bleed backdrop beats stay exempt from luma border-clipping while keeping hashes.
+    from src.adapters.ffmpeg_frame_telemetry import analyze_raw_luma_frames
+
+    w_g, h_g = 20, 12
+    f0 = bytearray([20] * (w_g * h_g))
+    f0[0] = 200  # Outer corner active pixel simulating full-bleed backdrop edge art.
+    f0[1] = 200
+    f0[w_g] = 200
+    f1 = bytearray([20] * (w_g * h_g))
+    f1[0] = 220  # Non-backdrop beat outer edge clipping MUST still be caught by Gate A.
+    f1[1] = 220
+    f1[w_g] = 220
+    tel = analyze_raw_luma_frames(
+        bytes(f0) + bytes(f1),
+        width=w_g,
+        height=h_g,
+        duration_seconds=4.0,
+        backdrop_beat_indices=frozenset({0}),
+    )
+    assert tel[0].boxes == () and tel[0].frame_hash is not None and not tel[0].is_blank
+    assert len(tel[1].boxes) == 1 and tel[1].boxes[0].clips_margin(0.04)

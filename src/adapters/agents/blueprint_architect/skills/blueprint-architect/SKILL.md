@@ -24,3 +24,4 @@ description: Storyboard pacing, beat key naming, and preserved technical term ru
 - Every term listed in `preserved_tech_terms` MUST appear verbatim inside at least one beat's `visual_intent` so downstream narration stays grounded.
 - Set `code_snippet` or `math_tex` only when concrete code or LaTeX illuminates the beat; otherwise pass `null`.
 - Respect `16:9` vs `9:16` layout constraints when describing spatial arrangement in `visual_intent`.
+- For optional `media_cue.prompt`, describe a concrete physical/technical subject tied directly to the source technology (never generic abstract cubes, prisms, orbs, text, numbers, quoted titles, ratios, or UI layout words).

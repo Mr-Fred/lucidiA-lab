@@ -1,6 +1,6 @@
 /**
  * @fileoverview Default clean-room two-beat Remotion scene proving `lucidia_remotion_kit`
- * passes `validate_js_scene_source` and `lint_remotion_source` with zero hardcoded prose.
+ * passes `validate_js_scene_source` and `lint_remotion_source` with overlapping crossfades.
  */
 
 import React from "react";
@@ -26,14 +26,15 @@ export const GeneratedScene: React.FC<SceneInputProps> = (props) => {
   const t = createStringLookup(props.strings);
   const progress = clock.progressAtFrame(frame);
 
-  // Map blueprint beat IDs to frame-accurate Remotion Sequence windows.
+  // Map blueprint beat IDs to frame-accurate Sequence windows with a 10-frame crossfade overlap.
   const b1 = clock.beatWindow("b1_intro_hook");
+  const b1Dur = b1.durationInFrames + 10;
   const b2 = clock.beatWindow("b2_features");
 
   // Keep every UI string externalized through `t(...)` with distinct header/body keys.
   return (
     <>
-      <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>
+      <Sequence from={b1.from} durationInFrames={b1Dur}>
         <StageFrame
           palette={palette}
           aspectProfile={props.aspectProfile}
@@ -41,6 +42,8 @@ export const GeneratedScene: React.FC<SceneInputProps> = (props) => {
           fontFamily={props.fontFamily}
           progress={progress}
           attributionFooter={props.attributionFooter}
+          beatMedia={props.mediaAssets?.["b1_intro_hook"]}
+          beatDurationInFrames={b1Dur}
         >
           <HeroCallout
             palette={palette}
@@ -62,6 +65,8 @@ export const GeneratedScene: React.FC<SceneInputProps> = (props) => {
           header={t("b2_header")}
           progress={progress}
           attributionFooter={props.attributionFooter}
+          beatMedia={props.mediaAssets?.["b2_features"]}
+          beatDurationInFrames={b2.durationInFrames}
         >
           <FeatureGrid
             palette={palette}

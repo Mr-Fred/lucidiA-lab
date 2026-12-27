@@ -309,20 +309,26 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "api_gateway_node" not in joined
     assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
 
-    # Verify all 10 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    # Verify all 11 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
     kit_root = _REPO_ROOT / "lucidia_remotion_kit"
     ts_files = sorted(
         p
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 10
+    assert len(ts_files) == 11
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
         non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
         cmt = sum(1 for ln in non_empty if ln.startswith(("//", "/*", "*", "*/", "{/*")))
         assert cmt / len(non_empty) >= 0.05, f"{ts_file.name}: {cmt}/{len(non_empty)} < 5%"
+
+    # Keep KineticCaptions internal to Root.tsx (never re-exported from kit/index.ts).
+    root_ts = (kit_root / "src" / "Root.tsx").read_text(encoding="utf-8")
+    index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
+    assert "KineticCaptions" in root_ts
+    assert "KineticCaptions" not in index_ts
 
     # Verify NFC beat clock, LTR CodeWindow isolation, RTL FlowDiagram arrow, Shorts lift, license.
     tokens_ts = (_REMOTION_KIT_DIR / "tokens.ts").read_text(encoding="utf-8")
@@ -331,6 +337,7 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
     assert 'dir="ltr"' in comps_ts and 'unicodeBidi: "isolate"' in comps_ts
     assert "scaleX(-1)" in comps_ts
+    assert "Math.sin(" not in comps_ts
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
     assert "bottomChromeOffset" in stage_ts
     pkg_json = (kit_root / "package.json").read_text(encoding="utf-8")

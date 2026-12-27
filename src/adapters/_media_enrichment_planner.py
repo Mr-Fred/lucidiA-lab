@@ -9,6 +9,7 @@ optional `beat.media_cue` art-direction hints. Zero network or disk I/O.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -37,22 +38,55 @@ _ELIGIBLE_ARCHETYPES: frozenset[str | None] = frozenset(
 # Palette mood guidance matching editorial light and dark studio presets.
 _MOOD_SUFFIX: dict[str, str] = {
     "editorial_light": (
-        "clean minimalist editorial illustration, warm off-white paper palette, subtle ink shadows"
+        "clean minimalist editorial illustration, warm off-white paper palette #FAF7F2, "
+        "subtle cobalt and amber accents, crisp ink shadows"
     ),
     "studio_dark": (
-        "clean minimalist technical editorial render, deep slate background, subtle cyan highlights"
+        "clean minimalist technical editorial render, deep slate background #0B1120, "
+        "subtle cyan and indigo highlights"
+    ),
+}
+# Mode-specific composition guidance keeping backdrop centers clear and pip_cards crisp.
+_MODE_SUFFIX: dict[OverlayMode, str] = {
+    "backdrop": (
+        "architectural technical composition pushed to outer periphery and margins "
+        "with a calm open negative-space center, zero text, no letters or numbers"
+    ),
+    "pip_card": (
+        "crisp 3D isometric technical subject centered with generous breathing room "
+        "on matching surface background, zero text, no letters or numbers"
+    ),
+    "cutaway": (
+        "full-frame cohesive technical editorial illustration centered cleanly "
+        "on matching surface background, zero text, no letters or numbers"
     ),
 }
 # Aspect framing suffixes keeping focal subjects clear of overlay safe zones.
 _ASPECT_SUFFIX: dict[AspectProfile, str] = {
-    AspectProfile.LANDSCAPE_16X9: "wide 16:9 composition, uncluttered center focal point",
-    AspectProfile.PORTRAIT_9X16: "vertical 9:16 composition, centered upper-middle focal point",
+    AspectProfile.LANDSCAPE_16X9: "wide 16:9 composition",
+    AspectProfile.PORTRAIT_9X16: "vertical 9:16 composition, upper-middle focus",
 }
-# (keyframe_wh, broll_wh) tuples strictly divisible by 8 for diffusion workers.
+# (keyframe_wh, broll_wh) tuples strictly divisible by 8 for backdrop/cutaway diffusion.
 _DIMS_BY_ASPECT: dict[AspectProfile, tuple[tuple[int, int], tuple[int, int]]] = {
     AspectProfile.LANDSCAPE_16X9: ((1024, 576), (832, 480)),
     AspectProfile.PORTRAIT_9X16: ((576, 1024), (480, 832)),
 }
+# Slot-matched pip_card keyframe dimensions (strictly divisible by 8) to avoid side-cropping.
+_PIP_KEYFRAME_DIMS: dict[AspectProfile, tuple[int, int]] = {
+    AspectProfile.LANDSCAPE_16X9: (768, 768),
+    AspectProfile.PORTRAIT_9X16: (896, 640),
+}
+# Default Remotion backdrop opacity paired with BackdropMediaLayer's center radial scrim.
+_REMOTION_BACKDROP_OPACITY = 0.92
+# Regexes stripping quoted titles, numeric ratios, and UI layout tokens from prompts.
+_DOUBLE_QUOTED_RE = re.compile(r'"[^"\n]{2,160}"')
+_SINGLE_QUOTED_RE = re.compile(r"(?<![A-Za-z])'[^'\n]{2,160}'(?![A-Za-z])")
+_NUMERIC_RATIO_RE = re.compile(r"\b\d{1,4}\s*[:/]\s*\d{1,4}\b")
+_UI_LAYOUT_WORD_RE = re.compile(
+    r"\b(?:split(?:-pane|-screen)?|cards?|footers?|headers?|overlays?|captions?|"
+    r"badges?|pills?|callouts?|sidebars?|pip_card|b\d+_[a-z0-9_]+)\b",
+    re.IGNORECASE,
+)
 # Cap automatic transition SFX cues and skip ultra-short beat spans.
 _MAX_SFX_CUES = 3
 _MIN_SPAN_SECONDS = 0.25
@@ -141,11 +175,32 @@ class MediaEnrichmentPlan:
     sfx_requests: tuple[SfxAssetRequest, ...]
 
 
-# Collapse multiline text and append grounded mood/aspect/no-text framing rules.
-def _compose_prompt(base_text: str, config: MediaEnrichmentConfig, aspect: AspectProfile) -> str:
-    """Combine beat intent or explicit cue text with palette mood and framing rules."""
-    cleaned = " ".join(base_text.split())
-    return f"{cleaned}. {_MOOD_SUFFIX[config.palette_mood]}, {_ASPECT_SUFFIX[aspect]}, no text."
+# Strip quoted titles, numeric ratios, and UI layout jargon so diffusion avoids baked-in text.
+def _sanitize_diffusion_prompt(base_text: str) -> str:
+    """Remove text/ratio/layout tokens that cause Turbo diffusion models to render typos."""
+    cleaned = _DOUBLE_QUOTED_RE.sub(" ", base_text)
+    cleaned = _SINGLE_QUOTED_RE.sub(" ", cleaned)
+    cleaned = _NUMERIC_RATIO_RE.sub(" ", cleaned)
+    cleaned = _UI_LAYOUT_WORD_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s*[,;:/-]+\s*(?=[,.;:/-]|$)", " ", cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" ,;:/-.")
+    return cleaned or "isometric technical architecture mechanism"
+
+
+# Collapse multiline text and append grounded mood/mode/aspect/no-text framing rules.
+def _compose_prompt(
+    base_text: str,
+    config: MediaEnrichmentConfig,
+    aspect: AspectProfile,
+    mode: OverlayMode = "pip_card",
+) -> str:
+    """Combine sanitized cue/intent text with palette mood, slot mode, and no-text rules."""
+    cleaned = _sanitize_diffusion_prompt(base_text)
+    return (
+        f"{cleaned}. {_MOOD_SUFFIX[config.palette_mood]}, "
+        f"{_MODE_SUFFIX[mode]}, {_ASPECT_SUFFIX[aspect]}, "
+        "zero text, no letters, no numbers, no labels."
+    )
 
 
 # Resolve `(start_seconds, end_seconds)` per beat, falling back to even slices.
@@ -197,12 +252,19 @@ def _select_visual_job(
         if allowed:
             kind, mode, ken_burns, opacity = cue.kind, cue.mode, cue.ken_burns, cue.opacity
             prompt_src = cue.prompt
+            # Promote Remotion backdrop cues capped at 0.5 by BeatMediaCue validation to 0.92.
+            if (
+                blueprint.visual_style == VisualStyle.REMOTION_MOTION
+                and mode == "backdrop"
+                and opacity >= 0.45
+            ):
+                opacity = _REMOTION_BACKDROP_OPACITY
     elif idx == 0 or beat.visual_archetype == "callout":
         # Hook/callout beats prefer backdrop keyframes for Remotion, PiP cards for Manim.
         if config.enable_keyframes:
             kind = "keyframe"
             if blueprint.visual_style == VisualStyle.REMOTION_MOTION:
-                mode, ken_burns, opacity = "backdrop", True, 0.38
+                mode, ken_burns, opacity = "backdrop", True, _REMOTION_BACKDROP_OPACITY
         elif (
             config.enable_broll
             and blueprint.visual_style == VisualStyle.REMOTION_MOTION
@@ -211,7 +273,7 @@ def _select_visual_job(
         ):
             # Remotion BackdropMediaLayer supports muted B-roll when keyframes are off.
             kind = "broll"
-            mode, ken_burns, opacity = "backdrop", True, 0.38
+            mode, ken_burns, opacity = "backdrop", True, _REMOTION_BACKDROP_OPACITY
     elif (
         not beat.code_snippet
         and not beat.math_tex
@@ -228,14 +290,18 @@ def _select_visual_job(
     if kind is None:
         return None
     seed = derive_media_seed(blueprint.brief_id, blueprint.scene_id, beat.beat_id)
-    prompt = _compose_prompt(prompt_src, config, blueprint.aspect_profile)
+    prompt = _compose_prompt(prompt_src, config, blueprint.aspect_profile, mode)
     if kind == "keyframe":
+        # Match pip_card generation aspect ratio to its split-pane slot to avoid cropping.
+        req_kf_size = (
+            _PIP_KEYFRAME_DIMS[blueprint.aspect_profile] if mode == "pip_card" else kf_size
+        )
         req_v = VisualAssetRequest(
             beat_id=beat.beat_id,
             prompt=prompt,
             aspect_profile=blueprint.aspect_profile,
-            width=kf_size[0],
-            height=kf_size[1],
+            width=req_kf_size[0],
+            height=req_kf_size[1],
             seed=seed,
             negative_prompt=DEFAULT_NEGATIVE_PROMPT,
             output_dir=output_dir,

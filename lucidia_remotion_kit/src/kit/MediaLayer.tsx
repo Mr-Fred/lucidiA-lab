@@ -1,7 +1,7 @@
 /**
  * @fileoverview Fail-closed beat media layer rendering local keyframe images (`<Img>`)
  * and muted b-roll clips (`<OffthreadVideo>`) in `backdrop`, `pip_card`, or `cutaway`
- * presentation modes with Ken Burns motion and safe-path validation.
+ * presentation modes with beat-local Ken Burns motion, radial scrims, and memoized clock.
  */
 
 import React from "react";
@@ -18,17 +18,19 @@ import {
 import {
   AlignmentTrack,
   AspectProfile,
+  BeatClock,
   BeatMediaAsset,
   LucidiaPalette,
   ScriptDirection,
   createBeatClock,
 } from "./tokens";
 
-/** Internal context payload supplying per-beat media assets and timeline metadata. */
+/** Internal context payload supplying per-beat media assets, timeline metadata, and clock. */
 export interface MediaAssetsContextValue {
   readonly mediaAssets?: Readonly<Record<string, BeatMediaAsset>>;
   readonly alignment?: AlignmentTrack;
   readonly fps: number;
+  readonly clock?: BeatClock;
 }
 
 /** Internal React context consumed by `StageFrame` (never re-exported from `kit/index.ts`). */
@@ -36,14 +38,22 @@ export const MediaAssetsContext = React.createContext<MediaAssetsContextValue>({
   fps: 60,
 });
 
-/** Provider injecting `props.mediaAssets`, `alignment`, and `fps` at composition root. */
+/** Internal React context marking content placed inside a narrow `pip_card` split pane. */
+export const SplitPaneContext = React.createContext<boolean>(false);
+
+/** Provider injecting `props.mediaAssets`, `alignment`, `fps`, and a memoized `BeatClock`. */
 export const MediaAssetsProvider: React.FC<
-  MediaAssetsContextValue & { readonly children: React.ReactNode }
+  Omit<MediaAssetsContextValue, "clock"> & { readonly children: React.ReactNode }
 > = ({ mediaAssets, alignment, fps, children }) => {
-  // Memoize context value so frame ticks do not re-create the provider object needlessly.
+  // Memoize BeatClock once per timeline/fps so per-frame lookups never reallocate.
+  const clock = React.useMemo<BeatClock | undefined>(
+    () => (alignment ? createBeatClock(alignment, fps) : undefined),
+    [alignment, fps],
+  );
+  // Memoize context payload so unchanged props keep consumer references stable.
   const value = React.useMemo<MediaAssetsContextValue>(
-    () => ({ mediaAssets, alignment, fps }),
-    [mediaAssets, alignment, fps],
+    () => ({ mediaAssets, alignment, fps, clock }),
+    [mediaAssets, alignment, fps, clock],
   );
   return (
     <MediaAssetsContext.Provider value={value}>
@@ -76,6 +86,52 @@ export function resolveSafeMediaSrc(src: string): string | null {
   return staticFile(src);
 }
 
+/** Resolved media asset paired with its beat-local duration in frames. */
+export interface ResolvedBeatMedia {
+  readonly asset: BeatMediaAsset | undefined;
+  readonly durationInFrames: number | undefined;
+}
+
+/**
+ * Resolve both active `BeatMediaAsset` and beat-local duration from explicit props
+ * or the memoized `MediaAssetsContext` clock without boundary off-by-one snaps.
+ */
+export function resolveBeatMediaAndDuration(
+  explicit: BeatMediaAsset | undefined,
+  explicitDuration: number | undefined,
+  progress: number,
+  ctx: MediaAssetsContextValue,
+): ResolvedBeatMedia {
+  const clock = ctx.clock ?? (ctx.alignment ? createBeatClock(ctx.alignment, ctx.fps) : undefined);
+  const spans = ctx.alignment?.beat_spans ?? [];
+  let matchedAsset: BeatMediaAsset | undefined;
+  let matchedDuration: number | undefined;
+
+  if (clock && spans.length > 0) {
+    // Use floor(+epsilon) to invert `frame / totalFrames` cleanly at beat edges.
+    const clamped = Math.min(1, Math.max(0, progress));
+    const globalFrame = Math.min(
+      clock.totalFrames - 1,
+      Math.max(0, Math.floor(clamped * clock.totalFrames + 1e-6)),
+    );
+    for (const span of spans) {
+      const win = clock.beatWindow(span.beat_id);
+      if (globalFrame >= win.from && globalFrame < win.from + win.durationInFrames) {
+        matchedDuration = win.durationInFrames;
+        if (ctx.mediaAssets) {
+          matchedAsset = ctx.mediaAssets[span.beat_id];
+        }
+        break;
+      }
+    }
+  }
+
+  return {
+    asset: explicit !== undefined ? explicit : matchedAsset,
+    durationInFrames: explicitDuration !== undefined ? explicitDuration : matchedDuration,
+  };
+}
+
 /**
  * Resolve the active `BeatMediaAsset` from an explicit prop or timeline `MediaAssetsContext`.
  */
@@ -84,27 +140,7 @@ export function resolveBeatMedia(
   progress: number,
   ctx: MediaAssetsContextValue,
 ): BeatMediaAsset | undefined {
-  // Prefer an explicit `beatMedia` prop supplied directly to `StageFrame`.
-  if (explicit !== undefined) {
-    return explicit;
-  }
-  if (!ctx.mediaAssets || !ctx.alignment?.beat_spans?.length) {
-    return undefined;
-  }
-  // Map normalized scene progress back to a global frame index inside `beat_spans`.
-  const clock = createBeatClock(ctx.alignment, ctx.fps);
-  const clamped = Math.min(1, Math.max(0, progress));
-  const globalFrame = Math.min(
-    clock.totalFrames - 1,
-    Math.max(0, Math.round(clamped * clock.totalFrames)),
-  );
-  for (const span of ctx.alignment.beat_spans) {
-    const win = clock.beatWindow(span.beat_id);
-    if (globalFrame >= win.from && globalFrame < win.from + win.durationInFrames) {
-      return ctx.mediaAssets[span.beat_id];
-    }
-  }
-  return undefined;
+  return resolveBeatMediaAndDuration(explicit, undefined, progress, ctx).asset;
 }
 
 // Render the safe Remotion media primitive (`Img` or muted `OffthreadVideo`), or `null` if invalid.
@@ -133,15 +169,18 @@ function renderMediaPrimitive(asset: BeatMediaAsset): React.ReactNode | null {
 export interface BackdropMediaLayerProps {
   readonly asset: BeatMediaAsset;
   readonly palette: LucidiaPalette;
+  readonly beatDurationInFrames?: number;
 }
 
-/** Full-bleed background media layer topped by a palette-aware legibility scrim. */
+/** Full-bleed background media layer topped by a center-focused radial legibility scrim. */
 export const BackdropMediaLayer: React.FC<BackdropMediaLayerProps> = ({
   asset,
   palette,
+  beatDurationInFrames,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const durationInFrames = Math.max(1, beatDurationInFrames ?? compDuration);
   const mediaNode = renderMediaPrimitive(asset);
   if (mediaNode === null) {
     return null;
@@ -153,24 +192,25 @@ export const BackdropMediaLayer: React.FC<BackdropMediaLayerProps> = ({
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
-  const targetOpacity = Math.min(1.0, Math.max(0.05, asset.opacity ?? 0.38));
+  // Keep margin artwork vivid under the radial scrim (0.92 default opacity).
+  const targetOpacity = Math.min(1.0, Math.max(0.15, asset.opacity ?? 0.92));
 
-  // Subtle Ken Burns zoom across the beat unless explicitly disabled.
+  // Subtle Ken Burns zoom over the beat-local duration unless explicitly disabled.
   const kenBurnsScale =
     asset.kenBurns !== false
-      ? interpolate(frame, [0, Math.max(1, durationInFrames)], [1.0, 1.07], {
+      ? interpolate(frame, [0, durationInFrames], [1.0, 1.07], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         })
       : 1.0;
 
-  // Match scrim gradient polarity to `EDITORIAL_LIGHT` vs `STUDIO_DARK`.
+  // Center-focused radial scrim preserves crisp foreground typography and vivid outer margins.
   const isEditorialLight =
     palette.name === "editorial_light" ||
     palette.background.toUpperCase() === "#FAF7F2";
   const scrim = isEditorialLight
-    ? "linear-gradient(180deg, rgba(250,247,242,0.84) 0%, rgba(250,247,242,0.62) 50%, rgba(250,247,242,0.84) 100%)"
-    : "linear-gradient(180deg, rgba(11,17,32,0.84) 0%, rgba(11,17,32,0.58) 50%, rgba(11,17,32,0.84) 100%)";
+    ? "radial-gradient(ellipse 68% 62% at 50% 48%, rgba(250,247,242,0.72) 0%, rgba(250,247,242,0.28) 65%, rgba(250,247,242,0.12) 100%)"
+    : "radial-gradient(ellipse 68% 62% at 50% 48%, rgba(11,17,32,0.76) 0%, rgba(11,17,32,0.38) 65%, rgba(11,17,32,0.18) 100%)";
 
   return (
     <>
@@ -209,6 +249,7 @@ export interface SplitMediaPanelProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
   readonly direction: ScriptDirection;
+  readonly beatDurationInFrames?: number;
 }
 
 /** Framed split-pane media card (`pip_card`) with directional spring entrance. */
@@ -217,9 +258,11 @@ export const SplitMediaPanel: React.FC<SplitMediaPanelProps> = ({
   palette,
   aspectProfile,
   direction,
+  beatDurationInFrames,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const durationInFrames = Math.max(1, beatDurationInFrames ?? compDuration);
   const mediaNode = renderMediaPrimitive(asset);
   if (mediaNode === null) {
     return null;
@@ -237,10 +280,10 @@ export const SplitMediaPanel: React.FC<SplitMediaPanelProps> = ({
     ? `translateY(${interpolate(enter, [0, 1], [28, 0])}px)`
     : `translateX(${interpolate(enter, [0, 1], [direction === "RTL" ? -32 : 32, 0])}px)`;
 
-  // Gentle 1.0 -> 1.05 Ken Burns zoom over the sequence window when enabled.
+  // Gentle 1.0 -> 1.06 Ken Burns zoom over the beat-local duration when enabled.
   const kenBurnsScale =
     asset.kenBurns !== false
-      ? interpolate(frame, [0, Math.max(1, durationInFrames)], [1.0, 1.05], {
+      ? interpolate(frame, [0, durationInFrames], [1.0, 1.06], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         })
@@ -278,21 +321,24 @@ export const SplitMediaPanel: React.FC<SplitMediaPanelProps> = ({
 export interface CutawayMediaPanelProps {
   readonly asset: BeatMediaAsset;
   readonly palette: LucidiaPalette;
+  readonly beatDurationInFrames?: number;
 }
 
 /** Full-body cutaway media card (`cutaway`) with 0.35s fade-in/out and Ken Burns motion. */
 export const CutawayMediaPanel: React.FC<CutawayMediaPanelProps> = ({
   asset,
   palette,
+  beatDurationInFrames,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const durationInFrames = Math.max(1, beatDurationInFrames ?? compDuration);
   const mediaNode = renderMediaPrimitive(asset);
   if (mediaNode === null) {
     return null;
   }
 
-  // Clamp fade duration safely so short sequences never produce inverted interpolate ranges.
+  // Clamp fade duration safely against the beat-local duration (never whole video length).
   const rawFadeFrames = Math.max(1, Math.round(fps * 0.35));
   const safeDuration = Math.max(3, durationInFrames);
   const maxFadeFrames = Math.max(1, Math.floor((safeDuration - 1) / 2));
@@ -313,10 +359,10 @@ export const CutawayMediaPanel: React.FC<CutawayMediaPanelProps> = ({
   );
   const opacity = durationInFrames <= 1 ? 1 : Math.min(fadeIn, fadeOut);
 
-  // Center-anchored 1.0 -> 1.08 Ken Burns zoom across the beat sequence.
+  // Center-anchored 1.0 -> 1.08 Ken Burns zoom across the beat-local window.
   const kenBurnsScale =
     asset.kenBurns !== false
-      ? interpolate(frame, [0, Math.max(1, durationInFrames)], [1.0, 1.08], {
+      ? interpolate(frame, [0, durationInFrames], [1.0, 1.08], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         })

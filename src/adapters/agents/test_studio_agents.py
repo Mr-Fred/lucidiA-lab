@@ -406,7 +406,26 @@ def test_locale_translator_in_loop_repair_restoration_and_escalation() -> None:
     assert "KV-Cache" in pack.narration_beats["b1_intro_hook"]
     assert "WebGPU" in pack.narration_beats["b1_intro_hook"]
     assert pack.script_direction == fp.direction
-    assert pack.cc_by_attribution_footer == " | ".join(brief.cc_by_attribution_lines)
+    from src.adapters.agents.locale_translator.schemas import format_attribution_footer
+
+    assert pack.cc_by_attribution_footer == format_attribution_footer(brief.cc_by_attribution_lines)
+    # Verify slug expansion, URL stripping, license dot formatting, and fallback.
+    assert (
+        format_attribution_footer(
+            ["chrome_blog (CC-BY-4.0) — https://developer.chrome.com/blog/agentic"]
+        )
+        == "Source: Chrome for Developers \u00b7 CC-BY-4.0"
+    )
+    assert (
+        format_attribution_footer(["Source: google_developers_blog (CC-BY-4.0)"])
+        == "Source: Google Developers Blog \u00b7 CC-BY-4.0"
+    )
+    assert (
+        format_attribution_footer(["android_dev (CC-BY-4.0)"])
+        == "Source: Android Developers \u00b7 CC-BY-4.0"
+    )
+    assert format_attribution_footer(["custom_source (MIT)"]) == "Source: Custom Source \u00b7 MIT"
+    assert format_attribution_footer([]) == "Source: CC-BY-4.0"
 
     # Terminal escalate_to_human propagates HumanEscalationError cleanly.
     esc_tr = _ScriptedTransport(
