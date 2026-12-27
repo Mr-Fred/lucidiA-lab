@@ -4,7 +4,7 @@ On-demand architecture and directory map (not loaded into `always_on` context). 
 
 ## Current Repository State
 
-Phase 1 (PRs #1–#3 + loopback `OllamaJsonTransport`) and Phase 2 PRs #6a (`feat/phase2-studio-core`), #6b (`feat/phase2-adk-graph`), and #7a (`feat/phase2-manim-adapters`) establish Context A curation, pure Studio contracts (`src/studio/`), Plane 2 ADK 2.0 graph orchestration (`src/studio/graph.py`), clean-room Manim helper kit (`lucidia_manim_kit/`), concrete Studio LLM/Vision/TTS/ASR/Renderer adapters (`src/adapters/`), and thin `studio-draft` / `studio-render` CLI handlers (`lucidia_tool.py`).
+Phase 1 (PRs #1–#3 + loopback `OllamaJsonTransport`), Phase 2 (PRs #6a, #6b, #7a, #17–#18), and Phase 3 Track A/B (PRs #33–#40) establish Context A curation, pure Studio contracts (`src/studio/`), Plane 2 ADK 2.0 graph orchestration (`src/studio/graph.py`), clean-room `lucidia_manim_kit/` and `lucidia_remotion_kit/`, concrete Studio LLM/Vision/TTS/ASR/Renderer and multi-modal media worker adapters (`src/adapters/`), and thin CLI handlers (`lucidia_tool.py`).
 
 ## Bounded Contexts & Data Flow
 
@@ -89,3 +89,5 @@ lucidiA-lab/
 - **PR #7a (`feat/phase2-manim-adapters`):** Clean-room `lucidia_manim_kit/`, concrete Studio LLM/Vision/TTS/ASR/Renderer adapters, `studio-draft`/`studio-render` CLI commands, and `P2-EC-12`.
 - **Native ADK HITL (`feat/adk-graph-hitl-and-routers`):** Native `RequestInput` HITL nodes (`clarify`, `gate2`, `rescue`), explicit router nodes, JSON-safe `StudioRunState`, cross-process `SqliteSessionService`, and `studio-draft`/`studio-resume` CLI commands.
 - **PR #17–#18 (`0008` Framework-Oriented Agent Runtime & Vertical Slices):** Layer 1 `src/adapters/agent_runtime/` (`AgentBundle`, shared `ToolRegistry`, multi-turn `StudioChatTransport`, quarantined `backends/google_adk/`), Layer 2 isolated agent packages under `src/adapters/agents/`, Layer 3 thin `StudioLlmAdapter` facade, `--agent-framework` CLI selection, and `test_antipatterns.py` AST boundary suite.
+- **Phase 3 Track A (`0011`, PRs #33–#36):** Remotion motion graphics kit (`lucidia_remotion_kit/`), pure `src/studio/remotion_linter.py`, `src/adapters/remotion_renderer_adapter.py`, shared `src/adapters/ffmpeg_media_finalizer.py`, and isolated `src/adapters/agents/remotion_coder/` slice (plus `scene_coder` -> `manim_coder` rename).
+- **Phase 3 Track B (`0012`, PRs #37–#40):** Media worker ports (`src/ports/media_worker_port.py`), `src/adapters/_media_enrichment_planner.py`, `src/adapters/studio_media_enricher.py`, `src/adapters/colab_media_worker_server.py`, and Media-First Native Composition (`MediaLayer.tsx`, `KineticCaptions.tsx`, two-pass `loudnorm`, `blackdetect=d=0.05`).
