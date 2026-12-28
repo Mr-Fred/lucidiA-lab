@@ -340,6 +340,8 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "scaleX(-1)" in comps_ts
     assert "Math.sin(" not in comps_ts
     assert "export const MockupFrame" in comps_ts
+    assert "leftTone?: ComparisonTone;" in comps_ts and "rightTone?: ComparisonTone;" in comps_ts
+    assert "<circle" in comps_ts and "packetX" in comps_ts
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
     assert "bottomChromeOffset" in stage_ts
     pkg_json = (kit_root / "package.json").read_text(encoding="utf-8")

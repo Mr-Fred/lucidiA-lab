@@ -17,6 +17,7 @@ export {
 export type {
   CodeWindowProps,
   ComparisonSplitProps,
+  ComparisonTone,
   FeatureCardItem,
   FeatureGridProps,
   FlowDiagramProps,

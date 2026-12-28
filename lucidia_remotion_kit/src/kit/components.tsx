@@ -1,7 +1,8 @@
 /**
  * @fileoverview Clean-room SaaS/editorial Remotion motion components
  * (`HeroCallout`, `FlowDiagram`, `ComparisonSplit`, `FeatureGrid`, `CodeWindow`,
- * `MetricBars`) driven by crisp spring choreography and progressive SVG connectors.
+ * `MetricBars`, `MockupFrame`) driven by crisp spring choreography, beat-paced
+ * spotlights, and animated SVG data-packet connectors.
  */
 
 import React from "react";
@@ -219,9 +220,20 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
         const isCurrent = idx === activeIdx;
         const hasNextEdge =
           idx < safeNodes.length - 1 && edgeSet.has(`${node.id}->${safeNodes[idx + 1].id}`);
-        // Drive SVG connector draw progressively into the upcoming node's narration cue.
+        // Drive SVG connector draw and glowing data-packet pulse across the transition window.
         const nextCue = effectiveCues[idx + 1] ?? (idx + 1) * defaultStagger;
         const drawProgress = interpolate(frame, [nextCue - 22, nextCue + 6], [0, 1], {
+          extrapolateLeft: "clamp",
+          extrapolateRight: "clamp",
+        });
+        const pulseStart = Math.max(cue, Math.min(cue + Math.round(fps * 0.15), nextCue - 2));
+        const pulseEnd = Math.max(pulseStart + 1, nextCue + Math.round(fps * 0.12));
+        const packetProgress = interpolate(frame, [pulseStart, pulseEnd], [0, 1], {
+          extrapolateLeft: "clamp",
+          extrapolateRight: "clamp",
+        });
+        const packetX = interpolate(packetProgress, [0, 1], [4, 30]);
+        const packetOpacity = interpolate(packetProgress, [0, 0.08, 0.9, 1], [0, 1, 1, 0], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         });
@@ -229,13 +241,13 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
           isCurrent || drawProgress >= 0.99
             ? palette.accent_primary
             : palette.text_secondary;
-        // Rotate arrow down in stacked flows; mirror horizontally in RTL landscape.
+        // Rotate arrow down in stacked flows; mirror horizontally in RTL landscape (reverses pulse).
         const arrowTransform = stackVertical
           ? "rotate(90deg)"
           : isRtlLandscape
             ? "scaleX(-1)"
             : undefined;
-        const arrowSize = compactSplit ? 26 : 38;
+        const arrowSize = compactSplit ? 30 : 44;
 
         return (
           <React.Fragment key={node.id}>
@@ -325,6 +337,25 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
                     strokeDasharray="1"
                     strokeDashoffset={1 - Math.min(1, Math.max(0, (drawProgress - 0.55) / 0.45))}
                   />
+                  {/* Glowing data-packet pulse traveling start->end (mirrored cleanly in RTL) */}
+                  {packetOpacity > 0.01 ? (
+                    <>
+                      <circle
+                        cx={packetX}
+                        cy={18}
+                        r={5.8}
+                        fill={palette.accent_primary}
+                        opacity={packetOpacity * 0.28}
+                      />
+                      <circle
+                        cx={packetX}
+                        cy={18}
+                        r={3.1}
+                        fill={palette.accent_primary}
+                        opacity={packetOpacity}
+                      />
+                    </>
+                  ) : null}
                 </svg>
               </div>
             ) : null}
@@ -334,6 +365,9 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
     </div>
   );
 };
+
+/** Semantic accent polarity for each side of `ComparisonSplit`. */
+export type ComparisonTone = "neutral" | "positive" | "warning";
 
 /** Props for `ComparisonSplit`. */
 export interface ComparisonSplitProps {
@@ -347,10 +381,29 @@ export interface ComparisonSplitProps {
   readonly rightBody?: string;
   readonly leftIcon?: LucideIconName;
   readonly rightIcon?: LucideIconName;
+  readonly leftTone?: ComparisonTone;
+  readonly rightTone?: ComparisonTone;
   readonly cueFrames?: readonly number[];
 }
 
-/** Vertically balanced comparison cards with tight stagger and cue spotlighting. */
+// Resolve accent color and default icon for a ComparisonSplit column tone.
+function resolveComparisonStyle(
+  tone: ComparisonTone,
+  side: "left" | "right",
+  palette: LucidiaPalette,
+): { readonly accent: string; readonly defaultIcon: LucideIconName } {
+  if (tone === "warning") {
+    return { accent: palette.accent_warning, defaultIcon: "alert" };
+  }
+  if (tone === "positive") {
+    return { accent: palette.accent_positive, defaultIcon: "check" };
+  }
+  return side === "left"
+    ? { accent: palette.accent_primary, defaultIcon: "layers" }
+    : { accent: palette.accent_secondary, defaultIcon: "arrow_right" };
+}
+
+/** Vertically balanced comparison cards with BeatDurationContext 2-step spotlight and semantic tones. */
 export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   palette,
   aspectProfile,
@@ -360,36 +413,55 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   rightTitle,
   rightItems,
   rightBody,
-  leftIcon = "alert",
-  rightIcon = "check",
+  leftIcon,
+  rightIcon,
+  leftTone = "neutral",
+  rightTone = "neutral",
   cueFrames,
 }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const beatDurCtx = React.useContext(BeatDurationContext);
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   // Accept both array items and singular body strings so LLM prop drift never crashes runtime.
   const resolvedLeft = leftItems ?? (leftBody ? [leftBody] : []);
   const resolvedRight = rightItems ?? (rightBody ? [rightBody] : []);
-  // Keep spotlight synced to narration cues while clamping right-card entrance to <= 0.55s.
+  const beatDur = Math.max(1, beatDurCtx ?? compDuration);
+  // Hand off active focus from left to right at ~48% of beat duration (or explicit cueFrames[1]).
   const firstCue = cueFrames?.[0] ?? 0;
-  const secondCue = cueFrames?.[1] ?? firstCue + Math.round(fps * 0.45);
+  const secondCue = cueFrames?.[1] ?? Math.max(firstCue + Math.round(fps * 0.45), Math.round(beatDur * 0.48));
   const rightEnterDelay = Math.min(secondCue, firstCue + Math.round(fps * 0.55));
-  const activeCol = activeIndexForFrame(frame, [firstCue, secondCue], 2);
+  const transitionHalf = Math.max(4, Math.round(fps * 0.14));
+  const rightFocusWeight = interpolate(
+    frame,
+    [secondCue - transitionHalf, secondCue + transitionHalf],
+    [0, 1],
+    { extrapolateLeft: "clamp", extrapolateRight: "clamp" },
+  );
+  const leftFocusWeight = 1 - rightFocusWeight;
 
-  // Shared column renderer keeping warning/positive contrast accents symmetrical and balanced.
+  const leftStyle = resolveComparisonStyle(leftTone, "left", palette);
+  const rightStyle = resolveComparisonStyle(rightTone, "right", palette);
+
+  // Shared column renderer keeping inactive side crisp (>= 0.76 opacity) while elevating active focus.
   const renderColumn = (
     title: string,
     items: readonly string[],
     icon: LucideIconName,
     accent: string,
     delay: number,
-    isSpot: boolean,
+    focusWeight: number,
   ) => {
     const enter = spring({
       frame: Math.max(0, frame - delay),
       fps,
       config: { damping: 18, stiffness: 130 },
     });
+    const isSpot = focusWeight >= 0.5;
+    // Keep inactive column fully legible (>= 0.76 >= 0.72 minimum) while visibly shifting spotlight.
+    const focusOpacity = interpolate(focusWeight, [0, 1], [0.76, 1]);
+    const focusScale = interpolate(focusWeight, [0, 1], [0.99, 1.016]);
+    const focusLift = interpolate(focusWeight, [0, 1], [0, -4]);
     return (
       <div
         style={{
@@ -397,19 +469,19 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
           minWidth: 0,
           minHeight: isPortrait ? 240 : 320,
           backgroundColor: palette.surface,
-          border: `2px solid ${isSpot ? accent : palette.border}`,
+          border: `3px solid ${isSpot ? accent : palette.border}`,
           borderTop: `8px solid ${accent}`,
           borderRadius: 22,
           padding: isPortrait ? 34 : 42,
           boxShadow: isSpot
-            ? "0 16px 36px rgba(15, 23, 42, 0.14)"
-            : "0 8px 22px rgba(15, 23, 42, 0.06)",
+            ? `0 18px 40px rgba(15, 23, 42, 0.16), 0 0 0 2px ${accent}33`
+            : "0 6px 18px rgba(15, 23, 42, 0.05)",
           display: "flex",
           flexDirection: "column",
           justifyContent: "flex-start",
           gap: 24,
-          opacity: enter,
-          transform: `translateY(${interpolate(enter, [0, 1], [20, 0])}px)`,
+          opacity: enter * focusOpacity,
+          transform: `translateY(${interpolate(enter, [0, 1], [20, 0]) + focusLift}px) scale(${focusScale})`,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
@@ -458,18 +530,18 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
       {renderColumn(
         leftTitle,
         resolvedLeft,
-        leftIcon,
-        palette.accent_warning,
+        leftIcon ?? leftStyle.defaultIcon,
+        leftStyle.accent,
         firstCue,
-        activeCol === 0,
+        leftFocusWeight,
       )}
       {renderColumn(
         rightTitle,
         resolvedRight,
-        rightIcon,
-        palette.accent_positive,
+        rightIcon ?? rightStyle.defaultIcon,
+        rightStyle.accent,
         rightEnterDelay,
-        activeCol === 1,
+        rightFocusWeight,
       )}
     </div>
   );
@@ -607,7 +679,47 @@ export interface CodeWindowProps {
   readonly cueFrames?: readonly number[];
 }
 
-/** Dark Monokai code window strictly isolated in LTR so RTL locales never mirror code. */
+// Lightweight dependency-free syntax tinting preserving >= 5.5:1 WCAG contrast on dark slate.
+const _CODE_TOKEN_RE =
+  /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|async|await|return|if|else|for|while|def|class|import|from|export|try|catch|finally|new|true|false|null|None|SELECT|FROM|WHERE|JOIN|LIMIT)\b)/g;
+
+function renderHighlightedCodeLine(line: string): React.ReactNode {
+  if (!line) {
+    return " ";
+  }
+  const trimmed = line.trimStart();
+  if (trimmed.startsWith("//") || trimmed.startsWith("#")) {
+    return <span style={{ color: "#A5B4FC", fontStyle: "italic" }}>{line}</span>;
+  }
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  _CODE_TOKEN_RE.lastIndex = 0;
+  while ((match = _CODE_TOKEN_RE.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(line.slice(lastIndex, match.index));
+    }
+    const tok = match[0];
+    let color = "#7DD3FC";
+    if (tok.startsWith("//") || tok.startsWith("#")) {
+      color = "#A5B4FC";
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) {
+      color = "#86EFAC";
+    }
+    parts.push(
+      <span key={`${match.index}-${tok}`} style={{ color }}>
+        {tok}
+      </span>,
+    );
+    lastIndex = match.index + tok.length;
+  }
+  if (lastIndex < line.length) {
+    parts.push(line.slice(lastIndex));
+  }
+  return parts.length > 0 ? parts : line;
+}
+
+/** Dark Monokai code window strictly isolated in LTR with BeatDurationContext highlight auto-advance. */
 export const CodeWindow: React.FC<CodeWindowProps> = ({
   palette,
   aspectProfile,
@@ -618,12 +730,24 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
   cueFrames,
 }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const beatDurCtx = React.useContext(BeatDurationContext);
+  const mediaCtx = React.useContext(MediaAssetsContext);
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   const enter = spring({ frame, fps, config: { damping: 18, stiffness: 130 } });
+  const resolvedCodeFont = codeFontFamily || mediaCtx.codeFontFamily || "DejaVu Sans Mono, monospace";
   const lines = (code ?? "").split("\n");
-  const rangeIdx = activeIndexForFrame(frame, cueFrames, highlightRanges?.length ?? 0);
-  const activeRange = rangeIdx >= 0 ? highlightRanges?.[rangeIdx] : undefined;
+  const safeRanges = highlightRanges ?? [];
+  // Auto-distribute highlightRanges across 75% of beat duration when cueFrames is omitted.
+  const defaultStagger = computeBeatStagger(fps, beatDurCtx ?? compDuration, safeRanges.length);
+  const effectiveCues =
+    cueFrames && cueFrames.length > 0
+      ? cueFrames
+      : safeRanges.map((_, idx) => idx * defaultStagger);
+  const rangeIdx = activeIndexForFrame(frame, effectiveCues, safeRanges.length);
+  const activeRange = rangeIdx >= 0 ? safeRanges[rangeIdx] : undefined;
+  // Support 0-based ranges gracefully if an LLM emits [0, 1] instead of 1-based [1, 2].
+  const zeroBasedOffset = safeRanges.some(([start]) => start === 0) ? 1 : 0;
 
   // Isolate code direction strictly as LTR to preserve syntax & line-number order in RTL.
   return (
@@ -656,43 +780,46 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
           <span style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: "#FBBF24" }} />
           <span style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: "#34D399" }} />
         </div>
-        <span style={{ fontFamily: codeFontFamily, fontSize: 18, color: "#94A3B8" }}>
+        <span style={{ fontFamily: resolvedCodeFont, fontSize: 18, color: "#CBD5E1" }}>
           {language}
         </span>
       </div>
-      {/* Scroll-free wrapped code lines with active cue band */}
+      {/* Scroll-free wrapped code lines with active cue band and high-contrast syntax tinting */}
       <div
         style={{
           padding: isPortrait ? "24px 20px" : "28px 30px",
-          fontFamily: codeFontFamily,
-          fontSize: isPortrait ? 22 : 24,
+          fontFamily: resolvedCodeFont,
+          fontSize: isPortrait ? 23 : 24,
           lineHeight: 1.55,
-          color: "#F8F8F2",
+          color: "#F8FAFC",
         }}
       >
         {lines.map((line, idx) => {
           const lineNo = idx + 1;
           const highlighted =
-            !activeRange || (lineNo >= activeRange[0] && lineNo <= activeRange[1]);
+            !activeRange ||
+            (lineNo >= activeRange[0] + zeroBasedOffset &&
+              lineNo <= activeRange[1] + zeroBasedOffset);
+          const isBand = Boolean(activeRange && highlighted);
           return (
             <div
               key={lineNo}
               style={{
                 display: "flex",
                 gap: 20,
-                padding: "2px 10px",
+                padding: "3px 12px",
                 borderRadius: 6,
-                backgroundColor:
-                  activeRange && highlighted ? "rgba(56, 189, 248, 0.16)" : "transparent",
-                opacity: highlighted ? 1 : 0.55,
+                borderLeft: isBand ? "3px solid #38BDF8" : "3px solid transparent",
+                backgroundColor: isBand ? "rgba(56, 189, 248, 0.20)" : "transparent",
+                opacity: highlighted ? 1 : 0.72,
                 whiteSpace: "pre-wrap",
                 wordBreak: "break-word",
               }}
             >
-              <span style={{ color: "#64748B", minWidth: 32, textAlign: "right" }}>
+              <span style={{ color: "#94A3B8", minWidth: 32, textAlign: "right", flexShrink: 0 }}>
                 {lineNo}
               </span>
-              <span>{line || " "}</span>
+              <span>{renderHighlightedCodeLine(line)}</span>
             </div>
           );
         })}

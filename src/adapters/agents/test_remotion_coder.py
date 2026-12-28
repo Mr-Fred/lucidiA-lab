@@ -1170,8 +1170,8 @@ def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
         "lines={[t('b1_l1'), t('b1_l2')]} palette={palette} aspectProfile={props.aspectProfile} "
         "codeFontFamily={props.codeFontFamily} />\n"
         "        <ComparisonSplit palette={palette} aspectProfile={props.aspectProfile} "
-        "leftTitle={t('b1_l1')} leftItems={[t('b1_l2')]} "
-        "rightTitle={t('b1_l1')} rightItems={[t('b1_l2')]} />\n"
+        "leftTitle={t('b1_l1')} leftItems={[t('b1_l2')]} leftTone='warning' "
+        "rightTitle={t('b1_l1')} rightItems={[t('b1_l2')]} rightTone='positive' />\n"
         "        <FlowDiagram palette={palette} aspectProfile={props.aspectProfile} "
         "direction={props.direction} nodes={[{ id: 'a', label: t('b1_l1') }, "
         "{ id: 'b', label: t('b1_l2') }]} edges={[['a', 'b']]} />\n"
@@ -1194,5 +1194,9 @@ def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
     comp_tsx = (
         _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "components.tsx"
     ).read_text(encoding="utf-8")
+    assert 'leftTone = "neutral"' in comp_tsx and 'rightTone = "neutral"' in comp_tsx
+    assert "beatDur * 0.48" in comp_tsx
+    assert "0.76" in comp_tsx
+    assert "zeroBasedOffset" in comp_tsx
     assert 'variant === "browser"' in comp_tsx and 'variant === "terminal"' in comp_tsx
     assert 'variant === "diff"' in comp_tsx
