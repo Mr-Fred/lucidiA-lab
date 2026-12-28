@@ -13,7 +13,7 @@
 
 ## 2. Beat-Local Cue Timing Inside `<Sequence>`
 
-Inside `<Sequence from={b.from} durationInFrames={bDur}>`, `useCurrentFrame()` resets to `0`. Always pass **beat-local** frames into `cueFrames` and pass `beatDurationInFrames={bDur}` to `<StageFrame>` (using `b.durationInFrames + 10` on Beats `1..N-1` for smooth crossfades, and `b.durationInFrames` on final Beat `N`):
+Inside `<Sequence from={b.from} durationInFrames={b.durationInFrames}>`, `useCurrentFrame()` resets to `0`. Always pass **beat-local** frames into `cueFrames` and pass `beatDurationInFrames={b.durationInFrames}` to `<StageFrame>` (`clock.beatWindow("<beat_id>")` automatically adds FPS-scaled crossfade overlap on Beats `1..N-1` and `0` on final Beat `N`):
 
 ```tsx
 const b2 = clock.beatWindow("b2_flow");
