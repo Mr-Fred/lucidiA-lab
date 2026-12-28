@@ -105,7 +105,10 @@ def _build_remotion_fix_hints(source_code: str, issues: Sequence[str]) -> list[s
         )
     if "Duplicate header-vs-body" in joined:
         hints.append(
-            "Use disjoint `string_keys` for `<StageFrame header={t('<k1>')}>` and its body."
+            "Use a dedicated unused key from that beat's `string_keys` for "
+            "`<StageFrame header={t('<k1>')}>`, or OMIT the optional `header` prop on "
+            "`<StageFrame>` when every key in that beat is already rendered in the body "
+            "(NEVER repeat a body key in `header`)."
         )
     if "expects a plain LucideIconName string" in joined:
         hints.append(

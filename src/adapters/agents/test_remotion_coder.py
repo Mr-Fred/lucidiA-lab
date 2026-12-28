@@ -1114,3 +1114,32 @@ def test_pr41_motion_lint_rejects_missing_kit_imports_and_raw_palette() -> None:
     assert "resolvePalette(props.palette)" in issues_txt
     assert "resolvePalette(props.palette)" in hints_txt
     assert "from './kit'" in hints_txt
+    # Duplicate header-vs-body fix hint must explicitly permit omitting optional header.
+    dup_hdr_src = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { FlowDiagram, StageFrame, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1_intro_hook');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} header={t('step_1')} progress={clock.progressAtFrame(frame)} "
+        "beatDurationInFrames={b1.durationInFrames} isOpeningBeat={true}>\n"
+        "        <FlowDiagram palette={palette} aspectProfile={props.aspectProfile} "
+        "nodes={[{ id: 'a', label: t('step_1') }, { id: 'b', label: t('step_2') }]} "
+        "edges={[['a', 'b']]} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    dup_res = check_remotion_source(dup_hdr_src, ("step_1", "step_2"))
+    assert dup_res["ok"] is False
+    assert any("OMIT the optional `header`" in h for h in dup_res["fix_hints"])

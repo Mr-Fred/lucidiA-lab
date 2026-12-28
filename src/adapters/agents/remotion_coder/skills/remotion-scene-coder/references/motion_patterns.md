@@ -44,7 +44,7 @@ Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late
 | `Scene must export GeneratedScene` | Export `export const GeneratedScene: React.FC<SceneInputProps> = ...`. |
 | `Bad key '...'` | Replace with an exact key from prompt `string_keys` (never a `beat_id`). |
 | `Hardcoded UI string` / `Hardcoded JSX text` | Replace prose literal with `t('<key>')` (including inside `cards`/`nodes`/`bars`). |
-| `Duplicate header-vs-body text` | Choose a different `string_keys` entry for `StageFrame header={t(...)}`. |
+| `Duplicate header-vs-body text` | Use an unused header key from that beat, or omit the optional `header` prop on `<StageFrame>` when every beat key appears in the body. |
 | `Icon prop '...' expects a plain LucideIconName string` | Pass plain strings (`icon="cpu"`, `leftIcon="alert"`, `icon: "layers"`) — NEVER `<LucideGlyph ... />`. |
 | `Unknown Lucide icon` | Use one of `alert`, `arrow_right`, `check`, `clock`, `code`, `cpu`, `database`, `layers`. |
 | `Static Remotion scene detected` | Wrap beats in `<Sequence>` + `<StageFrame>` and a kit component or `spring`/`interpolate`. |
