@@ -54,7 +54,7 @@ Import types with `import type { BeatMediaAsset, LucidiaPalette, SceneInputProps
 `BeatClock` methods returned by `createBeatClock(props.alignment, props.fps)`:
 - `fps: number` and `totalFrames: number`
 - `secToFrame(seconds: number): number`
-- `beatWindow(beatId: string, overlapFrames?: number): { readonly from: number; readonly durationInFrames: number }` (pass `10` on Beats `1..N-1` for clean crossfades; defaults to `0`)
+- `beatWindow(beatId: string, overlapFrames?: number): { readonly from: number; readonly durationInFrames: number }` (defaults to FPS-scaled crossfade overlap on Beats `1..N-1`, `0` on final Beat `N`)
 - `wordFrame(word: string, occurrence?: number): number` (NFC-normalized, strips outer punctuation)
 - `toLocalFrame(beatId: string, globalFrame: number): number` (clamped relative to `<Sequence>`)
 - `wordFrameInBeat(beatId: string, word: string, occurrence?: number): number` (best for `cueFrames`)

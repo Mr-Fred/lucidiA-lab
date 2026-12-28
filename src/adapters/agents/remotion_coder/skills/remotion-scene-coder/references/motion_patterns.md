@@ -16,7 +16,7 @@
 Inside `<Sequence from={b.from} durationInFrames={bDur}>`, `useCurrentFrame()` resets to `0`. Always pass **beat-local** frames into `cueFrames` and pass `beatDurationInFrames={bDur}` to `<StageFrame>` (using `b.durationInFrames + 10` on Beats `1..N-1` for smooth crossfades, and `b.durationInFrames` on final Beat `N`):
 
 ```tsx
-const b2 = clock.beatWindow("b2_flow", 10);
+const b2 = clock.beatWindow("b2_flow");
 // Omit cueFrames on FlowDiagram/FeatureGrid to auto-distribute via BeatDurationContext,
 // or compute beat-local cues from spoken words:
 const cue0 = 0;

@@ -214,10 +214,13 @@ export function createBeatClock(
     return Math.max(0, Math.round(seconds * safeFps));
   };
 
-  // Resolve contiguous `[from, durationInFrames)` window with optional non-final overlap.
+  // Scale default crossfade overlap with fps (10 frames at 60fps, 3 at 15fps preview).
+  const defaultOverlapFrames = Math.max(2, Math.round((10 / 60) * safeFps));
+
+  // Resolve contiguous `[from, durationInFrames)` window with FPS-scaled non-final overlap.
   const beatWindow = (
     beatId: string,
-    overlapFrames = 0,
+    overlapFrames = defaultOverlapFrames,
   ): { readonly from: number; readonly durationInFrames: number } => {
     const spans = alignment.beat_spans ?? [];
     const matchIdx = spans.findIndex((span) => span.beat_id === beatId);
@@ -257,7 +260,8 @@ export function createBeatClock(
 
   // Convert a global frame index into a clamped frame offset inside `<Sequence>`.
   const toLocalFrame = (beatId: string, globalFrame: number): number => {
-    const win = beatWindow(beatId);
+    // Clamp local cues against the exact non-overlapping beat span.
+    const win = beatWindow(beatId, 0);
     const maxLocal = Math.max(0, win.durationInFrames - 1);
     return Math.min(maxLocal, Math.max(0, globalFrame - win.from));
   };

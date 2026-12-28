@@ -84,7 +84,9 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   // Explicit opening/closing overrides keep fades exact even when progress is constant.
   const isOpeningBeat = explicitOpeningBeat ?? seqStart <= 1;
   const isClosingBeat = explicitClosingBeat ?? seqStart + beatDur >= totalFrames - 1;
-  const tf = Math.max(1, Math.min(transitionFrames, Math.max(1, Math.floor(beatDur / 3))));
+  // Scale crossfade duration with fps so 15fps draft previews match beatWindow overlap.
+  const scaledTf = Math.max(2, Math.round((transitionFrames / 60) * fps));
+  const tf = Math.max(1, Math.min(scaledTf, Math.max(1, Math.floor(beatDur / 3))));
   const fadeIn = isOpeningBeat
     ? 1
     : interpolate(frame, [0, tf], [0, 1], {
@@ -325,7 +327,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
             minWidth: 0,
           }}
         >
-          {attributionFooter}
+          {attributionFooter || mediaCtx.attributionFooter || ""}
         </span>
       </div>
     </AbsoluteFill>
