@@ -57,6 +57,7 @@ const SceneWithMediaContext: React.FC<SceneInputProps> = (props) => {
         fps={props.fps}
         attributionFooter={props.attributionFooter}
         fontFamily={props.fontFamily}
+        codeFontFamily={props.codeFontFamily}
       >
         <GeneratedScene {...props} />
         <KineticCaptions

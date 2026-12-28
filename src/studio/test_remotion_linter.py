@@ -122,10 +122,11 @@ def test_remotion_linter_accepts_valid_and_default_generated_scene() -> None:
 # Confirm live parity between Python constants and `lucidia_remotion_kit/` TS sources.
 def test_remotion_kit_live_parity_exports_icons_and_palettes() -> None:
     """Keep `REMOTION_KIT_EXPORTS`, `SUPPORTED_LUCIDE_ICONS`, and palettes in sync."""
-    # 1. Exact runtime export parity with `src/kit/index.ts` (15 symbols; BeatMediaAsset type-only).
+    # 1. Exact runtime export parity with `src/kit/index.ts` (16 symbols; BeatMediaAsset type-only).
     index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
     assert _parse_kit_value_exports(index_ts) == REMOTION_KIT_EXPORTS
-    assert len(REMOTION_KIT_EXPORTS) == 15
+    assert len(REMOTION_KIT_EXPORTS) == 16
+    assert "MockupFrame" in REMOTION_KIT_EXPORTS
     assert "BeatMediaAsset" not in REMOTION_KIT_EXPORTS
     assert "BeatMediaAsset" in index_ts
 
@@ -338,6 +339,7 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert 'dir="ltr"' in comps_ts and 'unicodeBidi: "isolate"' in comps_ts
     assert "scaleX(-1)" in comps_ts
     assert "Math.sin(" not in comps_ts
+    assert "export const MockupFrame" in comps_ts
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
     assert "bottomChromeOffset" in stage_ts
     pkg_json = (kit_root / "package.json").read_text(encoding="utf-8")

@@ -1,5 +1,5 @@
 /**
- * @fileoverview Public barrel exporting the exact 15 runtime symbols locked against
+ * @fileoverview Public barrel exporting the exact 16 runtime symbols locked against
  * `src/studio/remotion_linter.py` (`REMOTION_KIT_EXPORTS`).
  */
 
@@ -11,6 +11,7 @@ export {
   FlowDiagram,
   HeroCallout,
   MetricBars,
+  MockupFrame,
 } from "./components";
 /** Component prop and item types for motion graphics UI primitives. */
 export type {
@@ -23,6 +24,8 @@ export type {
   HeroCalloutProps,
   MetricBarItem,
   MetricBarsProps,
+  MockupFrameProps,
+  MockupVariant,
 } from "./components";
 
 // Inline SVG Lucide glyph component.
