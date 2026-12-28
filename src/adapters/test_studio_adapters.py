@@ -2925,3 +2925,86 @@ def test_pr43_resolve_venv_bin_prefers_interpreter_sibling(
     assert _resolve_venv_bin("manim") == str(fake_manim)
     assert _resolve_venv_bin("nonexistent_bin_xyz") == "nonexistent_bin_xyz"
     assert _resolve_venv_bin("/usr/local/bin/manim") == "/usr/local/bin/manim"
+
+
+# PR #44 §3.3: Verify skip_final_master=True omits BGM/loudnorm while keeping sheet + captions.
+def test_pr44_finalize_skip_final_master_omits_loudnorm_and_bgm(tmp_path: Path) -> None:
+    """Confirm `finalize_rendered_media(..., skip_final_master=True)` skips BGM and loudnorm."""
+    from src.adapters.ffmpeg_media_finalizer import finalize_rendered_media
+    from src.adapters.ffmpeg_postprod import AudioPostProdConfig, VideoDeliveryConfig
+
+    work_dir = tmp_path / "scene_skip_master"
+    work_dir.mkdir(parents=True)
+    raw_mp4 = work_dir / "raw.mp4"
+    raw_mp4.write_bytes(b"mp4")
+    audio_wav = work_dir / "voice.wav"
+    audio_wav.write_bytes(b"wav")
+    bgm_wav = work_dir / "bgm.wav"
+    bgm_wav.write_bytes(b"bgm")
+    srt_path = work_dir / "captions.srt"
+    srt_text = "1\n00:00:00,000 --> 00:00:02,000\nHello world\n"
+    srt_path.write_text(srt_text, encoding="utf-8")
+
+    # Record FFmpeg commands while stubbing ffprobe duration and grayscale telemetry bytes.
+    recorded: list[list[str]] = []
+
+    class _RecordingRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del env, timeout_seconds, input_text
+            cmd = [str(a) for a in argv]
+            recorded.append(cmd)
+            if cmd[0] == "ffprobe":
+                return SubprocessResult(0, "2.0\n", "")
+            # Write minimal grayscale bytes matching 2x1 early+late contact sheet frames.
+            if any(a.endswith("telemetry.gray") for a in cmd):
+                (cwd / "telemetry.gray").write_bytes(bytes([180] * (160 * 90 * 4)))
+            return SubprocessResult(0, "", "")
+
+    bp = _make_blueprint()
+    pack = _make_pack("en-US")
+    track = AlignmentTrack(
+        locale="en-US",
+        words=(
+            WordTiming(word="hello", start=0.0, end=1.0),
+            WordTiming(word="world", start=1.0, end=2.0),
+        ),
+        total_duration_seconds=2.0,
+    )
+    res = asyncio.run(
+        finalize_rendered_media(
+            raw_mp4=raw_mp4,
+            work_dir=work_dir,
+            source_code="export const GeneratedScene = () => null;",
+            blueprint=bp,
+            script_pack=pack,
+            locale=pack.locale,
+            alignment=track,
+            audio_path=str(audio_wav),
+            srt_path=srt_path,
+            srt_text=srt_text,
+            luma_size=(160, 90),
+            postprod_config=AudioPostProdConfig(bgm_path=str(bgm_wav)),
+            delivery_config=VideoDeliveryConfig(),
+            runner=_RecordingRunner(),
+            env={"PATH": "/usr/bin"},
+            timeout_seconds=30.0,
+            ffprobe_bin="ffprobe",
+            ffmpeg_bin="ffmpeg",
+            skip_final_master=True,
+        )
+    )
+    # Exactly 3 subprocesses run (ffprobe, raw mux, contact sheet); zero loudnorm/BGM mixing.
+    assert len(recorded) == 3
+    joined_cmds = "\n".join(" ".join(c) for c in recorded)
+    assert "loudnorm" not in joined_cmds
+    assert "sidechaincompress" not in joined_cmds
+    assert "mov_text" in joined_cmds
+    assert (res.artifact.contact_sheet_path or "").endswith("_sheet.png")

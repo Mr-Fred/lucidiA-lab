@@ -257,6 +257,7 @@ async def finalize_rendered_media(
     ffprobe_bin: str,
     ffmpeg_bin: str,
     backdrop_beat_indices: frozenset[int] = frozenset(),
+    skip_final_master: bool = False,
 ) -> RenderResult:
     """Probe, normalize/mix audio, mux captions, and emit Gate A contact-sheet telemetry.
 
@@ -280,6 +281,8 @@ async def finalize_rendered_media(
         ffprobe_bin: Executable name/path for FFprobe.
         ffmpeg_bin: Executable name/path for FFmpeg.
         backdrop_beat_indices: Optional frame indices carrying full-bleed backdrop artwork.
+        skip_final_master: When True, omit BGM/chime mixing and loudnorm so a downstream
+            episode assembler can master all chapters in one continuous pass.
 
     Returns:
         `RenderResult` carrying `SceneArtifact`, Gate A `FrameTelemetry`, and durations.
@@ -315,40 +318,45 @@ async def finalize_rendered_media(
         raise RenderError(f"ffprobe duration must be finite and > 0.0, got {video_dur!r}.")
 
     # 2. Expand transition chimes across beat boundaries, then mix or pass narration through.
-    effective_cfg = postprod_config
-    if postprod_config.transition_sfx_path and len(alignment.beat_spans) > 1:
-        chime_events = tuple(
-            (postprod_config.transition_sfx_path, max(0.0, float(span.start_seconds)))
-            for span in alignment.beat_spans[1:]
-        )
-        effective_cfg = AudioPostProdConfig(
-            target_lufs=postprod_config.target_lufs,
-            true_peak_db=postprod_config.true_peak_db,
-            lra=postprod_config.lra,
-            bgm_path=postprod_config.bgm_path,
-            bgm_volume_db=postprod_config.bgm_volume_db,
-            sfx_events=(*postprod_config.sfx_events, *chime_events),
-            duck_threshold=postprod_config.duck_threshold,
-            duck_ratio=postprod_config.duck_ratio,
-            transition_sfx_path=postprod_config.transition_sfx_path,
-        )
-    needs_mix = effective_cfg.bgm_path is not None or bool(effective_cfg.sfx_events)
-    if needs_mix:
-        postprod_wav = work_dir / f"{blueprint.scene_id}_{locale}_postprod.wav"
-        mux_audio_path = str(
-            await postprocess_audio(
-                audio_path.strip(),
-                postprod_wav,
-                work_dir=work_dir,
-                config=effective_cfg,
-                runner=runner,
-                env=env,
-                timeout_seconds=timeout_seconds,
-                ffmpeg_bin=ffmpeg_bin,
-            )
-        )
-    else:
+    needs_mix = False
+    if skip_final_master:
+        # Defer BGM, chimes, and loudnorm to single-pass episode mastering while keeping raw audio.
         mux_audio_path = audio_path.strip()
+    else:
+        effective_cfg = postprod_config
+        if postprod_config.transition_sfx_path and len(alignment.beat_spans) > 1:
+            chime_events = tuple(
+                (postprod_config.transition_sfx_path, max(0.0, float(span.start_seconds)))
+                for span in alignment.beat_spans[1:]
+            )
+            effective_cfg = AudioPostProdConfig(
+                target_lufs=postprod_config.target_lufs,
+                true_peak_db=postprod_config.true_peak_db,
+                lra=postprod_config.lra,
+                bgm_path=postprod_config.bgm_path,
+                bgm_volume_db=postprod_config.bgm_volume_db,
+                sfx_events=(*postprod_config.sfx_events, *chime_events),
+                duck_threshold=postprod_config.duck_threshold,
+                duck_ratio=postprod_config.duck_ratio,
+                transition_sfx_path=postprod_config.transition_sfx_path,
+            )
+        needs_mix = effective_cfg.bgm_path is not None or bool(effective_cfg.sfx_events)
+        if needs_mix:
+            postprod_wav = work_dir / f"{blueprint.scene_id}_{locale}_postprod.wav"
+            mux_audio_path = str(
+                await postprocess_audio(
+                    audio_path.strip(),
+                    postprod_wav,
+                    work_dir=work_dir,
+                    config=effective_cfg,
+                    runner=runner,
+                    env=env,
+                    timeout_seconds=timeout_seconds,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+            )
+        else:
+            mux_audio_path = audio_path.strip()
 
     final_mp4 = work_dir / f"{blueprint.scene_id}_{locale}.mp4"
     mux_cmd: list[str] = [ffmpeg_bin, "-y", "-i", str(raw_mp4), "-i", mux_audio_path]
@@ -384,8 +392,8 @@ async def finalize_rendered_media(
         )
     if vf_filters:
         mux_cmd.extend(["-vf", ",".join(vf_filters)])
-    # Apply EBU R128 loudness normalization inline when no BGM/SFX mix ran.
-    if not needs_mix:
+    # Apply EBU R128 loudness normalization inline when single-video mastering is active.
+    if not skip_final_master and not needs_mix:
         mux_cmd.extend(["-af", build_loudnorm_filter(postprod_config)])
     mux_cmd.extend(build_video_encoding_args(delivery_config))
     if srt_text.strip():

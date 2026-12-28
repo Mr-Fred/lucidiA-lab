@@ -283,6 +283,7 @@ class ManimRendererAdapter:
         repo_root: Path | None = None,
         postprod_config: AudioPostProdConfig | None = None,
         delivery_config: VideoDeliveryConfig | None = None,
+        skip_final_master: bool = False,
     ) -> None:
         """Initialize the sandboxed Manim + FFmpeg renderer adapter.
 
@@ -334,6 +335,7 @@ class ManimRendererAdapter:
         self._repo_root = repo_root or Path(__file__).resolve().parents[2]
         self._postprod_config = postprod_config or AudioPostProdConfig()
         self._delivery_config = delivery_config or VideoDeliveryConfig()
+        self._skip_final_master = bool(skip_final_master)
 
     async def render_scene(
         self,
@@ -485,6 +487,7 @@ class ManimRendererAdapter:
             timeout_seconds=self._timeout_seconds,
             ffprobe_bin=self._ffprobe_bin,
             ffmpeg_bin=self._ffmpeg_bin,
+            skip_final_master=self._skip_final_master,
         )
 
 
