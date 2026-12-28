@@ -20,9 +20,10 @@ from src.studio.model_routing import ModelEndpointSpec
 _BUNDLE_DIR = Path(__file__).resolve().parent
 # Compact single-line payload guard scoped strictly to local Ollama Gemma 4 parser limits.
 _OLLAMA_GEMMA4_BUDGET_HINT = (
-    "runtime_payload_budget=ollama_gemma4: keep submit_blueprint compact (3-4 cohesive beats, "
-    "<= 14 total string_keys, omit unused optional fields) to stay under Ollama's ~58-string "
-    "tool-call ceiling."
+    "runtime_payload_budget=ollama_gemma4: keep submit_blueprint compact (3-4 beats, "
+    "11-15 total string_keys respecting archetype minimums callout>=2, timeline>=3, dag>=4, "
+    "cards/comparison>=5; keep media_cue prompts <=18 words and omit unused optional fields) "
+    "to stay under Ollama's ~58-string tool-call ceiling."
 )
 
 

@@ -2626,6 +2626,7 @@ def test_pr41_blueprint_pacing_variety_null_stripping_and_ollama_hint() -> None:
     )
     g4_user = next(m.content for m in tr_g4.calls[0]["messages"] if m.role == "user")
     assert "runtime_payload_budget=ollama_gemma4" in g4_user
+    assert "cards/comparison>=5" in g4_user
 
     # Cloud Gemini endpoint must omit Ollama-specific payload budget hints completely.
     ep_cloud = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
