@@ -148,10 +148,11 @@ def build_submit_blueprint_tool(
         Args:
             scene_id: Lowercase identifier for the storyboard scene.
             target_duration_seconds: Positive target runtime in seconds.
-            beats: Ordered list of beat dicts starting with `b1_intro_hook`, each with
-                required `beat_id`, `string_keys`, `visual_intent`, `visual_archetype`,
-                and non-static `camera_action`, plus optional `code_snippet`, `math_tex`,
-                and topic-grounded `media_cue`.
+            beats: Ordered list of beat dicts starting with `b1_intro_hook`. Each beat
+                dict requires `beat_id` (str), `string_keys` (list[str] of snake_case keys),
+                `visual_intent` (plain str sentence, NOT a dict), `visual_archetype` (str),
+                and non-static `camera_action` (str); optional `code_snippet` (str),
+                `math_tex` (str), and `media_cue` (`{kind, prompt, mode, ken_burns}`).
 
         Returns:
             Terminal submission payload or Graceful Tool Failure error JSON.
@@ -213,10 +214,22 @@ def build_submit_blueprint_tool(
                     "Set required non-static camera_action on every beat to 'focus_zoom', "
                     "'dock_and_zoom', or 'step_reveal' ('static' is disallowed)."
                 )
+            if "visual_intent" in joined:
+                fix_hints.append(
+                    "Set each beat's visual_intent to a single concise descriptive string "
+                    "(NEVER a dict/object), and place all slot names in string_keys as a "
+                    "JSON list of snake_case strings (e.g. ['intro_title', 'hook_label'])."
+                )
+            if "media_cue" in joined or "description" in joined:
+                fix_hints.append(
+                    "Format media_cue as {'kind': 'keyframe', 'prompt': '<visual subject>', "
+                    "'mode': 'backdrop' | 'pip_card', 'ken_burns': true} "
+                    "(use 'prompt', never 'description')."
+                )
             if "b1_intro_hook" in joined or "beats" in joined or "string_keys" in joined:
                 fix_hints.append(
                     "Make Beat 1 (beats[0]) use beat_id='b1_intro_hook' with >= 1 snake_case "
-                    "string_key (e.g. intro_title, beat_1; 2 recommended: title + hook). "
+                    "string_key (e.g. ['intro_title', 'beat_1']; 2 recommended: title + hook). "
                     "For non-hook beats, supply >= 5 unique string_keys for 'cards'/'comparison', "
                     ">= 4 for 'dag', and >= 3 for 'timeline'."
                 )
@@ -242,9 +255,10 @@ def build_submit_blueprint_tool(
     return ToolSpec(
         name="submit_blueprint",
         description=(
-            "Validate and submit the complete SceneBlueprint JSON (Beat 1 must be "
-            "b1_intro_hook; every beat requires visual_archetype and non-static camera_action; "
-            "beats also support optional code_snippet, math_tex, and topic-grounded media_cue)."
+            "Validate and submit the complete SceneBlueprint JSON. Beat 1 must be b1_intro_hook; "
+            "each beat dict requires beat_id (str), string_keys (list[str]), visual_intent "
+            "(str sentence, not dict), visual_archetype (str), and non-static camera_action (str); "
+            "optional media_cue uses {kind, prompt, mode, ken_burns}."
         ),
         handler=wrap_graceful_tool(_submit, catch=(ValueError, StudioError, SchemaValidationError)),
         is_terminal=True,

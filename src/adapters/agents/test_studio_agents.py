@@ -2809,3 +2809,37 @@ def test_pr41_manim_check_scene_source_behavioral_guardrails() -> None:
         assert hint_needle in hints_txt, (
             f"Expected {hint_needle!r} in fix_hints for {label}, got {res['fix_hints']}"
         )
+
+
+# Verify submit_blueprint emits targeted fix_hints for dict visual_intent and media_cue.description.
+def test_pr41_blueprint_visual_intent_and_media_cue_fix_hints() -> None:
+    """Reject dict visual_intent and media_cue.description with explicit repair hints."""
+    from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+
+    tool = build_submit_blueprint_tool(
+        _make_brief(), VisualStyle.REMOTION_MOTION, AspectProfile.PORTRAIT_9X16
+    )
+    # Simulate an LLM guessing visual_intent as a dict and using media_cue.description.
+    res = tool.handler(
+        scene_id="devtools_demo",
+        target_duration_seconds=36.0,
+        beats=[
+            {
+                "beat_id": "b1_intro_hook",
+                "visual_archetype": "callout",
+                "camera_action": "focus_zoom",
+                "visual_intent": {"intro_title": "Chrome DevTools"},
+                "media_cue": {
+                    "kind": "keyframe",
+                    "mode": "backdrop",
+                    "description": "Cutaway browser viewport scanned by light beam.",
+                },
+            }
+        ],
+    )
+    # Both malformed fields must trigger explicit 1-line repair hints.
+    assert res["ok"] is False
+    hints_txt = " ".join(res["fix_hints"])
+    assert "NEVER a dict/object" in hints_txt
+    assert "string_keys" in hints_txt
+    assert "never 'description'" in hints_txt
