@@ -32,7 +32,7 @@ _COMMON_MANIM_SYMBOLS = frozenset(
         "PURE_BLUE PURE_GREEN PURE_RED PURPLE Polygon RED RED_A RED_B RED_C RED_D RED_E RIGHT "
         "Rectangle ReplacementTransform Restore Rotate RoundedRectangle SMALL_BUFF Scene "
         "ShowPassingFlash Square Succession SurroundingRectangle TAU TEAL TEAL_A TEAL_B TEAL_C "
-        "TEAL_D TEAL_E Table Tex Text Transform Triangle UL UP UR Uncreate VGroup VDict "
+        "TEAL_D TEAL_E Table Tex Text Transform Triangle UL UP UR Uncreate VDict "
         "ValueTracker WHITE Wait Wiggle Write YELLOW",
     )
 )
@@ -137,6 +137,68 @@ def _missing_symbol_hints(issues: Sequence[str]) -> list[str]:
         "Rectangle, RIGHT, RoundedRectangle, Scene, UP, VDict, Write`."
     )
     return hints
+
+
+# Check adapter-scoped Manim rules (`VGroup` ban and required `stage.hold_until`).
+def _check_manim_harness_rules(
+    source_code: str,
+    visual_style: sm.VisualStyle,
+) -> list[str]:
+    """Return `[L<n>]` issues for `VGroup` usage and missing `stage.hold_until(...)`.
+
+    Args:
+        source_code: Candidate Python Manim scene source code.
+        visual_style: Target `VisualStyle` for the scene.
+
+    Returns:
+        List of line-numbered diagnostic strings (empty when non-Manim or clean).
+    """
+    if visual_style != sm.VisualStyle.MANIM_TECHNICAL:
+        return []
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError:
+        return []
+    issues: list[str] = []
+    has_workspace = False
+    stage_lineno: int | None = None
+    has_hold_until = False
+    # Walk AST once to detect VGroup usage and BeatStage/CameraStage hold_until sync.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "manim" or mod.startswith("manim."):
+                for alias in node.names:
+                    if alias.name == "VGroup":
+                        issues.append(
+                            f"[L{node.lineno}] Forbidden VGroup import; use Group(...) instead."
+                        )
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                if func.id == "VGroup":
+                    issues.append(
+                        f"[L{node.lineno}] Forbidden VGroup(...); use Group(...) for mixed "
+                        "VMobject/SVGMobject/ImageMobject containers."
+                    )
+                elif func.id == "load_scene_workspace":
+                    has_workspace = True
+                elif func.id in {"BeatStage", "CameraStage"} and stage_lineno is None:
+                    stage_lineno = node.lineno
+            elif isinstance(func, ast.Attribute):
+                if func.attr == "VGroup":
+                    issues.append(
+                        f"[L{node.lineno}] Forbidden VGroup(...); use Group(...) instead."
+                    )
+                elif func.attr == "hold_until":
+                    has_hold_until = True
+    if has_workspace and stage_lineno is not None and not has_hold_until:
+        issues.append(
+            f"[L{stage_lineno}] Missing stage.hold_until(...) beat timing sync; "
+            "synchronize beats with stage.hold_until(clock.beat_end('<beat_id>')) "
+            "and stage.hold_until(clock.total_duration)."
+        )
+    return issues
 
 
 # Collect workspace aspect mismatch issues only for Manim technical scenes.
@@ -245,6 +307,45 @@ def _build_scene_lint_hints(
             "architecture_dag, code_card, mini_bar_chart, dim_and_reveal_tex) or "
             "RoundedRectangle/SurroundingRectangle."
         )
+    # Emit targeted 1-line hints covering every deterministic rule removed from prompt.md.
+    joined_all = "\n".join(all_issues)
+    if any(tok in joined_all for tok in ("ThreeDScene", "MultiCamera", "always_redraw")):
+        hints.append(
+            "Subclass Scene or MovingCameraScene only and animate via CameraStage "
+            "(never ThreeDScene, MultiCamera, or always_redraw)."
+        )
+    if "VGroup" in joined_all:
+        hints.append(
+            "Replace VGroup(...) with Group(...) so mixed VMobject/SVGMobject/ImageMobject "
+            "containers never crash."
+        )
+    if "Forbidden raw Text" in joined_all:
+        hints.append(
+            "Replace raw Text(...) with safe_text(strings.get('<key>'), "
+            "layout=layout, font_profile=font)."
+        )
+    if "self.mobjects" in joined_all or "foreground_mobjects" in joined_all:
+        hints.append(
+            "Never pass self.mobjects into FadeOut(...) or unguarded self.play(*[...]); "
+            "let stage.present(...) or stage.morph_beat(...) transition beats automatically."
+        )
+    if "self.play(" in joined_all and (
+        "requires >=1 Animation" in joined_all or "passes no animations" in joined_all
+    ):
+        hints.append(
+            "Pass at least one Manim Animation to self.play(...), or use self.wait(dt) / "
+            "stage.hold_until(...)."
+        )
+    if "Hardcoded UI string" in joined_all:
+        hints.append(
+            "Remove hardcoded UI prose literals and fetch all visible text via "
+            "strings.get('<key>')."
+        )
+    if "Missing stage.hold_until" in joined_all:
+        hints.append(
+            "Synchronize Beats 1..N-1 with stage.hold_until(clock.beat_end('<beat_id>')) "
+            "and finish the final beat with stage.hold_until(clock.total_duration)."
+        )
     if aspect_issues and expected_aspect is not None:
         hints.append(
             f'Pass aspect="{expected_aspect.value}" to load_scene_workspace(...) so '
@@ -304,7 +405,8 @@ def check_scene_source(
         source_code, visual_style, allowed_string_keys=tuple(allowed_string_keys)
     )
     aspect_issues = _collect_aspect_issues(source_code, visual_style, expected_aspect)
-    all_issues = [*rpt.issues, *aspect_issues]
+    harness_issues = _check_manim_harness_rules(source_code, visual_style)
+    all_issues = list(dict.fromkeys((*rpt.issues, *aspect_issues, *harness_issues)))
     if all_issues:
         hints = _build_scene_lint_hints(
             source_code, rpt.issues, all_issues, aspect_issues, expected_aspect

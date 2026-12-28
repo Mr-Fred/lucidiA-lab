@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -194,11 +195,23 @@ def _flush_cuda_vram(torch_mod: Any) -> None:
 
 
 # Unload any active loopback Ollama model before diffusion allocates GPU VRAM.
-def _unload_local_ollama_models(base_url: str = "http://127.0.0.1:11434") -> None:
-    """Best-effort loopback request freeing Ollama GPU memory before diffusers load."""
+def _unload_local_ollama_models(
+    base_url: str = "http://127.0.0.1:11434",
+    *,
+    wait_seconds: float = 5.0,
+    poll_interval: float = 0.25,
+) -> None:
+    """Best-effort loopback request freeing Ollama GPU memory before diffusers run.
+
+    Args:
+        base_url: Loopback Ollama HTTP base URL.
+        wait_seconds: Max seconds to poll `/api/ps` waiting for models to unload.
+        poll_interval: Seconds between `/api/ps` polls while waiting for unload.
+    """
     try:
         with urllib.request.urlopen(f"{base_url}/api/ps", timeout=2.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        unloaded_any = False
         for entry in data.get("models", ()):
             name = str(entry.get("name", "")).strip()
             if not name:
@@ -212,9 +225,50 @@ def _unload_local_ollama_models(base_url: str = "http://127.0.0.1:11434") -> Non
             )
             with urllib.request.urlopen(req, timeout=2.0) as _:
                 pass
+            unloaded_any = True
             _logger.info("Unloaded Ollama model before diffusion: %s", name)
+        # Wait briefly until Ollama reports zero loaded models after async unload.
+        if unloaded_any and wait_seconds > 0.0:
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(f"{base_url}/api/ps", timeout=2.0) as resp:
+                    ps_data = json.loads(resp.read().decode("utf-8"))
+                if not ps_data.get("models"):
+                    break
+                time.sleep(poll_interval)
     except (OSError, ValueError, urllib.error.URLError):
         pass
+
+
+# Wait briefly for CUDA driver VRAM reclamation after an async Ollama child exit.
+def _wait_for_cuda_free_vram(
+    torch_mod: Any,
+    *,
+    min_free_gib: float = 6.0,
+    wait_seconds: float = 5.0,
+    poll_interval: float = 0.25,
+) -> None:
+    """Poll `torch.cuda.mem_get_info` briefly until enough CUDA VRAM is free.
+
+    Args:
+        torch_mod: Imported `torch` module (or test double).
+        min_free_gib: Minimum free GPU memory in GiB required before diffusion.
+        wait_seconds: Maximum wall-clock seconds to wait for OS/CUDA reclamation.
+        poll_interval: Sleep interval between free-memory polls.
+    """
+    if not torch_mod.cuda.is_available() or not hasattr(torch_mod.cuda, "mem_get_info"):
+        return
+    min_bytes = int(min_free_gib * (1024**3))
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        try:
+            free_bytes, _total_bytes = torch_mod.cuda.mem_get_info()
+        except Exception:
+            return
+        if int(free_bytes) >= min_bytes or time.monotonic() >= deadline:
+            return
+        _flush_cuda_vram(torch_mod)
+        time.sleep(poll_interval)
 
 
 # Resolve the explicit diffusers pipeline class to bypass AutoPipeline kolors/jit crashes.
@@ -308,10 +362,13 @@ def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerG
         # Resolve explicit pipeline class (Flux2Klein / ZImage) to avoid kolors/torch.jit bugs.
         pipe_cls = _resolve_diffusers_pipeline_cls(diffusers, model_id)
         with gpu_lock:
+            # Always free lingering Ollama VRAM even when the diffusers pipeline is cached.
+            if use_cuda:
+                _unload_local_ollama_models()
+                _flush_cuda_vram(torch)
+                _wait_for_cuda_free_vram(torch)
             if active_state["name"] != model_id:
                 active_state["pipe"] = None
-                if use_cuda:
-                    _unload_local_ollama_models()
                 _flush_cuda_vram(torch)
                 pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
                 if use_cuda:

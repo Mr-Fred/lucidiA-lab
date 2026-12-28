@@ -94,7 +94,7 @@ _VALID_TWO_BEAT_TSX = (
     "      <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
     "        <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
     "direction={props.direction} fontFamily={props.fontFamily} progress={progress} "
-    "attributionFooter={props.attributionFooter}>\n"
+    "attributionFooter={props.attributionFooter} beatDurationInFrames={b1.durationInFrames}>\n"
     "          <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
     "icon='cpu' title={t('b1_title')} subtitle={t('b1_sub')} />\n"
     "        </StageFrame>\n"
@@ -102,7 +102,8 @@ _VALID_TWO_BEAT_TSX = (
     "      <Sequence from={b2.from} durationInFrames={b2.durationInFrames}>\n"
     "        <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
     "direction={props.direction} fontFamily={props.fontFamily} header={t('b2_hdr')} "
-    "progress={progress} attributionFooter={props.attributionFooter}>\n"
+    "progress={progress} attributionFooter={props.attributionFooter} "
+    "beatDurationInFrames={b2.durationInFrames}>\n"
     "          <FeatureGrid palette={palette} aspectProfile={props.aspectProfile} "
     "cueFrames={[0, clock.wordFrameInBeat('b2_flow', 'step')]} "
     "cards={[{ title: t('b2_n1'), body: t('b2_b1'), icon: 'layers' }, "
@@ -948,3 +949,197 @@ def test_adk_e2e_remotion_9x16_shorts(tmp_path: Path) -> None:
     assert set(runner.aspect_profiles_rendered) == {"PORTRAIT_9X16"}
     saved = set(asyncio.run(artifacts.list_artifacts(session_id=final_res.session_id)))
     assert {"fr-FR/scene.tsx", "fr-FR/final.mp4"} <= saved
+
+
+# 9. PR #41: Behavioral motion_lint checks and Remotion kit runtime contract verification.
+def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
+    """Verify motion_lint checks (wobble, clustered cues, beatDurationInFrames) & kit contracts."""
+    from src.adapters.agents.remotion_coder.motion_lint import lint_remotion_motion
+
+    allowed = ("b1_t", "b1_s", "b2_h", "n1", "n2", "n3")
+
+    # (a) Math.sin / Math.cos wobble is rejected outside strings/comments with [L<n>] + hint.
+    wobble_tsx = _VALID_TWO_BEAT_TSX.replace(
+        "const progress = clock.progressAtFrame(frame);",
+        "const progress = clock.progressAtFrame(frame);\n  const w = Math.sin(frame / 10);",
+    )
+    res_wobble = check_remotion_source(
+        wobble_tsx, ("b1_title", "b1_sub", "b2_hdr", "b2_n1", "b2_b1", "b2_n2", "b2_b2")
+    )
+    assert res_wobble["ok"] is False and res_wobble["error_type"] == "LINT_FAILED"
+    assert any("Math.sin(" in iss and "[L" in iss for iss in res_wobble["issues"])
+    assert any("spring()" in h for h in res_wobble["fix_hints"])
+
+    # Comments and string literals mentioning Math.sin must NOT cause false positives.
+    comment_ok = _VALID_TWO_BEAT_TSX.replace(
+        "const progress = clock.progressAtFrame(frame);",
+        "// Avoid Math.sin(frame) wobble\n  const progress = clock.progressAtFrame(frame);",
+    )
+    assert lint_remotion_motion(comment_ok).issues == ()
+
+    # (b) Clustered literal cueFrames (< 45) on >= 3-item FlowDiagram / FeatureGrid is rejected.
+    clustered_flow = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { FlowDiagram, StageFrame, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b2 = clock.beatWindow('b2_flow');\n"
+        "  return (\n"
+        "    <Sequence from={b2.from} durationInFrames={b2.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} header={t('b2_h')} "
+        "progress={clock.progressAtFrame(frame)} attributionFooter={props.attributionFooter} "
+        "beatDurationInFrames={b2.durationInFrames}>\n"
+        "        <FlowDiagram palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} cueFrames={[0, 15, 30]} "
+        "nodes={[{ id: 'a', label: t('n1') }, { id: 'b', label: t('n2') }, "
+        "{ id: 'c', label: t('n3') }]} edges={[['a', 'b'], ['b', 'c']]} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    res_cluster = check_remotion_source(clustered_flow, allowed)
+    assert res_cluster["ok"] is False and res_cluster["error_type"] == "LINT_FAILED"
+    assert any("Clustered literal cueFrames" in iss for iss in res_cluster["issues"])
+    assert any("wordFrameInBeat" in h for h in res_cluster["fix_hints"])
+
+    # Omitting cueFrames (BeatDurationContext auto-distribute) or spreading >= 45 passes cleanly.
+    omitted_flow = clustered_flow.replace("cueFrames={[0, 15, 30]} ", "")
+    spread_flow = clustered_flow.replace("cueFrames={[0, 15, 30]}", "cueFrames={[0, 90, 180]}")
+    assert check_remotion_source(omitted_flow, allowed) == {"ok": True}
+    assert check_remotion_source(spread_flow, allowed) == {"ok": True}
+
+    # (c) Missing beatDurationInFrames on <StageFrame> inside <Sequence> is rejected.
+    no_dur_tsx = omitted_flow.replace("beatDurationInFrames={b2.durationInFrames}", "")
+    res_nodur = check_remotion_source(no_dur_tsx, allowed)
+    assert res_nodur["ok"] is False and res_nodur["error_type"] == "LINT_FAILED"
+    assert any("beatDurationInFrames" in iss for iss in res_nodur["issues"])
+    assert any("beatDurationInFrames" in h for h in res_nodur["fix_hints"])
+
+    # (c2) Catch Remotion hooks mis-imported from 'react', omitted hooks, and local SceneInputProps.
+    wrong_react_tsx = omitted_flow.replace(
+        "import React from 'react';\nimport { Sequence, useCurrentFrame } from 'remotion';",
+        "import React, { useCurrentFrame } from 'react';\nimport { Sequence } from 'remotion';",
+    )
+    res_wrong_react = check_remotion_source(wrong_react_tsx, allowed)
+    assert res_wrong_react["ok"] is False and res_wrong_react["error_type"] == "LINT_FAILED"
+    assert any("not 'react'" in iss for iss in res_wrong_react["issues"])
+    assert any("NEVER 'react'" in h for h in res_wrong_react["fix_hints"])
+
+    missing_hook_tsx = omitted_flow.replace(
+        "import { Sequence, useCurrentFrame } from 'remotion';",
+        "import { Sequence } from 'remotion';",
+    )
+    res_missing_hook = check_remotion_source(missing_hook_tsx, allowed)
+    assert res_missing_hook["ok"] is False and res_missing_hook["error_type"] == "LINT_FAILED"
+    assert any(
+        "without being imported from 'remotion'" in iss for iss in res_missing_hook["issues"]
+    )
+
+    redef_props_tsx = omitted_flow.replace(
+        "import type { SceneInputProps } from './kit';",
+        "interface SceneInputProps { alignment: any; fps: number; palette: any; strings: any; "
+        "aspectProfile: any; direction: any; fontFamily: string; attributionFooter: string; }",
+    )
+    res_redef = check_remotion_source(redef_props_tsx, allowed)
+    assert res_redef["ok"] is False and res_redef["error_type"] == "LINT_FAILED"
+    assert any("Do not redefine SceneInputProps" in iss for iss in res_redef["issues"])
+
+    # (d) Remotion kit invariants: 15-export lock, internal BeatDurationContext, StageFrame props.
+    kit_dir = _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit"
+    index_ts = (kit_dir / "index.ts").read_text(encoding="utf-8")
+    assert len(REMOTION_KIT_EXPORTS) == 15
+    assert "BeatDurationContext" not in index_ts and "BeatDurationProvider" not in index_ts
+    stage_tsx = (kit_dir / "StageFrame.tsx").read_text(encoding="utf-8")
+    assert "isOpeningBeat?: boolean;" in stage_tsx and "isClosingBeat?: boolean;" in stage_tsx
+    assert "BeatDurationProvider" in stage_tsx
+    assert "left: safe.paddingX" in stage_tsx and "right: safe.paddingX" in stage_tsx
+    assert "left: 0" not in stage_tsx and "right: 0" not in stage_tsx
+    assert "scaledTf" in stage_tsx and "mediaCtx.attributionFooter" in stage_tsx
+    assert "mediaCtx.fontFamily" in stage_tsx
+    tokens_ts = (kit_dir / "tokens.ts").read_text(encoding="utf-8")
+    # Default beatWindow crossfade overlap scales with fps while toLocalFrame uses exact spans.
+    assert "defaultOverlapFrames" in tokens_ts
+    assert "overlapFrames = defaultOverlapFrames" in tokens_ts
+    assert "beatWindow(beatId, 0)" in tokens_ts
+    root_tsx = (kit_dir.parent / "Root.tsx").read_text(encoding="utf-8")
+    assert "attributionFooter={props.attributionFooter}" in root_tsx
+    assert "fontFamily={props.fontFamily}" in root_tsx
+    comp_tsx = (kit_dir / "components.tsx").read_text(encoding="utf-8")
+    assert "BeatDurationContext" in comp_tsx and "computeBeatStagger" in comp_tsx
+    assert 'dir="ltr"' in comp_tsx and "scaleX(-1)" in comp_tsx
+
+
+# PR #41 ratchet: catch missing ./kit helper imports and unresolved raw props.palette.
+def test_pr41_motion_lint_rejects_missing_kit_imports_and_raw_palette() -> None:
+    """Reject omitted createBeatClock/createStringLookup imports and raw props.palette."""
+    # Reproduce live qwen3-coder defect: unimported helpers + raw string palette passed to JSX.
+    bad_src = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { HeroCallout, StageFrame } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = props.palette;\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1_intro_hook');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} progress={clock.progressAtFrame(frame)} "
+        "beatDurationInFrames={b1.durationInFrames} isOpeningBeat={true}>\n"
+        "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+        "title={t('b1_title')} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    res = check_remotion_source(bad_src, ("b1_title",))
+    # Both omitted ./kit helpers and raw props.palette must be rejected before Remotion runs.
+    assert res["ok"] is False
+    issues_txt = " ".join(res["issues"])
+    hints_txt = " ".join(res["fix_hints"])
+    assert "createBeatClock" in issues_txt
+    assert "createStringLookup" in issues_txt
+    assert "resolvePalette(props.palette)" in issues_txt
+    assert "resolvePalette(props.palette)" in hints_txt
+    assert "from './kit'" in hints_txt
+    # Duplicate header-vs-body fix hint must explicitly permit omitting optional header.
+    dup_hdr_src = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { FlowDiagram, StageFrame, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1_intro_hook');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} header={t('step_1')} progress={clock.progressAtFrame(frame)} "
+        "beatDurationInFrames={b1.durationInFrames} isOpeningBeat={true}>\n"
+        "        <FlowDiagram palette={palette} aspectProfile={props.aspectProfile} "
+        "nodes={[{ id: 'a', label: t('step_1') }, { id: 'b', label: t('step_2') }]} "
+        "edges={[['a', 'b']]} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    dup_res = check_remotion_source(dup_hdr_src, ("step_1", "step_2"))
+    assert dup_res["ok"] is False
+    assert any("OMIT the optional `header`" in h for h in dup_res["fix_hints"])

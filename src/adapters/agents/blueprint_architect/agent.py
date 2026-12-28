@@ -18,6 +18,27 @@ from src.studio import models as sm
 from src.studio.model_routing import ModelEndpointSpec
 
 _BUNDLE_DIR = Path(__file__).resolve().parent
+# Compact single-line payload guard scoped strictly to local Ollama Gemma 4 parser limits.
+_OLLAMA_GEMMA4_BUDGET_HINT = (
+    "runtime_payload_budget=ollama_gemma4: keep submit_blueprint compact (3-4 beats, "
+    "11-15 total string_keys respecting archetype minimums callout>=2, timeline>=3, dag>=4, "
+    "cards/comparison>=5; include concrete media_cue on Beat 1 (backdrop) and Beat 2 (pip_card) "
+    "<=18 words each and omit unused code_snippet/math_tex) "
+    "to stay under Ollama's ~58-string tool-call ceiling."
+)
+
+
+# Detect local Ollama Gemma 4 endpoints subject to ollama/model/parsers/gemma4.go string caps.
+def _needs_ollama_gemma4_budget_hint(endpoint: ModelEndpointSpec) -> bool:
+    """Return True only when `endpoint` targets Ollama running a Gemma 4 model.
+
+    Args:
+        endpoint: Resolved `ModelEndpointSpec` for `BLUEPRINT_ARCHITECT`.
+
+    Returns:
+        True for `provider == "ollama"` with `"gemma4"` in `model_name`, else False.
+    """
+    return endpoint.provider == "ollama" and "gemma4" in endpoint.model_name.lower()
 
 
 # Cache immutable config.toml + prompt.md + skills/ bundle across calls.
@@ -57,6 +78,9 @@ async def run_blueprint_architect(
         StudioError: On transport or fail-closed runtime errors.
     """
     prompt = build_blueprint_prompt(brief, visual_style, aspect_profile, human_notes=human_notes)
+    # Isolate Ollama gemma4.go tool-call string ceiling strictly inside this adapter entrypoint.
+    if _needs_ollama_gemma4_budget_hint(endpoint):
+        prompt = f"{prompt}\n{_OLLAMA_GEMMA4_BUDGET_HINT}"
     submit_tool = build_submit_blueprint_tool(brief, visual_style, aspect_profile)
     # Delegate tool-loop execution to shared Layer 2 kernel so ADK stays isolated.
     res = await run_slice(

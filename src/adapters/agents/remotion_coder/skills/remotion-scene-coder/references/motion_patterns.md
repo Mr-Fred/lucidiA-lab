@@ -13,11 +13,12 @@
 
 ## 2. Beat-Local Cue Timing Inside `<Sequence>`
 
-Inside `<Sequence from={b.from} durationInFrames={bDur}>`, `useCurrentFrame()` resets to `0`. Always pass **beat-local** frames into `cueFrames` and pass `beatDurationInFrames={bDur}` to `<StageFrame>` (using `b.durationInFrames + 10` on Beats `1..N-1` for smooth crossfades, and `b.durationInFrames` on final Beat `N`):
+Inside `<Sequence from={b.from} durationInFrames={b.durationInFrames}>`, `useCurrentFrame()` resets to `0`. Always pass **beat-local** frames into `cueFrames` and pass `beatDurationInFrames={b.durationInFrames}` to `<StageFrame>` (`clock.beatWindow("<beat_id>")` automatically adds FPS-scaled crossfade overlap on Beats `1..N-1` and `0` on final Beat `N`):
 
 ```tsx
 const b2 = clock.beatWindow("b2_flow");
-const b2Dur = b2.durationInFrames + 10;
+// Omit cueFrames on FlowDiagram/FeatureGrid to auto-distribute via BeatDurationContext,
+// or compute beat-local cues from spoken words:
 const cue0 = 0;
 const cue1 = Math.max(12, clock.wordFrameInBeat("b2_flow", "next"));
 const cue2 = Math.max(cue1 + 12, Math.round(b2.durationInFrames * 0.6));
@@ -43,7 +44,11 @@ Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late
 | `Scene must export GeneratedScene` | Export `export const GeneratedScene: React.FC<SceneInputProps> = ...`. |
 | `Bad key '...'` | Replace with an exact key from prompt `string_keys` (never a `beat_id`). |
 | `Hardcoded UI string` / `Hardcoded JSX text` | Replace prose literal with `t('<key>')` (including inside `cards`/`nodes`/`bars`). |
-| `Duplicate header-vs-body text` | Choose a different `string_keys` entry for `StageFrame header={t(...)}`. |
+| `Duplicate header-vs-body text` | Use an unused header key from that beat, or omit the optional `header` prop on `<StageFrame>` when every beat key appears in the body. |
 | `Icon prop '...' expects a plain LucideIconName string` | Pass plain strings (`icon="cpu"`, `leftIcon="alert"`, `icon: "layers"`) — NEVER `<LucideGlyph ... />`. |
 | `Unknown Lucide icon` | Use one of `alert`, `arrow_right`, `check`, `clock`, `code`, `cpu`, `database`, `layers`. |
 | `Static Remotion scene detected` | Wrap beats in `<Sequence>` + `<StageFrame>` and a kit component or `spring`/`interpolate`. |
+| `Trigonometric wobble Math.sin/Math.cos` | Replace `Math.sin`/`Math.cos` with `spring()` or `interpolate()`. |
+| `Clustered literal cueFrames` | Compute `cueFrames` via `clock.wordFrameInBeat(...)` or omit `cueFrames` on `FlowDiagram`/`FeatureGrid` to auto-distribute. |
+| `<StageFrame> inside <Sequence> is missing beatDurationInFrames` | Pass `beatDurationInFrames={b.durationInFrames}` matching `<Sequence durationInFrames={...}>`. |
+| `Remotion API '...' must be imported from 'remotion'` | Move `useCurrentFrame`/`Sequence`/`spring`/`interpolate` into `import { ... } from 'remotion';` (never `'react'`). |

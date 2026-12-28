@@ -1937,3 +1937,141 @@ def test_stage_remotion_public_media_rejects_internal_symlinks_and_nested_collis
     assert (pub_dir / media_assets["x"]["src"]).read_bytes() == _fake_png_bytes(1)
     assert (pub_dir / media_assets["y"]["src"]).read_bytes() == _fake_png_bytes(2)
     assert (pub_dir / media_assets["a"]["src"]).read_bytes() == _fake_png_bytes(3)
+
+
+# 16. Verify sidecar always releases Ollama VRAM and waits for CUDA reclamation on cached runs.
+def test_colab_media_worker_waits_for_cuda_vram_and_unloads_ollama_every_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure cached diffusers pipelines still unload Ollama and wait for CUDA VRAM handoff.
+
+    Args:
+        monkeypatch: Pytest fixture patching `time.sleep` and `colab_media_worker_server` hooks.
+    """
+    import importlib
+    import time
+
+    from src.adapters import colab_media_worker_server as srv_mod
+
+    # 1. Verify _wait_for_cuda_free_vram polls until free VRAM exceeds threshold without sleeping.
+    free_readings = iter([512 * 1024**2, 2 * 1024**3, 12 * 1024**3])
+    emptied: list[bool] = []
+    sleeps: list[float] = []
+
+    class _FakeCuda:
+        """Minimal CUDA stub simulating async llama-server VRAM reclamation."""
+
+        @staticmethod
+        def is_available() -> bool:
+            """Report CUDA available."""
+            return True
+
+        @staticmethod
+        def mem_get_info() -> tuple[int, int]:
+            """Return rising free VRAM values across polls."""
+            return (next(free_readings), 22 * 1024**3)
+
+        @staticmethod
+        def empty_cache() -> None:
+            """Record CUDA cache flushes during polling."""
+            emptied.append(True)
+
+    class _FakeTorch:
+        """Minimal torch stub exposing `cuda`."""
+
+        cuda = _FakeCuda()
+
+    monkeypatch.setattr(time, "sleep", lambda sec: sleeps.append(sec))
+    srv_mod._wait_for_cuda_free_vram(_FakeTorch(), min_free_gib=6.0, wait_seconds=5.0)
+    assert len(sleeps) == 2
+    assert len(emptied) == 2
+
+    # 2. Verify _load_diffusers_generators calls Ollama unload + VRAM wait on EVERY CUDA image.
+    unload_calls: list[int] = []
+    vram_waits: list[int] = []
+    pipe_loads: list[str] = []
+
+    class _FakeImg:
+        """Minimal PIL-like image stub writing fake PNG bytes."""
+
+        def save(self, buf: Any, *, format: str) -> None:
+            """Write valid PNG header bytes into `buf`."""
+            assert format == "PNG"
+            buf.write(_fake_png_bytes(5))
+
+    class _FakePipe:
+        """Minimal diffusers pipeline stub returning `_FakeImg`."""
+
+        def to(self, _device: str) -> _FakePipe:
+            """Return self after simulated CUDA placement."""
+            return self
+
+        def __call__(self, **_kwargs: Any) -> Any:
+            """Return a dummy result carrying one `_FakeImg`."""
+            return type("_Res", (), {"images": [_FakeImg()]})()
+
+    class _FakePipeCls:
+        """Fake diffusers pipeline class recording `from_pretrained` calls."""
+
+        @classmethod
+        def from_pretrained(cls, model_id: str, **_kwargs: Any) -> _FakePipe:
+            """Record pipeline load and return `_FakePipe`."""
+            pipe_loads.append(model_id)
+            return _FakePipe()
+
+    class _FullFakeCuda(_FakeCuda):
+        """Extended CUDA stub adding `is_bf16_supported`."""
+
+        @staticmethod
+        def is_bf16_supported() -> bool:
+            """Report bf16 support."""
+            return True
+
+    class _FakeGen:
+        """Minimal `torch.Generator` stub."""
+
+        def __init__(self, *, device: str) -> None:
+            """Capture target device."""
+            self.device = device
+
+        def manual_seed(self, seed: int) -> int:
+            """Return seed value directly."""
+            return seed
+
+    fake_torch_mod = type(
+        "_TorchMod",
+        (),
+        {
+            "cuda": _FullFakeCuda(),
+            "bfloat16": "bf16",
+            "float16": "fp16",
+            "float32": "fp32",
+            "Generator": _FakeGen,
+        },
+    )
+    fake_diffusers_mod = type("_DiffMod", (), {"Flux2KleinPipeline": _FakePipeCls})
+
+    real_import = importlib.import_module
+
+    def _fake_import(name: str) -> Any:
+        """Intercept `torch` and `diffusers` imports hermetically."""
+        if name == "torch":
+            return fake_torch_mod
+        if name == "diffusers":
+            return fake_diffusers_mod
+        return real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    monkeypatch.setattr(srv_mod, "_unload_local_ollama_models", lambda: unload_calls.append(1))
+    monkeypatch.setattr(srv_mod, "_wait_for_cuda_free_vram", lambda _t: vram_waits.append(1))
+
+    from src.ports.media_worker_profiles import get_media_worker_profile
+
+    gens = srv_mod._load_diffusers_generators(get_media_worker_profile("local_l4_v2"))
+    payload = {"prompt": "clean editorial diagram", "width": 512, "height": 512, "seed": 7}
+    # First call loads pipeline; second call reuses cached pipeline — BOTH must hand off VRAM.
+    assert gens["image"](payload).startswith(b"\x89PNG")
+    assert gens["image"](payload).startswith(b"\x89PNG")
+    assert len(pipe_loads) == 1
+    assert len(unload_calls) == 2
+    assert len(vram_waits) == 2

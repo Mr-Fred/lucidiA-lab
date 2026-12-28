@@ -176,7 +176,10 @@ export interface BeatClock {
   readonly fps: number;
   readonly totalFrames: number;
   readonly secToFrame: (seconds: number) => number;
-  readonly beatWindow: (beatId: string) => {
+  readonly beatWindow: (
+    beatId: string,
+    overlapFrames?: number,
+  ) => {
     readonly from: number;
     readonly durationInFrames: number;
   };
@@ -211,9 +214,13 @@ export function createBeatClock(
     return Math.max(0, Math.round(seconds * safeFps));
   };
 
-  // Resolve contiguous `[from, durationInFrames)` window bridging inter-beat pauses.
+  // Scale default crossfade overlap with fps (10 frames at 60fps, 3 at 15fps preview).
+  const defaultOverlapFrames = Math.max(2, Math.round((10 / 60) * safeFps));
+
+  // Resolve contiguous `[from, durationInFrames)` window with FPS-scaled non-final overlap.
   const beatWindow = (
     beatId: string,
+    overlapFrames = defaultOverlapFrames,
   ): { readonly from: number; readonly durationInFrames: number } => {
     const spans = alignment.beat_spans ?? [];
     const matchIdx = spans.findIndex((span) => span.beat_id === beatId);
@@ -222,10 +229,12 @@ export function createBeatClock(
     }
     const match = spans[matchIdx];
     const from = matchIdx === 0 ? 0 : Math.min(totalFrames - 1, secToFrame(match.start_seconds));
-    // Bridge inter-beat TTS silence to the next beat start; keep final beat through tail silence.
+    const safeOverlap = Math.max(0, Math.round(overlapFrames));
+    // Bridge inter-beat silence (plus optional crossfade overlap on non-final beats).
     const rawEnd =
       matchIdx < spans.length - 1
-        ? Math.max(secToFrame(match.end_seconds), secToFrame(spans[matchIdx + 1].start_seconds))
+        ? Math.max(secToFrame(match.end_seconds), secToFrame(spans[matchIdx + 1].start_seconds)) +
+          safeOverlap
         : totalFrames;
     const end = Math.max(from + 1, Math.min(totalFrames, rawEnd));
     return { from, durationInFrames: Math.max(1, end - from) };
@@ -251,7 +260,8 @@ export function createBeatClock(
 
   // Convert a global frame index into a clamped frame offset inside `<Sequence>`.
   const toLocalFrame = (beatId: string, globalFrame: number): number => {
-    const win = beatWindow(beatId);
+    // Clamp local cues against the exact non-overlapping beat span.
+    const win = beatWindow(beatId, 0);
     const maxLocal = Math.max(0, win.durationInFrames - 1);
     return Math.min(maxLocal, Math.max(0, globalFrame - win.from));
   };

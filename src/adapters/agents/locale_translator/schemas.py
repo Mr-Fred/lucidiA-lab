@@ -216,10 +216,11 @@ def verify_submission(
     emoji_keys = [k for k, v in submission.strings.items() if _EMOJI_RE.search(v)]
     if emoji_keys:
         issues.append(f"Unicode emoji glyphs in on-screen `strings`: {emoji_keys}")
-        fix_hints.append(
-            "Remove Unicode emoji glyphs from on-screen strings "
-            "(Noto Sans cannot render them); use plain words only."
-        )
+        for key in emoji_keys:
+            fix_hints.append(
+                f"Remove Unicode emoji glyphs from strings[{key!r}] "
+                "(Noto Sans cannot render them); use plain words only."
+            )
 
     # Restore placeholders once for non-mutating length, dedup, and anti-card-leak checks.
     restored_strings = {
@@ -280,6 +281,7 @@ def verify_submission(
 
     # Enforce per-slot on-screen character budgets (<= 80 title/label, <= 120 other keys).
     oversized: list[str] = []
+    oversized_entries: list[tuple[str, int, int]] = []
     for key, val in restored_strings.items():
         limit = (
             _TITLE_LABEL_MAX_CHARS
@@ -289,12 +291,14 @@ def verify_submission(
         char_len = len(val.strip())
         if char_len > limit:
             oversized.append(f"{key} ({char_len} > {limit})")
+            oversized_entries.append((key, char_len, limit))
     if oversized:
         issues.append(f"On-screen `strings` exceed character budget: {oversized}")
-        fix_hints.append(
-            "Shorten oversized on-screen `strings`: keep `*_title`/`*_label` <= 80 chars "
-            "and all other on-screen keys <= 120 chars after term restoration."
-        )
+        for key, char_len, limit in oversized_entries:
+            fix_hints.append(
+                f"Shorten strings[{key!r}] from {char_len} to <= {limit} chars "
+                "(after X1000X term restoration)."
+            )
 
     # Reject distinct string keys sharing identical normalized casefolded text (len >= 4).
     if len(submission.strings) >= 2:
@@ -306,10 +310,11 @@ def verify_submission(
         dup_groups = [keys for keys in by_norm.values() if len(keys) >= 2]
         if dup_groups:
             issues.append(f"Duplicate on-screen text across distinct `strings` keys: {dup_groups}")
-            fix_hints.append(
-                "Give each `strings` key distinct, non-repetitive on-screen copy rather than "
-                "repeating identical text across multiple keys."
-            )
+            for keys in dup_groups:
+                fix_hints.append(
+                    f"Give distinct on-screen copy to duplicate keys {keys} "
+                    "instead of repeating identical text."
+                )
 
     # Reject multi-word on-screen phrases copied verbatim inside narration_beats.
     norm_beats = [
@@ -317,6 +322,7 @@ def verify_submission(
         for beat_id, beat_text in restored_beats.items()
     ]
     leaks: list[str] = []
+    leak_entries: list[tuple[str, list[str]]] = []
     for key, val in restored_strings.items():
         compact = " ".join(val.split())
         if len(compact.split()) >= _CARD_LEAK_MIN_WORDS and len(compact) >= _CARD_LEAK_MIN_CHARS:
@@ -324,14 +330,16 @@ def verify_submission(
             matched_beats = [bid for bid, btxt in norm_beats if needle in btxt]
             if matched_beats:
                 leaks.append(f"{key} -> {matched_beats}")
+                leak_entries.append((key, matched_beats))
     if leaks:
         issues.append(
             f"Multi-word on-screen `strings` appear verbatim inside `narration_beats`: {leaks}"
         )
-        fix_hints.append(
-            "Keep on-screen `strings` as concise labels or keywords rather than copying "
-            "multi-word spoken sentences verbatim from `narration_beats`."
-        )
+        for key, matched_beats in leak_entries:
+            fix_hints.append(
+                f"Rewrite strings[{key!r}] as a short visual label (<= 4 words) instead of "
+                f"copying narration_beats {matched_beats} verbatim."
+            )
 
     return issues, fix_hints
 
