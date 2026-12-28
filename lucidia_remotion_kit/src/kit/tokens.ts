@@ -176,7 +176,10 @@ export interface BeatClock {
   readonly fps: number;
   readonly totalFrames: number;
   readonly secToFrame: (seconds: number) => number;
-  readonly beatWindow: (beatId: string) => {
+  readonly beatWindow: (
+    beatId: string,
+    overlapFrames?: number,
+  ) => {
     readonly from: number;
     readonly durationInFrames: number;
   };
@@ -211,9 +214,10 @@ export function createBeatClock(
     return Math.max(0, Math.round(seconds * safeFps));
   };
 
-  // Resolve contiguous `[from, durationInFrames)` window bridging inter-beat pauses.
+  // Resolve contiguous `[from, durationInFrames)` window with optional non-final overlap.
   const beatWindow = (
     beatId: string,
+    overlapFrames = 0,
   ): { readonly from: number; readonly durationInFrames: number } => {
     const spans = alignment.beat_spans ?? [];
     const matchIdx = spans.findIndex((span) => span.beat_id === beatId);
@@ -222,10 +226,12 @@ export function createBeatClock(
     }
     const match = spans[matchIdx];
     const from = matchIdx === 0 ? 0 : Math.min(totalFrames - 1, secToFrame(match.start_seconds));
-    // Bridge inter-beat TTS silence to the next beat start; keep final beat through tail silence.
+    const safeOverlap = Math.max(0, Math.round(overlapFrames));
+    // Bridge inter-beat silence (plus optional crossfade overlap on non-final beats).
     const rawEnd =
       matchIdx < spans.length - 1
-        ? Math.max(secToFrame(match.end_seconds), secToFrame(spans[matchIdx + 1].start_seconds))
+        ? Math.max(secToFrame(match.end_seconds), secToFrame(spans[matchIdx + 1].start_seconds)) +
+          safeOverlap
         : totalFrames;
     const end = Math.max(from + 1, Math.min(totalFrames, rawEnd));
     return { from, durationInFrames: Math.max(1, end - from) };

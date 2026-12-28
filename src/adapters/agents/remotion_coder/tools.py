@@ -8,6 +8,7 @@ from typing import Any
 
 from lucidia_manim_kit.palettes import SUPPORTED_LUCIDE_ICONS
 from src.adapters.agent_runtime import graceful_tool_error
+from src.adapters.agents.remotion_coder.motion_lint import lint_remotion_motion
 from src.studio import models as sm
 from src.studio.exceptions import StaticGuardError
 from src.studio.remotion_linter import REMOTION_KIT_EXPORTS
@@ -158,15 +159,20 @@ def check_remotion_source(
                 "use only 'react', explicit non-media 'remotion' named imports, and './kit'."
             ],
         )
-    # Run pure deterministic Remotion TSX checks (exports, keys, prose, icons, motion, R3).
+    # Run pure deterministic Remotion TSX checks plus adapter-scoped motion-quality lint.
     rpt = lint_scene_candidate(
         source_code,
         sm.VisualStyle.REMOTION_MOTION,
         allowed_string_keys=tuple(allowed_string_keys),
     )
-    if rpt.issues:
-        hints = _build_remotion_fix_hints(source_code, rpt.issues)
-        return graceful_tool_error("LINT_FAILED", list(rpt.issues), hints)
+    motion_rpt = lint_remotion_motion(source_code)
+    all_issues = list(dict.fromkeys((*rpt.issues, *motion_rpt.issues)))
+    if all_issues:
+        hints = _build_remotion_fix_hints(source_code, all_issues)
+        for hint in motion_rpt.fix_hints:
+            if hint not in hints:
+                hints.append(hint)
+        return graceful_tool_error("LINT_FAILED", all_issues, hints)
     return {"ok": True}
 
 

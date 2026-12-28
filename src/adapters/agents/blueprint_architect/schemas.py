@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
+from src.curation.content_models import VideoFormat
 from src.curation.content_normalizer import (
     fence_untrusted_content,
     filter_grounded_tech_terms,
@@ -19,7 +20,6 @@ from src.studio import models as sm
 # Strict Pydantic v2 config preventing unexpected keys or NaN/Inf floats.
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-
 # Minimum distinct string_keys per non-hook beat archetype so multi-slot visuals stay unique.
 _MIN_KEYS_BY_ARCHETYPE: dict[str, int] = {
     "dag": 4,
@@ -27,6 +27,31 @@ _MIN_KEYS_BY_ARCHETYPE: dict[str, int] = {
     "cards": 5,
     "timeline": 3,
 }
+
+# Format-driven duration windows (seconds): Shorts and per-chapter explainers both target 30-60s.
+_SHORT_DURATION_RANGE: tuple[float, float] = (30.0, 60.0)
+_CHAPTER_DURATION_RANGE: tuple[float, float] = (30.0, 60.0)
+
+
+# Derive target duration bounds purely from video format and aspect profile.
+def resolve_target_duration_range(
+    target_format: VideoFormat,
+    aspect_profile: sm.AspectProfile,
+) -> tuple[float, float]:
+    """Return `(min_seconds, max_seconds)` pacing bounds for a storyboard scene.
+
+    Args:
+        target_format: Approved publishing format from `SynthesisBrief.target_format`.
+        aspect_profile: Target aspect ratio profile (`16:9` or `9:16`).
+
+    Returns:
+        Two-tuple `(min_seconds, max_seconds)` guiding scene pacing without
+        hardcoding beat-count ceilings in system prompts.
+    """
+    # Vertical Shorts and SHORT_ONLY explainers target 30-60s; long-form chapters match per scene.
+    if target_format == VideoFormat.SHORT_ONLY or aspect_profile == sm.AspectProfile.PORTRAIT_9X16:
+        return _SHORT_DURATION_RANGE
+    return _CHAPTER_DURATION_RANGE
 
 
 # Strict beat submission schema enforcing required visual_archetype and non-static camera_action.
@@ -135,12 +160,14 @@ class BlueprintSubmission(BaseModel):
         return value
 
 
-# Construct IPI-fenced user prompt incorporating optional HITL human_notes.
+# Construct IPI-fenced user prompt incorporating format-driven pacing and optional human_notes.
 def build_blueprint_prompt(
     brief: SynthesisBrief,
     visual_style: sm.VisualStyle,
     aspect_profile: sm.AspectProfile,
     human_notes: Sequence[str] = (),
+    *,
+    target_duration_range: tuple[float, float] | None = None,
 ) -> str:
     """Build the grounded user prompt for `blueprint_architect`.
 
@@ -149,17 +176,26 @@ def build_blueprint_prompt(
         visual_style: Target clean-room visual engine.
         aspect_profile: Target aspect ratio profile (`16:9` or `9:16`).
         human_notes: Optional reviewer feedback from prior clarification or Gate 2.
+        target_duration_range: Optional `(min_seconds, max_seconds)` override; when omitted,
+            derived from `brief.target_format` and `aspect_profile`.
 
     Returns:
-        Grounded prompt string with XML-fenced source content and preserved terms.
+        Grounded prompt string with XML-fenced source content, format pacing, and terms.
     """
     # Clean related-post trailers & ground terms without mutating cached SynthesisBrief.
     cleaned_md = strip_related_sections(brief.merged_source_markdown)
     grounded_terms = filter_grounded_tech_terms(cleaned_md, brief.preserved_tech_terms)
     fenced = fence_untrusted_content(brief.brief_id, brief.primary_url, cleaned_md)
     terms_json = json.dumps(list(grounded_terms), ensure_ascii=False)
+    min_dur, max_dur = (
+        target_duration_range
+        if target_duration_range is not None
+        else resolve_target_duration_range(brief.target_format, aspect_profile)
+    )
     lines = [
-        f"brief_id={brief.brief_id} style={visual_style.value} aspect={aspect_profile.value}",
+        f"brief_id={brief.brief_id} style={visual_style.value} aspect={aspect_profile.value} "
+        f"format={brief.target_format.value}",
+        f"target_duration_range=[{min_dur:.1f}, {max_dur:.1f}] "
         f"locales={','.join(brief.target_locales)} preserved_tech_terms={terms_json}",
     ]
     cleaned_notes = [n.strip() for n in human_notes if n.strip()]
@@ -218,4 +254,5 @@ __all__ = [
     "BlueprintSubmission",
     "build_blueprint_prompt",
     "materialize_blueprint",
+    "resolve_target_duration_range",
 ]

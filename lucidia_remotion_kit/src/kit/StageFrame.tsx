@@ -8,6 +8,7 @@ import React from "react";
 import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import {
   BackdropMediaLayer,
+  BeatDurationProvider,
   CutawayMediaPanel,
   MediaAssetsContext,
   SplitMediaPanel,
@@ -33,6 +34,8 @@ export interface StageFrameProps {
   readonly attributionFooter: string;
   readonly beatMedia?: BeatMediaAsset;
   readonly beatDurationInFrames?: number;
+  readonly isOpeningBeat?: boolean;
+  readonly isClosingBeat?: boolean;
   readonly transitionFrames?: number;
   readonly hasBottomCaption?: boolean;
   readonly children: React.ReactNode;
@@ -51,6 +54,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   attributionFooter,
   beatMedia,
   beatDurationInFrames,
+  isOpeningBeat: explicitOpeningBeat,
+  isClosingBeat: explicitClosingBeat,
   transitionFrames = 14,
   hasBottomCaption = true,
   children,
@@ -76,8 +81,9 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   const totalFrames = Math.max(1, mediaCtx.clock?.totalFrames ?? compDuration);
   const estGlobalFrame = Math.round(clampedProgress * totalFrames);
   const seqStart = Math.max(0, estGlobalFrame - frame);
-  const isOpeningBeat = seqStart <= 1;
-  const isClosingBeat = seqStart + beatDur >= totalFrames - 1;
+  // Explicit opening/closing overrides keep fades exact even when progress is constant.
+  const isOpeningBeat = explicitOpeningBeat ?? seqStart <= 1;
+  const isClosingBeat = explicitClosingBeat ?? seqStart + beatDur >= totalFrames - 1;
   const tf = Math.max(1, Math.min(transitionFrames, Math.max(1, Math.floor(beatDur / 3))));
   const fadeIn = isOpeningBeat
     ? 1
@@ -210,7 +216,9 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                   ...(isPortrait ? { width: "100%" } : {}),
                 }}
               >
-                <SplitPaneContext.Provider value={true}>{children}</SplitPaneContext.Provider>
+                <BeatDurationProvider durationInFrames={beatDur}>
+                  <SplitPaneContext.Provider value={true}>{children}</SplitPaneContext.Provider>
+                </BeatDurationProvider>
               </div>
               <div
                 style={{
@@ -254,7 +262,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 minHeight: 0,
               }}
             >
-              {children}
+              <BeatDurationProvider durationInFrames={beatDur}>{children}</BeatDurationProvider>
             </div>
           )}
         </div>

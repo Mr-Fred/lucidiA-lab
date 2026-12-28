@@ -41,6 +41,19 @@ export const MediaAssetsContext = React.createContext<MediaAssetsContextValue>({
 /** Internal React context marking content placed inside a narrow `pip_card` split pane. */
 export const SplitPaneContext = React.createContext<boolean>(false);
 
+/** Internal React context supplying resolved beat-local duration (never exported from `kit/index.ts`). */
+export const BeatDurationContext = React.createContext<number | undefined>(undefined);
+
+/** Provider passing the active beat's resolved duration in frames to child kit components. */
+export const BeatDurationProvider: React.FC<{
+  readonly durationInFrames: number;
+  readonly children: React.ReactNode;
+}> = ({ durationInFrames, children }) => (
+  <BeatDurationContext.Provider value={durationInFrames}>
+    {children}
+  </BeatDurationContext.Provider>
+);
+
 /** Provider injecting `props.mediaAssets`, `alignment`, `fps`, and a memoized `BeatClock`. */
 export const MediaAssetsProvider: React.FC<
   Omit<MediaAssetsContextValue, "clock"> & { readonly children: React.ReactNode }

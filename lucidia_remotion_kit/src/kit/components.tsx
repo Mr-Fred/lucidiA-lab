@@ -7,8 +7,17 @@
 import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { LucideGlyph, LucideIconName } from "./icons";
-import { SplitPaneContext } from "./MediaLayer";
+import { BeatDurationContext, SplitPaneContext } from "./MediaLayer";
 import { AspectProfile, LucidiaPalette, ScriptDirection } from "./tokens";
+
+// Distribute omitted item cues evenly across 75% of the active beat window.
+function computeBeatStagger(fps: number, beatDurationInFrames: number, count: number): number {
+  const safeBeatDur = Math.max(1, beatDurationInFrames);
+  return Math.max(
+    Math.round(fps * 0.45),
+    Math.floor((safeBeatDur * 0.75) / Math.max(1, count)),
+  );
+}
 
 // Resolve the active spotlight item index for the current beat-local frame.
 function activeIndexForFrame(
@@ -167,8 +176,9 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   direction = "LTR",
 }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
   const inSplitPane = React.useContext(SplitPaneContext);
+  const beatDurCtx = React.useContext(BeatDurationContext);
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   // Stack vertically inside portrait Shorts and narrow 16:9 split panes to prevent overflow.
   const stackVertical = isPortrait || inSplitPane;
@@ -176,10 +186,15 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   // Guard optional array props so runtime undefined inputs never crash bundle evaluation.
   const safeNodes = nodes ?? [];
   const safeEdges = edges ?? [];
-  const activeIdx = activeIndexForFrame(frame, cueFrames, safeNodes.length);
+  const defaultStagger = computeBeatStagger(fps, beatDurCtx ?? compDuration, safeNodes.length);
+  // Auto-distribute spotlight & connector cues across the beat when cueFrames is omitted.
+  const effectiveCues =
+    cueFrames && cueFrames.length > 0
+      ? cueFrames
+      : safeNodes.map((_, idx) => idx * defaultStagger);
+  const activeIdx = activeIndexForFrame(frame, effectiveCues, safeNodes.length);
   // Index declared edges once for O(1) connector arrow lookups while rendering nodes.
   const edgeSet = new Set(safeEdges.map(([from, to]) => `${from}->${to}`));
-  const defaultStagger = Math.round(fps * 0.45);
   const compactSplit = inSplitPane && !isPortrait;
 
   return (
@@ -195,7 +210,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
       }}
     >
       {safeNodes.map((node, idx) => {
-        const cue = cueFrames?.[idx] ?? idx * defaultStagger;
+        const cue = effectiveCues[idx] ?? idx * defaultStagger;
         const enter = spring({
           frame: Math.max(0, frame - cue),
           fps,
@@ -205,7 +220,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
         const hasNextEdge =
           idx < safeNodes.length - 1 && edgeSet.has(`${node.id}->${safeNodes[idx + 1].id}`);
         // Drive SVG connector draw progressively into the upcoming node's narration cue.
-        const nextCue = cueFrames?.[idx + 1] ?? (idx + 1) * defaultStagger;
+        const nextCue = effectiveCues[idx + 1] ?? (idx + 1) * defaultStagger;
         const drawProgress = interpolate(frame, [nextCue - 22, nextCue + 6], [0, 1], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
@@ -483,13 +498,19 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
   cueFrames,
 }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const beatDurCtx = React.useContext(BeatDurationContext);
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   // Guard optional cards array so undefined runtime props fail gracefully.
   const safeCards = cards ?? [];
+  const defaultStagger = computeBeatStagger(fps, beatDurCtx ?? compDuration, safeCards.length);
+  // Auto-distribute card spotlights across the beat when cueFrames is omitted.
+  const effectiveCues =
+    cueFrames && cueFrames.length > 0
+      ? cueFrames
+      : safeCards.map((_, idx) => idx * defaultStagger);
   // Highlight whichever card matches the latest elapsed narration cue timestamp.
-  const activeIdx = activeIndexForFrame(frame, cueFrames, safeCards.length);
-  const defaultStagger = Math.round(fps * 0.45);
+  const activeIdx = activeIndexForFrame(frame, effectiveCues, safeCards.length);
 
   const gridCols = isPortrait
     ? "1fr"
@@ -507,7 +528,7 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
       }}
     >
       {safeCards.map((card, idx) => {
-        const cue = cueFrames?.[idx] ?? idx * defaultStagger;
+        const cue = effectiveCues[idx] ?? idx * defaultStagger;
         const enter = spring({
           frame: Math.max(0, frame - cue),
           fps,
