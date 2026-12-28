@@ -14,6 +14,7 @@ from typing import Any
 
 from src.adapters.agent_runtime import build_default_shared_tool_registry, load_agent_bundle
 from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+from src.adapters.agents.episode_planner.tools import build_submit_episode_plan_tool
 from src.adapters.agents.locale_translator.tools import build_translator_tools
 from src.adapters.agents.manim_coder.tools import check_scene_source
 from src.adapters.agents.remotion_coder.tools import check_remotion_source
@@ -22,6 +23,7 @@ from src.curation.locale_policy import resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief, build_synthesis_brief
 from src.curation.triage_scoring import TriageEvaluation, TriageScores
 from src.studio import AspectProfile, VisualStyle
+from src.studio.episode_models import EpisodeConfig
 from src.studio.models import SceneBeatSpec, SceneBlueprint
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -136,7 +138,7 @@ def test_zero_cross_agent_imports() -> None:
     """Verify no agent folder under `src/adapters/agents/` imports any sibling slice."""
     dirs = _agent_dirs()
     names = [d.name for d in dirs]
-    assert len(names) == 5
+    assert len(names) == 6
     # Scan every non-test Python file inside each slice against every sibling package name.
     for slice_dir in dirs:
         siblings = [n for n in names if n != slice_dir.name]
@@ -202,11 +204,11 @@ def test_zero_manual_repair_loops_in_facade() -> None:
 def test_graceful_tool_failure_json_contracts() -> None:
     """Verify AST usage of graceful wrappers and structured ok=True/False tool outputs."""
     tool_files = sorted(_AGENTS_DIR.glob("*/tools.py"))
-    assert len(tool_files) == 4
+    assert len(tool_files) == 5
     for tf in tool_files:
         text = tf.read_text(encoding="utf-8")
         assert "graceful_tool_error" in text
-        if tf.parent.name in {"blueprint_architect", "locale_translator"}:
+        if tf.parent.name in {"blueprint_architect", "episode_planner", "locale_translator"}:
             assert "wrap_graceful_tool" in text
 
     brief, bp = _make_sample_fixtures()
@@ -244,6 +246,53 @@ def test_graceful_tool_failure_json_contracts() -> None:
         ],
     )
     assert good_bp["ok"] is True
+
+
+    # Exercise episode_planner submit_episode_plan tool with invalid and valid payloads.
+    ep_tool = build_submit_episode_plan_tool(brief, EpisodeConfig(target_total_seconds=180.0))
+    bad_ep = ep_tool.handler("ep-1", "", "Ceramic blocks", [])
+    assert bad_ep["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_ep)
+    good_ep = ep_tool.handler(
+        "ep-1",
+        "KV-Cache Deep Dive",
+        "Ceramic optical memory blocks on slate",
+        [
+            {
+                "chapter_id": "ch01_problem",
+                "chapter_index": 1,
+                "title": "Why Memory Bandwidth Limits LLM Throughput",
+                "target_duration_seconds": 60.0,
+                "source_excerpt": "KV-Cache grows linearly with sequence length.",
+                "key_points": ["Memory footprint scales fast", "Batching hits VRAM walls"],
+                "transition_from_prev": "",
+                "transition_to_next": "Next, paged blocks eliminate fragmentation.",
+                "recommended_visual_style": "REMOTION_MOTION",
+            },
+            {
+                "chapter_id": "ch02_paging",
+                "chapter_index": 2,
+                "title": "Paged Attention Block Allocation",
+                "target_duration_seconds": 60.0,
+                "source_excerpt": "PagedAttention partitions KV-Cache into non-contiguous blocks.",
+                "key_points": ["Virtual memory tables map blocks", "Zero internal fragmentation"],
+                "transition_from_prev": "Building on memory limits, paging unlocks density.",
+                "transition_to_next": "Finally, we examine multi-request prefix sharing.",
+                "recommended_visual_style": "REMOTION_MOTION",
+            },
+            {
+                "chapter_id": "ch03_sharing",
+                "chapter_index": 3,
+                "title": "Zero-Copy Prefix Sharing in Production",
+                "target_duration_seconds": 60.0,
+                "source_excerpt": "Shared system prompts reuse physical KV blocks safely.",
+                "key_points": ["Copy-on-write forks cleanly", "Higher concurrent batch sizes"],
+                "transition_from_prev": "Once paged, blocks can be shared across prompts.",
+                "transition_to_next": "",
+                "recommended_visual_style": "REMOTION_MOTION",
+            },
+        ],
+    )
+    assert good_ep["ok"] is True
 
     # Exercise locale_translator tools.
     v_loc, s_loc = build_translator_tools(brief, bp, fp, {"X1000X": "KV-Cache"})
