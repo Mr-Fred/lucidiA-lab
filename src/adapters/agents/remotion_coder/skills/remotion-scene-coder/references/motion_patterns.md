@@ -6,10 +6,10 @@
 | :--- | :--- | :--- |
 | Opening hook (Beat 1) | `HeroCallout` (omit `StageFrame header`) | Spring entrance on mount; pass distinct `badge`, `title`, `subtitle` keys. |
 | Pipeline / sequence | `FlowDiagram` (pass `direction={props.direction}`) | `cueFrames` via `wordFrameInBeat` for each node index; `edges` link adjacent IDs. |
-| Before vs after / trade-off | `ComparisonSplit` | Consumes `BeatDurationContext` to shift focus left->right at ~48%; pass `leftTone`/`rightTone` (`"neutral"` default, `"warning"`/`"positive"` for real contrasts). |
+| Before vs after / trade-off | `ComparisonSplit` | Consumes `BeatDurationContext` to shift focus left->right at ~48%; omit `leftTone`/`rightTone` (staying `"neutral"`) for peer option comparisons (A vs B), and set `"warning"`/`"positive"` ONLY for genuine problem-vs-fix contrasts. |
 | Feature or concept grid | `FeatureGrid` | Per-card `cueFrames` spotlighting one card at a time across the beat window. |
 | Code walkthrough | `CodeWindow` (pass `codeFontFamily={props.codeFontFamily}`) | `highlightRanges={[[1, 2], [3, 4]]}` (omit `cueFrames` to auto-advance via `BeatDurationContext`). |
-| Browser / CLI / code diff | `MockupFrame` (`variant="browser" \| "terminal" \| "diff"`) | Crisp vector window chrome with `BeatDurationContext` line reveal (`+`/`-` diff prefixes). |
+| Browser / CLI / code diff (even if archetype is `cards`/`code`) | `MockupFrame` (`variant="browser" \| "terminal" \| "diff"`) | Crisp vector chrome (`title={t(...)}`, `lines={[t(...), ...]}`) with `BeatDurationContext` progressive reveal (`+`/`-` diff prefixes). |
 | Quantitative comparison | `MetricBars` | Per-bar `cueFrames` triggering spring width growth; final bar highlights emerald. |
 
 ## 2. Beat-Local Cue Timing Inside `<Sequence>`

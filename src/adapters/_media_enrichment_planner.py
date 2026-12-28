@@ -90,15 +90,17 @@ _UI_LAYOUT_WORD_RE = re.compile(
 # UI-chrome container phrases abstracted into text-free optical/architectural metaphors.
 _UI_CHROME_CONTAINER_RE = re.compile(
     r"\b(?:web\s+browsers?|browser\s+(?:tabs?|windows?|chrome|ui|interface|viewports?)|"
-    r"dashboard\s+screens?|devtools\s+(?:panels?|windows?|screens?)|"
-    r"webpage\s+screenshots?|application\s+windows?)\b",
+    r"(?:terminal|console|code\s+editor|ide|application)\s+windows?|"
+    r"(?:dashboard|laptop|monitor|computer)\s+screens?|"
+    r"devtools\s+(?:panels?|windows?|screens?)|webpage\s+screenshots?)\b",
     re.IGNORECASE,
 )
 # Pure UI-chrome sub-element phrases stripped outright so FLUX never paints fake chrome/text.
 _UI_CHROME_ELEMENT_RE = re.compile(
     r"\b(?:address\s+bars?|url\s+bars?|toolbars?|menu\s+bars?|window\s+titles?|"
     r"title\s+bars?|search\s+bars?|tab\s+bars?|status\s+bars?|nav(?:igation)?\s+bars?|"
-    r"(?:text|ui|button)\s+labels?|screen\s+text)\b",
+    r"(?:text|ui|button)\s+labels?|screen\s+text|syntax[- ]highlighted|"
+    r"(?:cli|terminal)\s+commands?|code\s+lines?)\b",
     re.IGNORECASE,
 )
 _ANTI_CHROME_SUFFIX = (

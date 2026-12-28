@@ -2114,5 +2114,10 @@ def test_pr43_flux_sanitizer_strips_browser_chrome_and_appends_anti_chrome_cues(
     ):
         assert cue in composed.lower()
 
+    term_dirty = "A sleek terminal window displaying four syntax-highlighted CLI commands"
+    term_san = _sanitize_diffusion_prompt(term_dirty).lower()
+    assert "terminal window" not in term_san and "cli commands" not in term_san
+    assert "syntax-highlighted" not in term_san and "optical glass prism" in term_san
+
     clean_hw = "isometric TPU silicon wafer with cobalt optical fibers"
     assert _sanitize_diffusion_prompt(clean_hw) == clean_hw
