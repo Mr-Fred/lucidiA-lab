@@ -21,8 +21,8 @@ _BUNDLE_DIR = Path(__file__).resolve().parent
 # Compact single-line payload guard scoped strictly to local Ollama Gemma 4 parser limits.
 _OLLAMA_GEMMA4_EPISODE_HINT = (
     "runtime_payload_budget=ollama_gemma4: keep submit_episode_plan compact "
-    "(4 chapters with 2 concise key_points each, 40-70 word source_excerpt, and 1-sentence "
-    "transitions) to stay cleanly under Ollama's tool-call string ceiling."
+    "(5 chapters for >=210s targets with 2 concise key_points each, rich 70-100 word "
+    "source_excerpt, and 1-sentence transitions) under Ollama's tool-call string ceiling."
 )
 
 
