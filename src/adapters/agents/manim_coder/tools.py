@@ -437,6 +437,17 @@ def _build_scene_lint_hints(
             "literal node_id keys like ('pool_w', strings.get('pool_w_title')) with non-blank "
             "labels and reference those exact same literal node_id strings in edges."
         )
+    if "Wildcard import" in joined_all:
+        hints.append(
+            "Replace wildcard imports (`from manim import *`, `from lucidia_manim_kit import *`) "
+            "with explicit named imports for every symbol you reference."
+        )
+    if "omits header=" in joined_all:
+        hints.append(
+            "Call stage.present(...) ONCE per beat (group multi-part visuals like "
+            "Group(dag, math_tex) into a single present() call) and pass "
+            "header=strings.get('<header_key>') on Beat 2+."
+        )
     if "must not be blank" in joined_all:
         hints.append(
             "Every node/card label passed to architecture_dag or feature_cards must be a "
