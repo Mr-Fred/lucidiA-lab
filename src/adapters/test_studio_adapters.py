@@ -1926,7 +1926,7 @@ def test_studio_ollama_transport_disables_think_caps_tokens_and_formats_empty_ti
 def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
     tmp_path: Path,
 ) -> None:
-    """Verify `compute_contact_sheet_plan`, 7-beat `tile=2x4` render, and box defect checks."""
+    """Verify 2-frame & legacy `compute_contact_sheet_plan`, drawtext retry, and box defects."""
     from src.adapters.ffmpeg_frame_telemetry import (
         _snapshot_has_box_defect,
         compute_contact_sheet_plan,
@@ -1946,7 +1946,13 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
     with pytest.raises(RenderError):
         compute_contact_sheet_plan(empty_align, 8.0, AspectProfile.LANDSCAPE_16X9, max_tile_cols=0)
 
-    # 2. Seven beat_spans map 100% of beat midpoints onto tile=2x4; >8 beats scale down to 480:270.
+    # Invalid frames_per_beat fails closed.
+    with pytest.raises(RenderError):
+        compute_contact_sheet_plan(
+            empty_align, 8.0, AspectProfile.LANDSCAPE_16X9, frames_per_beat=3
+        )
+
+    # 2. Default frames_per_beat=2 pairs early/late on 2xN rows; frames_per_beat=1 stays legacy.
     spans_7 = tuple(
         BeatSpan(
             beat_id="kv's" if i == 1 else f"b-{i + 1}",
@@ -1963,10 +1969,45 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
     )
     plan_7 = compute_contact_sheet_plan(align_7, 14.0, AspectProfile.LANDSCAPE_16X9)
     assert plan_7.use_uniform_fps is False
-    assert plan_7.tile_layout == "2x4"
-    assert plan_7.tile_scale == "640:360"
-    assert plan_7.sample_times == (1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0)
-    assert plan_7.beat_labels[1] == "B2:kv's@3.0s"
+    assert plan_7.frames_per_beat == 2
+    assert plan_7.tile_layout == "2x7"
+    assert plan_7.tile_scale == "480:270"  # N=7 > 6 scales smoothly under 5 MB cap.
+    assert len(plan_7.sample_times) == 14
+    assert all(0.08 <= ts <= 13.88 for ts in plan_7.sample_times)
+    assert list(plan_7.sample_times) == sorted(plan_7.sample_times)
+    assert plan_7.beat_labels[2] == "B2_early:kv's@2.5s"
+    assert plan_7.beat_labels[3] == "B2_late:kv's@3.6s"
+
+    # Legacy frames_per_beat=1 preserves 1-midpoint-per-beat 2x4 compatibility.
+    plan_7_legacy = compute_contact_sheet_plan(
+        align_7, 14.0, AspectProfile.LANDSCAPE_16X9, frames_per_beat=1
+    )
+    assert plan_7_legacy.frames_per_beat == 1
+    assert plan_7_legacy.tile_layout == "2x4" and plan_7_legacy.tile_scale == "640:360"
+    assert plan_7_legacy.sample_times == (1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0)
+    assert plan_7_legacy.beat_labels[1] == "B2:kv's@3.0s"
+
+    # Verify N <= 6 keeps 640:360/360:640, 6 < N <= 10 uses 480:270/270:480, N > 10 uses 384:216.
+    spans_4 = spans_7[:4]
+    align_4 = AlignmentTrack(
+        locale="en-US", words=(), total_duration_seconds=8.0, beat_spans=spans_4
+    )
+    plan_4_land = compute_contact_sheet_plan(align_4, 8.0, AspectProfile.LANDSCAPE_16X9)
+    plan_4_port = compute_contact_sheet_plan(align_4, 8.0, AspectProfile.PORTRAIT_9X16)
+    assert plan_4_land.tile_layout == "2x4" and plan_4_land.tile_scale == "640:360"
+    assert plan_4_port.tile_layout == "2x4" and plan_4_port.tile_scale == "360:640"
+
+    spans_12 = tuple(
+        BeatSpan(beat_id=f"b-{i + 1}", start_seconds=float(i * 2), end_seconds=float((i + 1) * 2))
+        for i in range(12)
+    )
+    align_12 = AlignmentTrack(
+        locale="en-US", words=(), total_duration_seconds=24.0, beat_spans=spans_12
+    )
+    plan_12_land = compute_contact_sheet_plan(align_12, 24.0, AspectProfile.LANDSCAPE_16X9)
+    plan_12_port = compute_contact_sheet_plan(align_12, 24.0, AspectProfile.PORTRAIT_9X16)
+    assert plan_12_land.tile_layout == "2x12" and plan_12_land.tile_scale == "384:216"
+    assert plan_12_port.tile_layout == "2x12" and plan_12_port.tile_scale == "216:384"
 
     spans_10 = tuple(
         BeatSpan(beat_id=f"b-{i + 1}", start_seconds=float(i), end_seconds=float(i + 1))
@@ -1977,15 +2018,15 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
     )
     plan_10_land = compute_contact_sheet_plan(align_10, 10.0, AspectProfile.LANDSCAPE_16X9)
     plan_10_port = compute_contact_sheet_plan(align_10, 10.0, AspectProfile.PORTRAIT_9X16)
-    assert plan_10_land.tile_layout == "2x5" and plan_10_land.tile_scale == "480:270"
-    assert plan_10_port.tile_layout == "2x5" and plan_10_port.tile_scale == "270:480"
+    assert plan_10_land.tile_layout == "2x10" and plan_10_land.tile_scale == "480:270"
+    assert plan_10_port.tile_layout == "2x10" and plan_10_port.tile_scale == "270:480"
 
-    # 3. Renderer emits select + escaped drawtext + tile=2x4 + 7 gray frames; retries on missing.
+    # 3. Renderer emits select + escaped drawtext + tile=2x7 + 14 gray frames; retries on missing.
     recorded_cmds: list[list[str]] = []
     fail_drawtext_once = True
 
     class _SheetRunner:
-        """Fake SubprocessRunner emitting 7 grayscale frames and simulating missing libfreetype."""
+        """Fake SubprocessRunner emitting 14 gray frames and simulating missing libfreetype."""
 
         async def run(
             self,
@@ -2002,14 +2043,14 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
             recorded_cmds.append(cmd)
             if cmd[0] == "ffprobe":
                 return SubprocessResult(0, "14.00\n", "")
-            if cmd[0] == "ffmpeg" and any("tile=2x4" in a for a in cmd):
+            if cmd[0] == "ffmpeg" and any("tile=2x7" in a for a in cmd):
                 if fail_drawtext_once and any("drawtext=" in a for a in cmd):
                     fail_drawtext_once = False
                     return SubprocessResult(1, "", "No such filter: 'drawtext'")
                 gray_path = Path(cmd[cmd.index("rawvideo") + 1])
                 gray_bytes = b"".join(
-                    bytes([20 + idx * 15]) * (160 * 45) + bytes([220 - idx * 10]) * (160 * 45)
-                    for idx in range(7)
+                    bytes([15 + idx * 8]) * (160 * 45) + bytes([230 - idx * 6]) * (160 * 45)
+                    for idx in range(14)
                 )
                 gray_path.write_bytes(gray_bytes)
             return SubprocessResult(0, "", "")
@@ -2028,14 +2069,14 @@ def test_m26_2_multibeat_contact_sheet_plan_drawtext_retry_and_snapshot_defects(
     retry_vf = retry_sheet[retry_sheet.index("-vf") + 1]
     assert (
         "select=" in first_vf
-        and "tile=2x4:padding=8:margin=8:color=0x334155" in first_vf
+        and "tile=2x7:padding=8:margin=8:color=0x334155" in first_vf
         and "fontfile=" not in first_vf
     )
     assert "fontsize=11:box=1:boxcolor=black@0.72:boxborderw=2:x=4:y=2" in first_vf
-    assert r"B2\:kv\'s@3.0s" in first_vf
-    assert "drawtext=" not in retry_vf and "tile=2x4:padding=8:margin=8:color=0x334155" in retry_vf
-    assert "-frames:v" in retry_sheet and "7" in retry_sheet
-    assert len(res.frame_telemetry) == 7
+    assert r"B2_early\:kv\'s@2.5s" in first_vf
+    assert "drawtext=" not in retry_vf and "tile=2x7:padding=8:margin=8:color=0x334155" in retry_vf
+    assert "-frames:v" in retry_sheet and "14" in retry_sheet
+    assert len(res.frame_telemetry) == 14
     assert tuple(f.timestamp_seconds for f in res.frame_telemetry) == plan_7.sample_times
 
     # 4. _snapshot_has_box_defect catches empty containers & divider-through-text cleanly.

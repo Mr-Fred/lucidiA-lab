@@ -444,6 +444,16 @@ async def finalize_rendered_media(
         telemetry_gray.unlink(missing_ok=True)
         raise RenderError(f"ffmpeg sheet failed (rc={sheet_res.returncode}): {sheet_res.stderr}")
 
+    # Expand beat-level backdrop exemptions to cover all sampled frames per beat (e.g. early+late).
+    effective_backdrop_indices = (
+        frozenset(
+            beat_idx * plan.frames_per_beat + slot
+            for beat_idx in backdrop_beat_indices
+            for slot in range(plan.frames_per_beat)
+        )
+        if (not plan.use_uniform_fps and plan.frames_per_beat > 1)
+        else backdrop_beat_indices
+    )
     # Merge FFmpeg luma/freeze hashes with timestamp-aligned mobject boxes and blackdetect hits.
     frames = collect_gate_a_telemetry(
         work_dir=work_dir,
@@ -453,7 +463,7 @@ async def finalize_rendered_media(
         luma_h=luma_h,
         duration_seconds=float(effective_dur),
         sample_times=None if plan.use_uniform_fps else plan.sample_times,
-        backdrop_beat_indices=backdrop_beat_indices,
+        backdrop_beat_indices=effective_backdrop_indices,
     )
     frames = append_blackdetect_telemetry(frames, sheet_res.stderr or "")
     # Package final artifact metadata alongside sampled Gate A telemetry frames.

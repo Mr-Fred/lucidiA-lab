@@ -1497,7 +1497,16 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     assert vc_bundle.config.shared_tools == () and vc_bundle.config.local_tools == ()
     vc_prompt = (agents_dir / "vision_critic" / "prompt.md").read_text(encoding="utf-8")
     vc_lower = vc_prompt.lower()
-    for needle in ("nx2", "revise", "consecutive", "uncompacted url", "low-contrast"):
+    assert len(vc_prompt.splitlines()) <= 35
+    for needle in (
+        "nx2",
+        "2xn",
+        "static_slide_freeze",
+        "revise",
+        "consecutive",
+        "uncompacted url",
+        "low-contrast",
+    ):
         assert needle in vc_lower
     # R4: vision_critic clarifies padding/margin tile borders so intact cards/footers don't clip.
     assert "padding" in vc_lower or "margin" in vc_lower
