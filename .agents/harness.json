@@ -3,7 +3,8 @@
   "project_name": "lucidiA-lab",
   "enabled": true,
   "stack": [
-    "python"
+    "python",
+    "ts"
   ],
   "token_budget": {
     "core_startup_max_tokens": 3000,
@@ -34,12 +35,13 @@
   "verification_loop": {
     "enabled": true,
     "max_stop_retries": 3,
-    "timeout_seconds": 45,
+    "timeout_seconds": 60,
     "test_commands": [
       "pytest -q"
     ],
     "lint_commands": [
-      "ruff check ."
+      "ruff check .",
+      "npm --prefix lucidia_remotion_kit run typecheck"
     ],
     "format_commands": [
       "ruff format {file}"
@@ -49,5 +51,132 @@
     "mode": "advisory",
     "design_dir": "docs/designs",
     "plan_dir": "docs/plans"
+  },
+  "managed_artifacts": [
+    ".agents/agents/lucidia-lab-tpm/agent.md"
+  ],
+  "architecture": {
+    "runtime_dir": "src/adapters/agent_runtime",
+    "agents_dir": "src/adapters/agents",
+    "warn_file_loc": 700,
+    "max_file_loc": 1000,
+    "max_diff_loc": 900,
+    "banned_imports": [
+      "requests",
+      "scrapy",
+      "selenium"
+    ],
+    "banned_calls": [
+      "eval",
+      "exec",
+      "pickle.load",
+      "pickle.loads"
+    ],
+    "forbid_shell_true": true,
+    "check_redos": true,
+    "max_suppressions": 6,
+    "check_dead_code": true,
+    "check_test_integrity": true,
+    "agent_tools_globs": [
+      "src/adapters/agents/*/tools.py",
+      "src/adapters/agent_runtime/shared_tools.py"
+    ],
+    "layer_rules": [
+      {
+        "name": "curation-core-purity",
+        "source_globs": [
+          "src/curation/**"
+        ],
+        "forbidden_imports": [
+          "src.adapters",
+          "adapters",
+          "src.ports",
+          "ports",
+          "src.studio",
+          "studio",
+          "src.application",
+          "application",
+          "httpx",
+          "requests",
+          "urllib.request",
+          "sqlite3",
+          "playwright",
+          "subprocess",
+          "google.genai",
+          "google.adk"
+        ],
+        "allowed_globs": []
+      },
+      {
+        "name": "ports-purity",
+        "source_globs": [
+          "src/ports/**"
+        ],
+        "forbidden_imports": [
+          "src.adapters",
+          "adapters",
+          "src.application",
+          "application",
+          "httpx",
+          "sqlite3",
+          "playwright",
+          "subprocess",
+          "google.genai",
+          "google.adk"
+        ],
+        "allowed_globs": []
+      },
+      {
+        "name": "studio-plane1-adk-quarantine",
+        "source_globs": [
+          "src/studio/**"
+        ],
+        "forbidden_imports": [
+          "google.adk",
+          "google.genai",
+          "src.adapters",
+          "adapters"
+        ],
+        "allowed_globs": [
+          "src/studio/graph.py"
+        ]
+      },
+      {
+        "name": "agent-slices-sdk-and-db-quarantine",
+        "source_globs": [
+          "src/adapters/agents/**",
+          "src/adapters/studio_llm_adapter.py"
+        ],
+        "forbidden_imports": [
+          "google.adk",
+          "google.genai",
+          "src.adapters.sqlite_repository"
+        ],
+        "allowed_globs": []
+      },
+      {
+        "name": "remotion-kit-purity",
+        "source_globs": [
+          "lucidia_remotion_kit/src/kit/**"
+        ],
+        "forbidden_imports": [
+          "@remotion/renderer",
+          "@remotion/bundler",
+          "@remotion/cli",
+          "child_process",
+          "fs",
+          "net",
+          "http",
+          "https"
+        ],
+        "allowed_globs": []
+      }
+    ],
+    "entrypoints": [
+      "lucidia_tool.py",
+      "src/adapters/fakes/fake_ports.py",
+      "src/adapters/fakes/fake_studio_ports.py:_QueueFakeBase",
+      "src/adapters/gemini_triage_adapter.py:fence_triage_inputs"
+    ]
   }
 }

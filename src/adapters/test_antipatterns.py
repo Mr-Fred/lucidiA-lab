@@ -265,6 +265,20 @@ def test_graceful_tool_failure_json_contracts() -> None:
         "import os\n", VisualStyle.MANIM_TECHNICAL, ("beat.1",)
     )
     assert bad_sc["ok"] is False and {"error_type", "issues", "fix_hints"} <= set(bad_sc)
+    # Confirm extracted lint-hint helper still emits string_keys guidance on bad keys.
+    bad_key_src = (
+        "from __future__ import annotations\n"
+        "from manim import Scene, Text\n\n"
+        "class BadScene(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.add(Text(strings.get('invented.key')))\n"
+    )
+    bad_key_res: dict[str, Any] = check_scene_source(
+        bad_key_src, VisualStyle.MANIM_TECHNICAL, ("beat.1",)
+    )
+    assert bad_key_res["ok"] is False
+    assert bad_key_res["error_type"] == "LINT_FAILED"
+    assert any("string_keys" in h for h in bad_key_res["fix_hints"])
     assert check_scene_source(clean_src, VisualStyle.MANIM_TECHNICAL, ("beat.1",))["ok"] is True
 
     # Exercise remotion_coder harness checker with forbidden import and clean TSX.

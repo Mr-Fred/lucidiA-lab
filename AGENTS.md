@@ -4,9 +4,12 @@
 Thin project config governed by `harness-builder`.
 
 ## Stack & Verification
-- **Stack:** `python`
+- **Stack:** `python, ts`
 - **Test:** `pytest -q`
-- **Lint:** `ruff check .`
+- **Lint:** `ruff check . && npm --prefix lucidia_remotion_kit run typecheck`
+- **Loop:** `tpm-griller-ztv` (TPM -> Socratic Griller -> Zero-Trust Spec/Git Gate -> Adaptive 1-Agent or Parallel Swarm -> Execution-Grounded Zero-Trust Audit)
+- **Architecture:** `hexagonal`
+- **Project TPM:** `@lucidia-lab-tpm`
 
 ## On-Demand Reference
 - `.agents/PROJECT_STRUCTURE.md` — architecture map
@@ -21,6 +24,6 @@ Thin project config governed by `harness-builder`.
 <!-- HB_MANAGED_END -->
 
 ## Project Context
-- **Architecture & Phase 1 Spec:** `docs/ARCHITECTURE.md` (single source of truth for v1 constraints, Context A/B boundaries, SQLite WAL schema, and `EC-01`–`EC-16` test matrix).
-- **Phase 1 Plan:** 3 atomic PRs (`<= 400` logical lines each): PR #1 Domain & Ports -> PR #2 Adapters & Fakes -> PR #3 Pipelines, CLI & Live Dry-Run.
+- **Architecture & Specs:** `docs/ARCHITECTURE.md` (v1 Context A/B boundaries, SQLite WAL schema, `EC-01`–`EC-16`) and Tier 3 specs under `docs/designs/` (`0001`–`0012`).
+- **Active Tracks:** Phase 1 curation, Phase 2 ADK/Manim Studio, Phase 3 Track A (`lucidia_remotion_kit/`) and Track B (multi-modal media workers & native composition).
 

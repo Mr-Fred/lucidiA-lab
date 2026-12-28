@@ -139,6 +139,120 @@ def _missing_symbol_hints(issues: Sequence[str]) -> list[str]:
     return hints
 
 
+# Collect workspace aspect mismatch issues only for Manim technical scenes.
+def _collect_aspect_issues(
+    source_code: str,
+    visual_style: sm.VisualStyle,
+    expected_aspect: sm.AspectProfile | None,
+) -> list[str]:
+    """Return aspect mismatch diagnostics when `expected_aspect` applies to `visual_style`.
+
+    Args:
+        source_code: Candidate Python Manim scene source code.
+        visual_style: Target `VisualStyle` for the scene.
+        expected_aspect: Optional blueprint `AspectProfile` to enforce.
+
+    Returns:
+        List of aspect mismatch issue strings (empty when skipped or matching).
+    """
+    if expected_aspect is not None and visual_style == sm.VisualStyle.MANIM_TECHNICAL:
+        return _check_workspace_aspect(source_code, expected_aspect)
+    return []
+
+
+# Assemble actionable repair hints for lint and aspect violations.
+def _build_scene_lint_hints(
+    source_code: str,
+    rpt_issues: Sequence[str],
+    all_issues: Sequence[str],
+    aspect_issues: Sequence[str],
+    expected_aspect: sm.AspectProfile | None,
+) -> list[str]:
+    """Build compact, targeted repair hints for `check_scene_source` lint failures.
+
+    Args:
+        source_code: Candidate Python Manim scene source code.
+        rpt_issues: Diagnostics returned by `lint_scene_candidate`.
+        all_issues: Combined lint and aspect diagnostics.
+        aspect_issues: Workspace aspect mismatch diagnostics.
+        expected_aspect: Optional blueprint `AspectProfile` being enforced.
+
+    Returns:
+        List of human- and LLM-readable repair instructions.
+    """
+    # Keep error payload compact by slicing only referenced offending lines.
+    src_lines = source_code.splitlines()
+    line_nums = sorted({int(m) for issue in all_issues for m in re.findall(r"\[L(\d+)\]", issue)})
+    snippets = [
+        f"L{n}: {src_lines[n - 1].strip()}" for n in line_nums[:12] if 1 <= n <= len(src_lines)
+    ]
+    hints = [
+        "Offending lines: " + " | ".join(snippets)
+        if snippets
+        else "Fix every listed lint issue in your source_code and return the full script."
+    ]
+    kit_names = (
+        "safe_text",
+        "code_card",
+        "architecture_dag",
+        "feature_cards",
+        "barrier_split",
+        "mini_bar_chart",
+        "callout_pointer",
+        "markup_highlight",
+        "attribution_footer",
+    )
+    if any(name in issue for issue in rpt_issues for name in kit_names):
+        hints.append(
+            "Pass BOTH layout=layout and font_profile=font as keyword arguments to "
+            "safe_text, code_card, architecture_dag, feature_cards, barrier_split, "
+            "mini_bar_chart, callout_pointer, markup_highlight, and attribution_footer."
+        )
+    if any("Bad key " in issue for issue in rpt_issues):
+        hints.append(
+            "Every strings.get('<key>') call (including header=strings.get('<key>')) "
+            "MUST use an exact key from string_keys (each beat's string_keys list), "
+            "NEVER a beat_id (only for clock.beat_end('<beat_id>')) and NEVER an "
+            "invented sub-label key from visual_intent prose."
+        )
+    if any("Duplicate header-vs-body" in issue or "Recycled text" in issue for issue in rpt_issues):
+        hints.append(
+            "Use distinct string_keys for each beat's header and body (never reuse "
+            "Beat 1 keys in later beats or repeat the beat header inside card/DAG labels)."
+        )
+    hints.extend(_missing_symbol_hints(rpt_issues))
+    if any("card title and body repeat" in issue for issue in all_issues):
+        hints.append(
+            "Never pass (strings.get('k'), strings.get('k')) to feature_cards(...): pair two "
+            "distinct keys [(strings.get('k2'), strings.get('k3'))] alongside a distinct "
+            "header=strings.get('k1'), or use barrier_split(...) with unique side keys."
+        )
+    # Emit targeted motion, cue-parity, and Beat 2+ richness repair suggestions.
+    if any("Dead static hold" in issue or "static present()" in issue for issue in all_issues):
+        hints.append(
+            "Add cue-paced motion to every beat (animate_flow, spotlight_sequence, "
+            "highlight_code_lines, step_reveal, focus_zoom, dock_and_zoom, or cue_times=...) "
+            "instead of static present() + hold() slides."
+        )
+    if any("step_reveal items count" in issue for issue in all_issues):
+        hints.append(
+            "Ensure step_reveal(items, cue_times) passes equal-length lists "
+            "(one cue timestamp per item, e.g. resolve_cue_times(len(items), ...))."
+        )
+    if any("renders bare unstyled text" in issue for issue in all_issues):
+        hints.append(
+            "Wrap Beat 2+ text in a framed kit builder (barrier_split, feature_cards, "
+            "architecture_dag, code_card, mini_bar_chart, dim_and_reveal_tex) or "
+            "RoundedRectangle/SurroundingRectangle."
+        )
+    if aspect_issues and expected_aspect is not None:
+        hints.append(
+            f'Pass aspect="{expected_aspect.value}" to load_scene_workspace(...) so '
+            "CanvasLayout matches the target render resolution."
+        )
+    return hints
+
+
 # Validate SceneCoder Python source against hard security guards and deterministic AST lint.
 def check_scene_source(
     source_code: str,
@@ -189,87 +303,12 @@ def check_scene_source(
     rpt = lint_scene_candidate(
         source_code, visual_style, allowed_string_keys=tuple(allowed_string_keys)
     )
-    aspect_issues = (
-        _check_workspace_aspect(source_code, expected_aspect)
-        if expected_aspect is not None and visual_style == sm.VisualStyle.MANIM_TECHNICAL
-        else []
-    )
+    aspect_issues = _collect_aspect_issues(source_code, visual_style, expected_aspect)
     all_issues = [*rpt.issues, *aspect_issues]
     if all_issues:
-        # Keep error payload compact by slicing only referenced offending lines.
-        src_lines = source_code.splitlines()
-        line_nums = sorted(
-            {int(m) for issue in all_issues for m in re.findall(r"\[L(\d+)\]", issue)}
+        hints = _build_scene_lint_hints(
+            source_code, rpt.issues, all_issues, aspect_issues, expected_aspect
         )
-        snippets = [
-            f"L{n}: {src_lines[n - 1].strip()}" for n in line_nums[:12] if 1 <= n <= len(src_lines)
-        ]
-        hints = [
-            "Offending lines: " + " | ".join(snippets)
-            if snippets
-            else "Fix every listed lint issue in your source_code and return the full script."
-        ]
-        kit_names = (
-            "safe_text",
-            "code_card",
-            "architecture_dag",
-            "feature_cards",
-            "barrier_split",
-            "mini_bar_chart",
-            "callout_pointer",
-            "markup_highlight",
-            "attribution_footer",
-        )
-        if any(name in issue for issue in rpt.issues for name in kit_names):
-            hints.append(
-                "Pass BOTH layout=layout and font_profile=font as keyword arguments to "
-                "safe_text, code_card, architecture_dag, feature_cards, barrier_split, "
-                "mini_bar_chart, callout_pointer, markup_highlight, and attribution_footer."
-            )
-        if any("Bad key " in issue for issue in rpt.issues):
-            hints.append(
-                "Every strings.get('<key>') call (including header=strings.get('<key>')) "
-                "MUST use an exact key from string_keys (each beat's string_keys list), "
-                "NEVER a beat_id (only for clock.beat_end('<beat_id>')) and NEVER an "
-                "invented sub-label key from visual_intent prose."
-            )
-        if any(
-            "Duplicate header-vs-body" in issue or "Recycled text" in issue for issue in rpt.issues
-        ):
-            hints.append(
-                "Use distinct string_keys for each beat's header and body (never reuse "
-                "Beat 1 keys in later beats or repeat the beat header inside card/DAG labels)."
-            )
-        hints.extend(_missing_symbol_hints(rpt.issues))
-        if any("card title and body repeat" in issue for issue in all_issues):
-            hints.append(
-                "Never pass (strings.get('k'), strings.get('k')) to feature_cards(...): pair two "
-                "distinct keys [(strings.get('k2'), strings.get('k3'))] alongside a distinct "
-                "header=strings.get('k1'), or use barrier_split(...) with unique side keys."
-            )
-        # Emit targeted motion, cue-parity, and Beat 2+ richness repair suggestions.
-        if any("Dead static hold" in issue or "static present()" in issue for issue in all_issues):
-            hints.append(
-                "Add cue-paced motion to every beat (animate_flow, spotlight_sequence, "
-                "highlight_code_lines, step_reveal, focus_zoom, dock_and_zoom, or cue_times=...) "
-                "instead of static present() + hold() slides."
-            )
-        if any("step_reveal items count" in issue for issue in all_issues):
-            hints.append(
-                "Ensure step_reveal(items, cue_times) passes equal-length lists "
-                "(one cue timestamp per item, e.g. resolve_cue_times(len(items), ...))."
-            )
-        if any("renders bare unstyled text" in issue for issue in all_issues):
-            hints.append(
-                "Wrap Beat 2+ text in a framed kit builder (barrier_split, feature_cards, "
-                "architecture_dag, code_card, mini_bar_chart, dim_and_reveal_tex) or "
-                "RoundedRectangle/SurroundingRectangle."
-            )
-        if aspect_issues and expected_aspect is not None:
-            hints.append(
-                f'Pass aspect="{expected_aspect.value}" to load_scene_workspace(...) so '
-                "CanvasLayout matches the target render resolution."
-            )
         return graceful_tool_error("LINT_FAILED", all_issues, hints)
     return {"ok": True}
 

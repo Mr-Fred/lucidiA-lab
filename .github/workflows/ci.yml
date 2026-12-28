@@ -36,6 +36,12 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -e ".[dev]"
 
+      - name: Harness Builder v2 gates (context, architecture & code wiki)
+        run: |
+          hb check --strict .
+          hb arch-check --strict .
+          hb wiki --check .
+
       - name: Ruff lint
         run: ruff check .
 

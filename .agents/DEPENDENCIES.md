@@ -2,8 +2,8 @@
 
 On-demand dependency reference derived from [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 
-- **Detected Runtime (`pyproject.toml`):** _None yet — `pyproject.toml` is introduced in Phase 1 PR #1._
-- **Detected Dev:** System toolchain verified via `hb doctor`: `python 3.12`, `uv`, `pytest`, `ruff`, `mypy`, `hb` (`harness-builder`).
+- **Detected Runtime (`pyproject.toml` & `lucidia_remotion_kit/package.json`):** `pydantic`, `httpx`, `playwright`, `google-genai`; optional `studio` (`google-adk`), `media` (`av`, `manim`, `faster-whisper`, `piper-tts`), `kokoro` (`kokoro`, `soundfile`); TypeScript (`remotion`, `react`).
+- **Detected Dev:** `python 3.12`, `node 20`, `uv`, `pytest`, `ruff`, `mypy`, `harness-builder>=2.0.1` (`hb`).
 
 ## Encouraged
 
@@ -19,7 +19,7 @@ On-demand dependency reference derived from [`docs/ARCHITECTURE.md`](../docs/ARC
 - **`pytest`:** Hermetic unit and pipeline tests (`< 2s`, zero real sockets, stateful in-memory fakes).
 - **`ruff`:** Linting (`ruff check .`) and formatting (`ruff format`).
 - **`mypy`:** Strict static type checking (`mypy src`).
-- **`uv` & `harness-builder` (`hb`):** Dependency management and harness checks (`hb check`, `hb visualize`, `hb design-lint`, `hb plan`, `hb drift`, `hb doctor`).
+- **`uv` & `harness-builder` (`hb`):** Dependency management and harness checks (`hb check`, `hb visualize`, `hb sync`, `hb arch-check`, `hb wiki`, `hb verify`, `hb ship-report`, `hb mcp-serve`, `hb install-plugin`, `hb design-lint`, `hb plan`, `hb drift`, `hb doctor`).
 
 ### Phase 2 Runtime (Context B — Multi-Lingual Studio)
 - **`manim` (Manim CE `v0.20+`):** Clean-room `lucidia_manim_kit` behind `RendererPort`.
