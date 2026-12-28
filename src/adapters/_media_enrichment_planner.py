@@ -87,6 +87,24 @@ _UI_LAYOUT_WORD_RE = re.compile(
     r"badges?|pills?|callouts?|sidebars?|pip_card|b\d+_[a-z0-9_]+)\b",
     re.IGNORECASE,
 )
+# UI-chrome container phrases abstracted into text-free optical/architectural metaphors.
+_UI_CHROME_CONTAINER_RE = re.compile(
+    r"\b(?:web\s+browsers?|browser\s+(?:tabs?|windows?|chrome|ui|interface|viewports?)|"
+    r"dashboard\s+screens?|devtools\s+(?:panels?|windows?|screens?)|"
+    r"webpage\s+screenshots?|application\s+windows?)\b",
+    re.IGNORECASE,
+)
+# Pure UI-chrome sub-element phrases stripped outright so FLUX never paints fake chrome/text.
+_UI_CHROME_ELEMENT_RE = re.compile(
+    r"\b(?:address\s+bars?|url\s+bars?|toolbars?|menu\s+bars?|window\s+titles?|"
+    r"title\s+bars?|search\s+bars?|tab\s+bars?|status\s+bars?|nav(?:igation)?\s+bars?|"
+    r"(?:text|ui|button)\s+labels?|screen\s+text)\b",
+    re.IGNORECASE,
+)
+_ANTI_CHROME_SUFFIX = (
+    "zero text, no letters, no numbers, no labels, "
+    "no browser chrome, no address bars, no tabs, no lettering, no typography, no glyphs."
+)
 # Cap automatic transition SFX cues and skip ultra-short beat spans.
 _MAX_SFX_CUES = 3
 _MIN_SPAN_SECONDS = 0.25
@@ -175,31 +193,43 @@ class MediaEnrichmentPlan:
     sfx_requests: tuple[SfxAssetRequest, ...]
 
 
-# Strip quoted titles, numeric ratios, and UI layout jargon so diffusion avoids baked-in text.
+# Strip quoted titles, numeric ratios, UI chrome, and layout jargon so FLUX avoids baked-in text.
 def _sanitize_diffusion_prompt(base_text: str) -> str:
-    """Remove text/ratio/layout tokens that cause Turbo diffusion models to render typos."""
+    """Abstract UI-chrome triggers and strip text/ratio/layout tokens before diffusion."""
     cleaned = _DOUBLE_QUOTED_RE.sub(" ", base_text)
     cleaned = _SINGLE_QUOTED_RE.sub(" ", cleaned)
     cleaned = _NUMERIC_RATIO_RE.sub(" ", cleaned)
+    # Strip sub-chrome phrases first, then abstract container chrome into optical glass metaphors.
+    cleaned = _UI_CHROME_ELEMENT_RE.sub(" ", cleaned)
+    replaced_container = False
+
+    def _abstract_container(_match: re.Match[str]) -> str:
+        nonlocal replaced_container
+        if replaced_container:
+            return " "
+        replaced_container = True
+        return " layered optical glass prism "
+
+    cleaned = _UI_CHROME_CONTAINER_RE.sub(_abstract_container, cleaned)
     cleaned = _UI_LAYOUT_WORD_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s*[,;:/-]+\s*(?=[,.;:/-]|$)", " ", cleaned)
     cleaned = " ".join(cleaned.split()).strip(" ,;:/-.")
     return cleaned or "isometric technical architecture mechanism"
 
 
-# Collapse multiline text and append grounded mood/mode/aspect/no-text framing rules.
+# Collapse multiline text and append grounded mood/mode/aspect/anti-chrome framing rules.
 def _compose_prompt(
     base_text: str,
     config: MediaEnrichmentConfig,
     aspect: AspectProfile,
     mode: OverlayMode = "pip_card",
 ) -> str:
-    """Combine sanitized cue/intent text with palette mood, slot mode, and no-text rules."""
+    """Combine sanitized cue/intent text with palette mood, slot mode, and anti-chrome rules."""
     cleaned = _sanitize_diffusion_prompt(base_text)
     return (
         f"{cleaned}. {_MOOD_SUFFIX[config.palette_mood]}, "
         f"{_MODE_SUFFIX[mode]}, {_ASPECT_SUFFIX[aspect]}, "
-        "zero text, no letters, no numbers, no labels."
+        f"{_ANTI_CHROME_SUFFIX}"
     )
 
 
