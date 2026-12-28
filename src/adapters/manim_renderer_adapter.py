@@ -18,6 +18,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -229,6 +230,23 @@ class DefaultSubprocessRunner:
             raise RenderError(f"Subprocess {cmd[0]!r} failed: {err}") from err
 
 
+# Prefer active virtualenv sibling binary for bare executable names (e.g. `.venv/bin/manim`).
+def _resolve_venv_bin(executable: str) -> str:
+    """Resolve a bare executable name against `Path(sys.executable).parent` when present.
+
+    Args:
+        executable: Configured binary name or explicit path (e.g. `"manim"`).
+
+    Returns:
+        Full path to the active interpreter's sibling binary if present, else `executable`.
+    """
+    if os.sep not in executable and (os.altsep is None or os.altsep not in executable):
+        sibling = Path(sys.executable).parent / executable
+        if sibling.is_file():
+            return str(sibling)
+    return executable
+
+
 # Resolve primary Scene class name via AST without executing untrusted source.
 def _extract_scene_class_name(source_code: str) -> str:
     """Extract the primary Manim `Scene` subclass name from validated Python AST.
@@ -405,9 +423,15 @@ class ManimRendererAdapter:
             manim_cfg.unlink(missing_ok=True)
         manim_timeout = self._timeout_seconds if use_preview else self._promotion_timeout_seconds
         (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
+        # Resolve bare 'manim' inside active venv so unactivated `.venv/bin/python` runs succeed.
+        manim_exe = (
+            _resolve_venv_bin(self._manim_bin)
+            if isinstance(self._runner, DefaultSubprocessRunner)
+            else self._manim_bin
+        )
         manim_res = await self._runner.run(
             [
-                self._manim_bin,
+                manim_exe,
                 quality_flag,
                 *res_flags,
                 "--media_dir",

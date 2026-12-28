@@ -2855,3 +2855,53 @@ def test_pr41_blueprint_visual_intent_and_media_cue_fix_hints() -> None:
     assert "string_keys" in hints_txt
     assert "never 'description'" in hints_txt
     assert "visual_media_cue" in hints_txt
+
+# PR #43 §1.4: Targeted Manim attribution_footer hint, omit-header hint, and static DAG checks.
+def test_pr43_manim_coder_attribution_hint_and_static_dag_checks() -> None:
+    """Catch attribution_footer key misuse, unknown DAG edges, and blank labels before Manim."""
+    from src.adapters.agents.manim_coder.tools import check_scene_source
+
+    bad_attr_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, resolve_palette, "
+        "safe_text\n"
+        "class S(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette('EDITORIAL_LIGHT')\n"
+        "        stage = CameraStage(self, layout=layout, font_profile=font, "
+        "attribution_text=strings.get('attribution_footer'), total_duration=clock.total_duration, "
+        "palette=pal)\n"
+        "        stage.present(safe_text(strings.get('k1'), layout=layout, font_profile=font))\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res_attr = check_scene_source(bad_attr_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert res_attr["ok"] is False and res_attr["error_type"] == "LINT_FAILED"
+    assert any("attribution_footer" in h and "attribution_text" in h for h in res_attr["fix_hints"])
+
+    # Catch B3 runtime crashes statically: unknown edge node ID and blank node label "".
+    bad_dag_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, architecture_dag, load_scene_workspace, "
+        "resolve_palette\n"
+        "class S(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette('EDITORIAL_LIGHT')\n"
+        "        stage = CameraStage(self, layout=layout, font_profile=font, "
+        "attribution_text='Source: Test', total_duration=clock.total_duration, palette=pal)\n"
+        "        dag = architecture_dag([(strings.get('k1'), strings.get('k1')), ('GRPO', '')], "
+        "[('Pool W', 'GRPO')], layout=layout, font_profile=font, palette=pal)\n"
+        "        stage.present(dag, header=strings.get('k1'))\n"
+        "        stage.animate_flow(dag, cue_times=[0.5, 1.5])\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res_dag = check_scene_source(bad_dag_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert res_dag["ok"] is False and res_dag["error_type"] == "LINT_FAILED"
+    joined_issues = "\n".join(res_dag["issues"])
+    assert "architecture_dag edge references unknown node 'Pool W'" in joined_issues
+    assert "architecture_dag node label must not be blank" in joined_issues
+    joined_hints = "\n".join(res_dag["fix_hints"])
+    assert "OMIT the optional header=" in joined_hints
+    assert "exact same literal node_id strings in edges" in joined_hints
+    assert "non-blank localized string" in joined_hints

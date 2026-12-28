@@ -2903,3 +2903,24 @@ def test_cli_artifacts_dir_wiring_and_guard(tmp_path: Path) -> None:
     )
     with pytest.raises(StudioError, match="/content/drive"):
         _build_studio_orchestrator(bad_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
+
+# PR #43 §1.4: Resolve sibling `.venv/bin/manim` cleanly when running without venv PATH activation.
+def test_pr43_resolve_venv_bin_prefers_interpreter_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolve bare executable names to `Path(sys.executable).parent` when sibling exists."""
+    import sys
+
+    from src.adapters.manim_renderer_adapter import _resolve_venv_bin
+
+    fake_bin = tmp_path / "venv" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_py = fake_bin / "python"
+    fake_manim = fake_bin / "manim"
+    fake_py.write_text("", encoding="utf-8")
+    fake_manim.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+
+    assert _resolve_venv_bin("manim") == str(fake_manim)
+    assert _resolve_venv_bin("nonexistent_bin_xyz") == "nonexistent_bin_xyz"
+    assert _resolve_venv_bin("/usr/local/bin/manim") == "/usr/local/bin/manim"
