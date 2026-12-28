@@ -2830,6 +2830,7 @@ def test_pr41_blueprint_visual_intent_and_media_cue_fix_hints() -> None:
                 "visual_archetype": "callout",
                 "camera_action": "focus_zoom",
                 "visual_intent": {"intro_title": "Chrome DevTools"},
+                "visual_media_cue": {"kind": "keyframe"},
                 "media_cue": {
                     "kind": "keyframe",
                     "mode": "backdrop",
@@ -2844,3 +2845,4 @@ def test_pr41_blueprint_visual_intent_and_media_cue_fix_hints() -> None:
     assert "NEVER a dict/object" in hints_txt
     assert "string_keys" in hints_txt
     assert "never 'description'" in hints_txt
+    assert "visual_media_cue" in hints_txt

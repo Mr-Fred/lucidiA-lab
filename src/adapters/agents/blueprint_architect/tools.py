@@ -203,6 +203,20 @@ def build_submit_blueprint_tool(
             ]
             joined = " ".join(issues)
             fix_hints: list[str] = []
+            # Flag disallowed extra keys explicitly so LLMs rename typos like visual_media_cue.
+            extra_keys = sorted(
+                {
+                    str(item["loc"][-1])
+                    for item in errors
+                    if item.get("type") == "extra_forbidden" and item.get("loc")
+                }
+            )
+            if extra_keys:
+                fix_hints.append(
+                    f"Remove or rename disallowed extra field(s) {extra_keys}; allowed beat keys "
+                    "are ONLY 'beat_id', 'string_keys', 'visual_intent', 'visual_archetype', "
+                    "'camera_action', 'code_snippet', 'math_tex', 'media_cue'."
+                )
             if "visual_archetype" in joined:
                 fix_hints.append(
                     "Set required visual_archetype on every beat to one of: "
