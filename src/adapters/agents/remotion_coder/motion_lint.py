@@ -23,6 +23,16 @@ _SEQ_OR_STAGE_RE = re.compile(r"</Sequence\s*>|<(?P<tag>Sequence|StageFrame)\b")
 _CUE_PROP_RE = re.compile(r"\bcueFrames\s*=\s*\{")
 _ITEMS_PROP_RE = re.compile(r"\b(?:nodes|cards)\s*=\s*\{")
 _BEAT_DUR_PROP_RE = re.compile(r"\bbeatDurationInFrames\s*=")
+# Remotion runtime APIs frequently mis-imported from 'react' or left unimported.
+_REMOTION_RUNTIME_APIS: frozenset[str] = frozenset(
+    {"AbsoluteFill", "Sequence", "interpolate", "spring", "useCurrentFrame", "useVideoConfig"}
+)
+_IMPORT_STMT_RE = re.compile(
+    r"""(?:^|[;{}])\s*import\s+(?P<type_kw>type\s+)?(?P<clause>[^;]*?)\s+from\s+['"](?P<spec>[^'"]+)['"]""",
+    re.MULTILINE,
+)
+_BRACES_RE = re.compile(r"\{([^{}]*)\}")
+_LOCAL_SCENE_PROPS_RE = re.compile(r"\b(?:interface|type)\s+SceneInputProps\b")
 # Maximum literal frame below which >= 3-item cueFrames are considered clustered.
 _CLUSTERED_CUE_MAX_FRAME = 45.0
 
@@ -388,6 +398,89 @@ def _check_stage_frame_beat_duration(
         )
 
 
+# Verify Remotion hooks/components are imported from 'remotion', not 'react' or omitted.
+def _check_remotion_hook_imports(
+    cleaned: str,
+    mask: bytearray,
+    issues: list[str],
+    fix_hints: list[str],
+) -> None:
+    """Catch Remotion APIs imported from `'react'`, omitted imports, or local `SceneInputProps`.
+
+    Args:
+        cleaned: Comment-stripped TSX source code.
+        mask: Bytearray mask marking offsets inside string literals.
+        issues: Mutable list collecting `[L<n>]` diagnostic strings.
+        fix_hints: Mutable list collecting deduplicated 1-line fix hints.
+    """
+    remotion_imported: set[str] = set()
+    react_misimported = False
+    missing_remotion: list[str] = []
+    # Collect named imports from 'react' and 'remotion' while flagging wrong-module imports.
+    for match in _IMPORT_STMT_RE.finditer(cleaned):
+        if mask[match.start()]:
+            continue
+        if match.group("type_kw"):
+            continue
+        spec = match.group("spec").strip()
+        braces = _BRACES_RE.search(match.group("clause"))
+        if braces is None:
+            continue
+        ln = _line_no(cleaned, match.start())
+        for raw_item in braces.group(1).split(","):
+            item = raw_item.strip()
+            if not item or item.startswith("type "):
+                continue
+            orig = item.split(" as ")[0].strip()
+            if spec == "react" and orig in _REMOTION_RUNTIME_APIS:
+                issues.append(
+                    f"[L{ln}] Remotion API {orig!r} must be imported from 'remotion', not 'react'."
+                )
+                react_misimported = True
+            elif spec == "remotion" and orig:
+                remotion_imported.add(orig)
+    # Flag used Remotion hooks/components omitted from `import { ... } from 'remotion'`.
+    usage_checks = (
+        ("useCurrentFrame", re.compile(r"\buseCurrentFrame\s*\(")),
+        ("useVideoConfig", re.compile(r"\buseVideoConfig\s*\(")),
+        ("spring", re.compile(r"\bspring\s*\(")),
+        ("interpolate", re.compile(r"\binterpolate\s*\(")),
+        ("Sequence", re.compile(r"<Sequence\b")),
+    )
+    for sym, pat in usage_checks:
+        if sym in remotion_imported:
+            continue
+        for um in pat.finditer(cleaned):
+            if mask[um.start()]:
+                continue
+            ln = _line_no(cleaned, um.start())
+            issues.append(
+                f"[L{ln}] Remotion API {sym!r} is used without being imported from 'remotion'."
+            )
+            missing_remotion.append(sym)
+            break
+    # Reject local SceneInputProps redefinitions that shadow `./kit`'s canonical prop types.
+    for sm in _LOCAL_SCENE_PROPS_RE.finditer(cleaned):
+        if mask[sm.start()]:
+            continue
+        ln = _line_no(cleaned, sm.start())
+        issues.append(
+            f"[L{ln}] Do not redefine SceneInputProps locally; import it via "
+            "`import type { SceneInputProps } from './kit';`."
+        )
+        fix_hints.append(
+            "Remove local SceneInputProps interface/type and use "
+            "`import type { SceneInputProps } from './kit';`."
+        )
+        break
+    if react_misimported or missing_remotion:
+        needed = ", ".join(sorted(set(missing_remotion) | {"Sequence", "useCurrentFrame"}))
+        fix_hints.append(
+            f"Import Remotion APIs from 'remotion' (NEVER 'react'): "
+            f"`import {{ {needed} }} from 'remotion';`."
+        )
+
+
 # Public entry point invoked inside `remotion_coder/tools.py:check_remotion_source`.
 def lint_remotion_motion(source_code: str) -> MotionLintResult:
     """Run high-precision motion-quality checks on candidate Remotion TSX source.
@@ -425,6 +518,9 @@ def lint_remotion_motion(source_code: str) -> MotionLintResult:
 
     # 3. Require beatDurationInFrames on every <StageFrame> inside <Sequence>.
     _check_stage_frame_beat_duration(cleaned, mask, issues, fix_hints)
+
+    # 4. Verify Remotion hooks/components are imported from 'remotion', not 'react'.
+    _check_remotion_hook_imports(cleaned, mask, issues, fix_hints)
 
     return MotionLintResult(
         issues=tuple(dict.fromkeys(issues)),

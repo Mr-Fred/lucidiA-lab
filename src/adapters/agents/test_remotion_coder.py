@@ -1023,6 +1023,35 @@ def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
     assert any("beatDurationInFrames" in iss for iss in res_nodur["issues"])
     assert any("beatDurationInFrames" in h for h in res_nodur["fix_hints"])
 
+    # (c2) Catch Remotion hooks mis-imported from 'react', omitted hooks, and local SceneInputProps.
+    wrong_react_tsx = omitted_flow.replace(
+        "import React from 'react';\nimport { Sequence, useCurrentFrame } from 'remotion';",
+        "import React, { useCurrentFrame } from 'react';\nimport { Sequence } from 'remotion';",
+    )
+    res_wrong_react = check_remotion_source(wrong_react_tsx, allowed)
+    assert res_wrong_react["ok"] is False and res_wrong_react["error_type"] == "LINT_FAILED"
+    assert any("not 'react'" in iss for iss in res_wrong_react["issues"])
+    assert any("NEVER 'react'" in h for h in res_wrong_react["fix_hints"])
+
+    missing_hook_tsx = omitted_flow.replace(
+        "import { Sequence, useCurrentFrame } from 'remotion';",
+        "import { Sequence } from 'remotion';",
+    )
+    res_missing_hook = check_remotion_source(missing_hook_tsx, allowed)
+    assert res_missing_hook["ok"] is False and res_missing_hook["error_type"] == "LINT_FAILED"
+    assert any(
+        "without being imported from 'remotion'" in iss for iss in res_missing_hook["issues"]
+    )
+
+    redef_props_tsx = omitted_flow.replace(
+        "import type { SceneInputProps } from './kit';",
+        "interface SceneInputProps { alignment: any; fps: number; palette: any; strings: any; "
+        "aspectProfile: any; direction: any; fontFamily: string; attributionFooter: string; }",
+    )
+    res_redef = check_remotion_source(redef_props_tsx, allowed)
+    assert res_redef["ok"] is False and res_redef["error_type"] == "LINT_FAILED"
+    assert any("Do not redefine SceneInputProps" in iss for iss in res_redef["issues"])
+
     # (d) Remotion kit invariants: 15-export lock, internal BeatDurationContext, StageFrame props.
     kit_dir = _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit"
     index_ts = (kit_dir / "index.ts").read_text(encoding="utf-8")

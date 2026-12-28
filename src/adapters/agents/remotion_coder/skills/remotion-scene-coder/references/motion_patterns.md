@@ -51,3 +51,4 @@ Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late
 | `Trigonometric wobble Math.sin/Math.cos` | Replace `Math.sin`/`Math.cos` with `spring()` or `interpolate()`. |
 | `Clustered literal cueFrames` | Compute `cueFrames` via `clock.wordFrameInBeat(...)` or omit `cueFrames` on `FlowDiagram`/`FeatureGrid` to auto-distribute. |
 | `<StageFrame> inside <Sequence> is missing beatDurationInFrames` | Pass `beatDurationInFrames={b.durationInFrames}` matching `<Sequence durationInFrames={...}>`. |
+| `Remotion API '...' must be imported from 'remotion'` | Move `useCurrentFrame`/`Sequence`/`spring`/`interpolate` into `import { ... } from 'remotion';` (never `'react'`). |
