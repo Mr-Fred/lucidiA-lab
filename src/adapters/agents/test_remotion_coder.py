@@ -1073,3 +1073,42 @@ def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
     comp_tsx = (kit_dir / "components.tsx").read_text(encoding="utf-8")
     assert "BeatDurationContext" in comp_tsx and "computeBeatStagger" in comp_tsx
     assert 'dir="ltr"' in comp_tsx and "scaleX(-1)" in comp_tsx
+
+
+# PR #41 ratchet: catch missing ./kit helper imports and unresolved raw props.palette.
+def test_pr41_motion_lint_rejects_missing_kit_imports_and_raw_palette() -> None:
+    """Reject omitted createBeatClock/createStringLookup imports and raw props.palette."""
+    # Reproduce live qwen3-coder defect: unimported helpers + raw string palette passed to JSX.
+    bad_src = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { HeroCallout, StageFrame } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = props.palette;\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1_intro_hook');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} progress={clock.progressAtFrame(frame)} "
+        "beatDurationInFrames={b1.durationInFrames} isOpeningBeat={true}>\n"
+        "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+        "title={t('b1_title')} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    res = check_remotion_source(bad_src, ("b1_title",))
+    # Both omitted ./kit helpers and raw props.palette must be rejected before Remotion runs.
+    assert res["ok"] is False
+    issues_txt = " ".join(res["issues"])
+    hints_txt = " ".join(res["fix_hints"])
+    assert "createBeatClock" in issues_txt
+    assert "createStringLookup" in issues_txt
+    assert "resolvePalette(props.palette)" in issues_txt
+    assert "resolvePalette(props.palette)" in hints_txt
+    assert "from './kit'" in hints_txt

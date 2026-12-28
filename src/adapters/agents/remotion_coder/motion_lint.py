@@ -33,6 +33,27 @@ _IMPORT_STMT_RE = re.compile(
 )
 _BRACES_RE = re.compile(r"\{([^{}]*)\}")
 _LOCAL_SCENE_PROPS_RE = re.compile(r"\b(?:interface|type)\s+SceneInputProps\b")
+# Canonical `./kit` helper functions and JSX components checked for missing imports.
+_KIT_HELPER_CALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("resolvePalette", re.compile(r"\bresolvePalette\s*\(")),
+    ("createBeatClock", re.compile(r"\bcreateBeatClock\s*\(")),
+    ("createStringLookup", re.compile(r"\bcreateStringLookup\s*\(")),
+)
+_KIT_JSX_TAGS: tuple[str, ...] = (
+    "StageFrame",
+    "HeroCallout",
+    "FeatureGrid",
+    "FlowDiagram",
+    "ComparisonSplit",
+    "CodeWindow",
+    "MathCard",
+    "MetricBars",
+    "MetricStrip",
+    "IconBadge",
+    "MediaLayer",
+)
+_PALETTE_PROP_RE = re.compile(r"\bpalette\s*=\s*\{")
+_PALETTE_RESOLVED_RE = re.compile(r"\b(?:resolvePalette\s*\(|PALETTES\s*\[)")
 # Maximum literal frame below which >= 3-item cueFrames are considered clustered.
 _CLUSTERED_CUE_MAX_FRAME = 45.0
 
@@ -414,9 +435,11 @@ def _check_remotion_hook_imports(
         fix_hints: Mutable list collecting deduplicated 1-line fix hints.
     """
     remotion_imported: set[str] = set()
+    kit_imported: set[str] = set()
     react_misimported = False
     missing_remotion: list[str] = []
-    # Collect named imports from 'react' and 'remotion' while flagging wrong-module imports.
+    missing_kit: list[str] = []
+    # Collect named imports from 'react', 'remotion', and './kit' while flagging wrong imports.
     for match in _IMPORT_STMT_RE.finditer(cleaned):
         if mask[match.start()]:
             continue
@@ -439,6 +462,8 @@ def _check_remotion_hook_imports(
                 react_misimported = True
             elif spec == "remotion" and orig:
                 remotion_imported.add(orig)
+            elif spec == "./kit" and orig:
+                kit_imported.add(orig)
     # Flag used Remotion hooks/components omitted from `import { ... } from 'remotion'`.
     usage_checks = (
         ("useCurrentFrame", re.compile(r"\buseCurrentFrame\s*\(")),
@@ -473,6 +498,47 @@ def _check_remotion_hook_imports(
             "`import type { SceneInputProps } from './kit';`."
         )
         break
+    # Flag used `./kit` helpers or JSX components omitted from `import { ... } from './kit'`.
+    for sym, pat in _KIT_HELPER_CALLS:
+        if sym in kit_imported:
+            continue
+        for um in pat.finditer(cleaned):
+            if mask[um.start()]:
+                continue
+            ln = _line_no(cleaned, um.start())
+            issues.append(f"[L{ln}] Kit helper {sym!r} is used without importing from './kit'.")
+            missing_kit.append(sym)
+            break
+    for tag in _KIT_JSX_TAGS:
+        if tag in kit_imported:
+            continue
+        for um in re.finditer(rf"<{tag}\b", cleaned):
+            if mask[um.start()]:
+                continue
+            ln = _line_no(cleaned, um.start())
+            issues.append(f"[L{ln}] Kit component {tag!r} is used without importing from './kit'.")
+            missing_kit.append(tag)
+            break
+    # Require resolvePalette(props.palette) whenever JSX passes palette={...} to kit components.
+    if not any(not mask[m.start()] for m in _PALETTE_RESOLVED_RE.finditer(cleaned)):
+        for pm in _PALETTE_PROP_RE.finditer(cleaned):
+            if mask[pm.start()]:
+                continue
+            ln = _line_no(cleaned, pm.start())
+            issues.append(
+                f"[L{ln}] Raw palette prop passed without resolvePalette(props.palette); "
+                "props.palette is a palette ID string, not a LucidiaPalette object."
+            )
+            fix_hints.append(
+                "Import resolvePalette from './kit' and call "
+                "`const palette = resolvePalette(props.palette);` before passing palette={palette}."
+            )
+            break
+    if missing_kit:
+        kit_needed = ", ".join(sorted(set(missing_kit)))
+        fix_hints.append(
+            f"Import missing kit exports from './kit': `import {{ {kit_needed} }} from './kit';`."
+        )
     if react_misimported or missing_remotion:
         needed = ", ".join(sorted(set(missing_remotion) | {"Sequence", "useCurrentFrame"}))
         fix_hints.append(
