@@ -2,6 +2,20 @@
 
 Authoritative keyword and positional signatures matching `lucidia_manim_kit.__all__`.
 
+## Standard Manim Imports & Sandbox Boundaries
+
+Recommended skeleton imports for clean-room scenes:
+
+```python
+from manim import Arrow, Circle, Create, DOWN, FadeIn, FadeOut, Group, LEFT, Line
+from manim import MovingCameraScene, ORIGIN, Rectangle, RIGHT, RoundedRectangle
+from manim import Scene, UP, VDict, Write
+```
+
+- **Allowed scene bases:** `Scene` and `MovingCameraScene` only — `ThreeDScene`, `MultiCamera`, and freehand `always_redraw` lambdas are forbidden (all camera/cue choreography lives in `CameraStage`).
+- **Containers & text:** Use `Group(...)` (never `VGroup(...)`) and `safe_text(...)` / `markup_highlight(...)` with both `layout=layout` and `font_profile=font` (never raw `Text(...)` in workspace scenes).
+- **Transitions:** Never pass `self.mobjects` into `FadeOut(...)` or call `self.play()` with empty animations; synchronize beats with `stage.hold_until(...)`.
+
 ## Palette Presets
 
 - `EDITORIAL_LIGHT`: Warm light-mode `LucidiaPalette` (`#FAF7F2` paper backdrop, `#1E293B` ink, `#FFFFFF`/`#F3EFE6` card surfaces, `#2563EB` cobalt primary accent, `code_formatter_style="monokai"`).

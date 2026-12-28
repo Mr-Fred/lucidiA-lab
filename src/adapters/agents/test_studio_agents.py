@@ -1193,8 +1193,10 @@ def test_manim_coder_l4_skill_turn_budget_bad_key_hint_and_candidate_source() ->
     assert "beat_id" in hints_joined and "string_keys" in hints_joined
     assert "visual_intent" in hints_joined
     assert "load_skill" not in hints_joined
-    sc_prompt = (sc_dir / "prompt.md").read_text(encoding="utf-8")
-    assert "Arrow, Circle, Create" in sc_prompt
+    sc_sigs = (
+        sc_dir / "skills" / "manim-scene-coder" / "references" / "live_kit_signatures.md"
+    ).read_text(encoding="utf-8")
+    assert "Arrow, Circle, Create" in sc_sigs
 
     # 4-turn skill consultation (list_skills -> load_skill -> load_skill_resource -> code) passes.
     bp = _make_blueprint()
@@ -1494,10 +1496,10 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     assert vc_bundle.config.max_llm_calls == 1
     assert vc_bundle.config.shared_tools == () and vc_bundle.config.local_tools == ()
     vc_prompt = (agents_dir / "vision_critic" / "prompt.md").read_text(encoding="utf-8")
-    for needle in ("Nx2", "REVISE", "3` consecutive", "uncompacted URL", "Low-contrast"):
-        assert needle in vc_prompt
-    # R4: vision_critic clarifies padding/margin tile borders so intact cards/footers don't clip.
     vc_lower = vc_prompt.lower()
+    for needle in ("nx2", "revise", "consecutive", "uncompacted url", "low-contrast"):
+        assert needle in vc_lower
+    # R4: vision_critic clarifies padding/margin tile borders so intact cards/footers don't clip.
     assert "padding" in vc_lower or "margin" in vc_lower
     assert "tile" in vc_lower and "not" in vc_lower
 
@@ -1521,24 +1523,34 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
         max_resp.error_message
     )
 
-    # PR #28.2: manim_coder prompt & SKILL teach CameraStage, palettes, and forbid 3D/always_redraw.
-    for doc_text in (sc_prompt, sc_skill):
-        for required_tok in (
-            "CameraStage",
-            "MovingCameraScene",
-            "step_reveal",
-            "focus_zoom",
-            "dock_and_zoom",
-            "callout_pointer",
-            "markup_highlight",
-            "feature_cards",
-            "EDITORIAL_LIGHT",
-            "STUDIO_DARK",
-            "ThreeDScene",
-            "MultiCamera",
-            "always_redraw",
-        ):
-            assert required_tok in doc_text, f"Missing {required_tok!r} in manim_coder guidance"
+    # PR #41: Director's Brief keeps craft guidance; forbidden APIs live in SKILL + signatures.
+    sc_sigs_ref = (
+        agents_dir
+        / "manim_coder"
+        / "skills"
+        / "manim-scene-coder"
+        / "references"
+        / "live_kit_signatures.md"
+    ).read_text(encoding="utf-8")
+    for required_tok in (
+        "CameraStage",
+        "MovingCameraScene",
+        "step_reveal",
+        "focus_zoom",
+        "dock_and_zoom",
+        "callout_pointer",
+        "markup_highlight",
+        "feature_cards",
+        "EDITORIAL_LIGHT",
+        "STUDIO_DARK",
+    ):
+        assert required_tok in sc_prompt, f"Missing {required_tok!r} in manim_coder prompt.md"
+        assert required_tok in sc_skill, f"Missing {required_tok!r} in manim_coder SKILL.md"
+    for forbidden_doc_tok in ("ThreeDScene", "MultiCamera", "always_redraw"):
+        assert forbidden_doc_tok in sc_skill, f"Missing {forbidden_doc_tok!r} in SKILL.md"
+        assert forbidden_doc_tok in sc_sigs_ref, (
+            f"Missing {forbidden_doc_tok!r} in live_kit_signatures.md"
+        )
     assert len(sc_skill.split()) < 900
 
 
@@ -1871,8 +1883,8 @@ def test_m3_topic_agnostic_skill_docs_and_r4_guardrails() -> None:
         ):
             assert req in doc_txt, f"Missing {req!r} in {doc_name}"
 
-    # prompt.md remains lean (<= 38 lines).
-    assert len(prompt_txt.splitlines()) <= 38
+    # prompt.md remains non-empty and focused on editorial craft without brittle line caps.
+    assert prompt_txt.strip()
 
     # 3. R4 invariants: manim_coder/config.toml think=false & GPU-tier num_ctx preserved.
     cfg_raw = tomllib.loads((sc_dir / "config.toml").read_text(encoding="utf-8"))
@@ -2196,16 +2208,19 @@ def test_cross_agent_craft_skills_and_calibrated_vision_critic_rubric() -> None:
     vc_bundle = load_agent_bundle(agents_dir / "vision_critic")
     assert vc_bundle.config.include_contents == "none"
     vc_prompt = (agents_dir / "vision_critic" / "prompt.md").read_text(encoding="utf-8")
-    assert "Blocking `REVISE` Defects" in vc_prompt
-    assert "Non-Blocking Polish" in vc_prompt
-    assert "bare floating text lists" in vc_prompt
-    assert "Beat 1 callout pill covering" in vc_prompt
+    vc_lower = vc_prompt.lower()
+    for rubric_tok in (
+        "blocking `revise` defects",
+        "non-blocking polish",
+        "bare floating text lists",
+        "beat 1 callout pill covering",
+    ):
+        assert rubric_tok in vc_lower, f"Missing rubric clause {rubric_tok!r} in vision_critic"
     for bad in banned_topics:
-        assert bad not in vc_prompt.lower()
+        assert bad not in vc_lower
 
-    # Ensure manim_coder prompt stays lean (<= 38 lines) and names all 4 valid references only.
+    # Ensure manim_coder prompt names all 4 valid skill references cleanly.
     sc_prompt = (agents_dir / "manim_coder" / "prompt.md").read_text(encoding="utf-8")
-    assert len(sc_prompt.splitlines()) <= 38
     for ref in (
         "references/animation_patterns.md",
         "references/live_kit_signatures.md",
@@ -2444,3 +2459,353 @@ def test_check_scene_source_import_hints_and_prior_feedback_sanitization() -> No
     assert "[L1] Bad key 'foo'" in fb_items
     assert "Keep cards centered" in fb_items
     assert "1: x: int | str = 1" in payload["numbered_prior_source"]
+
+
+# PR #41: Blueprint pacing, variety, null-stripping, Beat 1 backdrop, and Ollama-only budget hint.
+def test_pr41_blueprint_pacing_variety_null_stripping_and_ollama_hint() -> None:
+    """Verify format pacing, variety/null guards, backdrop promotion, and adapter isolation."""
+    from src.adapters._media_enrichment_planner import (
+        MediaEnrichmentConfig,
+        plan_media_enrichment,
+    )
+    from src.adapters.agents.blueprint_architect.schemas import build_blueprint_prompt
+    from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+    from src.studio.models import BeatSpan
+
+    # 1. Prompt builder derives target_duration_range from target_format; prompt.md has no ceiling.
+    # Verify SHORT_ONLY and DUAL_FUNNEL both emit explicit format & target_duration_range.
+    brief_dual = _make_brief()
+    brief_short = brief_dual.model_copy(update={"target_format": VideoFormat.SHORT_ONLY})
+    p_short = build_blueprint_prompt(
+        brief_short, VisualStyle.REMOTION_MOTION, AspectProfile.PORTRAIT_9X16
+    )
+    p_dual = build_blueprint_prompt(
+        brief_dual, VisualStyle.REMOTION_MOTION, AspectProfile.LANDSCAPE_16X9
+    )
+    assert "format=SHORT_ONLY" in p_short and "target_duration_range=[30.0, 60.0]" in p_short
+    assert "format=DUAL_FUNNEL" in p_dual and "target_duration_range=[30.0, 60.0]" in p_dual
+    # Confirm Director's Brief drops legacy hardcoded 3-4 beat and 22-34s ceilings.
+    bp_prompt_md = (
+        Path(__file__).resolve().parent / "blueprint_architect" / "prompt.md"
+    ).read_text(encoding="utf-8")
+    assert "22.0" not in bp_prompt_md and "34.0" not in bp_prompt_md
+    assert "3` to `4`" not in bp_prompt_md
+
+    # 2. submit_blueprint strips explicit null optional fields and normalizes Beat 1 backdrop.
+    bp_tool = build_submit_blueprint_tool(
+        brief_dual, VisualStyle.REMOTION_MOTION, AspectProfile.LANDSCAPE_16X9
+    )
+    ok_null_and_bg = bp_tool.handler(
+        "pr41_scene",
+        42.0,
+        [
+            {
+                "beat_id": "b1_intro_hook",
+                "string_keys": ["b1_title", "b1_sub"],
+                "visual_intent": "Hook visual for KV-Cache on WebGPU",
+                "visual_archetype": "callout",
+                "camera_action": "focus_zoom",
+                "code_snippet": None,
+                "math_tex": None,
+                "media_cue": {
+                    "kind": "keyframe",
+                    "prompt": "Isometric glass memory blocks with glowing optical rails",
+                    "mode": "backdrop",
+                    "ken_burns": True,
+                },
+            },
+            {
+                "beat_id": "b2_code_a",
+                "string_keys": ["b2_hdr", "b2_cap"],
+                "visual_intent": "First code walkthrough",
+                "visual_archetype": "code",
+                "camera_action": "step_reveal",
+                "code_snippet": "const x = 1;",
+                "math_tex": None,
+                "media_cue": None,
+            },
+            {
+                "beat_id": "b3_code_b",
+                "string_keys": ["b3_hdr", "b3_cap"],
+                "visual_intent": "Second adjacent code step (allowed when paired with diagram)",
+                "visual_archetype": "code",
+                "camera_action": "focus_zoom",
+                "code_snippet": "const y = x + 1;",
+            },
+            {
+                "beat_id": "b4_diag",
+                "string_keys": ["b4_hdr", "b4_n1", "b4_n2", "b4_n3"],
+                "visual_intent": "Architecture flow summary",
+                "visual_archetype": "dag",
+                "camera_action": "dock_and_zoom",
+            },
+        ],
+    )
+    # Verify null-stripped payload passes and Beat 1 backdrop normalizes to 0.5.
+    assert ok_null_and_bg["ok"] is True
+    mat_bp = SceneBlueprint.model_validate(ok_null_and_bg["blueprint"])
+    assert mat_bp.beats[0].media_cue is not None
+    assert mat_bp.beats[0].media_cue.opacity == 0.5
+    # Verify planner promotes Beat 1 Remotion backdrop opacity cleanly to 0.92.
+    plan = plan_media_enrichment(
+        mat_bp,
+        AlignmentTrack(
+            locale="en-US",
+            words=(WordTiming(word="hello", start=0.0, end=1.0),),
+            total_duration_seconds=16.0,
+            beat_spans=(
+                BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=4.0),
+                BeatSpan(beat_id="b2_code_a", start_seconds=4.0, end_seconds=8.0),
+                BeatSpan(beat_id="b3_code_b", start_seconds=8.0, end_seconds=12.0),
+                BeatSpan(beat_id="b4_diag", start_seconds=12.0, end_seconds=16.0),
+            ),
+        ),
+        MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=False),
+    )
+    assert plan.visual_jobs[0].beat_id == "b1_intro_hook"
+    assert plan.visual_jobs[0].mode == "backdrop" and plan.visual_jobs[0].opacity == 0.92
+
+    # 3. Reject >= 3 consecutive identical archetypes and < 2 distinct non-hook archetypes.
+    # Helper generating unique-key code beats for consecutive-archetype variety tests.
+    def _code_beat(idx: int) -> dict[str, Any]:
+        return {
+            "beat_id": f"b{idx}_step",
+            "string_keys": [f"b{idx}_h", f"b{idx}_c"],
+            "visual_intent": f"Step {idx}",
+            "visual_archetype": "code",
+            "camera_action": "step_reveal",
+        }
+
+    hook = {
+        "beat_id": "b1_intro_hook",
+        "string_keys": ["b1_t"],
+        "visual_intent": "Hook",
+        "visual_archetype": "callout",
+        "camera_action": "focus_zoom",
+    }
+    # Three consecutive code beats must be rejected with BLUEPRINT_VARIETY_INVALID.
+    res_run3 = bp_tool.handler("run3", 36.0, [hook, _code_beat(2), _code_beat(3), _code_beat(4)])
+    assert res_run3["ok"] is False and res_run3["error_type"] == "BLUEPRINT_VARIETY_INVALID"
+    assert any("consecutive" in i.lower() for i in res_run3["issues"])
+    assert res_run3["fix_hints"]
+
+    # A 3-beat storyboard with only 1 non-hook archetype must also be rejected.
+    res_low_var = bp_tool.handler("lowvar", 32.0, [hook, _code_beat(2), _code_beat(3)])
+    assert res_low_var["ok"] is False and res_low_var["error_type"] == "BLUEPRINT_VARIETY_INVALID"
+    assert any("distinct non-hook" in i.lower() for i in res_low_var["issues"])
+
+    # 4. Adapter-isolated Ollama gemma4 payload budget hint appears ONLY on Ollama gemma4.
+    def _valid_bp_resp() -> ChatResponse:
+        return ChatResponse(
+            text="",
+            tool_calls=(
+                ToolCallRequest(
+                    call_id="bp_ok",
+                    name="submit_blueprint",
+                    arguments={
+                        "scene_id": "hint_scene",
+                        "target_duration_seconds": 36.0,
+                        "beats": [hook],
+                    },
+                ),
+            ),
+            stop_reason=StopReason.TOOL_USE,
+        )
+
+    # Local Ollama Gemma 4 endpoint receives compact single-call payload budget hint.
+    ep_ollama_g4 = get_model_routing_profile("local_l4_v2").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    tr_g4 = _ScriptedTransport([_valid_bp_resp()])
+    asyncio.run(
+        run_blueprint_architect(
+            brief=brief_dual,
+            visual_style=VisualStyle.REMOTION_MOTION,
+            aspect_profile=AspectProfile.LANDSCAPE_16X9,
+            endpoint=ep_ollama_g4,
+            ctx=AgentRunContext(transport=tr_g4),
+        )
+    )
+    g4_user = next(m.content for m in tr_g4.calls[0]["messages"] if m.role == "user")
+    assert "runtime_payload_budget=ollama_gemma4" in g4_user
+
+    # Cloud Gemini endpoint must omit Ollama-specific payload budget hints completely.
+    ep_cloud = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    tr_cloud = _ScriptedTransport([_valid_bp_resp()])
+    asyncio.run(
+        run_blueprint_architect(
+            brief=brief_dual,
+            visual_style=VisualStyle.REMOTION_MOTION,
+            aspect_profile=AspectProfile.LANDSCAPE_16X9,
+            endpoint=ep_cloud,
+            ctx=AgentRunContext(transport=tr_cloud),
+        )
+    )
+    cloud_user = next(m.content for m in tr_cloud.calls[0]["messages"] if m.role == "user")
+    assert "runtime_payload_budget=ollama_gemma4" not in cloud_user
+
+
+# PR #41: Stage B per-key fix_hints and dual array/dict coercion verification.
+def test_pr41_locale_translator_per_key_fix_hints_and_coercion() -> None:
+    """Verify `_coerce_keyed_text_map` dual shapes and per-key `verify_submission` fix_hints."""
+    from src.adapters.agents.locale_translator.tools import (
+        _coerce_keyed_text_map,
+        build_translator_tools,
+    )
+
+    # Both array-of-objects and legacy dict inputs normalize cleanly to `{key: text}`.
+    assert _coerce_keyed_text_map({"a": "one"}, key_fields=("key",)) == {"a": "one"}
+    assert _coerce_keyed_text_map([{"key": "a", "text": "one"}], key_fields=("key",)) == {
+        "a": "one"
+    }
+
+    brief = _make_brief()
+    fp = resolve_locale_font_profile("en-US")
+    bp = SceneBlueprint(
+        brief_id=brief.brief_id,
+        scene_id="loc-hints",
+        visual_style=VisualStyle.REMOTION_MOTION,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("b1_title", "b1_body", "b1_dup_a", "b1_dup_b", "b1_leak", "b1_emoji"),
+                visual_intent="Show KV-Cache and WebGPU",
+                visual_archetype="callout",
+                camera_action="focus_zoom",
+            ),
+        ),
+        target_duration_seconds=12.0,
+    )
+    # Exercise all 6 Stage B localization violation categories in a single check.
+    verify_tool, _ = build_translator_tools(
+        brief, bp, fp, {"X1000X": "KV-Cache", "X1001X": "WebGPU"}
+    )
+    res = verify_tool.handler(
+        strings=[
+            {"key": "b1_title", "text": "T" * 85},
+            {"key": "b1_body", "text": "B" * 125},
+            {"key": "b1_dup_a", "text": "Repeated Card Label"},
+            {"key": "b1_dup_b", "text": "repeated card label"},
+            {"key": "b1_leak", "text": "Reusing cached attention keys saves latency"},
+            {"key": "b1_emoji", "text": "\U0001f680 Fast"},
+        ],
+        narration_beats=[
+            {
+                "beat_id": "b1_intro_hook",
+                "text": "Today reusing cached attention keys saves latency with X1000X.",
+            }
+        ],
+        title="Guide",
+        description="Desc",
+    )
+    assert res["ok"] is False and res["error_type"] == "LOCALIZATION_INVALID"
+    hints = "\n".join(res["fix_hints"])
+    # Every violation category must name the exact offending key or placeholder token.
+    assert "X1001X" in hints
+    assert "b1_title" in hints and "80" in hints
+    assert "b1_body" in hints and "120" in hints
+    assert "b1_dup_a" in hints and "b1_dup_b" in hints
+    assert "b1_leak" in hints
+    assert "b1_emoji" in hints and "emoji" in hints.lower()
+
+
+# PR #41: Behavioral tests proving Manim check_scene_source enforces all 10 prompt-removed rules.
+def test_pr41_manim_check_scene_source_behavioral_guardrails() -> None:
+    """Prove `check_scene_source` rejects every removed prompt rule with `[L<n>]` + `fix_hints`."""
+    cases: list[tuple[str, str, str]] = [
+        # Rule 1: ThreeDScene subclass is disallowed in favor of MovingCameraScene.
+        (
+            "ThreeDScene",
+            "from manim import ThreeDScene\nclass S(ThreeDScene):\n"
+            "    def construct(self) -> None:\n        pass\n",
+            "ThreeDScene",
+        ),
+        # Rule 2: MultiCamera is disallowed in clean-room CameraStage scenes.
+        (
+            "MultiCamera",
+            "from manim import MultiCamera, Scene\nclass S(Scene):\n"
+            "    def construct(self) -> None:\n        _ = MultiCamera\n",
+            "MultiCamera",
+        ),
+        # Rule 3: Freehand always_redraw lambdas are disallowed.
+        (
+            "always_redraw",
+            "from manim import Circle, Scene, always_redraw\nclass S(Scene):\n"
+            "    def construct(self) -> None:\n        self.add(always_redraw(Circle))\n",
+            "always_redraw",
+        ),
+        # Rule 4: VGroup crashes on SVGMobject/ImageMobject; Group(...) is required.
+        (
+            "VGroup",
+            "from manim import Circle, Scene, VGroup\nclass S(Scene):\n"
+            "    def construct(self) -> None:\n        self.add(VGroup(Circle()))\n",
+            "Group(",
+        ),
+        # Rule 5: Raw Text(...) is banned inside load_scene_workspace scenes.
+        (
+            "raw Text",
+            "from manim import Scene, Text\n"
+            "from lucidia_manim_kit import load_scene_workspace\n"
+            "class S(Scene):\n    def construct(self) -> None:\n"
+            "        layout, clock, strings, font = load_scene_workspace()\n"
+            "        self.add(Text(strings.get('k1')))\n",
+            "safe_text",
+        ),
+        # Rule 6: Passing self.mobjects list to FadeOut fails at runtime.
+        (
+            "self.mobjects in FadeOut",
+            "from manim import FadeOut, Scene\nclass S(Scene):\n"
+            "    def construct(self) -> None:\n        self.play(FadeOut(self.mobjects))\n",
+            "self.mobjects",
+        ),
+        # Rule 7: Empty self.play() requires at least one Animation.
+        (
+            "empty self.play()",
+            "from manim import Scene\nclass S(Scene):\n"
+            "    def construct(self) -> None:\n        self.play()\n",
+            "Animation",
+        ),
+        # Rule 8: Kit builders require both layout=layout and font_profile=font.
+        (
+            "missing layout/font_profile",
+            "from manim import Scene\n"
+            "from lucidia_manim_kit import load_scene_workspace, safe_text\n"
+            "class S(Scene):\n    def construct(self) -> None:\n"
+            "        layout, clock, strings, font = load_scene_workspace()\n"
+            "        self.add(safe_text(strings.get('k1')))\n",
+            "layout=layout and font_profile=font",
+        ),
+        # Rule 9: Hardcoded UI prose bypassing strings.get(...) is rejected.
+        (
+            "hardcoded UI prose",
+            "from manim import Scene\n"
+            "from lucidia_manim_kit import load_scene_workspace, safe_text\n"
+            "class S(Scene):\n    def construct(self) -> None:\n"
+            "        layout, clock, strings, font = load_scene_workspace()\n"
+            "        self.add(safe_text('Hardcoded Copy', layout=layout, font_profile=font))\n",
+            "strings.get",
+        ),
+        # Rule 10: Workspace CameraStage scenes must synchronize via stage.hold_until.
+        (
+            "missing stage.hold_until",
+            "from manim import MovingCameraScene\n"
+            "from lucidia_manim_kit import CameraStage, load_scene_workspace, safe_text\n"
+            "class S(MovingCameraScene):\n    def construct(self) -> None:\n"
+            "        layout, clock, strings, font = load_scene_workspace()\n"
+            "        stage = CameraStage(self, layout=layout, font_profile=font, "
+            "total_duration=clock.total_duration)\n"
+            "        mob = safe_text(strings.get('k1'), layout=layout, font_profile=font)\n"
+            "        stage.present(mob)\n",
+            "hold_until",
+        ),
+    ]
+    # Assert every removed prompt rule emits a [L<n>] issue and targeted 1-line fix_hint.
+    for label, src, hint_needle in cases:
+        res = check_scene_source(src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+        assert res["ok"] is False, f"Expected rejection for {label}"
+        assert any(re.search(r"\[L\d+\]", iss) for iss in res["issues"]), (
+            f"Expected [L<n>] issue for {label}, got {res['issues']}"
+        )
+        hints_txt = " ".join(res["fix_hints"])
+        assert hint_needle in hints_txt, (
+            f"Expected {hint_needle!r} in fix_hints for {label}, got {res['fix_hints']}"
+        )

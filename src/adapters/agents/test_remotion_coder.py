@@ -949,3 +949,92 @@ def test_adk_e2e_remotion_9x16_shorts(tmp_path: Path) -> None:
     assert set(runner.aspect_profiles_rendered) == {"PORTRAIT_9X16"}
     saved = set(asyncio.run(artifacts.list_artifacts(session_id=final_res.session_id)))
     assert {"fr-FR/scene.tsx", "fr-FR/final.mp4"} <= saved
+
+
+# 9. PR #41: Behavioral motion_lint checks and Remotion kit runtime contract verification.
+def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
+    """Verify motion_lint checks (wobble, clustered cues, beatDurationInFrames) & kit contracts."""
+    from src.adapters.agents.remotion_coder.motion_lint import lint_remotion_motion
+
+    allowed = ("b1_t", "b1_s", "b2_h", "n1", "n2", "n3")
+
+    # (a) Math.sin / Math.cos wobble is rejected outside strings/comments with [L<n>] + hint.
+    wobble_tsx = _VALID_TWO_BEAT_TSX.replace(
+        "const progress = clock.progressAtFrame(frame);",
+        "const progress = clock.progressAtFrame(frame);\n  const w = Math.sin(frame / 10);",
+    )
+    res_wobble = check_remotion_source(
+        wobble_tsx, ("b1_title", "b1_sub", "b2_hdr", "b2_n1", "b2_b1", "b2_n2", "b2_b2")
+    )
+    assert res_wobble["ok"] is False and res_wobble["error_type"] == "LINT_FAILED"
+    assert any("Math.sin(" in iss and "[L" in iss for iss in res_wobble["issues"])
+    assert any("spring()" in h for h in res_wobble["fix_hints"])
+
+    # Comments and string literals mentioning Math.sin must NOT cause false positives.
+    comment_ok = _VALID_TWO_BEAT_TSX.replace(
+        "const progress = clock.progressAtFrame(frame);",
+        "// Avoid Math.sin(frame) wobble\n  const progress = clock.progressAtFrame(frame);",
+    )
+    assert lint_remotion_motion(comment_ok).issues == ()
+
+    # (b) Clustered literal cueFrames (< 45) on >= 3-item FlowDiagram / FeatureGrid is rejected.
+    clustered_flow = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { FlowDiagram, StageFrame, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b2 = clock.beatWindow('b2_flow');\n"
+        "  return (\n"
+        "    <Sequence from={b2.from} durationInFrames={b2.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} header={t('b2_h')} "
+        "progress={clock.progressAtFrame(frame)} attributionFooter={props.attributionFooter} "
+        "beatDurationInFrames={b2.durationInFrames}>\n"
+        "        <FlowDiagram palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} cueFrames={[0, 15, 30]} "
+        "nodes={[{ id: 'a', label: t('n1') }, { id: 'b', label: t('n2') }, "
+        "{ id: 'c', label: t('n3') }]} edges={[['a', 'b'], ['b', 'c']]} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    res_cluster = check_remotion_source(clustered_flow, allowed)
+    assert res_cluster["ok"] is False and res_cluster["error_type"] == "LINT_FAILED"
+    assert any("Clustered literal cueFrames" in iss for iss in res_cluster["issues"])
+    assert any("wordFrameInBeat" in h for h in res_cluster["fix_hints"])
+
+    # Omitting cueFrames (BeatDurationContext auto-distribute) or spreading >= 45 passes cleanly.
+    omitted_flow = clustered_flow.replace("cueFrames={[0, 15, 30]} ", "")
+    spread_flow = clustered_flow.replace("cueFrames={[0, 15, 30]}", "cueFrames={[0, 90, 180]}")
+    assert check_remotion_source(omitted_flow, allowed) == {"ok": True}
+    assert check_remotion_source(spread_flow, allowed) == {"ok": True}
+
+    # (c) Missing beatDurationInFrames on <StageFrame> inside <Sequence> is rejected.
+    no_dur_tsx = omitted_flow.replace("beatDurationInFrames={b2.durationInFrames}", "")
+    res_nodur = check_remotion_source(no_dur_tsx, allowed)
+    assert res_nodur["ok"] is False and res_nodur["error_type"] == "LINT_FAILED"
+    assert any("beatDurationInFrames" in iss for iss in res_nodur["issues"])
+    assert any("beatDurationInFrames" in h for h in res_nodur["fix_hints"])
+
+    # (d) Remotion kit invariants: 15-export lock, internal BeatDurationContext, StageFrame props.
+    kit_dir = _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit"
+    index_ts = (kit_dir / "index.ts").read_text(encoding="utf-8")
+    assert len(REMOTION_KIT_EXPORTS) == 15
+    assert "BeatDurationContext" not in index_ts and "BeatDurationProvider" not in index_ts
+    stage_tsx = (kit_dir / "StageFrame.tsx").read_text(encoding="utf-8")
+    assert "isOpeningBeat?: boolean;" in stage_tsx and "isClosingBeat?: boolean;" in stage_tsx
+    assert "BeatDurationProvider" in stage_tsx
+    assert "left: safe.paddingX" in stage_tsx and "right: safe.paddingX" in stage_tsx
+    assert "left: 0" not in stage_tsx and "right: 0" not in stage_tsx
+    tokens_ts = (kit_dir / "tokens.ts").read_text(encoding="utf-8")
+    assert "overlapFrames = 0" in tokens_ts
+    comp_tsx = (kit_dir / "components.tsx").read_text(encoding="utf-8")
+    assert "BeatDurationContext" in comp_tsx and "computeBeatStagger" in comp_tsx
+    assert 'dir="ltr"' in comp_tsx and "scaleX(-1)" in comp_tsx
