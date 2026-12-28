@@ -28,7 +28,7 @@ export interface StageFrameProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
   readonly direction: ScriptDirection;
-  readonly fontFamily: string;
+  readonly fontFamily?: string;
   readonly header?: string;
   readonly progress: number;
   readonly attributionFooter: string;
@@ -129,7 +129,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
       style={{
         backgroundColor: "transparent",
         color: palette.text_primary,
-        fontFamily,
+        fontFamily: fontFamily || mediaCtx.fontFamily || "Noto Sans, sans-serif",
         overflow: "hidden",
       }}
     >

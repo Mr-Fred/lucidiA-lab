@@ -1063,6 +1063,7 @@ def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
     assert "left: safe.paddingX" in stage_tsx and "right: safe.paddingX" in stage_tsx
     assert "left: 0" not in stage_tsx and "right: 0" not in stage_tsx
     assert "scaledTf" in stage_tsx and "mediaCtx.attributionFooter" in stage_tsx
+    assert "mediaCtx.fontFamily" in stage_tsx
     tokens_ts = (kit_dir / "tokens.ts").read_text(encoding="utf-8")
     # Default beatWindow crossfade overlap scales with fps while toLocalFrame uses exact spans.
     assert "defaultOverlapFrames" in tokens_ts
@@ -1070,6 +1071,7 @@ def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
     assert "beatWindow(beatId, 0)" in tokens_ts
     root_tsx = (kit_dir.parent / "Root.tsx").read_text(encoding="utf-8")
     assert "attributionFooter={props.attributionFooter}" in root_tsx
+    assert "fontFamily={props.fontFamily}" in root_tsx
     comp_tsx = (kit_dir / "components.tsx").read_text(encoding="utf-8")
     assert "BeatDurationContext" in comp_tsx and "computeBeatStagger" in comp_tsx
     assert 'dir="ltr"' in comp_tsx and "scaleX(-1)" in comp_tsx
