@@ -11,8 +11,8 @@ export {
   FlowDiagram,
   HeroCallout,
   MetricBars,
-  MockupFrame,
 } from "./components";
+export { MockupFrame } from "./MockupFrame";
 /** Component prop and item types for motion graphics UI primitives. */
 export type {
   CodeWindowProps,
@@ -25,9 +25,8 @@ export type {
   HeroCalloutProps,
   MetricBarItem,
   MetricBarsProps,
-  MockupFrameProps,
-  MockupVariant,
 } from "./components";
+export type { MockupFrameProps, MockupVariant } from "./MockupFrame";
 
 // Inline SVG Lucide glyph component.
 export { LucideGlyph } from "./icons";

@@ -1198,5 +1198,8 @@ def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
     assert "beatDur * 0.48" in comp_tsx
     assert "0.76" in comp_tsx
     assert "zeroBasedOffset" in comp_tsx
-    assert 'variant === "browser"' in comp_tsx and 'variant === "terminal"' in comp_tsx
-    assert 'variant === "diff"' in comp_tsx
+    mockup_tsx = (
+        _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "MockupFrame.tsx"
+    ).read_text(encoding="utf-8")
+    assert 'variant === "browser"' in mockup_tsx and 'variant === "terminal"' in mockup_tsx
+    assert 'variant === "diff"' in mockup_tsx

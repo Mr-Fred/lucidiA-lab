@@ -310,14 +310,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "api_gateway_node" not in joined
     assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
 
-    # Verify all 11 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    # Verify all 12 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
     kit_root = _REPO_ROOT / "lucidia_remotion_kit"
     ts_files = sorted(
         p
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 11
+    assert len(ts_files) == 12
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
@@ -339,7 +339,8 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert 'dir="ltr"' in comps_ts and 'unicodeBidi: "isolate"' in comps_ts
     assert "scaleX(-1)" in comps_ts
     assert "Math.sin(" not in comps_ts
-    assert "export const MockupFrame" in comps_ts
+    mockup_ts = (_REMOTION_KIT_DIR / "MockupFrame.tsx").read_text(encoding="utf-8")
+    assert "export const MockupFrame" in mockup_ts and "Math.sin(" not in mockup_ts
     assert "leftTone?: ComparisonTone;" in comps_ts and "rightTone?: ComparisonTone;" in comps_ts
     assert "<circle" in comps_ts and "packetX" in comps_ts
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
