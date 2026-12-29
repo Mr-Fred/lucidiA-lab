@@ -2580,3 +2580,24 @@ def test_pr46_scene_linter_accepts_native_media_framing_and_guards_create() -> N
     )
     assert not bad_rpt.passed
     assert any("Create" in issue and "FadeIn" in issue for issue in bad_rpt.issues)
+
+
+# PR #46 ratchet: reject self.play(stage.hold_until(...)) and top-level CameraStage(Scene()).
+def test_pr46_scene_linter_rejects_stage_in_play_and_top_level_camera_stage() -> None:
+    """Catch wrapped stage methods in self.play() and module-level CameraStage(Scene())."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    bad_src = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace\n"
+        "lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "stage = CameraStage(Scene(), layout=lyt, font_profile=fnt, attribution_text='Demo')\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.play(stage.hold_until(clk.total_duration))\n"
+    )
+    rep = lint_scene_candidate(bad_src, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",))
+    joined = "\n".join(rep.issues)
+    assert not rep.passed
+    assert "Initialize CameraStage(self, ...) inside construct(self)" in joined
+    assert "Do NOT wrap stage.hold_until(...) inside self.play(...)" in joined

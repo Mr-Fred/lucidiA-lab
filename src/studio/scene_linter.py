@@ -62,6 +62,11 @@ _LAYOUT_ATTRS = _ws(
 _LIST_REJECTING_ANIMS: frozenset[str] = _ws(
     "FadeOut FadeIn Create Write Uncreate GrowFromCenter Indicate Transform ReplacementTransform"
 )
+# BeatStage/CameraStage methods that play directly and must never be wrapped in self.play().
+_STAGE_DIRECT_METHODS: frozenset[str] = _ws(
+    "present present_with_media hold hold_until clear_beat spotlight animate_flow "
+    "highlight_code_lines spotlight_sequence step_reveal focus_zoom dock_and_zoom morph_beat"
+)
 
 
 # Frozen lint report with line-numbered repair formatting for SceneCoder retries.
@@ -583,6 +588,15 @@ class _SceneAstChecker:
                     self._err(call.lineno, f"Invalid call to {orig}{sig}: {err}")
             if fn == "Text" and "load_scene_workspace" in self.kit_aliases.values():
                 self._err(call.lineno, "Forbidden raw Text(...) with load_scene_workspace.")
+            # Require BeatStage/CameraStage initialization inside construct(self) with `self`.
+            if orig in {"BeatStage", "CameraStage"}:
+                sc_arg = _call_arg(call, 0, "scene")
+                if not self._in_scene or isinstance(sc_arg, ast.Call):
+                    self._err(
+                        call.lineno,
+                        f"Initialize {orig}(self, ...) inside construct(self) with `self`, "
+                        "never at module top level or with Scene().",
+                    )
             # Reject direct-to-Group Create/Write and unguarded list splats on animations.
             if fn in {"Create", "Write"} and call.args and self._is_group_expr(call.args[0]):
                 self._err(call.lineno, f"{fn}(...) only works on VMobjects; use FadeIn(...).")
@@ -674,6 +688,16 @@ class _SceneAstChecker:
                     self._err(
                         call.lineno, "Unguarded self.play(*[...self.mobjects]) fails if empty."
                     )
+            elif (
+                isinstance(arg, ast.Call)
+                and isinstance(arg.func, ast.Attribute)
+                and arg.func.attr in _STAGE_DIRECT_METHODS
+            ):
+                self._err(
+                    call.lineno,
+                    f"Do NOT wrap stage.{arg.func.attr}(...) inside self.play(...); "
+                    "call stage methods directly as standalone statements.",
+                )
 
 
 # Public entry point combining `static_guard` and deterministic AST/signature scene lint.
