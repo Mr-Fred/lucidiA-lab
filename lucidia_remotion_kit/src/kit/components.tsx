@@ -16,6 +16,8 @@ import {
   isBracketSpotlight,
   isDarkPalette,
   resolveCascadeEntry,
+  resolveIconPopScale,
+  resolveSpotlightProgress,
   springConfigForTier,
 } from "./motionPresets";
 import { BeatDurationContext, EnergyTierContext, SplitPaneContext } from "./MediaLayer";
@@ -48,117 +50,6 @@ export function activeIndexForFrame(
   }
   return idx;
 }
-
-/** Props for `HeroCallout`. */
-export interface HeroCalloutProps {
-  readonly palette: LucidiaPalette;
-  readonly aspectProfile: AspectProfile;
-  readonly title: string;
-  readonly subtitle?: string;
-  readonly icon?: LucideIconName;
-  readonly badge?: string;
-}
-
-/** Translucent opening hero card letting outer backdrop artwork frame the headline cleanly. */
-export const HeroCallout: React.FC<HeroCalloutProps> = ({
-  palette,
-  aspectProfile,
-  title,
-  subtitle,
-  icon = "cpu",
-  badge,
-}) => {
-  const frame = useCurrentFrame();
-  const { fps, width, height } = useVideoConfig();
-  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
-  // Crisp spring entrance with zero ambient sine wobble.
-  const enter = spring({ frame, fps, config: { damping: 16, stiffness: 120 } });
-  const scale = interpolate(enter, [0, 1], [0.94, 1]);
-  const isEditorialLight =
-    palette.name === "editorial_light" ||
-    palette.background.toUpperCase() === "#FAF7F2";
-  // Translucent card lets vivid Beat 1 margin artwork peek around the frame.
-  const cardBg = isEditorialLight
-    ? "rgba(255, 255, 255, 0.88)"
-    : "rgba(15, 23, 42, 0.86)";
-
-  return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        alignItems: "center",
-        alignSelf: "center",
-        textAlign: "center",
-        width: "100%",
-        maxWidth: isPortrait ? 900 : 1120,
-        boxSizing: "border-box",
-        gap: isPortrait ? 28 : 24,
-        padding: isPortrait ? 44 : 56,
-        backgroundColor: cardBg,
-        border: `2px solid ${palette.border}`,
-        borderRadius: 28,
-        boxShadow: "0 20px 54px rgba(15, 23, 42, 0.14)",
-        opacity: enter,
-        transform: `scale(${scale})`,
-      }}
-    >
-      <div
-        style={{
-          width: isPortrait ? 96 : 104,
-          height: isPortrait ? 96 : 104,
-          borderRadius: 24,
-          backgroundColor: palette.surface_alt,
-          border: `2px solid ${palette.accent_primary}`,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <LucideGlyph name={icon} color={palette.accent_primary} size={isPortrait ? 48 : 54} />
-      </div>
-      {badge ? (
-        <span
-          style={{
-            padding: "8px 20px",
-            borderRadius: 999,
-            backgroundColor: palette.surface_alt,
-            color: palette.accent_primary,
-            fontSize: isPortrait ? 22 : 20,
-            fontWeight: 700,
-            letterSpacing: 0.4,
-          }}
-        >
-          {badge}
-        </span>
-      ) : null}
-      <div
-        style={{
-          fontSize: isPortrait ? 58 : 64,
-          fontWeight: 800,
-          lineHeight: 1.1,
-          letterSpacing: -1.1,
-          color: palette.text_primary,
-          maxWidth: isPortrait ? 820 : 980,
-        }}
-      >
-        {title}
-      </div>
-      {subtitle ? (
-        <div
-          style={{
-            fontSize: isPortrait ? 30 : 31,
-            lineHeight: 1.38,
-            color: palette.text_secondary,
-            maxWidth: isPortrait ? 780 : 920,
-          }}
-        >
-          {subtitle}
-        </div>
-      ) : null}
-    </div>
-  );
-};
 
 /** Single node descriptor rendered by `FlowDiagram`. */
 export interface FlowNode {
@@ -282,7 +173,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
                 minHeight: compactSplit ? 84 : isPortrait ? 116 : 168,
                 padding: compactSplit ? "16px 24px" : isPortrait ? "24px 28px" : "28px 24px",
                 borderRadius: 20,
-                backgroundColor: palette.surface,
+                backgroundColor: isCurrent && !dark ? "#EFF6FF" : palette.surface,
                 border: `3px solid ${isCurrent ? palette.accent_primary : palette.border}`,
                 boxShadow: isCurrent
                   ? dark
@@ -309,11 +200,18 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
                 isDark={dark}
               />
               {node.icon ? (
-                <LucideGlyph
-                  name={node.icon}
-                  color={isCurrent ? palette.accent_primary : palette.text_secondary}
-                  size={compactSplit ? 32 : isPortrait ? 38 : 42}
-                />
+                <span
+                  style={{
+                    display: "inline-flex",
+                    transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: cue, isActive: isCurrent, energyTier }).toFixed(3)})`,
+                  }}
+                >
+                  <LucideGlyph
+                    name={node.icon}
+                    color={isCurrent ? palette.accent_primary : palette.text_secondary}
+                    size={compactSplit ? 32 : isPortrait ? 38 : 42}
+                  />
+                </span>
               ) : null}
               <span
                 style={{
@@ -325,6 +223,30 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
               >
                 {node.label}
               </span>
+              {isCurrent ? (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    left: 16,
+                    right: 16,
+                    bottom: 6,
+                    height: 4,
+                    borderRadius: 999,
+                    backgroundColor: `${palette.accent_primary}24`,
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${(resolveSpotlightProgress({ frame, startFrame: cue, endFrame: idx < safeNodes.length - 1 ? nextCue : beatDurCtx ?? compDuration, isActive: isCurrent }) * 100).toFixed(1)}%`,
+                      height: "100%",
+                      borderRadius: 999,
+                      backgroundColor: palette.accent_primary,
+                    }}
+                  />
+                </div>
+              ) : null}
             </div>
             {hasNextEdge ? (
               <div
@@ -544,7 +466,14 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
           isDark={dark}
         />
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-          <LucideGlyph name={icon} color={accent} size={34} />
+          <span
+            style={{
+              display: "inline-flex",
+              transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: bracketCue, isActive: isSpot, energyTier }).toFixed(3)})`,
+            }}
+          >
+            <LucideGlyph name={icon} color={accent} size={34} />
+          </span>
           <span
             style={{
               fontSize: isPortrait ? 32 : 30,
@@ -572,6 +501,30 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
             </div>
           ))}
         </div>
+        {isSpot ? (
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              left: 20,
+              right: 20,
+              bottom: 8,
+              height: 4,
+              borderRadius: 999,
+              backgroundColor: `${accent}24`,
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                width: `${(resolveSpotlightProgress({ frame, startFrame: colIdx === 0 ? firstCue : secondCue, endFrame: colIdx === 0 ? secondCue : beatDur, isActive: isSpot }) * 100).toFixed(1)}%`,
+                height: "100%",
+                borderRadius: 999,
+                backgroundColor: accent,
+              }}
+            />
+          </div>
+        ) : null}
       </div>
     );
   };
@@ -692,7 +645,7 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
             key={`${card.title}-${idx}`}
             style={{
               position: "relative",
-              backgroundColor: palette.surface,
+              backgroundColor: isSpot && !dark ? "#EFF6FF" : palette.surface,
               border: `3px solid ${isSpot ? palette.accent_primary : palette.border}`,
               borderRadius: 22,
               padding: isPortrait ? 28 : 34,
@@ -721,11 +674,18 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
             />
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
               {card.icon ? (
-                <LucideGlyph
-                  name={card.icon}
-                  color={isSpot ? palette.accent_primary : palette.accent_secondary}
-                  size={30}
-                />
+                <span
+                  style={{
+                    display: "inline-flex",
+                    transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: cue, isActive: isSpot, energyTier }).toFixed(3)})`,
+                  }}
+                >
+                  <LucideGlyph
+                    name={card.icon}
+                    color={isSpot ? palette.accent_primary : palette.accent_secondary}
+                    size={30}
+                  />
+                </span>
               ) : null}
               <span
                 style={{
@@ -748,6 +708,30 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
                 {card.body}
               </div>
             ) : null}
+            {isSpot ? (
+              <div
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  left: 18,
+                  right: 18,
+                  bottom: 7,
+                  height: 4,
+                  borderRadius: 999,
+                  backgroundColor: `${palette.accent_primary}24`,
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    width: `${(resolveSpotlightProgress({ frame, startFrame: cue, endFrame: effectiveCues[idx + 1] ?? beatDurCtx ?? compDuration, isActive: isSpot }) * 100).toFixed(1)}%`,
+                    height: "100%",
+                    borderRadius: 999,
+                    backgroundColor: palette.accent_primary,
+                  }}
+                />
+              </div>
+            ) : null}
           </div>
         );
       })}
@@ -756,6 +740,8 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
 };
 
 // Re-export extracted CodeWindow, MetricBars, and MockupFrame cleanly (16 exports locked).
+export { HeroCallout } from "./HeroCallout";
+export type { HeroCalloutProps } from "./HeroCallout";
 export { CodeWindow, MetricBars } from "./CodeAndMetrics";
 export type { CodeWindowProps, MetricBarItem, MetricBarsProps } from "./CodeAndMetrics";
 export { MockupFrame } from "./MockupFrame";

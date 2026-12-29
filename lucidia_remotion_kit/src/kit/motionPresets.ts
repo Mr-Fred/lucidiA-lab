@@ -688,7 +688,7 @@ export function resolveHeroChoreography(params: {
   });
   const hiddenBottom = ((1 - titleWipe) * 100).toFixed(2);
   return {
-    cardOpacity: interpolate(cardEnter, [0, 1], [0.25, 1]),
+    cardOpacity: interpolate(cardEnter, [0, 1], [0.72, 1]),
     cardScale: interpolate(cardEnter, [0, 1], [0.94, 1.0]) * holdPush,
     cardY: interpolate(cardEnter, [0, 1], [24, 0]),
     iconScale: interpolate(iconEnter, [0, 1], [0.68, 1.0]),

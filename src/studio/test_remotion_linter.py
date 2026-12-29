@@ -310,14 +310,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "api_gateway_node" not in joined
     assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
 
-    # Verify all 15 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    # Verify all 16 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
     kit_root = _REPO_ROOT / "lucidia_remotion_kit"
     ts_files = sorted(
         p
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 15
+    assert len(ts_files) == 16
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
@@ -630,3 +630,11 @@ def test_pr49_kinetic_motion_primitives_and_light_atmosphere() -> None:
     assert "const cycleFrames =" in ab_ts
     assert 'inset: "4.5% 4.5%"' in ab_ts
     assert "scaleY(" in sf_ts
+    # 3. HeroCallout extracted to internal HeroCallout.tsx; active spotlight rail & icon pop wired.
+    hero_ts = (_REMOTION_KIT_DIR / "HeroCallout.tsx").read_text(encoding="utf-8")
+    comp_only = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    assert "resolveHeroChoreography" in hero_ts and "sheenPct" in hero_ts
+    assert "Math.sin(" not in hero_ts and "blur(" not in hero_ts
+    assert 'export { HeroCallout } from "./HeroCallout";' in comp_only
+    assert "resolveSpotlightProgress" in comp_only and "resolveIconPopScale" in comp_only
+    assert len(REMOTION_KIT_EXPORTS) == 16
