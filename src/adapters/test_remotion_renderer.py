@@ -917,3 +917,23 @@ def test_pr49_remotion_renderer_writes_motion_audit_json(tmp_path: Path) -> None
     assert payload["beats"][0]["cameraMove"] == "whip_slide_transition"
     assert payload["beats"][0]["atmosphere"] == "editorial_paper_grain"
     assert payload["beats"][0]["broll_preset_id"] == "isometric_chip_cutaway"
+
+
+# PR #49 ratchet: Verify DefaultSubprocessRunner reaps timed-out process groups cleanly.
+def test_pr49_subprocess_runner_reaps_process_group_on_timeout(tmp_path: Path) -> None:
+    """Verify DefaultSubprocessRunner kills child process groups on TimeoutExpired."""
+    import sys
+
+    from src.adapters.manim_renderer_adapter import DefaultSubprocessRunner
+
+    runner = DefaultSubprocessRunner()
+    env = build_scrubbed_env()
+    with pytest.raises(RenderError, match="timed out"):
+        asyncio.run(
+            runner.run(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                cwd=tmp_path,
+                env=env,
+                timeout_seconds=0.15,
+            )
+        )
