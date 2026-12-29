@@ -32,7 +32,9 @@ _IMPORT_STMT_RE = re.compile(
     re.MULTILINE,
 )
 _BRACES_RE = re.compile(r"\{([^{}]*)\}")
-_LOCAL_SCENE_PROPS_RE = re.compile(r"\b(?:interface|type)\s+SceneInputProps\b")
+_LOCAL_SCENE_PROPS_RE = re.compile(
+    r"\b(?:interface\s+SceneInputProps\s*(?:extends\b|\{)|type\s+SceneInputProps\s*=)"
+)
 # Canonical `./kit` helper functions and JSX components checked for missing imports.
 _KIT_HELPER_CALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("resolvePalette", re.compile(r"\bresolvePalette\s*\(")),
