@@ -14,7 +14,7 @@ import shutil
 import subprocess
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -23,7 +23,11 @@ from src.adapters.agents import AgentRunContext
 from src.adapters.agents.episode_planner import run_episode_planner
 from src.adapters.ffmpeg_episode_assembler import FfmpegEpisodeAssembler
 from src.adapters.ffmpeg_media_finalizer import atomic_write_text, probe_wav_duration_seconds
-from src.adapters.ffmpeg_postprod import VideoDeliveryConfig
+from src.adapters.ffmpeg_postprod import (
+    VALID_MICRO_SFX_KINDS,
+    MicroSfxKind,
+    VideoDeliveryConfig,
+)
 from src.adapters.sqlite_repository import SqliteRepository
 from src.curation.synthesis_brief import SynthesisBrief
 from src.studio.episode_models import (
@@ -596,9 +600,13 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         )
         raw_vol = getattr(args, "bgm_volume_db", None)
         bgm_vol = -14.0 if raw_vol is None else float(raw_vol)
+        raw_accent = str(getattr(args, "accent_sfx", None) or "lock_on_ping").strip()
+        if raw_accent not in VALID_MICRO_SFX_KINDS:
+            raise StudioError(f"Unsupported --accent-sfx value: {raw_accent!r}")
         return await FfmpegEpisodeAssembler(
             bgm_volume_db=bgm_vol,
             delivery_config=delivery_cfg,
+            chapter_sfx_kind=cast(MicroSfxKind, raw_accent),
         ).assemble(plan, artifacts, assemble_out)
 
     orchestrator = EpisodeOrchestrator(

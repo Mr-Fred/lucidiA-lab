@@ -746,3 +746,21 @@ def test_pr47_chapter_riser_subbass_and_sfx_aliases(tmp_path: Path) -> None:
     sym_out.symlink_to(tmp_path / "riser_a.wav")
     with pytest.raises(RenderError, match="must not be a symlink"):
         synthesize_micro_sfx_wav("chapter_riser_subbass", sym_out, work_dir=tmp_path)
+
+
+def test_pr47_cli_accent_sfx_flag_and_soundscape_wiring(tmp_path: Path) -> None:
+    """Verify `--accent-sfx` parses chapter_riser_subbass and wires soundscape WAV synthesis."""
+    from lucidia_tool import build_parser
+    from src.adapters.studio_cli_runner import _build_default_soundscape_config
+
+    parser = build_parser()
+    parsed = parser.parse_args(
+        ["studio-draft", "brief.json", "--accent-sfx", "chapter_riser_subbass"]
+    )
+    assert parsed.accent_sfx == "chapter_riser_subbass"
+    cfg = _build_default_soundscape_config(
+        tmp_path, volume_db=-14.0, accent_sfx_kind="chapter_riser_subbass"
+    )
+    assert cfg.accent_sfx_path is not None
+    accent_file = Path(cfg.accent_sfx_path)
+    assert accent_file.is_file() and accent_file.name == ".sfx_chapter_riser_subbass_v1.wav"
