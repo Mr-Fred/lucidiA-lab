@@ -116,8 +116,54 @@ def render_broll_preset_prompt(
     return entry["prompt_template"].replace("{subject_metaphor}", safe_subject)
 
 
+# Deterministic dark-only -> light-harmonious Bucket B remap for `editorial_light` default.
+_DARK_TO_LIGHT_BROLL_MAP: dict[str, str] = {
+    "macro_silicon_flyover": "isometric_chip_cutaway",
+    "dark_glass_caustics": "cellular_network_drift",
+    "server_rack_dolly_in": "factory_belt_isometric",
+    "fiber_optic_surge": "isometric_chip_cutaway",
+    "neon_wireframe_tunnel": "blueprint_grid_pan",
+}
+
+
+# Resolve palette-appropriate Bucket B preset ID (light-first on editorial_light, verbatim on dark).
+def resolve_palette_broll_preset(
+    broll_preset_id: str | None,
+    palette_mood: str = "editorial_light",
+) -> str | None:
+    """Map dark-only `broll_preset_id` to a bright editorial equivalent on `editorial_light`.
+
+    Args:
+        broll_preset_id: Optional Bucket B preset ID from `motion_grammar_v2.json`.
+        palette_mood: Active studio palette (`"editorial_light"` or `"studio_dark"`).
+
+    Returns:
+        Palette-compatible Bucket B preset ID, or `None` when input is empty or unknown.
+    """
+    if broll_preset_id is None:
+        return None
+    key = broll_preset_id.strip().lower()
+    if not key:
+        return None
+    templates = get_broll_preset_templates()
+    entry = templates.get(key)
+    if entry is None:
+        _logger.warning("Unknown broll_preset_id %r; falling back to base media prompt.", key)
+        return None
+    if palette_mood.strip().lower() != "studio_dark" and entry.get("palette_fit") == "studio_dark":
+        mapped = _DARK_TO_LIGHT_BROLL_MAP.get(key, "isometric_chip_cutaway")
+        _logger.info(
+            "Remapped dark-only broll_preset_id %r -> %r for editorial_light palette.",
+            key,
+            mapped,
+        )
+        return mapped
+    return key
+
+
 __all__ = [
     "get_broll_preset_templates",
     "load_motion_grammar_v2",
     "render_broll_preset_prompt",
+    "resolve_palette_broll_preset",
 ]

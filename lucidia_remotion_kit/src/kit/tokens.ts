@@ -71,21 +71,21 @@ export const STUDIO_DARK: LucidiaPalette = {
 export function resolvePalette(
   palette?: LucidiaPalette | string | null,
 ): LucidiaPalette {
-  // Default to STUDIO_DARK when no palette override is supplied.
+  // Default to EDITORIAL_LIGHT (light-first studio identity) unless dark is explicitly requested.
   if (!palette) {
-    return STUDIO_DARK;
+    return EDITORIAL_LIGHT;
   }
   if (typeof palette !== "string") {
     return palette;
   }
   const key = palette.trim().toLowerCase().replace(/-/g, "_");
-  if (key === "editorial" || key === "editorial_light" || key === "light") {
-    return EDITORIAL_LIGHT;
-  }
   if (key === "studio" || key === "studio_dark" || key === "dark") {
     return STUDIO_DARK;
   }
-  return STUDIO_DARK;
+  if (key === "auto" || key === "editorial" || key === "editorial_light" || key === "light") {
+    return EDITORIAL_LIGHT;
+  }
+  return EDITORIAL_LIGHT;
 }
 
 /** Pixel safe-zone insets keeping content clear of player chrome and Shorts UI. */

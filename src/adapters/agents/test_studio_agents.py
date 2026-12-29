@@ -3134,8 +3134,13 @@ def test_pr47_motion_grammar_v2_cross_language_schema_contract() -> None:
         assert pb["energy_tier"] in valid_tiers
         if "alt_energy_tier" in pb:
             assert pb["alt_energy_tier"] in valid_tiers
+        assert pb.get("default_palette") == "editorial_light"
         assert pb["atmosphere"] in atmo_ids
+        assert pb.get("alt_atmosphere") in atmo_ids and pb["alt_atmosphere"] != pb["atmosphere"]
         assert pb["broll_presets"] and set(pb["broll_presets"]) <= broll_ids
+        fit_by_id = {t["broll_preset_id"]: t["palette_fit"] for t in broll}
+        for bid in pb["broll_presets"]:
+            assert fit_by_id[bid] in ("editorial_light", "both"), f"Dark-only default {bid!r}"
         assert pb["camera_sequence"] and set(pb["camera_sequence"]) <= cam_ids
         assert pb["choreography"] and set(pb["choreography"]) <= choreo_ids
         assert pb["sfx_cadence"] and set(pb["sfx_cadence"]) <= VALID_MICRO_SFX_KINDS
