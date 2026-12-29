@@ -2951,3 +2951,30 @@ def test_pr43_manim_coder_attribution_hint_and_static_dag_checks() -> None:
     )
     assert res_nh["ok"] is False and res_nh["error_type"] == "LINT_FAILED"
     assert "Call stage.present(...) ONCE per beat" in "\n".join(res_nh["fix_hints"])
+
+
+# PR #45 Part A: Verify format_attribution_footer deduplicates publisher and preserves CC-BY-4.0.
+def test_pr45_format_attribution_footer_dedupes_publisher_and_keeps_license() -> None:
+    """Strip redundant `<Publisher> Attribution` suffixes while preserving license tags."""
+    from src.adapters.agents.locale_translator.schemas import format_attribution_footer
+
+    # Deduplicate raw Google Developers Blog slug + parenthesized Attribution label + URL.
+    raw_google = (
+        "google_developers_blog (Google Developers Blog Attribution) — "
+        "https://developers.googleblog.com/disaggregated-moe"
+    )
+    assert format_attribution_footer([raw_google]) == "Source: Google Developers Blog"
+
+    # Keep publisher + license intact when distinct (Chrome for Developers · CC-BY-4.0).
+    assert (
+        format_attribution_footer(["chrome_blog (CC-BY-4.0) — https://developer.chrome.com/blog"])
+        == "Source: Chrome for Developers · CC-BY-4.0"
+    )
+
+    # Deduplicate publisher even when a license tag also follows.
+    assert (
+        format_attribution_footer(
+            ["google_developers_blog (Google Developers Blog Attribution) (CC-BY-4.0)"]
+        )
+        == "Source: Google Developers Blog · CC-BY-4.0"
+    )

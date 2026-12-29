@@ -88,12 +88,31 @@ def format_attribution_footer(lines: Sequence[str]) -> str:
 
         text = _SNAKE_SLUG_RE.sub(_replace_slug, text)
         # Collapse stray separator punctuation and extra whitespace cleanly.
-        text = re.sub(r"\s*[\u2014\u2013|•]+\s*", " ", text)
+        text = re.sub(r"\s*[\u2014\u2013|•]+\s*", " \u00b7 ", text)
         text = re.sub(r"\s*\u00b7\s*", " \u00b7 ", text)
         text = re.sub(r"\s+", " ", text).strip(" \u00b7-|,;:")
-        if text and text.casefold() not in seen:
-            seen.add(text.casefold())
-            cleaned_parts.append(text)
+        # Deduplicate publisher segments and drop redundant "<Publisher> Attribution" suffixes.
+        dedup_segs: list[str] = []
+        seen_segs: set[str] = set()
+        for raw_seg in text.split(" \u00b7 "):
+            seg = raw_seg.strip(" \u00b7-|,;:")
+            if not seg:
+                continue
+            base_seg = re.sub(r"\s+attribution$", "", seg, flags=re.IGNORECASE).strip()
+            if base_seg and base_seg.casefold() in seen_segs:
+                continue
+            if seg.casefold() in seen_segs:
+                continue
+            # Prefer clean publisher label when trailing "Attribution" is the sole difference.
+            chosen = base_seg if (base_seg and base_seg != seg and not seen_segs) else seg
+            seen_segs.add(chosen.casefold())
+            if base_seg:
+                seen_segs.add(base_seg.casefold())
+            dedup_segs.append(chosen)
+        final_line = " \u00b7 ".join(dedup_segs)
+        if final_line and final_line.casefold() not in seen:
+            seen.add(final_line.casefold())
+            cleaned_parts.append(final_line)
 
     if not cleaned_parts:
         return "Source: CC-BY-4.0"
