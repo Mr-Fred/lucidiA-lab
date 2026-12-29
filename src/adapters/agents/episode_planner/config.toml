@@ -1,0 +1,8 @@
+name = "episode_planner"
+role = "BLUEPRINT_ARCHITECT"
+execution_pattern = "tool_loop"
+max_llm_calls = 5
+include_contents = "default"
+shared_tools = ["request_clarification"]
+local_tools = ["submit_episode_plan"]
+think = false

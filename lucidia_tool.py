@@ -108,6 +108,10 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--session-db", {"default": "data/studio/adk_sessions.db"}),
         ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         ("--draft-audio", {"action": "store_true"}),
+        ("--mode", {"choices": ("single", "episode"), "default": "single"}),
+        ("--target-minutes", {"type": float, "default": 4.0}),
+        ("--episode-checkpoint-dir", {"default": None}),
+        ("--drive-checkpoint-dir", {"default": None}),
         (
             "--aspect",
             {

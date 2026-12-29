@@ -181,6 +181,7 @@ class RemotionRendererAdapter:
         palette: str = "editorial_light",
         postprod_config: AudioPostProdConfig | None = None,
         delivery_config: VideoDeliveryConfig | None = None,
+        skip_final_master: bool = False,
     ) -> None:
         """Initialize the sandboxed Remotion + FFmpeg renderer adapter.
 
@@ -238,6 +239,7 @@ class RemotionRendererAdapter:
         self._palette = palette.strip() or "editorial_light"
         self._postprod_config = postprod_config or AudioPostProdConfig()
         self._delivery_config = delivery_config or VideoDeliveryConfig()
+        self._skip_final_master = bool(skip_final_master)
 
     async def render_scene(
         self,
@@ -431,6 +433,7 @@ class RemotionRendererAdapter:
             ffprobe_bin=self._ffprobe_bin,
             ffmpeg_bin=self._ffmpeg_bin,
             backdrop_beat_indices=backdrop_beat_indices,
+            skip_final_master=self._skip_final_master,
         )
 
 

@@ -251,6 +251,7 @@ def _build_studio_orchestrator(
     chat_transport: DefaultStudioChatTransport | None = None,
     artifact_store: ArtifactStorePort | None = None,
     enable_default_soundscape: bool = False,
+    skip_final_master: bool = False,
 ) -> Any:
     """Lazily import `StudioGraphOrchestrator` and wire dry-run or concrete Studio ports.
 
@@ -351,12 +352,14 @@ def _build_studio_orchestrator(
             preview_flag=preview_flag,
             postprod_config=postprod_cfg,
             delivery_config=delivery_cfg,
+            skip_final_master=skip_final_master,
         ),
         remotion=RemotionRendererAdapter(
             gl_backend=remotion_gl,
             palette=palette_mood,
             postprod_config=postprod_cfg,
             delivery_config=delivery_cfg,
+            skip_final_master=skip_final_master,
         ),
     )
     # Decorate renderer only when Track B CLI flags are explicitly enabled.
@@ -416,6 +419,12 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
         args: Parsed CLI namespace for `studio-draft`.
         repo: Active `SqliteRepository` owned by `run_async_cli()`.
     """
+    # Dispatch multi-chapter episode mode while keeping default --mode single unchanged.
+    if str(getattr(args, "mode", "single") or "single").strip().lower() == "episode":
+        from src.adapters.episode_orchestrator import run_studio_episode
+
+        await run_studio_episode(args, repo)
+        return
     # Open ADK SQLite session storage on local disk and launch Stage A draft.
     brief = _load_verified_brief(Path(args.brief_json))
     style = VisualStyle[args.style.strip().upper()]
