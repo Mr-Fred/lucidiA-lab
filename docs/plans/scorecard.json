@@ -18,10 +18,10 @@
       "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py",
       "est_loc": 340,
       "status": "passed",
-      "evidence": "exit=0 duration=1098ms sha256=d327f1c79398 | ................................                                         [100%]",
+      "evidence": "exit=0 duration=1527ms sha256=caf820c22b0a | .................................                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 1098,
-      "output_digest": "sha256:d327f1c79398a5860b76b8ec0fcd3e0398f4d9bf7bc7f468d75aea10c624715d"
+      "duration_ms": 1527,
+      "output_digest": "sha256:caf820c22b0a888976dcd2c38232565446bf46e4d156aaf6e7fc8719e57fa7c0"
     },
     {
       "id": "S2",
@@ -31,10 +31,10 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py src/studio/test_studio_core.py",
       "est_loc": 320,
       "status": "passed",
-      "evidence": "exit=0 duration=5602ms sha256=edc00686765e | ................................................................         [100%]",
+      "evidence": "exit=0 duration=6369ms sha256=6648a2a9fb00 | ...................................................................      [100%]",
       "exit_code": 0,
-      "duration_ms": 5602,
-      "output_digest": "sha256:edc00686765e5a35d1b33f0da18e52f15f06f8bceeec3e615cad28d92096bef5"
+      "duration_ms": 6369,
+      "output_digest": "sha256:6648a2a9fb00e794d148084096037a5f55fc6a658c4cd9c86f75534c3209144b"
     },
     {
       "id": "S3",
@@ -44,20 +44,20 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py",
       "est_loc": 180,
       "status": "passed",
-      "evidence": "exit=0 duration=5428ms sha256=0f676cc4634a | ........                                                                 [100%]",
+      "evidence": "exit=0 duration=5521ms sha256=0f676cc4634a | ........                                                                 [100%]",
       "exit_code": 0,
-      "duration_ms": 5428,
+      "duration_ms": 5521,
       "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
     }
   ],
   "rubric": [],
-  "last_verified_at": "2026-12-29T06:57:29Z",
+  "last_verified_at": "2026-12-29T10:26:13Z",
   "verification_summary": {
     "passed": true,
     "executed": 3,
     "passed_count": 3,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-29T06:57:29Z"
+    "verified_at": "2026-12-29T10:26:13Z"
   }
 }
