@@ -20,15 +20,16 @@ def _ws(raw: str) -> frozenset[str]:
 
 # Rich visual builders accepted as framed non-hook beat content in Beats 2+.
 _RICH_VISUAL_BUILDERS = _ws(
-    "Axes BackgroundRectangle BarChart Circle NumberPlane Polygon Rectangle "
+    "Axes BackgroundRectangle BarChart Circle ImageMobject NumberPlane Polygon Rectangle "
     "RoundedRectangle Square SurroundingRectangle Table VDict "
-    "architecture_dag barrier_split code_card dim_and_reveal_tex feature_cards mini_bar_chart"
+    "architecture_dag barrier_split code_card dim_and_reveal_tex feature_cards "
+    "framed_media_card media_backdrop_layer mini_bar_chart"
 )
 _TEXT_ONLY_BUILDERS = _ws("MarkupText Text markup_highlight safe_text")
 _STAGE_CLASSES = _ws("BeatStage CameraStage")
 _BEAT_MOTION_METHODS = _ws(
     "animate_flow dock_and_zoom focus_zoom highlight_code_lines morph_beat "
-    "reveal_vdict_part spotlight spotlight_sequence step_reveal"
+    "present_with_media reveal_vdict_part spotlight spotlight_sequence step_reveal"
 )
 _BEAT_STANDALONE_MOTION = _ws("animate_flow highlight_code_lines morph_beat spotlight_sequence")
 type _FnNode = ast.FunctionDef | ast.AsyncFunctionDef
@@ -322,6 +323,12 @@ class _RichnessWalker:
         if is_stg and attr == "present":
             cues = self._has_expr(ca(node, 99, "cue_times"))
             self._record_beat(ln, ca(node, 0, "content"), ca(node, 1, "header"), has_motion=cues)
+        elif is_stg and attr == "present_with_media":
+            self._record_beat(
+                ln, ca(node, 0, "primary_mobject"), ca(node, 99, "header"), has_motion=True
+            )
+            if self.beats:
+                self.beats[-1].is_text_only = False
         elif is_stg and attr == "morph_beat":
             self._record_beat(ln, ca(node, 1, "incoming"), ca(node, 2, "header"), has_motion=True)
         elif self.beats and (

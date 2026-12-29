@@ -312,9 +312,11 @@ def build_episode_video_xfade_args(
     # Standardize fps, resolution, pixel format, and timebase across all chapter inputs.
     for idx, ch in enumerate(chapters):
         argv.extend(["-i", ch.raw_video_path])
+        # Normalize mixed 30fps Manim & 60fps Remotion streams to 60fps bt709 before xfade.
         filters.append(
             f"[{idx}:v]fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
+            f"setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,"
             f"settb=1/{timebase_den},setpts=PTS-STARTPTS[v{idx}]"
         )
     # Chain smooth fade crossfades sequentially using exact cumulative offsets.

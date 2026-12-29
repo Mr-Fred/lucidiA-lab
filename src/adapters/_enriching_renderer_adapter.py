@@ -9,12 +9,14 @@ luma telemetry refresh so Gate A/B inspect the actual enriched frames) and
 from __future__ import annotations
 
 import argparse
+import ast
+import hashlib
 import inspect
 import logging
 import re
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -199,7 +201,99 @@ def _prepare_remotion_context(
     return work_dir, tmp_ctx
 
 
-# Copy verified Track B visual cues into `<work_dir>/remotion_public/media/` without symlinks.
+# Detect whether a Manim scene consumes Track B workspace media natively via AST inspection.
+_NATIVE_MANIM_MEDIA_CALLS = frozenset(
+    {
+        "ImageMobject",
+        "framed_media_card",
+        "load_workspace_media_assets",
+        "media_backdrop_layer",
+        "present_with_media",
+    }
+)
+_NATIVE_MANIM_MEDIA_IMPORTS = frozenset(
+    {"framed_media_card", "load_workspace_media_assets", "media_backdrop_layer"}
+)
+
+
+def _scene_uses_native_manim_media(source_code: str) -> bool:
+    """Return True when Manim `source_code` invokes/imports native Track B media APIs."""
+    if not source_code or not source_code.strip():
+        return False
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError:
+        return False
+    # Inspect executable AST nodes only so comments and docstrings never bypass FFmpeg PiP.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in _NATIVE_MANIM_MEDIA_CALLS:
+                return True
+            if isinstance(fn, ast.Attribute) and fn.attr in _NATIVE_MANIM_MEDIA_CALLS:
+                return True
+        elif (isinstance(node, ast.Attribute) and node.attr == "media_assets") or (
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name in _NATIVE_MANIM_MEDIA_IMPORTS for alias in node.names)
+        ):
+            return True
+    return False
+
+
+# Copy verified Track B images into `work_dir/track_b_media` without following symlinks.
+def _stage_manim_workspace_media(
+    work_dir: Path,
+    overlay_cues: Sequence[Any],
+) -> dict[str, dict[str, Any]]:
+    """Stage Track B keyframe images inside `work_dir/track_b_media` without symlinks."""
+    work_resolved = work_dir.resolve()
+    raw_media_root = work_resolved / "track_b_media"
+    if raw_media_root.is_symlink():
+        raise RenderError(f"Manim media staging directory must not be a symlink: {raw_media_root}")
+    media_root = raw_media_root.resolve()
+    if not media_root.is_relative_to(work_resolved):
+        raise RenderError(f"Manim media staging path escapes workspace: {media_root}")
+    staged: dict[str, dict[str, Any]] = {}
+    for cue in overlay_cues:
+        raw_asset = str(cue.asset_path)
+        if "\x00" in raw_asset:
+            continue
+        raw_src = Path(raw_asset)
+        # Check symlink BEFORE `.resolve()` so dereferencing never hides symlink attacks.
+        if raw_src.is_symlink():
+            continue
+        try:
+            src_p = raw_src.resolve()
+        except (OSError, ValueError):
+            continue
+        if not src_p.is_file():
+            continue
+        # Only image keyframes mount natively via ImageMobject; skip video b-roll here.
+        ext = src_p.suffix.lower()
+        if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
+            continue
+        raw_beat = str(cue.beat_id)
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_beat).strip("_") or "beat"
+        if safe_id != raw_beat:
+            digest = hashlib.sha256(raw_beat.encode("utf-8")).hexdigest()[:6]
+            safe_id = f"{safe_id}_{digest}"
+        media_root.mkdir(parents=True, exist_ok=True)
+        raw_dest = media_root / f"{safe_id}{ext}"
+        if raw_dest.is_symlink():
+            continue
+        dest_p = raw_dest.resolve()
+        if not dest_p.is_relative_to(media_root):
+            continue
+        shutil.copy2(src_p, dest_p)
+        rel_src = dest_p.relative_to(work_resolved).as_posix()
+        staged[raw_beat] = {
+            "kind": "keyframe",
+            "src": rel_src,
+            "mode": str(cue.mode),
+        }
+    return staged
+
+
 def _stage_remotion_public_media(
     work_dir: Path, overlay_cues: tuple[MediaOverlayCue, ...]
 ) -> tuple[Path | None, dict[str, dict[str, Any]]]:
@@ -440,6 +534,75 @@ class EnrichingRendererAdapter:
             if tmp_ctx is not None:
                 tmp_ctx.cleanup()
 
+    async def _render_manim_enriched(
+        self,
+        source_code: str,
+        blueprint: SceneBlueprint,
+        script_pack: LocalizedScriptPack,
+        alignment: AlignmentTrack,
+        audio_path: str,
+        *,
+        output_dir: str | None = None,
+        preview_quality: bool | None = None,
+    ) -> RenderResult:
+        """Prepare Track B assets, write Manim `scene_workspace.json`, and bypass FFmpeg PiP."""
+        manim_target: Any = getattr(self._inner, "manim", self._inner)
+        if _SAFE_SLUG_RE.fullmatch(blueprint.scene_id) is None or ".." in blueprint.scene_id:
+            raise RenderError(f"Unsafe scene_id for Manim workspace: {blueprint.scene_id!r}")
+        locale = validate_bcp47_locale(script_pack.locale)
+        raw_root = (
+            output_dir
+            if output_dir is not None
+            else str(getattr(manim_target, "_default_output_dir", "data/studio/renders"))
+        ).strip()
+        if not raw_root:
+            raise RenderError("output_dir must not be blank.")
+        root_dir = Path(raw_root).resolve()
+        work_dir = (root_dir / blueprint.scene_id / locale).resolve()
+        if not work_dir.is_relative_to(root_dir):
+            raise RenderError(f"Manim render workspace {work_dir} escapes root {root_dir}.")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        base_cfg = self._base_postprod_config or getattr(manim_target, "_postprod_config", None)
+        if self._pre_enrichment_hook is not None:
+            await self._pre_enrichment_hook()
+        prep = await self._enricher.prepare_assets(
+            blueprint,
+            alignment,
+            output_dir=str((work_dir / "track_b_raw").resolve()),
+            base_postprod_config=base_cfg,
+        )
+        media_assets = _stage_manim_workspace_media(work_dir, prep.overlay_cues)
+        postprod_override = (
+            prep.postprod_config if (prep.sfx_results or base_cfg is not None) else None
+        )
+        supports_native = "media_assets" in inspect.signature(manim_target.render_scene).parameters
+        if supports_native:
+            rendered: RenderResult = await manim_target.render_scene(
+                source_code,
+                blueprint,
+                script_pack,
+                alignment,
+                audio_path,
+                output_dir=output_dir,
+                preview_quality=preview_quality,
+                media_assets=media_assets or None,
+                postprod_config_override=postprod_override,
+            )
+        else:
+            rendered = await self._inner.render_scene(
+                source_code,
+                blueprint,
+                script_pack,
+                alignment,
+                audio_path,
+                output_dir=output_dir,
+                preview_quality=preview_quality,
+            )
+        self.last_enrichment = replace(
+            prep, composited_video_path=rendered.artifact.final_mp4_path or ""
+        )
+        return rendered
+
     async def render_scene(
         self,
         source_code: str,
@@ -471,6 +634,21 @@ class EnrichingRendererAdapter:
             and self._enricher.config.has_active_modalities
         ):
             return await self._render_remotion_enriched(
+                source_code,
+                blueprint,
+                script_pack,
+                alignment,
+                audio_path,
+                output_dir=output_dir,
+                preview_quality=preview_quality,
+            )
+        # Bypass legacy FFmpeg top-right PiP when a Manim scene renders ImageMobject natively.
+        if (
+            blueprint.visual_style == VisualStyle.MANIM_TECHNICAL
+            and self._enricher.config.has_active_modalities
+            and _scene_uses_native_manim_media(source_code)
+        ):
+            return await self._render_manim_enriched(
                 source_code,
                 blueprint,
                 script_pack,

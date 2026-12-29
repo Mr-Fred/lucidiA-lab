@@ -287,7 +287,7 @@ def test_components_lazy_manim_builders_and_safe_zone_fitting(
     fake_manim.Code = lambda **kw: _FakeMob(_width=8.0, _height=3.0, **kw)  # type: ignore[attr-defined]
     fake_manim.RoundedRectangle = lambda **kw: _FakeMob(_width=2.0, _height=1.0, **kw)  # type: ignore[attr-defined]
     fake_manim.Arrow = lambda *a, **kw: _FakeMob(_width=1.0, _height=0.2, **kw)  # type: ignore[attr-defined]
-    fake_manim.MathTex = lambda expr: _FakeMob(expr=expr, _width=4.0, _height=0.8)  # type: ignore[attr-defined]
+    fake_manim.MathTex = lambda expr, **kw: _FakeMob(expr=expr, _width=4.0, _height=0.8, **kw)  # type: ignore[attr-defined]
     fake_manim.Group = _FakeGroup  # type: ignore[attr-defined]
 
     # Missing manim package fails closed with RenderError only when builder runs.
@@ -320,6 +320,16 @@ def test_components_lazy_manim_builders_and_safe_zone_fitting(
     tex_grp = dim_and_reveal_tex(["a^2", "b^2"], active_index=1, layout=layout, dim_opacity=0.25)
     assert tex_grp.children[0].opacity == 0.25
     assert tex_grp.children[1].opacity == 1.0
+    # Positional active_index + palette/font_profile parity sets ink color on light backdrops.
+    light_tex = dim_and_reveal_tex(
+        ["x + y", "z"],
+        0,
+        layout=layout,
+        palette=EDITORIAL_LIGHT,
+        font_profile=fr_profile,
+    )
+    assert light_tex.children[0].opacity == 1.0
+    assert light_tex.children[0].kwargs["color"] == EDITORIAL_LIGHT.text_primary
 
     footer = attribution_footer("Source (CC-BY-4.0)", layout=layout, font_profile=fr_profile)
     assert footer.pos[1] - footer.height / 2.0 >= layout.y_min_safe - 1e-6
@@ -1318,6 +1328,10 @@ def test_m28_1_palettes_lucide_icons_and_lazy_imports(monkeypatch: pytest.Monkey
     assert resolve_palette("editorial_light") is EDITORIAL_LIGHT
     assert resolve_palette("dark") is STUDIO_DARK
     assert resolve_palette(EDITORIAL_LIGHT) is EDITORIAL_LIGHT
+    assert EDITORIAL_LIGHT.accent_1 == EDITORIAL_LIGHT.accent_primary
+    assert EDITORIAL_LIGHT.accent_2 == EDITORIAL_LIGHT.accent_secondary
+    assert EDITORIAL_LIGHT["accent_1"] == EDITORIAL_LIGHT.accent_primary
+    assert EDITORIAL_LIGHT["accent_2"] == EDITORIAL_LIGHT.accent_secondary
     with pytest.raises(RenderError, match="Unknown palette"):
         resolve_palette("neon")
 
@@ -1755,9 +1769,23 @@ def test_safe_text_inherits_active_stage_palette_and_resets(
 
     # Initializing CameraStage(palette=EDITORIAL_LIGHT) sets light-mode ink automatically.
     scene = mod.MovingCameraScene(ly)
-    CameraStage(scene, layout=ly, font_profile=en, palette=EDITORIAL_LIGHT, total_duration=4.0)
+    stage = CameraStage(
+        scene, layout=ly, font_profile=en, palette=EDITORIAL_LIGHT, total_duration=4.0
+    )
     light_txt = safe_text("Editorial Ink", layout=ly, font_profile=en)
     assert light_txt.kwargs["color"] == EDITORIAL_LIGHT.text_primary
+    # markup_highlight and architecture_dag inherit active EDITORIAL_LIGHT ink & card surfaces.
+    light_mk = markup_highlight("Editorial Headline", layout=ly, font_profile=en)
+    assert light_mk.kwargs["color"] == EDITORIAL_LIGHT.text_primary
+    light_dag = architecture_dag(["Stage A", "Stage B"], layout=ly, font_profile=en)
+    node_bg = light_dag._lucidia_dag_nodes[0].children[0]
+    assert node_bg.kwargs["fill_color"] == EDITORIAL_LIGHT.surface_alt
+    # present_with_media gracefully accepts optional media_cue hints without raising TypeError.
+    stage.present_with_media(light_mk, None, mode="backdrop", media_cue={"mode": "backdrop"})
+    # stage.play delegates cleanly to scene.play and advances elapsed time.
+    prev_elapsed = stage._elapsed
+    stage.play(mod.FadeIn(light_mk), run_time=0.5)
+    assert stage._elapsed == pytest.approx(prev_elapsed + 0.5)
 
     # Explicit color override still wins over the active stage palette.
     override_txt = safe_text("Custom", layout=ly, font_profile=en, color="#DC2626")
@@ -2621,3 +2649,281 @@ def test_portrait_code_card_wrapping_and_highlight_remap(
     assert bar_l1.height == pytest.approx((l1_top - l1_bot) + 0.08, abs=1e-5)
     assert bar_l1.pos[1] == pytest.approx((l1_top + l1_bot) / 2.0, abs=1e-5)
     assert bar_l2.pos[1] == pytest.approx(phys_mobs[l2_start - 1].pos[1], abs=1e-5)
+
+
+# PR #46 Slice S1: Native ImageMobject framing, SceneWorkspace metadata, and episode progress bar.
+def test_pr46_native_image_mobject_framing_workspace_and_progress_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify framed_media_card, media_backdrop_layer, present_with_media, and progress scaling."""
+    from lucidia_manim_kit import (
+        EDITORIAL_LIGHT,
+        STUDIO_DARK,
+        CameraStage,
+        SceneWorkspace,
+        framed_media_card,
+        load_scene_workspace,
+        load_workspace_media_assets,
+        media_backdrop_layer,
+    )
+
+    mod = _install_living_manim(monkeypatch)
+    base_mob: Any = type(mod.Text("x")).__bases__[0]
+
+    class _FakeImageMobject(base_mob):  # type: ignore[misc]
+        """Fake raster ImageMobject with 16:9 native aspect ratio (4.0 x 2.25)."""
+
+        def __init__(self, filename: str, **kw: Any) -> None:
+            super().__init__(text=filename, width=4.0, height=2.25, **kw)
+            self.filename = filename
+            self.opacity = 1.0
+
+        def set_opacity(self, alpha: float) -> Any:
+            self.opacity = float(alpha)
+            return self
+
+    setattr(mod, "ImageMobject", _FakeImageMobject)  # noqa: B010
+
+    # 1. Workspace without scene_workspace.json unpacks as 4-tuple with empty media_assets.
+    ws_empty = tmp_path / "empty_ws"
+    (ws_empty / "locales").mkdir(parents=True)
+    (ws_empty / "alignment.json").write_text(_make_alignment("en-US").model_dump_json())
+    (ws_empty / "locales" / "en-US.json").write_text(
+        json.dumps({"locale": "en-US", "strings": {"k1": "Title"}})
+    )
+    ws0 = load_scene_workspace(aspect="16:9", work_dir=ws_empty)
+    assert isinstance(ws0, SceneWorkspace) and isinstance(ws0, tuple) and len(ws0) == 4
+    ly0, clk0, str0, fp0 = ws0
+    assert ws0.media_assets == {} and ws0.episode_progress_range is None
+    assert (
+        ly0 is ws0.layout and clk0 is ws0.clock and str0 is ws0.strings and fp0 is ws0.font_profile
+    )
+
+    # 2. Workspace with scene_workspace.json loads contained media_assets & rejects traversal.
+    ws_dir = tmp_path / "media_ws"
+    (ws_dir / "locales").mkdir(parents=True)
+    (ws_dir / "media").mkdir(parents=True)
+    img_b1 = ws_dir / "media" / "b1.png"
+    img_b2 = ws_dir / "media" / "b2.png"
+    img_b1.write_bytes(b"PNG_B1")
+    img_b2.write_bytes(b"PNG_B2")
+    (ws_dir / "alignment.json").write_text(_make_alignment("en-US").model_dump_json())
+    (ws_dir / "locales" / "en-US.json").write_text(
+        json.dumps({"locale": "en-US", "strings": {"k1": "Attention"}})
+    )
+    (ws_dir / "scene_workspace.json").write_text(
+        json.dumps(
+            {
+                "episode_progress_range": [0.50, 0.75],
+                "media_assets": {
+                    "b1_hook": {"src": "media/b1.png", "mode": "backdrop"},
+                    "b2_core": {"src": "media/b2.png", "mode": "pip_card"},
+                    "b_bad": {"src": "../escape.png", "mode": "pip_card"},
+                },
+            }
+        )
+    )
+    ws = load_scene_workspace(aspect="16:9", work_dir=ws_dir)
+    assert set(ws.media_assets.keys()) == {"b1_hook", "b2_core"}
+    assert ws.episode_progress_range == (0.5, 0.75)
+    assert load_workspace_media_assets(ws_dir)["b2_core"]["src"] == str(img_b2.resolve())
+
+    ly16 = ws.layout
+    ly9 = CanvasLayout.for_aspect(AspectProfile.PORTRAIT_9X16)
+
+    # 3. framed_media_card preserves exact 16:9 aspect ratio inside safe column & validates inputs.
+    card = framed_media_card(img_b2, ly16, EDITORIAL_LIGHT, width_ratio=0.40, corner_radius=0.14)
+    assert getattr(card, "_lucidia_media_card", False) is True
+    shadow_mob, img_mob, border_mob = card.children
+    assert img_mob.width <= ly16.safe_width * 0.40 + 1e-5
+    assert (img_mob.width / img_mob.height) == pytest.approx(4.0 / 2.25, rel=1e-4)
+    assert border_mob.kwargs["corner_radius"] == 0.14
+    assert shadow_mob.pos[0] > 0.0 and shadow_mob.pos[1] < 0.0
+    with pytest.raises(RenderError):
+        framed_media_card(ws_dir / "missing.png", ly16, EDITORIAL_LIGHT)
+    with pytest.raises(RenderError):
+        framed_media_card(img_b2, ly16, EDITORIAL_LIGHT, width_ratio=1.5)
+
+    # 4. media_backdrop_layer aspect-fills full frame with palette-matched scrim & telemetry flag.
+    bd_light = media_backdrop_layer(img_b1, ly16, EDITORIAL_LIGHT, opacity=0.28)
+    bd_dark = media_backdrop_layer(img_b1, ly16, STUDIO_DARK, opacity=0.25)
+    assert getattr(bd_light, "_lucidia_ignore_telemetry", False) is True
+    assert bd_light.children[0].width >= ly16.frame_width - 1e-4
+    assert bd_light.children[0].height >= ly16.frame_height - 1e-4
+    assert bd_light.children[0].opacity == pytest.approx(0.28)
+    assert bd_light.children[1].kwargs["fill_color"] == EDITORIAL_LIGHT.background
+    assert bd_dark.children[1].kwargs["fill_color"] == STUDIO_DARK.background
+
+    # 5. BeatStage maps local progress cleanly into episode_progress_range [0.50..0.75].
+    scene = mod.MovingCameraScene(ly16)
+    stage = CameraStage(
+        scene,
+        layout=ly16,
+        font_profile=ws.font_profile,
+        total_duration=10.0,
+        palette=EDITORIAL_LIGHT,
+    )
+    assert stage._max_progress_frac == pytest.approx(0.50)
+    stage.hold(5.0)
+    assert 0.60 <= stage._max_progress_frac <= 0.65
+    stage.hold(5.0)
+    assert stage._max_progress_frac == pytest.approx(0.75)
+
+    # 6. CameraStage.present_with_media supports backdrop, split_right (beat_id & 9:16), and None.
+    eq = mod.Text("softmax(QK^T / sqrt(d))")
+    stage.present_with_media(eq, "b1_hook", mode="backdrop", duration=0.8)
+    assert any(getattr(m, "_lucidia_backdrop_layer", False) for m in stage._active_beat)
+
+    eq2 = mod.Text("O(log n)")
+    stage.present_with_media(eq2, "b2_core", mode="split_right", header="Core Math", duration=1.2)
+    media_cards = [m for m in stage._active_beat if getattr(m, "_lucidia_media_card", False)]
+    assert len(media_cards) == 1
+    # Left primary sits left of center while right framed card sits strictly right of center.
+    assert eq2.pos[0] < 0.0 < media_cards[0].pos[0]
+
+    # Portrait 9:16 stacks cleanly and image_path=None falls back to stage.present().
+    scene9 = mod.MovingCameraScene(ly9)
+    stage9 = CameraStage(scene9, layout=ly9, font_profile=ws.font_profile, palette=STUDIO_DARK)
+    top_mob = mod.Text("Portrait Math")
+    stage9.present_with_media(top_mob, img_b2, mode="split_right", duration=0.8)
+    cards9 = [m for m in stage9._active_beat if getattr(m, "_lucidia_media_card", False)]
+    assert len(cards9) == 1 and top_mob.pos[1] > cards9[0].pos[1]
+
+    fallback_mob = mod.Text("Fallback")
+    stage9.present_with_media(fallback_mob, None, mode="split_right", header="No Media")
+    assert fallback_mob in stage9._active_beat
+    # architecture_dag auto-chains adjacent nodes cleanly when edges is omitted.
+    auto_dag = architecture_dag(
+        [("a", "Prefill"), ("b", "Decode")], layout=ly16, font_profile=ws.font_profile
+    )
+    assert auto_dag._lucidia_dag_edge_pairs == ((0, 1),)
+    # Pre-built mobject headers work gracefully on present_with_media without .strip() error.
+    mob_hdr = mod.Text("Header Mobject")
+    stage.present_with_media(mod.Text("Body"), "b2_core", mode="split_right", header=mob_hdr)
+    assert mob_hdr in stage._active_beat
+    # Confirm BeatStage.palette property, string/int architecture_dag, and markup_highlight color.
+    assert stage.palette == EDITORIAL_LIGHT
+    idx_dag = architecture_dag(
+        ["Prefill", "Decode"], [(0, 1)], layout=ly16, font_profile=ws.font_profile
+    )
+    assert idx_dag._lucidia_dag_edge_pairs == ((0, 1),)
+    mh_col = markup_highlight("Hi", layout=ly16, font_profile=ws.font_profile, color="#2563EB")
+    assert mh_col.kwargs["color"] == "#2563EB"
+
+
+# PR #46: Verify framed_media_card emits one atomic Gate A box (zero shadow/img/border IoU).
+def test_pr46_framed_media_card_atomic_gate_a_and_dag_step_reveal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm framed_media_card passes Gate A without self-overlap and step_reveal unwraps DAG."""
+    from lucidia_manim_kit import framed_media_card
+    from lucidia_manim_kit.media import set_active_workspace_context
+
+    set_active_workspace_context(media_assets={}, episode_progress_range=None, work_dir=None)
+
+    mod = _install_living_manim(monkeypatch)
+    base_mob: Any = type(mod.Text("x")).__bases__[0]
+
+    class _FakeImg(base_mob):  # type: ignore[misc]
+        """Fake raster ImageMobject for Gate A atomic-box verification."""
+
+        def __init__(self, filename: str, **kw: Any) -> None:
+            super().__init__(text=filename, width=4.0, height=2.25, **kw)
+
+    setattr(mod, "ImageMobject", _FakeImg)  # noqa: B010
+    img_path = tmp_path / "b2_chip.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(
+        scene, layout=ly, font_profile=en, palette=EDITORIAL_LIGHT, total_duration=6.0
+    )
+    card = framed_media_card(img_path, ly, EDITORIAL_LIGHT)
+    assert getattr(card, "_lucidia_atomic_box", False) is True
+    assert str(getattr(card, "_lucidia_label", "")).startswith("media_card:")
+
+    # Split-right presentation with primary DAG + framed_media_card must pass Gate A cleanly.
+    dag = architecture_dag(["Prefill", "Decode"], layout=ly, font_profile=en)
+    stage.present_with_media(dag, str(img_path), mode="split_right", header="Topology")
+    boxes = extract_scene_bounding_boxes(scene, ly)
+    assert any(b.label.startswith("media_card:") for b in boxes)
+    gate_a = evaluate_gate_a(
+        (FrameTelemetry(frame_index=0, timestamp_seconds=1.0, boxes=boxes),),
+        scene_duration_seconds=6.0,
+        alignment_duration_seconds=6.0,
+        safe_margin=ly.safe_margin,
+    )
+    assert gate_a.passed, f"Gate A failed on split_right media card: {gate_a.violations}"
+
+    # Passing a composite DAG Group to step_reveal unwraps its 2 logical nodes (ignoring arrow).
+    stage.step_reveal(dag, cue_times=[2.0, 3.0])
+    assert stage._elapsed >= 3.0
+    # BeatClock.at resolves exact beat_id fallback while still failing closed on missing words.
+    from src.studio.models import BeatSpan
+
+    al_b = _make_alignment("en-US").model_copy(
+        update={"beat_spans": (BeatSpan(beat_id="b1_hook", start_seconds=0.0, end_seconds=2.5),)}
+    )
+    clk_b = BeatClock(al_b)
+    assert clk_b.at("b1_hook") == pytest.approx(0.0)
+    with pytest.raises(AudioQaError):
+        clk_b.at("nonexistent_token")
+
+
+# PR #46 security: verify workspace containment, symlink rejection, and null-byte guards.
+def test_pr46_media_path_containment_symlink_and_null_byte_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject traversal, symlinks, outside dict entries, and null bytes in media loading."""
+    from lucidia_manim_kit.media import (
+        _resolve_image_path,
+        load_workspace_media_assets,
+        set_active_workspace_context,
+    )
+
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(b"SECRET_PNG")
+    ws = tmp_path / "workspace"
+    (ws / "media").mkdir(parents=True)
+    ok_img = ws / "media" / "ok.png"
+    ok_img.write_bytes(b"OK_PNG")
+    evil_link = ws / "evil_link.png"
+    evil_link.symlink_to(secret)
+    ws_json = ws / "scene_workspace.json"
+    ws_json.write_text(
+        json.dumps(
+            {
+                "media_assets": {
+                    "ok": {"src": "media/ok.png", "mode": "pip_card"},
+                    "escape": {"src": "../secret.png", "mode": "pip_card"},
+                    "sym": {"src": "evil_link.png", "mode": "pip_card"},
+                    "nul": {"src": "a\x00b.png", "mode": "pip_card"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # load_workspace_media_assets skips traversal, symlinks, and null bytes without crashing.
+    loaded = load_workspace_media_assets(ws)
+    assert list(loaded.keys()) == ["ok"]
+    assert loaded["ok"]["src"] == str(ok_img.resolve())
+
+    # _resolve_image_path enforces workspace containment even when CWD is workspace.
+    monkeypatch.chdir(ws)
+    try:
+        set_active_workspace_context(media_assets={}, episode_progress_range=None, work_dir=None)
+        assert _resolve_image_path(str(secret), media_assets={}, work_dir=ws) is None
+        assert _resolve_image_path("../secret.png", media_assets={}, work_dir=ws) is None
+        assert _resolve_image_path("evil_link.png", media_assets={}, work_dir=ws) is None
+        assert (
+            _resolve_image_path("b1", media_assets={"b1": {"src": str(secret)}}, work_dir=ws)
+            is None
+        )
+        assert _resolve_image_path("a\x00b.png", media_assets={}, work_dir=ws) is None
+        # Valid non-symlink image inside workspace resolves cleanly.
+        assert _resolve_image_path("media/ok.png", media_assets={}, work_dir=ws) == ok_img.resolve()
+        assert _resolve_image_path("ok", media_assets=loaded, work_dir=ws) == ok_img.resolve()
+    finally:
+        set_active_workspace_context(media_assets={}, episode_progress_range=None, work_dir=None)

@@ -39,3 +39,8 @@ Clean-room editorial layout templates for `lucidia_manim_kit` (`CameraStage` + `
 ## 5. Closing Beat Vitality
 
 - Pair the final beat (`Beat N`) with a subtle finishing accent — such as `stage.focus_zoom(...)`, `stage.spotlight_sequence(...)`, or an exterior `callout_pointer(...)` reveal on a distinct takeaway key — rather than holding motionless after entry.
+
+## 6. Native Track B Media Framing (`ImageMobject`)
+
+- **Beat 1 Full-Frame Backdrop:** `stage.present_with_media(hero_group, "b1_intro_hook", mode="backdrop")` mounts `media_backdrop_layer` behind your Beat 1 hook with a palette-matched scrim (falls back cleanly to `stage.present(...)` if no image is staged).
+- **Beat 2+ Split-Stage Media Card:** `stage.present_with_media(primary_mobject, "<beat_id>", mode="split_right", header=strings.get("<hdr>"))` places equations, DAGs, or plots cleanly beside a framed `framed_media_card` (`width_ratio=0.40`, subtle Ken Burns drift) instead of legacy FFmpeg PiP.

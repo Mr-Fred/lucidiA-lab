@@ -22,7 +22,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from lucidia_manim_kit.layout import srt_from_alignment
 from src.adapters.ffmpeg_frame_telemetry import resolve_manim_aspect_args, summarize_manim_stderr
@@ -284,6 +284,7 @@ class ManimRendererAdapter:
         postprod_config: AudioPostProdConfig | None = None,
         delivery_config: VideoDeliveryConfig | None = None,
         skip_final_master: bool = False,
+        episode_progress_range: tuple[float, float] | None = None,
     ) -> None:
         """Initialize the sandboxed Manim + FFmpeg renderer adapter.
 
@@ -336,6 +337,19 @@ class ManimRendererAdapter:
         self._postprod_config = postprod_config or AudioPostProdConfig()
         self._delivery_config = delivery_config or VideoDeliveryConfig()
         self._skip_final_master = bool(skip_final_master)
+        self._episode_progress_range: tuple[float, float] | None = None
+        if episode_progress_range is not None:
+            a, b = episode_progress_range
+            if (
+                any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (a, b))
+                or not (math.isfinite(float(a)) and math.isfinite(float(b)))
+                or not (0.0 <= float(a) < float(b) <= 1.0)
+            ):
+                raise RenderError(
+                    "episode_progress_range must satisfy 0.0 <= start < end <= 1.0, "
+                    f"got {episode_progress_range!r}."
+                )
+            self._episode_progress_range = (round(float(a), 6), round(float(b), 6))
 
     async def render_scene(
         self,
@@ -347,6 +361,8 @@ class ManimRendererAdapter:
         *,
         output_dir: str | None = None,
         preview_quality: bool | None = None,
+        media_assets: Mapping[str, Mapping[str, Any]] | None = None,
+        postprod_config_override: AudioPostProdConfig | None = None,
     ) -> RenderResult:
         """Validate, render, probe, `tpad`-mux, and contact-sheet a Manim scene (`P2-EC-12`).
 
@@ -395,6 +411,24 @@ class ManimRendererAdapter:
             json.dumps({"locale": locale, "strings": script_pack.strings}, ensure_ascii=False),
         )
         _atomic_write_text(work_dir / "alignment.json", work_dir, alignment.model_dump_json())
+        # Persist optional Track B media_assets & progress range into scene_workspace.json.
+        ws_json_path = work_dir / "scene_workspace.json"
+        ws_payload: dict[str, Any] = {}
+        if media_assets:
+            ws_payload["media_assets"] = {
+                str(k): dict(v) for k, v in media_assets.items() if isinstance(v, Mapping)
+            }
+        if self._episode_progress_range is not None:
+            ws_payload["episode_progress_range"] = [
+                self._episode_progress_range[0],
+                self._episode_progress_range[1],
+            ]
+        if ws_payload:
+            _atomic_write_text(
+                ws_json_path, work_dir, json.dumps(ws_payload, ensure_ascii=False, indent=2)
+            )
+        else:
+            ws_json_path.unlink(missing_ok=True)
         # Use tighter Shorts caption cues on 9:16 portrait renders.
         is_portrait = blueprint.aspect_profile == AspectProfile.PORTRAIT_9X16
         srt_text = (
@@ -480,13 +514,19 @@ class ManimRendererAdapter:
             srt_path=srt_path,
             srt_text=srt_text,
             luma_size=luma_size,
-            postprod_config=self._postprod_config,
+            postprod_config=postprod_config_override or self._postprod_config,
             delivery_config=self._delivery_config,
             runner=self._runner,
             env=env,
             timeout_seconds=self._timeout_seconds,
             ffprobe_bin=self._ffprobe_bin,
             ffmpeg_bin=self._ffmpeg_bin,
+            backdrop_beat_indices=frozenset(
+                idx
+                for idx, beat in enumerate(blueprint.beats)
+                if isinstance((media_assets or {}).get(beat.beat_id), Mapping)
+                and str((media_assets or {})[beat.beat_id].get("mode", "")) == "backdrop"
+            ),
             skip_final_master=self._skip_final_master,
         )
 

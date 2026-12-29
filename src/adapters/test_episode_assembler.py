@@ -212,3 +212,65 @@ def test_qa_parser_and_unapproved_chapter_rejection(tmp_path: Path) -> None:
     assembler = FfmpegEpisodeAssembler()
     with pytest.raises(RenderError, match="Gate B APPROVE"):
         asyncio.run(assembler.assemble(plan, (bad_art, ok_art), tmp_path))
+
+
+# PR #46 Slice S3: Verify 30fps Manim + 60fps Remotion normalize to 60fps bt709 pre-xfade.
+def test_pr46_mixed_engine_manim_30fps_and_remotion_60fps_bt709_xfade_normalization(
+    tmp_path: Path,
+) -> None:
+    """Mixed Remotion + Manim chapters normalize identically to 1920x1080 @ 60fps bt709."""
+    # Build a 4-chapter mixed episode: Ch.1, 2, 4 Remotion (60fps) + Ch.3 Manim (30fps).
+    plan = _sample_plan()
+    mixed_chapters = tuple(
+        ch.model_copy(
+            update={
+                "recommended_visual_style": (
+                    VisualStyle.MANIM_TECHNICAL
+                    if ch.chapter_index == 3
+                    else VisualStyle.REMOTION_MOTION
+                )
+            }
+        )
+        for ch in plan.chapters
+    )
+    mixed_plan = plan.model_copy(update={"chapters": mixed_chapters})
+    assert [c.recommended_visual_style for c in mixed_plan.chapters] == [
+        VisualStyle.REMOTION_MOTION,
+        VisualStyle.REMOTION_MOTION,
+        VisualStyle.MANIM_TECHNICAL,
+        VisualStyle.REMOTION_MOTION,
+    ]
+    # Construct approved raw chapter artifacts matching mixed-engine durations.
+    artifacts = tuple(
+        ChapterArtifact(
+            chapter_id=ch.chapter_id,
+            chapter_index=ch.chapter_index,
+            raw_video_path=str(tmp_path / f"ch_{ch.chapter_index:02d}_raw.mp4"),
+            raw_audio_path=str(tmp_path / f"ch_{ch.chapter_index:02d}_voice.wav"),
+            subtitle_path=str(tmp_path / f"ch_{ch.chapter_index:02d}.srt"),
+            duration_seconds=50.0,
+            gate_a_passed=True,
+            gate_b_verdict="APPROVE",
+        )
+        for ch in mixed_plan.chapters
+    )
+    argv = build_episode_video_xfade_args(
+        artifacts,
+        tmp_path / "mastered.wav",
+        tmp_path / "merged.srt",
+        tmp_path / "mixed_episode.mp4",
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        fps=60,
+    )
+    fc = argv[argv.index("-filter_complex") + 1]
+    # Every chapter (including 30fps Manim ch_03) normalizes to 60fps bt709 tv yuv420p.
+    for idx in range(4):
+        expected_seg = (
+            f"[{idx}:v]fps=60,scale=1920:1080:force_original_aspect_ratio=decrease,"
+            "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
+            "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,"
+            f"settb=1/60000,setpts=PTS-STARTPTS[v{idx}]"
+        )
+        assert expected_seg in fc
+    # Confirm 3 sequential 0.35s crossfades bridge Remotion <-> Manim boundaries cleanly.
+    assert fc.count("xfade=transition=fade:duration=0.350") == 3

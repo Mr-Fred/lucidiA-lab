@@ -1836,7 +1836,7 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
     ):
         assert expected in joined_l, f"Missing {expected!r} in:\n{joined_l}"
 
-    # 4. Strict DAG/card shape lint rejects non-2-tuples, mobject labels, int edges & dup keys.
+    # 4. Strict DAG/card shape lint rejects bad shapes/mobjects/float edges, allows int edges.
     bad_shapes = (
         "from manim import Scene\n"
         "from lucidia_manim_kit import (\n"
@@ -1846,10 +1846,10 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        lbl = safe_text(s.get('k1'), layout=lyt, font_profile=fnt)\n"
-        "        architecture_dag(['a', 'b'], [], layout=lyt, font_profile=fnt)\n"
+        "        feature_cards(['only_one'], layout=lyt, font_profile=fnt)\n"
         "        architecture_dag(\n"
         "            [('a', safe_text(s.get('k1'), layout=lyt, font_profile=fnt))],\n"
-        "            [('a', 1)],\n"
+        "            [('a', 1.5)],\n"
         "            layout=lyt,\n"
         "            font_profile=fnt,\n"
         "        )\n"
@@ -1863,10 +1863,23 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
     for expected in (
         "items must be 2-tuples of strings",
         "not Manim mobjects",
-        "edges=...) endpoints must be node_id strings",
+        "edges=...) endpoints must be node_id strings or integer node indices",
         "repeat the same value",
     ):
         assert expected in joined_s, f"Missing {expected!r} in:\n{joined_s}"
+    # PR #46: Confirm plain-str DAG nodes and integer edge indices pass lint cleanly.
+    ok_dag = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import architecture_dag, load_scene_workspace\n"
+        "class OkDag(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        architecture_dag([s.get('k1'), s.get('k2')], [(0, 1)], "
+        "layout=lyt, font_profile=fnt)\n"
+    )
+    assert lint_scene_candidate(
+        ok_dag, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    ).passed
 
 
 # Verify universal emoji-literal and center-anchored arrow AST lint (PR #24).
@@ -2522,3 +2535,97 @@ def test_openai_compat_routing_profiles_local_and_hf() -> None:
     assert hf.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == (
         "google/gemma-4-26B-A4B-it"
     )
+
+
+# PR #46 Slice S2: Verify Manim linters accept present_with_media and guard Create(Group).
+def test_pr46_scene_linter_accepts_native_media_framing_and_guards_create() -> None:
+    """Allow native ImageMobject framing in lint_scene_candidate while guarding Group animations."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    good_native = (
+        "from manim import Create, MathTex, MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    EDITORIAL_LIGHT, CameraStage, framed_media_card, load_scene_workspace, safe_text\n"
+        ")\n"
+        "class NativeMediaScene(MovingCameraScene):\n"
+        "    def construct(self):\n"
+        "        ly, clk, s, fp = load_scene_workspace(aspect='16:9')\n"
+        "        st = CameraStage(self, layout=ly, font_profile=fp, palette=EDITORIAL_LIGHT)\n"
+        "        hero = safe_text(s.get('h_title'), layout=ly, font_profile=fp)\n"
+        "        st.present_with_media(hero, 'b1_intro_hook', mode='backdrop')\n"
+        "        st.hold_until(clk.beat_end('b1_intro_hook'))\n"
+        "        eq = MathTex(r'a \\cdot b')\n"
+        "        st.present_with_media(\n"
+        "            eq, 'b2_math', mode='split_right', header=s.get('b2_hdr'), duration=1.0\n"
+        "        )\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    good_rpt = lint_scene_candidate(
+        good_native,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("h_title", "b2_hdr"),
+    )
+    assert good_rpt.passed, f"Unexpected lint issues: {good_rpt.issues}"
+
+    bad_create = good_native.replace(
+        "        st.hold_until(clk.total_duration)",
+        "        card = framed_media_card('b2_math', ly, EDITORIAL_LIGHT)\n"
+        "        self.play(Create(card))\n"
+        "        st.hold_until(clk.total_duration)",
+    )
+    bad_rpt = lint_scene_candidate(
+        bad_create,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("h_title", "b2_hdr"),
+    )
+    assert not bad_rpt.passed
+    assert any("Create" in issue and "FadeIn" in issue for issue in bad_rpt.issues)
+
+
+# PR #46 ratchet: reject self.play(stage.hold_until(...)) and top-level CameraStage(Scene()).
+def test_pr46_scene_linter_rejects_stage_in_play_and_top_level_camera_stage() -> None:
+    """Catch wrapped stage methods in self.play() and module-level CameraStage(Scene())."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    bad_src = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace\n"
+        "lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "stage = CameraStage(Scene(), layout=lyt, font_profile=fnt, attribution_text='Demo')\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        self.play(stage.hold_until(clk.total_duration))\n"
+        "        _t = clk.at('b3_decode_topology')\n"
+        "def load_scene_workspace(aspect='16:9'):\n"
+        "    return ({}, {}, {}, {})\n"
+    )
+    rep = lint_scene_candidate(bad_src, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",))
+    joined = "\n".join(rep.issues)
+    assert not rep.passed
+    assert "Initialize CameraStage(self, ...) inside construct(self)" in joined
+    assert "Do NOT wrap stage.hold_until(...) inside self.play(...)" in joined
+    assert "BeatClock.at('b3_decode_topology') expects a spoken word, not a beat_id" in joined
+    assert "Do NOT redefine kit helper 'load_scene_workspace' locally" in joined
+
+
+# PR #46 ratchet: reject mobject variables passed to feature_cards or architecture_dag.
+def test_pr46_contract_lint_rejects_mobject_vars_in_feature_cards() -> None:
+    """Catch MarkupText/safe_text variables passed into feature_cards tuples before render."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    bad_src = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import (\n"
+        "    feature_cards, load_scene_workspace, markup_highlight,\n"
+        ")\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        t = markup_highlight(s.get('k1'), layout=lyt, font_profile=fnt)\n"
+        "        feature_cards([(t, s.get('k2'))], layout=lyt, font_profile=fnt)\n"
+    )
+    rep = lint_scene_candidate(
+        bad_src, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    )
+    assert not rep.passed
+    assert any("not mobject variables" in iss for iss in rep.issues)

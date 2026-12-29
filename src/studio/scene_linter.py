@@ -41,7 +41,8 @@ _KIT_CALLS = {
 }
 _KIT_SYMBOLS_V28 = _ws(
     "CameraStage EDITORIAL_LIGHT LucidiaPalette STUDIO_DARK callout_pointer "
-    "lucide_icon markup_highlight resolve_palette"
+    "SceneWorkspace framed_media_card load_workspace_media_assets lucide_icon "
+    "markup_highlight media_backdrop_layer resolve_palette"
 )
 _ALLOWED_SCENE_BASES = frozenset({"Scene", "MovingCameraScene"})
 _FORBIDDEN_MOTION_SYMBOLS = frozenset({"ThreeDScene", "MultiCamera", "always_redraw"})
@@ -51,7 +52,8 @@ _FORBIDDEN_MOTION_MSG = (
 )
 _GROUP_BUILDERS = _ws(
     "Group code_card architecture_dag dim_and_reveal_tex feature_cards "
-    "attribution_footer callout_pointer barrier_split mini_bar_chart"
+    "attribution_footer callout_pointer barrier_split mini_bar_chart "
+    "framed_media_card media_backdrop_layer"
 )
 _LAYOUT_ATTRS = _ws(
     "aspect_profile pixel_width pixel_height frame_width frame_height safe_margin "
@@ -59,6 +61,11 @@ _LAYOUT_ATTRS = _ws(
 )
 _LIST_REJECTING_ANIMS: frozenset[str] = _ws(
     "FadeOut FadeIn Create Write Uncreate GrowFromCenter Indicate Transform ReplacementTransform"
+)
+# BeatStage/CameraStage methods that play directly and must never be wrapped in self.play().
+_STAGE_DIRECT_METHODS: frozenset[str] = _ws(
+    "present present_with_media hold hold_until clear_beat spotlight animate_flow "
+    "highlight_code_lines spotlight_sequence step_reveal focus_zoom dock_and_zoom morph_beat"
 )
 
 
@@ -310,6 +317,12 @@ class _SceneAstChecker:
                     self._check_attr_write(s.target)
                 self._expr(s.value, scope)
             elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if self._cls_state is None and s.name in _KIT_CALLS:
+                    self._err(
+                        s.lineno,
+                        f"Do NOT redefine kit helper {s.name!r} locally; "
+                        "import it directly from lucidia_manim_kit.",
+                    )
                 scope.add(s.name)
                 if defer:
                     self.deferred.append((s, scope, self._cls_state))
@@ -581,6 +594,15 @@ class _SceneAstChecker:
                     self._err(call.lineno, f"Invalid call to {orig}{sig}: {err}")
             if fn == "Text" and "load_scene_workspace" in self.kit_aliases.values():
                 self._err(call.lineno, "Forbidden raw Text(...) with load_scene_workspace.")
+            # Require BeatStage/CameraStage initialization inside construct(self) with `self`.
+            if orig in {"BeatStage", "CameraStage"}:
+                sc_arg = _call_arg(call, 0, "scene")
+                if not self._in_scene or isinstance(sc_arg, ast.Call):
+                    self._err(
+                        call.lineno,
+                        f"Initialize {orig}(self, ...) inside construct(self) with `self`, "
+                        "never at module top level or with Scene().",
+                    )
             # Reject direct-to-Group Create/Write and unguarded list splats on animations.
             if fn in {"Create", "Write"} and call.args and self._is_group_expr(call.args[0]):
                 self._err(call.lineno, f"{fn}(...) only works on VMobjects; use FadeIn(...).")
@@ -638,6 +660,17 @@ class _SceneAstChecker:
                     self._err(call.lineno, "BeatClock.spend(t) needs float; use clock.at('word').")
                 elif fn_node.attr == "at" and not isinstance(a0.value, str):
                     self._err(call.lineno, "BeatClock.at(word) requires a spoken word string.")
+                elif (
+                    fn_node.attr == "at"
+                    and isinstance(a0.value, str)
+                    and re.fullmatch(r"b\d+_[a-z0-9_]+", a0.value)
+                ):
+                    self._err(
+                        call.lineno,
+                        f"BeatClock.at({a0.value!r}) expects a spoken word, not a beat_id; "
+                        "use clock.beat_start('<beat_id>') or "
+                        "end_time=clock.beat_end('<beat_id>').",
+                    )
         elif val_key in self.table_vars and fn_node.attr == "get":
             # Require single literal/variable key lookup matching manifest keys.
             if len(call.args) != 1 or call.keywords:
@@ -672,6 +705,16 @@ class _SceneAstChecker:
                     self._err(
                         call.lineno, "Unguarded self.play(*[...self.mobjects]) fails if empty."
                     )
+            elif (
+                isinstance(arg, ast.Call)
+                and isinstance(arg.func, ast.Attribute)
+                and arg.func.attr in _STAGE_DIRECT_METHODS
+            ):
+                self._err(
+                    call.lineno,
+                    f"Do NOT wrap stage.{arg.func.attr}(...) inside self.play(...); "
+                    "call stage methods directly as standalone statements.",
+                )
 
 
 # Public entry point combining `static_guard` and deterministic AST/signature scene lint.

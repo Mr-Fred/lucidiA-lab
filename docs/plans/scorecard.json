@@ -1,105 +1,114 @@
 {
   "schema_version": "1.0",
-  "design_doc": "0003-phase1-pipelines-cli.md",
-  "title": "Phase 1 PR #3: Context A Application Pipelines & CLI",
-  "tier": "full",
+  "design_doc": "0013-pr46-manim-native-media-and-mixed-episodes.md",
+  "title": "PR #46 \u2014 Manim Native ImageMobject Framing & Mixed-Engine Multi-Chapter Episodes",
+  "tier": "brief",
   "summary": {
-    "total_slices": 7,
-    "total_est_loc": 1820,
-    "max_slice_loc": 350,
-    "rubric_count": 3
+    "total_slices": 3,
+    "total_est_loc": 840,
+    "max_slice_loc": 340,
+    "rubric_count": 5
   },
   "slices": [
     {
       "id": "S1",
-      "name": "Slice 1: Design & Application Purity Gate",
-      "layer": "Docs & Tests",
-      "files_scope": "`docs/designs/0003-phase1-pipelines-cli.md`, `src/application/__init__.py`, `src/application/test_pipelines.py`",
-      "verification_command": "pytest -q src/application/test_pipelines.py -k \"purity\"",
-      "est_loc": 210,
+      "name": "Slice 1",
+      "layer": "Kit",
+      "files_scope": "`lucidia_manim_kit/media.py`, `lucidia_manim_kit/layout.py`, `lucidia_manim_kit/stage.py`, `lucidia_manim_kit/camera_stage.py`, `lucidia_manim_kit/components.py`, `lucidia_manim_kit/__init__.py`, `lucidia_manim_kit/test_manim_kit.py`",
+      "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py",
+      "est_loc": 340,
       "status": "passed",
-      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits e239391"
+      "evidence": "exit=0 duration=1110ms sha256=9df9e3746051 | ..................................                                       [100%]",
+      "exit_code": 0,
+      "duration_ms": 1110,
+      "output_digest": "sha256:9df9e37460515e26bfc87edc7c54295abf22a0b236aeba376f7d2e406c886eec"
     },
     {
       "id": "S2",
-      "name": "Slice 2: SQLite Static Schema Extraction",
-      "layer": "Storage",
-      "files_scope": "`src/adapters/sqlite_schema.py`, `src/adapters/sqlite_repository.py`, `docs/designs/0002-phase1-adapters-fakes.md`",
-      "verification_command": "pytest -q src/adapters/test_adapters.py -k \"sqlite\"",
-      "est_loc": 190,
+      "name": "Slice 2",
+      "layer": "Adapter",
+      "files_scope": "`src/adapters/manim_renderer_adapter.py`, `src/adapters/_enriching_renderer_adapter.py`, `src/studio/scene_linter.py`, `src/studio/scene_stage_lint.py`, `src/studio/scene_contract_lint.py`, `src/studio/scene_richness_lint.py`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/live_kit_signatures.md`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/spatial_composition.md`, `src/adapters/test_studio_media_enricher.py`, `src/studio/test_studio_core.py`",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py src/studio/test_studio_core.py",
+      "est_loc": 320,
       "status": "passed",
-      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 4de4e8d, e684ec2"
+      "evidence": "exit=0 duration=5750ms sha256=748b3c089a46 | ....................................................................     [100%]",
+      "exit_code": 0,
+      "duration_ms": 5750,
+      "output_digest": "sha256:748b3c089a4607f9616da4c5f6e3e422cc98adec556ec469f2f5b24bc00ff91d"
     },
     {
       "id": "S3",
-      "name": "Slice 3: Normalizer Flag & Batched Port Reads",
-      "layer": "Ports & Storage",
-      "files_scope": "`src/curation/content_normalizer.py`, `src/ports/storage_port.py`, `src/adapters/sqlite_repository.py`, `src/adapters/fakes/fake_ports.py`",
-      "verification_command": "pytest -q -k \"batched or markdown\"",
-      "est_loc": 260,
+      "name": "Slice 3",
+      "layer": "Episode",
+      "files_scope": "`src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/studio_cli_runner.py`, `src/adapters/agents/episode_planner/prompt.md`, `src/adapters/test_episode_assembler.py`, `src/adapters/test_episode_orchestrator.py`",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py",
+      "est_loc": 180,
       "status": "passed",
-      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 767466b, e684ec2"
-    },
-    {
-      "id": "S4",
-      "name": "Slice 4: Adaptive 3-Tier Discovery Pipeline",
-      "layer": "Application",
-      "files_scope": "`src/application/_protocols.py`, `src/application/discovery_pipeline.py`, `src/application/test_pipelines.py`",
-      "verification_command": "pytest -q src/application/test_pipelines.py -k \"ec07 or ec08 or ec09 or discovery\"",
-      "est_loc": 340,
-      "status": "passed",
-      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits be06568, d1fb767, ab16c99"
-    },
-    {
-      "id": "S5",
-      "name": "Slice 5: Guarded Curation & HITL Brief Export",
-      "layer": "Application",
-      "files_scope": "`src/application/curation_pipeline.py`, `src/application/test_pipelines.py`",
-      "verification_command": "pytest -q src/application/test_pipelines.py -k \"ec10 or ec13 or ec14 or curation\"",
-      "est_loc": 350,
-      "status": "passed",
-      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits 1b42cf8, 4f7220c"
-    },
-    {
-      "id": "S6",
-      "name": "Slice 6: Thin CLI & Extended CI Gate",
-      "layer": "CLI & CI",
-      "files_scope": "`lucidia_tool.py`, `.github/workflows/ci.yml`, `src/application/test_pipelines.py`",
-      "verification_command": "pytest -q && ruff check . && mypy src lucidia_tool.py",
-      "est_loc": 310,
-      "status": "passed",
-      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits e1d9858"
-    },
-    {
-      "id": "S7",
-      "name": "Slice 7: Scorecard & Evidence Sync",
-      "layer": "Docs",
-      "files_scope": "`docs/plans/PLAN.md`, `docs/plans/scorecard.json`",
-      "verification_command": "hb check && hb drift --mode blocking docs/designs/0003-phase1-pipelines-cli.md .",
-      "est_loc": 160,
-      "status": "passed",
-      "evidence": "pytest -q 60 passed; ruff, ruff format, mypy src lucidia_tool.py clean; commits this commit"
+      "evidence": "exit=0 duration=5447ms sha256=0f676cc4634a | ........                                                                 [100%]",
+      "exit_code": 0,
+      "duration_ms": 5447,
+      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
     }
   ],
   "rubric": [
     {
       "id": "R1",
-      "criterion": "All `EC-01`\u2013`EC-16` edge-case requirements have automated green tests under `pytest -q` in `< 2s`.",
-      "status": "pending",
-      "evidence": ""
+      "criterion": "Negative security control: media path containment rejects traversal, symlinks, outside dict entries, and null bytes.",
+      "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py -k test_pr46_media_path_containment_symlink_and_null_byte_guards",
+      "status": "passed",
+      "evidence": "exit=0 duration=709ms sha256=920e42254833 | .                                                                        [100%]",
+      "exit_code": 0,
+      "duration_ms": 709,
+      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
       "id": "R2",
-      "criterion": "`ruff check .`, `ruff format --check .`, `mypy src lucidia_tool.py`, `hb check`, and `hb drift --mode blocking` exit `0`.",
-      "status": "pending",
-      "evidence": ""
+      "criterion": "Negative security control: Manim staging rejects symlinks and pre-mkdir traversal; AST detection ignores comments/docstrings.",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py -k test_pr46_manim_media_security_symlinks_ast_detection_and_pre_mkdir",
+      "status": "passed",
+      "evidence": "exit=0 duration=2650ms sha256=920e42254833 | .                                                                        [100%]",
+      "exit_code": 0,
+      "duration_ms": 2650,
+      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
       "id": "R3",
-      "criterion": "Live 6-source dry-run produces conditional `304`/unchanged skips on pass 2 and exports a schema-valid `SynthesisBrief` (`[\"fr-FR\", \"en-US\"]`) with verified SHA-256 checksums.",
-      "status": "pending",
-      "evidence": ""
+      "criterion": "Mixed-engine episode assembly normalizes 30fps Manim + 60fps Remotion chapters to 60fps bt709 before xfade.",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py",
+      "status": "passed",
+      "evidence": "exit=0 duration=5362ms sha256=0f676cc4634a | ........                                                                 [100%]",
+      "exit_code": 0,
+      "duration_ms": 5362,
+      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
+    },
+    {
+      "id": "R4",
+      "criterion": "Protected invariant: REMOTION_KIT_EXPORTS stays locked at 16 runtime exports.",
+      "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py",
+      "status": "passed",
+      "evidence": "exit=0 duration=747ms sha256=0f676cc4634a | ........                                                                 [100%]",
+      "exit_code": 0,
+      "duration_ms": 747,
+      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
+    },
+    {
+      "id": "R5",
+      "criterion": "Protected invariant: lucidia_manim_kit keeps zero top-level manim imports (Cairo-free CI).",
+      "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py -k test_m1_kit_lazy_manim_imports_and_banned_exports",
+      "status": "passed",
+      "evidence": "exit=0 duration=836ms sha256=920e42254833 | .                                                                        [100%]",
+      "exit_code": 0,
+      "duration_ms": 836,
+      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     }
   ],
-  "review_round_2": "commits 311c1c6, 03a3fb5: trailing-slash wire fix, BFS fallback, Gate 1 atomicity, dry-run ledger isolation, docstrings; live 6/6 sources, errors=()"
+  "last_verified_at": "2026-12-29T10:36:28Z",
+  "verification_summary": {
+    "passed": true,
+    "executed": 8,
+    "passed_count": 8,
+    "failed_count": 0,
+    "skipped_count": 0,
+    "verified_at": "2026-12-29T10:36:28Z"
+  }
 }

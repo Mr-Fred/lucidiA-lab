@@ -11,6 +11,7 @@ import contextlib
 import importlib
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -336,7 +337,7 @@ def code_card(
         )
     )
     wrapped_code, line_map = _wrap_code_lines(code, wrap_limit)
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     manim = _load_manim()
     # Style Manim CE v0.20+ Code native background directly to avoid double-border offset.
     code_kwargs: dict[str, Any] = {
@@ -465,8 +466,8 @@ def _build_dag_arrow(
 
 # Left-to-right (16:9) or top-to-bottom (9:16) node-and-arrow DAG layout builder.
 def architecture_dag(
-    nodes: Sequence[tuple[str, str]],
-    edges: Sequence[tuple[str, str]],
+    nodes: Sequence[tuple[str, str] | str],
+    edges: Sequence[tuple[str | int, str | int]] | None = None,
     *,
     layout: CanvasLayout,
     font_profile: LocaleFontProfile,
@@ -490,21 +491,28 @@ def architecture_dag(
     """
     if not nodes:
         raise RenderError("architecture_dag requires at least one node.")
-    pal = resolve_palette(palette)
+    eff_pal = palette if palette is not None else get_active_palette()
+    pal = resolve_palette(eff_pal)
     manim = _load_manim()
     vertical = layout.aspect_profile == AspectProfile.PORTRAIT_9X16 and len(nodes) >= 2
     lbl_ratio = 0.78 if vertical else min(0.28, round(0.76 / max(1, len(nodes)), 4))
     wrap_chars = 24 if vertical else max(14, 32 // max(1, len(nodes)))
-    node_fill = pal.surface_alt if palette is not None else "#1E293B"
-    edge_color = pal.text_secondary if palette is not None else "#94A3B8"
+    node_fill = pal.surface_alt if eff_pal is not None else "#1E293B"
+    edge_color = pal.text_secondary if eff_pal is not None else "#94A3B8"
 
     node_groups: dict[str, Any] = {}
     idx_by_id: dict[str, int] = {}
     sizes: dict[str, tuple[float, float]] = {}
     ordered_nodes: list[Any] = []
     ordered_sizes: list[tuple[float, float]] = []
+    # Normalize plain string node labels into `(id, label)` pairs and keep ordered IDs.
+    norm_nodes: list[tuple[str, str]] = [
+        (f"n{i}", item) if isinstance(item, str) else (str(item[0]), str(item[1]))
+        for i, item in enumerate(nodes)
+    ]
+    ordered_ids = [nid for nid, _ in norm_nodes]
     # Build bounded node cards first so sequential spacing prevents collisions.
-    for idx, (node_id, label) in enumerate(nodes):
+    for idx, (node_id, label) in enumerate(norm_nodes):
         lbl = _lbl(label, layout, font_profile, 24.0, lbl_ratio, wrap_chars, pal.text_primary)
         req_w, req_h = (
             max(2.4 if vertical else 1.6, _dim(lbl, "width", 1.2) + 0.50),
@@ -525,8 +533,19 @@ def architecture_dag(
         h_gap=0.65,
         v_gap=0.55,
     )
+
+    def _norm_ref(ref: str | int) -> str:
+        if isinstance(ref, int) and not isinstance(ref, bool) and 0 <= ref < len(ordered_ids):
+            return ordered_ids[ref]
+        return str(ref)
+
+    resolved_edges = (
+        tuple((ordered_ids[i], ordered_ids[i + 1]) for i in range(len(ordered_ids) - 1))
+        if edges is None
+        else tuple((_norm_ref(s), _norm_ref(d)) for s, d in edges)
+    )
     arrows: list[Any] = []
-    for src_id, dst_id in edges:
+    for src_id, dst_id in resolved_edges:
         if src_id not in node_groups or dst_id not in node_groups:
             raise RenderError(
                 f"architecture_dag edge references unknown node: {(src_id, dst_id)!r}"
@@ -539,7 +558,7 @@ def architecture_dag(
     # Tag DAG nodes, edges, and index pairs for progressive CameraStage & animate_flow.
     fitted._lucidia_dag_nodes = tuple(ordered_nodes)
     fitted._lucidia_dag_edges = tuple(arrows)
-    fitted._lucidia_dag_edge_pairs = tuple((idx_by_id[s], idx_by_id[d]) for s, d in edges)
+    fitted._lucidia_dag_edge_pairs = tuple((idx_by_id[s], idx_by_id[d]) for s, d in resolved_edges)
     return fitted
 
 
@@ -575,9 +594,10 @@ def feature_cards(
         raise RenderError("feature_cards requires at least one card.")
     if cols is not None and (isinstance(cols, bool) or not isinstance(cols, int) or cols < 1):
         raise ValueError(f"cols must be an integer >= 1, got {cols!r}.")
-    pal = resolve_palette(palette)
+    eff_pal = palette if palette is not None else get_active_palette()
+    pal = resolve_palette(eff_pal)
     stroke = (
-        pal.accent_primary if (palette is not None and accent_color == "#38BDF8") else accent_color
+        pal.accent_primary if (eff_pal is not None and accent_color == "#38BDF8") else accent_color
     )
     manim = _load_manim()
     # Map multi-card layouts onto 1 column (portrait) or 2+ columns (landscape 2D grid).
@@ -638,10 +658,12 @@ def feature_cards(
 # Vertical MathTex equation stack highlighting active step and dimming others.
 def dim_and_reveal_tex(
     tex_lines: Sequence[str],
-    *,
     active_index: int = 0,
+    *,
     layout: CanvasLayout,
     dim_opacity: float = 0.30,
+    palette: LucidiaPalette | str | None = None,
+    font_profile: LocaleFontProfile | None = None,
 ) -> Any:
     """Build a vertical `MathTex` stack highlighting `active_index` and dimming siblings.
 
@@ -650,6 +672,8 @@ def dim_and_reveal_tex(
         active_index: Zero-based index of the highlighted expression.
         layout: Active `CanvasLayout` bounding the rendered `MathTex` group.
         dim_opacity: Opacity applied to non-active lines in `[0.0, 1.0]`.
+        palette: Optional `LucidiaPalette` or preset name tinting equation ink color.
+        font_profile: Optional `LocaleFontProfile` accepted for uniform kit call parity.
 
     Returns:
         Manim `Group` of vertically arranged `MathTex` mobjects.
@@ -659,17 +683,22 @@ def dim_and_reveal_tex(
             `active_index` is out of range.
         ValueError: If `dim_opacity` is outside `[0.0, 1.0]`.
     """
+    del font_profile
     if not tex_lines:
         raise RenderError("dim_and_reveal_tex requires at least one TeX expression.")
     if not (0 <= active_index < len(tex_lines)):
         raise RenderError(f"active_index {active_index} out of range for {len(tex_lines)} lines.")
     if not (0.0 <= dim_opacity <= 1.0):
         raise ValueError(f"dim_opacity must be in [0.0, 1.0], got {dim_opacity!r}.")
+    eff_pal = palette if palette is not None else get_active_palette()
+    pal = resolve_palette(eff_pal) if eff_pal is not None else None
     manim = _load_manim()
     items: list[Any] = []
-    # Stack MathTex equations vertically and spotlight only the active step.
+    # Stack MathTex equations vertically and tint ink when palette is supplied.
     for idx, expr in enumerate(tex_lines):
-        tex = manim.MathTex(expr)
+        tex = (
+            manim.MathTex(expr, color=pal.text_primary) if pal is not None else manim.MathTex(expr)
+        )
         tex.set_opacity(1.0 if idx == active_index else dim_opacity)
         items.append(tex)
     group = manim.Group(*items)
@@ -747,7 +776,7 @@ def attribution_footer(
     Raises:
         RenderError: If `manim` is unavailable or `attribution_text` is blank.
     """
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     compact = _compact_attribution_text(attribution_text)
     txt = _lbl(compact, layout, font_profile, font_size, 0.92, None, pal.footer_text)
     manim = _load_manim()
@@ -771,6 +800,40 @@ def attribution_footer(
     return footer
 
 
+# Thin re-exports for callers importing native ImageMobject builders from components.
+def framed_media_card(
+    image_path: str | Path,
+    layout: CanvasLayout,
+    palette: LucidiaPalette | str | None = None,
+    *,
+    width_ratio: float = 0.40,
+    corner_radius: float = 0.14,
+) -> Any:
+    """Delegate to `lucidia_manim_kit.media.framed_media_card`."""
+    from lucidia_manim_kit.media import framed_media_card as _impl
+
+    return _impl(
+        image_path,
+        layout,
+        palette,
+        width_ratio=width_ratio,
+        corner_radius=corner_radius,
+    )
+
+
+def media_backdrop_layer(
+    image_path: str | Path,
+    layout: CanvasLayout,
+    palette: LucidiaPalette | str | None = None,
+    *,
+    opacity: float = 0.28,
+) -> Any:
+    """Delegate to `lucidia_manim_kit.media.media_backdrop_layer`."""
+    from lucidia_manim_kit.media import media_backdrop_layer as _impl
+
+    return _impl(image_path, layout, palette, opacity=opacity)
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "architecture_dag",
@@ -778,5 +841,7 @@ __all__ = [
     "code_card",
     "dim_and_reveal_tex",
     "feature_cards",
+    "framed_media_card",
+    "media_backdrop_layer",
     "safe_text",
 ]

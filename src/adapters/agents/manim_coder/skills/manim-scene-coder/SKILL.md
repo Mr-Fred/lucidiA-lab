@@ -26,3 +26,43 @@ description: Clean-room Manim CE v0.20+ kit conventions, CameraStage living-beat
 - Use `Group(...)` for mixed containers and animate builders (`Group`, `code_card`, `architecture_dag`, `feature_cards`, `barrier_split`, `mini_bar_chart`, `callout_pointer`, `dim_and_reveal_tex`, `attribution_footer`) exclusively via `FadeIn(...)`, `FadeOut(...)`, `stage.present(...)`, `stage.morph_beat(...)`, or `stage.step_reveal(...)` — NEVER pass them to `Create(...)` or `Write(...)` (indexed `vdict["part"]` is allowed).
 - Never pass unguarded empty splats `self.play(*anims)` or `self.play(run_time=...)` with zero animations, and keep `construct(self)` modular via concise per-beat helpers.
 - Reply with exactly one fenced ```python block containing the complete script; never call `escalate_to_human` when `numbered_prior_source`, `prior_source`, or `repair_feedback` is present.
+
+## Canonical Scene Skeleton (Never Redefine `load_scene_workspace`)
+```python
+from manim import DOWN, Group, MovingCameraScene
+from lucidia_manim_kit import (
+    CameraStage,
+    EDITORIAL_LIGHT,
+    architecture_dag,
+    barrier_split,
+    dim_and_reveal_tex,
+    load_scene_workspace,
+    markup_highlight,
+)
+
+
+class TopicExplainer(MovingCameraScene):
+    def construct(self) -> None:
+        layout, clock, strings, font = load_scene_workspace(aspect="LANDSCAPE_16X9")
+        stage = CameraStage(
+            self,
+            layout=layout,
+            font_profile=font,
+            palette=EDITORIAL_LIGHT,
+            attribution_text="Source: Example",
+            total_duration=clock.total_duration,
+        )
+        hero = Group(
+            markup_highlight(strings.get("k1"), layout=layout, font_profile=font),
+            markup_highlight(strings.get("k2"), layout=layout, font_profile=font),
+        ).arrange(DOWN, buff=0.35)
+        stage.present_with_media(hero, "b1_intro_hook", mode="backdrop")
+        stage.focus_zoom(hero, scale_factor=0.92, duration=1.2, restore=True)
+        stage.hold_until(clock.beat_end("b1_intro_hook"))
+        dag = architecture_dag(
+            [strings.get("k4"), strings.get("k5")], layout=layout, font_profile=font
+        )
+        stage.present_with_media(dag, "b2_core", mode="split_right", header=strings.get("k3"))
+        stage.animate_flow(dag, end_time=clock.beat_end("b2_core"))
+        stage.hold_until(clock.total_duration)
+```

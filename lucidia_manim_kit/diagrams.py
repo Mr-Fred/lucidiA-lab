@@ -23,7 +23,12 @@ from lucidia_manim_kit.components import (
     safe_text,
 )
 from lucidia_manim_kit.layout import CanvasLayout
-from lucidia_manim_kit.palettes import LucidiaPalette, lucide_icon, resolve_palette
+from lucidia_manim_kit.palettes import (
+    LucidiaPalette,
+    get_active_palette,
+    lucide_icon,
+    resolve_palette,
+)
 from lucidia_manim_kit.telemetry import (
     _children_of,
     _normalize_bounds,
@@ -100,6 +105,7 @@ def markup_highlight(
     font_profile: LocaleFontProfile,
     font_size: float = 30.0,
     max_width_ratio: float = 0.92,
+    color: str | None = None,
     palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Render XML-safe `MarkupText` with palette-mapped inline `<span>` highlights.
@@ -124,7 +130,7 @@ def markup_highlight(
     # Validate font size, sanitize Pango markup, and render via MarkupText.
     if isinstance(font_size, bool) or not isinstance(font_size, (int, float)) or font_size <= 0.0:
         raise ValueError(f"font_size must be > 0.0, got {font_size!r}.")
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     safe_markup = _sanitize_pango_markup(markup_text, pal)
     manim = _load_manim()
     markup_cls = getattr(manim, "MarkupText", manim.Text)
@@ -132,7 +138,7 @@ def markup_highlight(
         safe_markup,
         font=font_profile.font_family,
         font_size=float(font_size),
-        color=pal.text_primary,
+        color=color or pal.text_primary,
     )
     return _fit_to_safe_zone(mob, layout, max_width_ratio=max_width_ratio)
 
@@ -261,7 +267,7 @@ def callout_pointer(
     clean_label = normalize_unicode_nfc(label).strip()
     if not clean_label:
         raise RenderError("callout_pointer requires non-blank label text.")
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     manim = _load_manim()
 
     # Construct framed callout pill tagged as atomic telemetry box.
@@ -409,7 +415,10 @@ def barrier_split(
         RenderError: If titles/items are blank, an icon name is unknown, or `manim`
             is unavailable.
     """
-    pal, manim = resolve_palette(palette), _load_manim()
+    pal, manim = (
+        resolve_palette(palette if palette is not None else get_active_palette()),
+        _load_manim(),
+    )
     is_port = layout.aspect_profile == AspectProfile.PORTRAIT_9X16
     gap = 0.36
     col_w = (layout.safe_width * 0.94 - gap) / 2.0
@@ -535,7 +544,10 @@ def mini_bar_chart(
         else (max((v for _, v in cleaned), default=0.0) or 1.0)
     )
 
-    pal, manim = resolve_palette(palette), _load_manim()
+    pal, manim = (
+        resolve_palette(palette if palette is not None else get_active_palette()),
+        _load_manim(),
+    )
     bar_col = accent_color or pal.accent_primary
     rect_cls = getattr(manim, "Rectangle", None) or getattr(manim, "RoundedRectangle", None)
     if not callable(rect_cls):

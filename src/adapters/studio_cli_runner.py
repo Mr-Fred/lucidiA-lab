@@ -358,6 +358,7 @@ def _build_studio_orchestrator(
             postprod_config=postprod_cfg,
             delivery_config=delivery_cfg,
             skip_final_master=skip_final_master,
+            episode_progress_range=episode_progress_range,
         ),
         remotion=RemotionRendererAdapter(
             gl_backend=remotion_gl,

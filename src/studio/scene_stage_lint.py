@@ -32,20 +32,22 @@ _KIT_SYMBOLS = _ws(
     "BeatStage CameraStage EDITORIAL_LIGHT LucidiaPalette STUDIO_DARK animate_flow "
     "architecture_dag attribution_footer barrier_split callout_pointer feature_cards "
     "highlight_code_lines load_scene_workspace lucide_icon markup_highlight "
+    "SceneWorkspace framed_media_card load_workspace_media_assets media_backdrop_layer "
     "mini_bar_chart morph_beat resolve_cue_times resolve_palette safe_text spotlight_sequence"
 )
 _STAGE_CLASSES = _ws("BeatStage CameraStage")
 _STAGE_MOTION_METHODS = _ws(
     "animate_flow dock_and_zoom focus_zoom highlight_code_lines morph_beat "
-    "reveal_vdict_part spotlight spotlight_sequence step_reveal"
+    "present_with_media reveal_vdict_part spotlight spotlight_sequence step_reveal"
 )
 _STANDALONE_MOTION_CALLS = _ws("animate_flow highlight_code_lines morph_beat spotlight_sequence")
 _MANIM_MOTION_CALLS = _ws("Create GrowArrow LaggedStart Write")
 # Constructor/kit names that return Manim mobjects rather than plain strings.
 _MOBJECT_CALLS = _ws(
-    "Circle Group MarkupText Rectangle RoundedRectangle Text VDict VGroup "
+    "Circle Group ImageMobject MarkupText Rectangle RoundedRectangle Text VDict VGroup "
     "architecture_dag attribution_footer barrier_split callout_pointer code_card "
-    "dim_and_reveal_tex feature_cards lucide_icon markup_highlight mini_bar_chart safe_text"
+    "dim_and_reveal_tex feature_cards framed_media_card lucide_icon markup_highlight "
+    "media_backdrop_layer mini_bar_chart safe_text"
 )
 # UI text positions: `canon -> (pos, kw_name, strip_markup)`.
 _UI_TEXT_POS: dict[str, tuple[int, str, bool]] = {
@@ -64,6 +66,7 @@ _PAIR_TEXT_POS: dict[str, tuple[str, tuple[int, ...]]] = {
 # Kit calls whose string args never count as beat UI text copy.
 _SKIP_TEXT_CALLS = _ws(
     "animate_flow attribution_footer highlight_code_lines lucide_icon "
+    "framed_media_card load_workspace_media_assets media_backdrop_layer "
     "resolve_cue_times resolve_palette spotlight_sequence"
 )
 _PLAY_ADD_ANIMS = _ws("Create FadeIn Write")
@@ -254,7 +257,28 @@ def _check_pair_sequence(
     # For architecture_dag, inspect ONLY label index 1 for prose so ASCII node_id stays allowed.
     prose_idx = (0, 1) if canon == "feature_cards" else (1,)
     for elt in seq_node.elts:
-        if not isinstance(elt, (ast.List, ast.Tuple)) or len(elt.elts) != 2:
+        if not isinstance(elt, (ast.List, ast.Tuple)):
+            # architecture_dag accepts plain string labels in addition to (node_id, label) pairs.
+            if canon == "architecture_dag":
+                if _is_mobject_call(elt, aliases):
+                    issues.append(
+                        f"[L{ln}] {canon}(...) expects plain str values "
+                        "(e.g. strings.get('<key>')), not Manim mobjects."
+                    )
+                elif isinstance(elt, ast.Constant) and not isinstance(elt.value, str):
+                    issues.append(
+                        f"[L{ln}] {canon}(...) items must be strings, "
+                        f"not {type(elt.value).__name__}."
+                    )
+                else:
+                    _flag_prose(elt, ln, f"{canon}(...)", issues)
+                continue
+            issues.append(
+                f"[L{ln}] {canon}(...) items must be 2-tuples of strings "
+                "(never raw strings or 3-tuples)."
+            )
+            continue
+        if len(elt.elts) != 2:
             issues.append(
                 f"[L{ln}] {canon}(...) items must be 2-tuples of strings "
                 "(never raw strings or 3-tuples)."
@@ -293,14 +317,18 @@ def _check_dag_edges(
                 "2-tuples of node_id strings."
             )
             continue
-        # Reject mobject calls or non-string constants passed as DAG edge endpoints.
+        # Reject mobject calls or non-(str|int) constants passed as DAG edge endpoints.
         if any(
             _is_mobject_call(ep, aliases)
-            or (isinstance(ep, ast.Constant) and not isinstance(ep.value, str))
+            or (
+                isinstance(ep, ast.Constant)
+                and (isinstance(ep.value, bool) or not isinstance(ep.value, (str, int)))
+            )
             for ep in elt.elts
         ):
             issues.append(
-                f"[L{ln}] architecture_dag(..., edges=...) endpoints must be node_id strings."
+                f"[L{ln}] architecture_dag(..., edges=...) endpoints must be node_id strings "
+                "or integer node indices."
             )
 
 
@@ -548,8 +576,13 @@ class _DupTracker:
             return None
         recv, attr = _target_key(call.func.value) or "", call.func.attr
         if self.st.roles.get(recv) == "stg":
-            if attr in {"present", "morph_beat"}:
-                hp, (bp, bkw) = (1, (0, "content")) if attr == "present" else (2, (1, "incoming"))
+            if attr in {"present", "present_with_media", "morph_beat"}:
+                if attr == "present":
+                    hp, (bp, bkw) = (1, (0, "content"))
+                elif attr == "present_with_media":
+                    hp, (bp, bkw) = (99, (0, "primary_mobject"))
+                else:
+                    hp, (bp, bkw) = (2, (1, "incoming"))
                 body = ex(ca(call, bp, bkw))
                 self._record(ln, ex(ca(call, hp, "header"), ui=True), body, True)
                 return body
@@ -770,7 +803,7 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
         elif has_ws and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             is_stg, attr = (_target_key(node.func.value) or "") in stage_vars, node.func.attr
             # Validate stage.present(content, header=...) argument types and i18n.
-            if is_stg and attr == "present":
+            if is_stg and attr in {"present", "present_with_media"}:
                 present_count += 1
                 last_present_line = max(last_present_line, ln)
                 cv = ca(node, 99, "cue_times")
@@ -781,7 +814,10 @@ def lint_stage_and_i18n(tree: ast.Module) -> list[str]:
                         f"[L{ln}] stage.present(content) requires a Manim mobject, "
                         "not a raw string or strings.get(...)."
                     )
-                _flag_prose(ca(node, 1, "header"), ln, "stage.present(header=...)", issues)
+                hdr_pos = 1 if attr == "present" else 99
+                if attr == "present_with_media":
+                    motion_count += 1
+                _flag_prose(ca(node, hdr_pos, "header"), ln, f"stage.{attr}(header=...)", issues)
             elif is_stg and attr == "morph_beat":
                 motion_count += 1
                 _flag_prose(ca(node, 2, "header"), ln, "stage.morph_beat(header=...)", issues)

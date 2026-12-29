@@ -363,9 +363,10 @@ def _build_scene_lint_hints(
         )
     if any("Duplicate header-vs-body" in issue or "Recycled text" in issue for issue in rpt_issues):
         hints.append(
-            "Use distinct string_keys for each beat's header and body, or OMIT the optional "
-            "header= argument on stage.present(...) when every key in that beat is already shown "
-            "in the body (never reuse Beat 1 keys in later beats or repeat a body key in header)."
+            "Use distinct string_keys for each beat's header and body: on Beats 2+, REMOVE the "
+            "duplicated header key from the beat's body mobject/Group and keep it ONLY in "
+            "header=strings.get('<key>') (or OMIT the optional header= argument on Beat 1; "
+            "never reuse Beat 1 keys in later beats)."
         )
     hints.extend(_missing_symbol_hints(rpt_issues))
     if any("card title and body repeat" in issue for issue in all_issues):
@@ -425,6 +426,22 @@ def _build_scene_lint_hints(
         hints.append(
             "Remove hardcoded UI prose literals and fetch all visible text via "
             "strings.get('<key>')."
+        )
+        if "markup_highlight" in joined_all:
+            hints.append(
+                "Render LaTeX equations with dim_and_reveal_tex([r'...'], layout=layout, "
+                "palette=...) or MathTex(r'...') instead of markup_highlight(...)."
+            )
+    if "callout_pointer duplicates" in joined_all:
+        hints.append(
+            "DELETE callout_pointer(...) from Beat 1 completely and use stage.focus_zoom(...) "
+            "instead — never repeat Beat 1 keys or borrow a key from Beat 2."
+        )
+    if "barrier_split" in joined_all and "plain str" in joined_all:
+        hints.append(
+            "Pass plain strings.get('<key>') strings directly to barrier_split("
+            "left_title, [strings.get(...)], right_title, [strings.get(...)]) — "
+            "never wrap titles or items in markup_highlight or safe_text."
         )
     if "Missing stage.hold_until" in joined_all:
         hints.append(

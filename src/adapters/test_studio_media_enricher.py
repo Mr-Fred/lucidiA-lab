@@ -1899,6 +1899,7 @@ def test_stage_remotion_public_media_rejects_internal_symlinks_and_nested_collis
     Args:
         tmp_path: Pytest temporary directory for isolated staging workspaces.
     """
+
     from src.adapters._enriching_renderer_adapter import _stage_remotion_public_media
     from src.ports.media_worker_port import MediaOverlayCue
 
@@ -2122,3 +2123,203 @@ def test_pr43_flux_sanitizer_strips_browser_chrome_and_appends_anti_chrome_cues(
 
     clean_hw = "isometric TPU silicon wafer with cobalt optical fibers"
     assert _sanitize_diffusion_prompt(clean_hw) == clean_hw
+
+
+# PR #46 Slice S2: Native Manim media bypasses FFmpeg PiP while legacy scenes keep fallback.
+def test_pr46_native_manim_bypasses_ffmpeg_pip_and_writes_workspace_json(tmp_path: Path) -> None:
+    """Native Manim scenes receive staged scene_workspace.json and skip FFmpeg PiP overlays."""
+    import json
+
+    from src.adapters._enriching_renderer_adapter import (
+        EnrichingRendererAdapter,
+        _scene_uses_native_manim_media,
+    )
+    from src.adapters.manim_renderer_adapter import ManimRendererAdapter, SubprocessResult
+    from src.adapters.studio_media_enricher import MediaEnrichmentConfig, StudioMediaEnricher
+
+    assert _scene_uses_native_manim_media("stage.present_with_media(eq, 'b2', mode='split_right')")
+    assert _scene_uses_native_manim_media("card = framed_media_card(p, layout)")
+    assert not _scene_uses_native_manim_media("stage.present(card, header=s.get('h'))")
+
+    class _FakeManimSubprocess:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            cmd = [str(a) for a in argv]
+            self.calls.append(cmd)
+            if "manim" in cmd[0]:
+                mp4_out = cwd / "media" / "videos" / "scene" / "480p15" / "NativeScene.mp4"
+                mp4_out.parent.mkdir(parents=True, exist_ok=True)
+                mp4_out.write_bytes(b"FAKE_MP4")
+            elif "ffmpeg" in cmd[0] and cmd[-1].endswith((".mp4", ".png", ".wav")):
+                out_p = Path(cmd[-1])
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(b"FAKE_OUT")
+            return SubprocessResult(returncode=0, stdout="6.00", stderr="")
+
+    bp = _make_blueprint(style=VisualStyle.MANIM_TECHNICAL)
+    pack = _make_pack("en-US")
+    track = _make_alignment("en-US")
+    wav = tmp_path / "voice.wav"
+    wav.write_bytes(b"RIFF")
+
+    runner = _FakeManimSubprocess()
+    inner = ManimRendererAdapter(
+        runner=runner,
+        episode_progress_range=(0.5, 0.75),
+    )
+    comp_calls: list[list[str]] = []
+
+    class _TrapCompositorRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            comp_calls.append([str(a) for a in argv])
+            return SubprocessResult(returncode=0, stdout="", stderr="")
+
+    enricher = StudioMediaEnricher(
+        config=MediaEnrichmentConfig(enabled=True, enable_keyframes=True),
+        visual_port=FakeVisualAssetPort(),
+        compositor_runner=_TrapCompositorRunner(),
+    )
+    wrapped = EnrichingRendererAdapter(inner=inner, enricher=enricher)
+
+    native_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, safe_text\n"
+        "class NativeScene(MovingCameraScene):\n"
+        "    def construct(self):\n"
+        "        ly, clk, s, fp = load_scene_workspace()\n"
+        "        st = CameraStage(self, layout=ly, font_profile=fp)\n"
+        "        hero = safe_text(s.get('hook.title'), layout=ly, font_profile=fp)\n"
+        "        st.present_with_media(hero, 'b1_intro', mode='backdrop')\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    res = asyncio.run(
+        wrapped.render_scene(
+            native_src, bp, pack, track, str(wav), output_dir=str(tmp_path / "renders")
+        )
+    )
+    assert res.artifact.final_mp4_path
+    # Zero legacy FFmpeg PiP compositor calls when native ImageMobject framing is used.
+    assert comp_calls == []
+    ws_json = tmp_path / "renders" / bp.scene_id / "en-US" / "scene_workspace.json"
+    assert ws_json.is_file()
+    ws_data = json.loads(ws_json.read_text(encoding="utf-8"))
+    assert ws_data["episode_progress_range"] == [0.5, 0.75]
+    assert ws_data["media_assets"]
+    first_asset = next(iter(ws_data["media_assets"].values()))
+    assert first_asset["src"].startswith("track_b_media/")
+    assert (ws_json.parent / first_asset["src"]).is_file()
+
+
+# PR #46 security: AST detection, symlink rejection, collision safety, and pre-mkdir guard.
+def test_pr46_manim_media_security_symlinks_ast_detection_and_pre_mkdir(tmp_path: Path) -> None:
+    """Reject symlinks, traversal scene_id pre-mkdir, and comment-only native media hits."""
+    from types import SimpleNamespace
+
+    from src.adapters._enriching_renderer_adapter import (
+        EnrichingRendererAdapter,
+        _scene_uses_native_manim_media,
+        _stage_manim_workspace_media,
+    )
+    from src.adapters.studio_media_enricher import MediaEnrichmentConfig, StudioMediaEnricher
+    from src.ports.media_worker_port import MediaOverlayCue
+    from src.studio.exceptions import RenderError
+
+    # 1. AST detection ignores comments and docstrings, detecting only real calls/imports.
+    assert (
+        _scene_uses_native_manim_media("# TODO: use present_with_media later\nclass S: pass")
+        is False
+    )
+    assert (
+        _scene_uses_native_manim_media('class S:\n    """framed_media_card"""\n    pass\n') is False
+    )
+    assert _scene_uses_native_manim_media("stage.present_with_media(m, 'b1')") is True
+    assert _scene_uses_native_manim_media("from lucidia_manim_kit import framed_media_card") is True
+
+    # 2. Symlink source files are rejected before `.resolve()` hides the symlink.
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(b"SECRET_PNG")
+    evil_link = tmp_path / "evil_link.png"
+    evil_link.symlink_to(secret)
+    ok_a = tmp_path / "a.png"
+    ok_b = tmp_path / "b.png"
+    ok_a.write_bytes(b"PNG_A")
+    ok_b.write_bytes(b"PNG_B")
+
+    ws = tmp_path / "work"
+    ws.mkdir()
+    cues = (
+        MediaOverlayCue(
+            beat_id="b_sym",
+            asset_path=str(evil_link),
+            asset_kind="keyframe",
+            start_seconds=0.0,
+            end_seconds=2.0,
+            mode="pip_card",
+        ),
+        SimpleNamespace(beat_id="b1/a", asset_path=str(ok_a), mode="pip_card"),
+        MediaOverlayCue(
+            beat_id="b1_a",
+            asset_path=str(ok_b),
+            asset_kind="keyframe",
+            start_seconds=4.0,
+            end_seconds=6.0,
+            mode="pip_card",
+        ),
+    )
+    staged = _stage_manim_workspace_media(ws, cues)
+    # Symlink skipped; distinct beat IDs with colliding sanitized names map to distinct files.
+    assert "b_sym" not in staged
+    assert set(staged.keys()) == {"b1/a", "b1_a"}
+    assert staged["b1/a"]["src"] != staged["b1_a"]["src"]
+
+    # Symlinked track_b_media target directory raises RenderError fail-closed.
+    ws_sym = tmp_path / "work_sym"
+    ws_sym.mkdir()
+    (ws_sym / "track_b_media").symlink_to(tmp_path)
+    with pytest.raises(RenderError, match="must not be a symlink"):
+        _stage_manim_workspace_media(ws_sym, cues[1:2])
+
+    # 3. Traversal scene_id fails BEFORE creating any directory on disk.
+    render_root = tmp_path / "renders_guard"
+    bp_bad = _make_blueprint(style=VisualStyle.MANIM_TECHNICAL).model_copy(
+        update={"scene_id": "../escape"}
+    )
+    pack = _make_pack("en-US")
+    track = _make_alignment("en-US")
+    wav = tmp_path / "v.wav"
+    wav.write_bytes(b"RIFF")
+    enricher = StudioMediaEnricher(
+        config=MediaEnrichmentConfig(enabled=True, enable_keyframes=True),
+        visual_port=FakeVisualAssetPort(),
+    )
+    wrapped = EnrichingRendererAdapter(inner=FakeRendererPort(), enricher=enricher)
+    with pytest.raises(RenderError, match="Unsafe scene_id"):
+        asyncio.run(
+            wrapped.render_scene(
+                "stage.present_with_media(m, 'b1')",
+                bp_bad,
+                pack,
+                track,
+                str(wav),
+                output_dir=str(render_root),
+            )
+        )
+    assert not (tmp_path / "escape").exists()

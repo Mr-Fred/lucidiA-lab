@@ -56,6 +56,7 @@ class BeatStage:
         total_duration: float | None = None,
         accent_color: str = "#38BDF8",
         palette: LucidiaPalette | str | None = None,
+        episode_progress_range: tuple[float, float] | None = None,
     ) -> None:
         """Initialize persistent canvas chrome, footer pill, and progress bar.
 
@@ -83,8 +84,22 @@ class BeatStage:
             if (palette is not None and accent_color == "#38BDF8")
             else accent_color
         )
+        # Pick up optional workspace media assets and episode progress slice cleanly.
+        from lucidia_manim_kit.media import get_active_workspace_context
+
+        ws_media, ws_ep_range, ws_work_dir = get_active_workspace_context()
+        self._media_assets: dict[str, dict[str, Any]] = ws_media
+        self._work_dir = ws_work_dir
+        self._episode_progress_range = (
+            episode_progress_range if episode_progress_range is not None else ws_ep_range
+        )
         self._elapsed = 0.0
-        self._max_progress_frac = 0.03
+        init_frac = (
+            max(0.01, float(self._episode_progress_range[0]))
+            if self._episode_progress_range is not None
+            else 0.03
+        )
+        self._max_progress_frac = init_frac
         self._persistent_ids: set[int] = set()
         self._active_beat: list[Any] = []
         self._footer_mob: Any = None
@@ -135,9 +150,10 @@ class BeatStage:
                 color=track_color,
                 stroke_width=4.0,
             )
+            init_fill_w = max(0.08, self._bar_width * self._max_progress_frac)
             fill = line_cls(
                 [self._bar_left, self._bar_y, 0.0],
-                [self._bar_left + 0.08, self._bar_y, 0.0],
+                [self._bar_left + init_fill_w, self._bar_y, 0.0],
                 color=self._accent_color,
                 stroke_width=4.0,
             )
@@ -207,22 +223,30 @@ class BeatStage:
         bottom_limit = self._content_y_min + (0.65 if is_port else 0.18)
         new_items: list[Any] = []
 
-        # Optionally anchor beat section headline at top safe margin.
-        if header is not None and header.strip():
-            hdr = safe_text(
-                header,
-                layout=self._layout,
-                font_profile=self._font_profile,
-                font_size=26.0 if is_port else 30.0,
-                max_width_ratio=0.92,
-                wrap_chars=24 if is_port else 52,
-                color=self._accent_color,
-            )
-            hdr_h = _mob_dim(hdr, "height", 0.45)
-            hdr_y = top_limit - hdr_h / 2.0
-            hdr.move_to([0.0, hdr_y, 0.0])
-            top_limit = hdr_y - hdr_h / 2.0 - 0.18
-            new_items.append(hdr)
+        # Optionally anchor beat section headline (str or pre-built mobject) at top safe margin.
+        if header is not None:
+            hdr: Any = None
+            if isinstance(header, str):
+                if header.strip():
+                    hdr = safe_text(
+                        header,
+                        layout=self._layout,
+                        font_profile=self._font_profile,
+                        font_size=26.0 if is_port else 30.0,
+                        max_width_ratio=0.92,
+                        wrap_chars=24 if is_port else 52,
+                        color=self._accent_color,
+                    )
+            else:
+                hdr = _fit_to_safe_zone(
+                    header, self._layout, max_width_ratio=0.92, max_height_ratio=0.14
+                )
+            if hdr is not None:
+                hdr_h = _mob_dim(hdr, "height", 0.45)
+                hdr_y = top_limit - hdr_h / 2.0
+                hdr.move_to([0.0, hdr_y, 0.0])
+                top_limit = hdr_y - hdr_h / 2.0 - 0.18
+                new_items.append(hdr)
 
         self._fit_content(content, top_limit, bottom_limit)
         new_items.append(content)
@@ -239,6 +263,11 @@ class BeatStage:
         self._elapsed += dt
         record_scene_snapshot(self._scene, self._layout)
         return content
+
+    @property
+    def palette(self) -> LucidiaPalette:
+        """Return the active resolved `LucidiaPalette` for this stage."""
+        return self._palette
 
     def _bar_coords(self) -> tuple[float, float, float]:
         """Return `(bar_left, bar_y, bar_width)` for the timeline progress bar."""
@@ -260,7 +289,12 @@ class BeatStage:
             if total_duration is not None and total_duration > 0
             else (self._total_duration or max(target_elapsed, 1.0))
         )
-        raw_frac = min(1.0, max(0.03, target_elapsed / max(0.1, denom)))
+        local_frac = min(1.0, max(0.0, target_elapsed / max(0.1, denom)))
+        if self._episode_progress_range is not None:
+            ep_start, ep_end = self._episode_progress_range
+            raw_frac = min(1.0, max(0.01, ep_start + local_frac * (ep_end - ep_start)))
+        else:
+            raw_frac = min(1.0, max(0.03, local_frac))
         # Enforce strictly non-decreasing progress bar fill across dynamic total_duration overrides.
         frac = max(self._max_progress_frac, raw_frac)
         self._max_progress_frac = frac
@@ -304,6 +338,31 @@ class BeatStage:
         dt = round(float(target_time) - now, 6)
         if dt > 0.02:
             self.hold(dt)
+
+    def play(self, *animations: Any, **kwargs: Any) -> None:
+        """Delegate custom Manim animations to the bound scene and track active mobjects.
+
+        Args:
+            *animations: Manim `Animation` objects to play on the scene.
+            **kwargs: Optional Manim `Scene.play` keyword arguments (e.g., `run_time`).
+        """
+        if not animations:
+            return
+        play_fn = getattr(self._scene, "play", None)
+        if callable(play_fn):
+            play_fn(*animations, **kwargs)
+        # Track newly animated mobjects in the active beat so the next beat clears them.
+        for anim in animations:
+            mob = getattr(anim, "mobject", None)
+            if (
+                mob is not None
+                and mob not in self._active_beat
+                and id(mob) not in self._persistent_ids
+            ):
+                self._active_beat.append(mob)
+        run_time = kwargs.get("run_time", 1.0)
+        if isinstance(run_time, (int, float)) and not isinstance(run_time, bool) and run_time > 0:
+            self._elapsed += float(run_time)
 
     def spotlight(self, target: Any, *, duration: float = 0.8, scale_factor: float = 1.04) -> None:
         """Gently pulse `target` up and back to exact `1.0x` scale to maintain visual motion.

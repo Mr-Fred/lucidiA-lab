@@ -35,6 +35,7 @@ _STAGE_ACTION_METHODS = frozenset(
         "hold_until",
         "morph_beat",
         "present",
+        "present_with_media",
         "reveal_vdict_part",
         "spotlight",
         "spotlight_sequence",
@@ -62,6 +63,7 @@ _MOBJECT_BUILDERS = frozenset(
     {
         "Circle",
         "Group",
+        "ImageMobject",
         "MarkupText",
         "MathTex",
         "Rectangle",
@@ -76,8 +78,10 @@ _MOBJECT_BUILDERS = frozenset(
         "code_card",
         "dim_and_reveal_tex",
         "feature_cards",
+        "framed_media_card",
         "lucide_icon",
         "markup_highlight",
+        "media_backdrop_layer",
         "mini_bar_chart",
         "safe_text",
     }
@@ -540,6 +544,20 @@ def _check_kit_arg_types(
                         "sequences of plain str ([strings.get('<key>')]), not mobjects."
                     )
                     break
+        # 2b. feature_cards/architecture_dag expect plain strings, never mobject variables.
+        elif canon in {"feature_cards", "architecture_dag"}:
+            seq_arg = _call_arg(node, 0, "cards" if canon == "feature_cards" else "nodes")
+            if isinstance(seq_arg, (ast.List, ast.Tuple)):
+                has_mob = any(
+                    _is_mob(part)
+                    for elt in seq_arg.elts
+                    for part in (elt.elts if isinstance(elt, (ast.List, ast.Tuple)) else (elt,))
+                )
+                if has_mob:
+                    issues.append(
+                        f"[L{node.lineno}] {canon}(...) expects plain str values "
+                        "(strings.get('<key>')), not mobject variables."
+                    )
         # 3. mini_bar_chart bar values must be numeric, never strings or mobjects.
         elif canon == "mini_bar_chart":
             bars_arg = _call_arg(node, 0, "bars")
