@@ -11,6 +11,7 @@ import {
   AtmospherePreset,
   CameraMovePreset,
   defaultAtmosphereForPalette,
+  normalizeCameraMove,
   resolveCameraTransform,
 } from "./motionPresets";
 import {
@@ -119,8 +120,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   // Scale transition duration with fps and resolve Motion Grammar camera & atmosphere defaults.
   const safeTfProp = Number.isFinite(transitionFrames) && transitionFrames > 0 ? transitionFrames : 14;
   const scaledTf = Math.max(2, Math.round((safeTfProp / 60) * fps));
-  const resolvedCameraMove: CameraMovePreset =
-    cameraMove ?? (isOpeningBeat ? "depth_zoom_push" : "spatial_pan_left");
+  const resolvedCameraMove: CameraMovePreset = normalizeCameraMove(cameraMove, isOpeningBeat);
   const resolvedAtmosphere: AtmospherePreset =
     atmosphere ?? defaultAtmosphereForPalette(palette);
   const cam = resolveCameraTransform({

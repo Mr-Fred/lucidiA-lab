@@ -24,6 +24,7 @@ export interface MockupFrameProps {
   readonly aspectProfile: AspectProfile;
   readonly codeFontFamily?: string;
   readonly choreography?: ChoreographyPreset;
+  readonly children?: React.ReactNode;
 }
 
 /** Crisp vector browser, terminal, or code-diff frame with BeatDurationContext line reveal. */
@@ -37,6 +38,7 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
   aspectProfile,
   codeFontFamily,
   choreography,
+  children,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
@@ -181,12 +183,12 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
               whiteSpace: "nowrap",
             }}
           >
-            {title}
+            {title || ""}
           </span>
         </div>
       </div>
 
-      {/* Progressive BeatDurationContext body rows with variant-specific accents */}
+      {/* Progressive BeatDurationContext body rows (or graceful children fallback) */}
       <div
         style={{
           display: "flex",
@@ -199,7 +201,7 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
           color: bodyColor,
         }}
       >
-        {safeLines.map((rawLine, idx) => {
+        {safeLines.length === 0 && children ? children : safeLines.map((rawLine, idx) => {
           // Spring-reveal each body row smoothly in step with its beat-local cue frame.
           const lineCue = effectiveCues[idx] ?? idx * defaultStagger;
           const lineEnter = spring({

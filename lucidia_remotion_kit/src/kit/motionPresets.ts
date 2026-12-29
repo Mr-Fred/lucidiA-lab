@@ -61,6 +61,34 @@ export interface CascadeEntryResult {
   readonly clipPath?: string;
 }
 
+/**
+ * Normalize explicit or blueprint-derived cameraMove strings cleanly into one of the 5 presets.
+ */
+export function normalizeCameraMove(
+  raw: string | undefined,
+  isOpeningBeat: boolean,
+): CameraMovePreset {
+  if (
+    raw === "spatial_pan_left" ||
+    raw === "spatial_pan_right" ||
+    raw === "depth_zoom_push" ||
+    raw === "isometric_tilt_3d" ||
+    raw === "parallax_drift"
+  ) {
+    return raw;
+  }
+  if (raw === "focus_zoom") {
+    return "depth_zoom_push";
+  }
+  if (raw === "dock_and_zoom") {
+    return "isometric_tilt_3d";
+  }
+  if (raw === "step_reveal") {
+    return "spatial_pan_left";
+  }
+  return isOpeningBeat ? "depth_zoom_push" : "spatial_pan_left";
+}
+
 /** Detect whether a `LucidiaPalette` is a dark studio theme. */
 export function isDarkPalette(palette: LucidiaPalette): boolean {
   const name = (palette.name || "").toLowerCase();
