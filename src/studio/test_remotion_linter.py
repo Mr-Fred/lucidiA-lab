@@ -638,3 +638,4 @@ def test_pr49_kinetic_motion_primitives_and_light_atmosphere() -> None:
     assert 'export { HeroCallout } from "./HeroCallout";' in comp_only
     assert "resolveSpotlightProgress" in comp_only and "resolveIconPopScale" in comp_only
     assert len(REMOTION_KIT_EXPORTS) == 16
+    assert "palette?.name" in mp_ts and "palette?.name" in hero_ts

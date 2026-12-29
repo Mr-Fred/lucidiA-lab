@@ -180,15 +180,15 @@ export function isBracketSpotlight(style: SpotlightStyle): boolean {
 }
 
 /** Detect whether a `LucidiaPalette` is a dark studio theme. */
-export function isDarkPalette(palette: LucidiaPalette): boolean {
-  const name = (palette.name || "").toLowerCase();
+export function isDarkPalette(palette: LucidiaPalette | undefined): boolean {
+  const name = (palette?.name || "").toLowerCase();
   if (name.includes("dark")) {
     return true;
   }
   if (name.includes("light") || name.includes("editorial")) {
     return false;
   }
-  return palette.background.toUpperCase() === "#0B1120";
+  return (palette?.background || "").toUpperCase() === "#0B1120";
 }
 
 /** Resolve default ambient atmosphere preset from palette mood. */

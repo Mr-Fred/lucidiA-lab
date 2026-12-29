@@ -16,11 +16,11 @@
 ## Execution Checklist
 
 ### S1: Slice 1 (Motion Core, ~220 LOC)
-- [ ] Implement scoped files: `lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `src/studio/test_remotion_linter.py`
-- [ ] Add paired hermetic tests and keep diff within slice LOC budget
-- [ ] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py`
+- [x] Implement scoped files: `lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `src/studio/test_remotion_linter.py`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py`
 
 ### S2: Slice 2 (Kit Components & Prompt, ~260 LOC)
-- [ ] Implement scoped files: `lucidia_remotion_kit/src/kit/HeroCallout.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `src/adapters/agents/remotion_coder/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_remotion_coder.py`
-- [ ] Add paired hermetic tests and keep diff within slice LOC budget
-- [ ] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py`
+- [x] Implement scoped files: `lucidia_remotion_kit/src/kit/HeroCallout.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `src/adapters/agents/remotion_coder/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_remotion_coder.py`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py`

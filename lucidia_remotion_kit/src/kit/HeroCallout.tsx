@@ -37,7 +37,7 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
   const isPortrait =
     aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   const isEditorialLight =
-    palette.name === "editorial_light" || palette.background.toUpperCase() === "#FAF7F2";
+    palette?.name === "editorial_light" || (palette?.background || "").toUpperCase() === "#FAF7F2";
   // Drive multi-stage entrance + continuous hold push from BeatDurationContext & EnergyTier.
   const choreo = resolveHeroChoreography({
     frame,

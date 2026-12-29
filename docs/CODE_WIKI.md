@@ -2,7 +2,7 @@
 
 <!-- Generated deterministically by `hb wiki`; verify with `hb wiki --check`. -->
 
-Production modules: 130 | Displayed entries: 829 | Total indexed symbols: 1991
+Production modules: 130 | Displayed entries: 829 | Total indexed symbols: 1992
 
 | Element Name | Type | Scope / File | Role & Responsibility | Inputs / Outputs | Dependencies | Key Context & Gotchas |
 | --- | --- | --- | --- | --- | --- | --- |
