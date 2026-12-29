@@ -672,3 +672,77 @@ def test_pr45_synthesize_micro_sfx_wav_presets_and_pure_config(tmp_path: Path) -
         synthesize_micro_sfx_wav("camera_whoosh", tmp_path.parent / "escape.wav", work_dir=tmp_path)
     with pytest.raises(RenderError):
         AudioPostProdConfig(accent_sfx_path="   ")
+
+
+# PR #47: Verify chapter_riser_subbass (-15 dBFS, 1.8s, 30->80Hz + 120Hz), v2 aliases & guards.
+def test_pr47_chapter_riser_subbass_and_sfx_aliases(tmp_path: Path) -> None:
+    """Confirm chapter_riser_subbass duration/ceiling/harmonics, alias parity, and path guards."""
+    import math
+    import struct
+    import wave
+
+    from src.adapters.ffmpeg_postprod import (
+        VALID_MICRO_SFX_KINDS,
+        MicroSfxKind,
+        synthesize_micro_sfx_wav,
+    )
+
+    assert {
+        "camera_whoosh",
+        "whoosh_tactile_paper",
+        "ui_tick",
+        "ui_tick_crisp",
+        "lock_on_ping",
+        "lock_on_ping_glass",
+        "chapter_riser_subbass",
+    } <= VALID_MICRO_SFX_KINDS
+
+    # 1. Synthesize chapter_riser_subbass deterministically and inspect duration, peak, & spectrum.
+    riser_a = synthesize_micro_sfx_wav(
+        "chapter_riser_subbass", tmp_path / "riser_a.wav", work_dir=tmp_path
+    )
+    riser_b = synthesize_micro_sfx_wav(
+        "chapter_riser_subbass", tmp_path / "riser_b.wav", work_dir=tmp_path
+    )
+    assert riser_a.read_bytes() == riser_b.read_bytes()
+    with wave.open(str(riser_a), "rb") as wf:
+        assert wf.getnchannels() == 2 and wf.getsampwidth() == 2 and wf.getframerate() == 24000
+        n_frames = wf.getnframes()
+        assert abs((n_frames / 24000.0) - 1.80) < 0.01
+        raw = wf.readframes(n_frames)
+    samples = struct.unpack(f"<{n_frames * 2}h", raw)
+    left = [samples[i] / 32767.0 for i in range(0, len(samples), 2)]
+    peak_dbfs = 20.0 * math.log10(max(abs(v) for v in left))
+    # Strictly clamped <= -15.0 dBFS (never -10 dBFS) while staying audible (>= -15.6 dBFS).
+    assert -15.6 <= peak_dbfs <= -14.95
+
+    # Confirm measurable 120Hz harmonic energy (audible on mobile speakers) in the middle window.
+    mid = left[12000:24000]
+    re_120 = sum(v * math.cos(2.0 * math.pi * 120.0 * k / 24000.0) for k, v in enumerate(mid))
+    im_120 = sum(v * math.sin(2.0 * math.pi * 120.0 * k / 24000.0) for k, v in enumerate(mid))
+    mag_120 = math.hypot(re_120, im_120) / len(mid)
+    assert mag_120 > 0.005, f"Expected audible 120Hz harmonic, got mag={mag_120:.6f}"
+
+    # 2. Verify PR #47 playbook SFX aliases match PR #45 base presets bit-for-bit.
+    pairs: tuple[tuple[MicroSfxKind, MicroSfxKind], ...] = (
+        ("camera_whoosh", "whoosh_tactile_paper"),
+        ("ui_tick", "ui_tick_crisp"),
+        ("lock_on_ping", "lock_on_ping_glass"),
+    )
+    for v1_id, v2_id in pairs:
+        p1 = synthesize_micro_sfx_wav(v1_id, tmp_path / f"{v1_id}.wav", work_dir=tmp_path)
+        p2 = synthesize_micro_sfx_wav(v2_id, tmp_path / f"{v2_id}.wav", work_dir=tmp_path)
+        assert p1.read_bytes() == p2.read_bytes()
+
+    # 3. Negative security controls: reject invalid SFX kind, symlink target, and work_dir escape.
+    bad_kind: Any = "boom_invalid"
+    with pytest.raises(RenderError, match="Unsupported micro-SFX"):
+        synthesize_micro_sfx_wav(bad_kind, tmp_path / "bad.wav", work_dir=tmp_path)
+    with pytest.raises(RenderError, match="escapes workspace"):
+        synthesize_micro_sfx_wav(
+            "chapter_riser_subbass", tmp_path.parent / "esc.wav", work_dir=tmp_path
+        )
+    sym_out = tmp_path / "sym.wav"
+    sym_out.symlink_to(tmp_path / "riser_a.wav")
+    with pytest.raises(RenderError, match="must not be a symlink"):
+        synthesize_micro_sfx_wav("chapter_riser_subbass", sym_out, work_dir=tmp_path)

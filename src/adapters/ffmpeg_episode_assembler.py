@@ -20,6 +20,7 @@ from pathlib import Path
 from src.adapters.ffmpeg_media_finalizer import atomic_write_text
 from src.adapters.ffmpeg_postprod import (
     AudioPostProdConfig,
+    MicroSfxKind,
     PostProdRunner,
     VideoDeliveryConfig,
     build_video_encoding_args,
@@ -381,6 +382,7 @@ class FfmpegEpisodeAssembler:
         runner: PostProdRunner | None = None,
         crossfade_seconds: float = DEFAULT_CROSSFADE_SECONDS,
         bgm_volume_db: float = -14.0,
+        chapter_sfx_kind: MicroSfxKind = "lock_on_ping",
         delivery_config: VideoDeliveryConfig | None = None,
         ffmpeg_bin: str = "ffmpeg",
         ffprobe_bin: str = "ffprobe",
@@ -390,6 +392,7 @@ class FfmpegEpisodeAssembler:
         self._runner: PostProdRunner = runner or EpisodeSubprocessRunner()
         self._crossfade_seconds = float(crossfade_seconds)
         self._bgm_volume_db = float(bgm_volume_db)
+        self._chapter_sfx_kind: MicroSfxKind = chapter_sfx_kind
         self._delivery_config = delivery_config or VideoDeliveryConfig()
         self._ffmpeg_bin = ffmpeg_bin
         self._ffprobe_bin = ffprobe_bin
@@ -459,7 +462,9 @@ class FfmpegEpisodeAssembler:
             work_dir / ".episode_bgm_ambient.wav", work_dir=work_dir
         )
         chime_wav = synthesize_micro_sfx_wav(
-            "lock_on_ping", work_dir / ".episode_lock_on_ping.wav", work_dir=work_dir
+            self._chapter_sfx_kind,
+            work_dir / f".episode_{self._chapter_sfx_kind}.wav",
+            work_dir=work_dir,
         )
         chime_events = tuple((str(chime_wav), max(0.0, off)) for off in offsets[1:])
         post_cfg = AudioPostProdConfig(
