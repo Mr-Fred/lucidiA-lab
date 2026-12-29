@@ -928,5 +928,43 @@ class CameraStage(BeatStage):
         dt = max(0.10, float(run_time))
         self._play_reveal(_build_reveal_anims(_load_manim(), part, anim), part, dt)
 
+    def present_with_media(
+        self,
+        primary_mobject: Any,
+        image_path: str | Any | None,
+        *,
+        mode: Literal["split_right", "backdrop"] = "split_right",
+        header: str | None = None,
+        duration: float = 1.0,
+        width_ratio: float = 0.40,
+        backdrop_opacity: float = 0.28,
+    ) -> Any:
+        """Present `primary_mobject` with a native `ImageMobject` card or Beat 1 backdrop.
+
+        Args:
+            primary_mobject: Primary Manim equation, DAG, or plot mobject.
+            image_path: Local image path, workspace `beat_id`, or `None` (clean fallback).
+            mode: `"split_right"` framed side panel or `"backdrop"` full-frame scrim.
+            header: Optional beat header pinned at the top safe margin.
+            duration: Entry plus subtle Ken Burns drift window in seconds.
+            width_ratio: Horizontal width ratio for `"split_right"` media cards.
+            backdrop_opacity: Backdrop image opacity for `"backdrop"` mode.
+
+        Returns:
+            The positioned `primary_mobject` added to the active beat.
+        """
+        from lucidia_manim_kit.media import present_with_media_on_stage
+
+        return present_with_media_on_stage(
+            self,
+            primary_mobject,
+            image_path,
+            mode=mode,
+            header=header,
+            duration=duration,
+            width_ratio=width_ratio,
+            backdrop_opacity=backdrop_opacity,
+        )
+
 
 __all__ = ["CameraStage"]

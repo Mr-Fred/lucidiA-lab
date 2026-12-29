@@ -2621,3 +2621,146 @@ def test_portrait_code_card_wrapping_and_highlight_remap(
     assert bar_l1.height == pytest.approx((l1_top - l1_bot) + 0.08, abs=1e-5)
     assert bar_l1.pos[1] == pytest.approx((l1_top + l1_bot) / 2.0, abs=1e-5)
     assert bar_l2.pos[1] == pytest.approx(phys_mobs[l2_start - 1].pos[1], abs=1e-5)
+
+
+# PR #46 Slice S1: Native ImageMobject framing, SceneWorkspace metadata, and episode progress bar.
+def test_pr46_native_image_mobject_framing_workspace_and_progress_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify framed_media_card, media_backdrop_layer, present_with_media, and progress scaling."""
+    from lucidia_manim_kit import (
+        EDITORIAL_LIGHT,
+        STUDIO_DARK,
+        CameraStage,
+        SceneWorkspace,
+        framed_media_card,
+        load_scene_workspace,
+        load_workspace_media_assets,
+        media_backdrop_layer,
+    )
+
+    mod = _install_living_manim(monkeypatch)
+    base_mob: Any = type(mod.Text("x")).__bases__[0]
+
+    class _FakeImageMobject(base_mob):  # type: ignore[misc]
+        """Fake raster ImageMobject with 16:9 native aspect ratio (4.0 x 2.25)."""
+
+        def __init__(self, filename: str, **kw: Any) -> None:
+            super().__init__(text=filename, width=4.0, height=2.25, **kw)
+            self.filename = filename
+            self.opacity = 1.0
+
+        def set_opacity(self, alpha: float) -> Any:
+            self.opacity = float(alpha)
+            return self
+
+    setattr(mod, "ImageMobject", _FakeImageMobject)  # noqa: B010
+
+    # 1. Workspace without scene_workspace.json unpacks as 4-tuple with empty media_assets.
+    ws_empty = tmp_path / "empty_ws"
+    (ws_empty / "locales").mkdir(parents=True)
+    (ws_empty / "alignment.json").write_text(_make_alignment("en-US").model_dump_json())
+    (ws_empty / "locales" / "en-US.json").write_text(
+        json.dumps({"locale": "en-US", "strings": {"k1": "Title"}})
+    )
+    ws0 = load_scene_workspace(aspect="16:9", work_dir=ws_empty)
+    assert isinstance(ws0, SceneWorkspace) and isinstance(ws0, tuple) and len(ws0) == 4
+    ly0, clk0, str0, fp0 = ws0
+    assert ws0.media_assets == {} and ws0.episode_progress_range is None
+    assert (
+        ly0 is ws0.layout and clk0 is ws0.clock and str0 is ws0.strings and fp0 is ws0.font_profile
+    )
+
+    # 2. Workspace with scene_workspace.json loads contained media_assets & rejects traversal.
+    ws_dir = tmp_path / "media_ws"
+    (ws_dir / "locales").mkdir(parents=True)
+    (ws_dir / "media").mkdir(parents=True)
+    img_b1 = ws_dir / "media" / "b1.png"
+    img_b2 = ws_dir / "media" / "b2.png"
+    img_b1.write_bytes(b"PNG_B1")
+    img_b2.write_bytes(b"PNG_B2")
+    (ws_dir / "alignment.json").write_text(_make_alignment("en-US").model_dump_json())
+    (ws_dir / "locales" / "en-US.json").write_text(
+        json.dumps({"locale": "en-US", "strings": {"k1": "Attention"}})
+    )
+    (ws_dir / "scene_workspace.json").write_text(
+        json.dumps(
+            {
+                "episode_progress_range": [0.50, 0.75],
+                "media_assets": {
+                    "b1_hook": {"src": "media/b1.png", "mode": "backdrop"},
+                    "b2_core": {"src": "media/b2.png", "mode": "pip_card"},
+                    "b_bad": {"src": "../escape.png", "mode": "pip_card"},
+                },
+            }
+        )
+    )
+    ws = load_scene_workspace(aspect="16:9", work_dir=ws_dir)
+    assert set(ws.media_assets.keys()) == {"b1_hook", "b2_core"}
+    assert ws.episode_progress_range == (0.5, 0.75)
+    assert load_workspace_media_assets(ws_dir)["b2_core"]["src"] == str(img_b2.resolve())
+
+    ly16 = ws.layout
+    ly9 = CanvasLayout.for_aspect(AspectProfile.PORTRAIT_9X16)
+
+    # 3. framed_media_card preserves exact 16:9 aspect ratio inside safe column & validates inputs.
+    card = framed_media_card(img_b2, ly16, EDITORIAL_LIGHT, width_ratio=0.40, corner_radius=0.14)
+    assert getattr(card, "_lucidia_media_card", False) is True
+    shadow_mob, img_mob, border_mob = card.children
+    assert img_mob.width <= ly16.safe_width * 0.40 + 1e-5
+    assert (img_mob.width / img_mob.height) == pytest.approx(4.0 / 2.25, rel=1e-4)
+    assert border_mob.kwargs["corner_radius"] == 0.14
+    assert shadow_mob.pos[0] > 0.0 and shadow_mob.pos[1] < 0.0
+    with pytest.raises(RenderError):
+        framed_media_card(ws_dir / "missing.png", ly16, EDITORIAL_LIGHT)
+    with pytest.raises(RenderError):
+        framed_media_card(img_b2, ly16, EDITORIAL_LIGHT, width_ratio=1.5)
+
+    # 4. media_backdrop_layer aspect-fills full frame with palette-matched scrim & telemetry flag.
+    bd_light = media_backdrop_layer(img_b1, ly16, EDITORIAL_LIGHT, opacity=0.28)
+    bd_dark = media_backdrop_layer(img_b1, ly16, STUDIO_DARK, opacity=0.25)
+    assert getattr(bd_light, "_lucidia_ignore_telemetry", False) is True
+    assert bd_light.children[0].width >= ly16.frame_width - 1e-4
+    assert bd_light.children[0].height >= ly16.frame_height - 1e-4
+    assert bd_light.children[0].opacity == pytest.approx(0.28)
+    assert bd_light.children[1].kwargs["fill_color"] == EDITORIAL_LIGHT.background
+    assert bd_dark.children[1].kwargs["fill_color"] == STUDIO_DARK.background
+
+    # 5. BeatStage maps local progress cleanly into episode_progress_range [0.50..0.75].
+    scene = mod.MovingCameraScene(ly16)
+    stage = CameraStage(
+        scene,
+        layout=ly16,
+        font_profile=ws.font_profile,
+        total_duration=10.0,
+        palette=EDITORIAL_LIGHT,
+    )
+    assert stage._max_progress_frac == pytest.approx(0.50)
+    stage.hold(5.0)
+    assert 0.60 <= stage._max_progress_frac <= 0.65
+    stage.hold(5.0)
+    assert stage._max_progress_frac == pytest.approx(0.75)
+
+    # 6. CameraStage.present_with_media supports backdrop, split_right (beat_id & 9:16), and None.
+    eq = mod.Text("softmax(QK^T / sqrt(d))")
+    stage.present_with_media(eq, "b1_hook", mode="backdrop", duration=0.8)
+    assert any(getattr(m, "_lucidia_backdrop_layer", False) for m in stage._active_beat)
+
+    eq2 = mod.Text("O(log n)")
+    stage.present_with_media(eq2, "b2_core", mode="split_right", header="Core Math", duration=1.2)
+    media_cards = [m for m in stage._active_beat if getattr(m, "_lucidia_media_card", False)]
+    assert len(media_cards) == 1
+    # Left primary sits left of center while right framed card sits strictly right of center.
+    assert eq2.pos[0] < 0.0 < media_cards[0].pos[0]
+
+    # Portrait 9:16 stacks cleanly and image_path=None falls back to stage.present().
+    scene9 = mod.MovingCameraScene(ly9)
+    stage9 = CameraStage(scene9, layout=ly9, font_profile=ws.font_profile, palette=STUDIO_DARK)
+    top_mob = mod.Text("Portrait Math")
+    stage9.present_with_media(top_mob, img_b2, mode="split_right", duration=0.8)
+    cards9 = [m for m in stage9._active_beat if getattr(m, "_lucidia_media_card", False)]
+    assert len(cards9) == 1 and top_mob.pos[1] > cards9[0].pos[1]
+
+    fallback_mob = mod.Text("Fallback")
+    stage9.present_with_media(fallback_mob, None, mode="split_right", header="No Media")
+    assert fallback_mob in stage9._active_beat

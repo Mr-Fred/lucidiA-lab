@@ -29,9 +29,15 @@ from lucidia_manim_kit.layout import (
     BeatClock,
     CanvasLayout,
     LocaleStringTable,
+    SceneWorkspace,
     load_scene_workspace,
     srt_from_alignment,
     wrap_localized_text,
+)
+from lucidia_manim_kit.media import (
+    framed_media_card,
+    load_workspace_media_assets,
+    media_backdrop_layer,
 )
 from lucidia_manim_kit.motion import (
     animate_flow,
@@ -61,6 +67,7 @@ __all__ = [
     "CanvasLayout",
     "LocaleStringTable",
     "LucidiaPalette",
+    "SceneWorkspace",
     "animate_flow",
     "architecture_dag",
     "attribution_footer",
@@ -69,10 +76,13 @@ __all__ = [
     "code_card",
     "dim_and_reveal_tex",
     "feature_cards",
+    "framed_media_card",
     "highlight_code_lines",
     "load_scene_workspace",
+    "load_workspace_media_assets",
     "lucide_icon",
     "markup_highlight",
+    "media_backdrop_layer",
     "mini_bar_chart",
     "morph_beat",
     "resolve_cue_times",

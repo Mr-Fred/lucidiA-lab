@@ -56,6 +56,7 @@ class BeatStage:
         total_duration: float | None = None,
         accent_color: str = "#38BDF8",
         palette: LucidiaPalette | str | None = None,
+        episode_progress_range: tuple[float, float] | None = None,
     ) -> None:
         """Initialize persistent canvas chrome, footer pill, and progress bar.
 
@@ -83,8 +84,22 @@ class BeatStage:
             if (palette is not None and accent_color == "#38BDF8")
             else accent_color
         )
+        # Pick up optional workspace media assets and episode progress slice cleanly.
+        from lucidia_manim_kit.media import get_active_workspace_context
+
+        ws_media, ws_ep_range, ws_work_dir = get_active_workspace_context()
+        self._media_assets: dict[str, dict[str, Any]] = ws_media
+        self._work_dir = ws_work_dir
+        self._episode_progress_range = (
+            episode_progress_range if episode_progress_range is not None else ws_ep_range
+        )
         self._elapsed = 0.0
-        self._max_progress_frac = 0.03
+        init_frac = (
+            max(0.01, float(self._episode_progress_range[0]))
+            if self._episode_progress_range is not None
+            else 0.03
+        )
+        self._max_progress_frac = init_frac
         self._persistent_ids: set[int] = set()
         self._active_beat: list[Any] = []
         self._footer_mob: Any = None
@@ -135,9 +150,10 @@ class BeatStage:
                 color=track_color,
                 stroke_width=4.0,
             )
+            init_fill_w = max(0.08, self._bar_width * self._max_progress_frac)
             fill = line_cls(
                 [self._bar_left, self._bar_y, 0.0],
-                [self._bar_left + 0.08, self._bar_y, 0.0],
+                [self._bar_left + init_fill_w, self._bar_y, 0.0],
                 color=self._accent_color,
                 stroke_width=4.0,
             )
@@ -260,7 +276,12 @@ class BeatStage:
             if total_duration is not None and total_duration > 0
             else (self._total_duration or max(target_elapsed, 1.0))
         )
-        raw_frac = min(1.0, max(0.03, target_elapsed / max(0.1, denom)))
+        local_frac = min(1.0, max(0.0, target_elapsed / max(0.1, denom)))
+        if self._episode_progress_range is not None:
+            ep_start, ep_end = self._episode_progress_range
+            raw_frac = min(1.0, max(0.01, ep_start + local_frac * (ep_end - ep_start)))
+        else:
+            raw_frac = min(1.0, max(0.03, local_frac))
         # Enforce strictly non-decreasing progress bar fill across dynamic total_duration overrides.
         frac = max(self._max_progress_frac, raw_frac)
         self._max_progress_frac = frac

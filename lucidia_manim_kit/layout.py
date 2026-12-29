@@ -13,7 +13,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from lucidia_manim_kit.captions import srt_from_alignment
 from src.curation.content_normalizer import normalize_unicode_nfc
@@ -536,13 +536,45 @@ def wrap_localized_text(
     return "\n".join(wrapped_paragraphs)
 
 
+# Backward-compatible 4-tuple returned by load_scene_workspace with media_assets metadata.
+class SceneWorkspace(tuple[Any, ...]):
+    """Four-tuple `(layout, clock, strings, font_profile)` with Track B `media_assets`."""
+
+    layout: CanvasLayout
+    clock: BeatClock
+    strings: LocaleStringTable
+    font_profile: LocaleFontProfile
+    media_assets: dict[str, dict[str, Any]]
+    episode_progress_range: tuple[float, float] | None
+
+    def __new__(
+        cls,
+        layout: CanvasLayout,
+        clock: BeatClock,
+        strings: LocaleStringTable,
+        font_profile: LocaleFontProfile,
+        *,
+        media_assets: dict[str, dict[str, Any]] | None = None,
+        episode_progress_range: tuple[float, float] | None = None,
+    ) -> SceneWorkspace:
+        """Create a 4-tuple preserving legacy unpacking while attaching workspace metadata."""
+        obj = super().__new__(cls, (layout, clock, strings, font_profile))
+        obj.layout = layout
+        obj.clock = clock
+        obj.strings = strings
+        obj.font_profile = font_profile
+        obj.media_assets = dict(media_assets or {})
+        obj.episode_progress_range = episode_progress_range
+        return obj
+
+
 # Sandbox-safe workspace loader bundling layout, clock, strings, and typography.
 def load_scene_workspace(
     locale: str | None = None,
     aspect: str = "LANDSCAPE_16X9",
     *,
     work_dir: Path | str | None = None,
-) -> tuple[CanvasLayout, BeatClock, LocaleStringTable, LocaleFontProfile]:
+) -> SceneWorkspace:
     """Load `CanvasLayout`, `BeatClock`, `LocaleStringTable`, and `LocaleFontProfile`.
 
     Designed for sandboxed Manim scenes that must avoid `os`/`pathlib` imports.
@@ -599,11 +631,32 @@ def load_scene_workspace(
 
     layout = CanvasLayout.for_aspect(aspect_enum)
     font_profile = resolve_locale_font_profile(canonical)
+    # Load optional Track B media assets and episode progress range from scene_workspace.json.
+    from lucidia_manim_kit.media import (
+        load_workspace_media_assets,
+        load_workspace_progress_range,
+        set_active_workspace_context,
+    )
+
+    media_assets = load_workspace_media_assets(base)
+    ep_progress = load_workspace_progress_range(base)
+    set_active_workspace_context(
+        media_assets=media_assets,
+        episode_progress_range=ep_progress,
+        work_dir=base,
+    )
     # Install fail-safe Gate A mobject telemetry hook when Manim is active.
     from lucidia_manim_kit.telemetry import install_manim_telemetry_hook
 
     install_manim_telemetry_hook(layout=layout, work_dir=base)
-    return (layout, clock, strings, font_profile)
+    return SceneWorkspace(
+        layout,
+        clock,
+        strings,
+        font_profile,
+        media_assets=media_assets,
+        episode_progress_range=ep_progress,
+    )
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
@@ -611,6 +664,7 @@ __all__ = [
     "BeatClock",
     "CanvasLayout",
     "LocaleStringTable",
+    "SceneWorkspace",
     "load_scene_workspace",
     "srt_from_alignment",
     "wrap_localized_text",

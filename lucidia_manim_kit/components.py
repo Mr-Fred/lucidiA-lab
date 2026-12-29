@@ -11,6 +11,7 @@ import contextlib
 import importlib
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -771,6 +772,40 @@ def attribution_footer(
     return footer
 
 
+# Thin re-exports for callers importing native ImageMobject builders from components.
+def framed_media_card(
+    image_path: str | Path,
+    layout: CanvasLayout,
+    palette: LucidiaPalette | str | None = None,
+    *,
+    width_ratio: float = 0.40,
+    corner_radius: float = 0.14,
+) -> Any:
+    """Delegate to `lucidia_manim_kit.media.framed_media_card`."""
+    from lucidia_manim_kit.media import framed_media_card as _impl
+
+    return _impl(
+        image_path,
+        layout,
+        palette,
+        width_ratio=width_ratio,
+        corner_radius=corner_radius,
+    )
+
+
+def media_backdrop_layer(
+    image_path: str | Path,
+    layout: CanvasLayout,
+    palette: LucidiaPalette | str | None = None,
+    *,
+    opacity: float = 0.28,
+) -> Any:
+    """Delegate to `lucidia_manim_kit.media.media_backdrop_layer`."""
+    from lucidia_manim_kit.media import media_backdrop_layer as _impl
+
+    return _impl(image_path, layout, palette, opacity=opacity)
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "architecture_dag",
@@ -778,5 +813,7 @@ __all__ = [
     "code_card",
     "dim_and_reveal_tex",
     "feature_cards",
+    "framed_media_card",
+    "media_backdrop_layer",
     "safe_text",
 ]
