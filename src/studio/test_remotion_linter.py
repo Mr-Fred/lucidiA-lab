@@ -310,14 +310,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "api_gateway_node" not in joined
     assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
 
-    # Verify all 14 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    # Verify all 15 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
     kit_root = _REPO_ROOT / "lucidia_remotion_kit"
     ts_files = sorted(
         p
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 14
+    assert len(ts_files) == 15
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
@@ -335,7 +335,9 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     tokens_ts = (_REMOTION_KIT_DIR / "tokens.ts").read_text(encoding="utf-8")
     assert '.normalize("NFC")' in tokens_ts
     assert "wordFrameInBeat" in tokens_ts and "toLocalFrame" in tokens_ts
-    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8") + (
+        _REMOTION_KIT_DIR / "CodeAndMetrics.tsx"
+    ).read_text(encoding="utf-8")
     assert 'dir="ltr"' in comps_ts and 'unicodeBidi: "isolate"' in comps_ts
     assert "scaleX(-1)" in comps_ts
     assert "Math.sin(" not in comps_ts
@@ -509,7 +511,9 @@ def test_pr47_motion_grammar_v2_physics_and_safety_guardrails() -> None:
     motion_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
     ambient_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
-    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8") + (
+        _REMOTION_KIT_DIR / "CodeAndMetrics.tsx"
+    ).read_text(encoding="utf-8")
     index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
 
     # 1. Exact calibrated EnergyTier spring configs + 75ms staggered cascade calibration.
@@ -566,3 +570,30 @@ def test_pr47_motion_grammar_v2_physics_and_safety_guardrails() -> None:
     # 6. ZTV ratchets: EnergyTierProvider covers BOTH StageFrame branches & no double-dim.
     assert stage_ts.count("<EnergyTierProvider") == stage_ts.count("<BeatDurationProvider") == 2
     assert 'choreography === "focus_dimming_spotlight" && cascade' in comps_ts
+
+
+# PR #48 R5: Verify FlowDiagram symmetric chevron fade, CodeAndMetrics extraction & LOC headroom.
+def test_pr48_remotion_flow_arrow_and_components_loc_headroom() -> None:
+    """Verify FlowDiagram chevron opacity fade, 16-export lock, and components.tsx < 750 LOC."""
+    comp_only = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    cm_src = (_REMOTION_KIT_DIR / "CodeAndMetrics.tsx").read_text(encoding="utf-8")
+    index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
+
+    # 1. Arrowhead uses symmetric opacity fade (no partial strokeDashoffset half-slash).
+    assert 'd="M22 10 L31 18 L22 26"' in comp_only
+    assert "opacity={Math.min(1, Math.max(0, (drawProgress - 0.5) / 0.5))}" in comp_only
+    assert 'arrowTransform = stackVertical\n          ? "rotate(90deg)"' in comp_only
+
+    # 2. CodeWindow & MetricBars extracted to internal CodeAndMetrics.tsx; exports locked at 16.
+    assert "export const CodeWindow:" in cm_src and "export const MetricBars:" in cm_src
+    assert 'export { CodeWindow, MetricBars } from "./CodeAndMetrics";' in comp_only
+    assert "CodeAndMetrics" not in index_ts
+    assert len(REMOTION_KIT_EXPORTS) == 16
+
+    # 3. components.tsx logical/non-empty code lines stay comfortably under 750.
+    non_empty = [
+        ln.strip()
+        for ln in comp_only.splitlines()
+        if ln.strip() and not ln.strip().startswith(("//", "/*", "*"))
+    ]
+    assert len(non_empty) < 750, f"components.tsx exceeded 750 LOC headroom: {len(non_empty)}"

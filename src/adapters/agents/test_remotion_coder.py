@@ -1073,7 +1073,9 @@ def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
     root_tsx = (kit_dir.parent / "Root.tsx").read_text(encoding="utf-8")
     assert "attributionFooter={props.attributionFooter}" in root_tsx
     assert "fontFamily={props.fontFamily}" in root_tsx
-    comp_tsx = (kit_dir / "components.tsx").read_text(encoding="utf-8")
+    comp_tsx = (kit_dir / "components.tsx").read_text(encoding="utf-8") + (
+        kit_dir / "CodeAndMetrics.tsx"
+    ).read_text(encoding="utf-8")
     assert "BeatDurationContext" in comp_tsx and "computeBeatStagger" in comp_tsx
     assert 'dir="ltr"' in comp_tsx and "scaleX(-1)" in comp_tsx
 
@@ -1193,6 +1195,8 @@ def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
 
     # Verify ComparisonSplit neutral defaults, >= 0.72 legibility, and CodeWindow auto-advance.
     comp_tsx = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "components.tsx").read_text(
+        encoding="utf-8"
+    ) + (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "CodeAndMetrics.tsx").read_text(
         encoding="utf-8"
     )
     assert 'leftTone = "neutral"' in comp_tsx and 'rightTone = "neutral"' in comp_tsx
