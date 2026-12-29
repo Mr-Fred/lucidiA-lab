@@ -501,3 +501,58 @@ def test_pr45_linter_rejects_inverted_stageframe_nesting_and_child_header_prop()
     joined = "\n".join(issues)
     assert "Inverted nesting: wrap <StageFrame> INSIDE <Sequence" in joined
     assert "<FeatureGrid> does not accept a 'header' prop" in joined
+
+
+# PR #47: Verify 3 calibrated spring physics tiers, 5 Bucket A presets, and all QA safety caps.
+def test_pr47_motion_grammar_v2_physics_and_safety_guardrails() -> None:
+    """Confirm Motion Grammar v2 physics configs, safety bounds, and 16 locked runtime exports."""
+    motion_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
+    ambient_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
+    stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
+    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
+
+    # 1. Exact calibrated EnergyTier spring configs + 75ms staggered cascade calibration.
+    for needle in (
+        "calm_editorial: { stiffness: 60, damping: 14, mass: 1 }",
+        "cinematic_dramatic: { stiffness: 170, damping: 26, mass: 1 }",
+        "punchy_explainer: { stiffness: 300, damping: 30, mass: 1 }",
+        "stiffness: 150",
+        "damping: 22",
+        "CASCADE_STAGGER_MS = 75",
+        'aspectProfile === "PORTRAIT_9X16" ? "punchy_explainer" : "cinematic_dramatic"',
+    ):
+        assert needle in motion_ts, f"Missing physics calibration token: {needle}"
+
+    # 2. All 5 net-new Bucket A preset IDs + StageFrame energyTier prop wired.
+    for preset in (
+        "whip_slide_transition",
+        "directional_curtain_wipe",
+        "focus_dimming_spotlight",
+        "radial_spotlight_sweep",
+        "chapter_riser_subbass",
+        "isometric_hud_tilt",
+    ):
+        assert preset in motion_ts, f"Missing Bucket A preset: {preset}"
+    assert "energyTier?: EnergyTier;" in stage_ts
+    assert "clipPath: cam.clipPath" in stage_ts
+    assert "radial_spotlight_sweep" in ambient_ts
+
+    # 3. QA safety guardrails: zero trig wobble, zero -1080px, zero blur(), zero feTurbulence.
+    for fname, body in (
+        ("motionPresets.ts", motion_ts),
+        ("AmbientBackdrop.tsx", ambient_ts),
+        ("StageFrame.tsx", stage_ts),
+        ("components.tsx", comps_ts),
+    ):
+        assert "Math.sin(" not in body and "Math.cos(" not in body, f"Trig wobble in {fname}"
+        assert "feTurbulence" not in body, f"Heavy SVG feTurbulence in {fname}"
+        assert "-1080px" not in body, f"Absolute -1080px whip offset in {fname}"
+    assert "saturate(0.7)" in motion_ts and "0.72" in motion_ts
+    assert "blur(" not in motion_ts
+    assert "Math.min(1.08, Math.max(0.92" in motion_ts
+    assert "[-8 * dirSign, -2 * dirSign]" in motion_ts
+
+    # 4. Runtime kit exports remain strictly locked at 16 (EnergyTier is type-only).
+    assert len(REMOTION_KIT_EXPORTS) == 16
+    assert "EnergyTierContext" not in index_ts and "EnergyTierProvider" not in index_ts

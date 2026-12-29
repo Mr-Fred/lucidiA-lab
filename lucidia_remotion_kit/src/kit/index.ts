@@ -61,11 +61,13 @@ export type {
   WordTiming,
 } from "./tokens";
 
-/** Motion Grammar v1 preset union types (type-only; runtime exports remain locked at 16). */
+/** Motion Grammar v2 preset & physics union types (type-only; runtime exports locked at 16). */
 export type {
   AtmospherePreset,
   CameraMovePreset,
   ChoreographyPreset,
+  EnergyTier,
   MicroSfxPreset,
   SpotlightStyle,
+  SpringPhysicsConfig,
 } from "./motionPresets";

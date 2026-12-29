@@ -13,11 +13,13 @@ import {
   ChoreographyPreset,
   SpotlightStyle,
   defaultSpotlightForPalette,
+  isBracketSpotlight,
   isDarkPalette,
   resolveCascadeEntry,
   resolveMetricRollUp,
+  springConfigForTier,
 } from "./motionPresets";
-import { BeatDurationContext, MediaAssetsContext, SplitPaneContext } from "./MediaLayer";
+import { BeatDurationContext, EnergyTierContext, MediaAssetsContext, SplitPaneContext } from "./MediaLayer";
 import { AspectProfile, LucidiaPalette, ScriptDirection } from "./tokens";
 
 // Distribute omitted item cues evenly across 75% of the active beat window.
@@ -211,6 +213,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   const edgeSet = new Set(safeEdges.map(([from, to]) => `${from}->${to}`));
   const compactSplit = inSplitPane && !isPortrait;
   const dark = isDarkPalette(palette);
+  const energyTier = React.useContext(EnergyTierContext);
   const resolvedSpotlight = spotlightStyle ?? defaultSpotlightForPalette(palette);
 
   return (
@@ -227,6 +230,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
     >
       {safeNodes.map((node, idx) => {
         const cue = effectiveCues[idx] ?? idx * defaultStagger;
+        const isCurrent = idx === activeIdx;
         const entry = resolveCascadeEntry({
           frame,
           fps,
@@ -234,8 +238,9 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
           cueFrame: cue,
           choreography,
           direction,
+          isActive: isCurrent,
+          energyTier,
         });
-        const isCurrent = idx === activeIdx;
         const hasNextEdge =
           idx < safeNodes.length - 1 && edgeSet.has(`${node.id}->${safeNodes[idx + 1].id}`);
         // Drive SVG connector draw and glowing data-packet pulse across the transition window.
@@ -295,10 +300,11 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
                 opacity: entry.opacity,
                 transform: `translateY(${entry.translateY}px) scale(${entry.scale * (isCurrent ? 1.02 : 1)})`,
                 clipPath: entry.clipPath,
+                filter: entry.filter,
               }}
             >
               <CornerBrackets
-                active={isCurrent && resolvedSpotlight === "bracket_lock_on"}
+                active={isCurrent && isBracketSpotlight(resolvedSpotlight)}
                 accent={palette.accent_primary}
                 cueFrame={cue}
                 isDark={dark}
@@ -477,6 +483,7 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   const leftStyle = resolveComparisonStyle(leftTone, "left", palette);
   const rightStyle = resolveComparisonStyle(rightTone, "right", palette);
   const dark = isDarkPalette(palette);
+  const energyTier = React.useContext(EnergyTierContext);
   const resolvedSpotlight = spotlightStyle ?? defaultSpotlightForPalette(palette);
 
   // Shared column renderer keeping inactive side crisp (>= 0.76 opacity) while elevating active focus.
@@ -490,15 +497,15 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
     colIdx: number,
     bracketCue: number,
   ) => {
+    const isSpot = focusWeight >= 0.5;
     const enter = spring({
       frame: Math.max(0, frame - delay),
       fps,
-      config: { damping: 18, stiffness: 130 },
+      config: springConfigForTier(energyTier),
     });
     const cascade = choreography
-      ? resolveCascadeEntry({ frame, fps, index: colIdx, cueFrame: delay, choreography })
+      ? resolveCascadeEntry({ frame, fps, index: colIdx, cueFrame: delay, choreography, isActive: isSpot, energyTier })
       : undefined;
-    const isSpot = focusWeight >= 0.5;
     // Keep inactive column fully legible (>= 0.76 >= 0.72 minimum) while visibly shifting spotlight.
     const focusOpacity = interpolate(focusWeight, [0, 1], [0.76, 1]);
     const focusScale = interpolate(focusWeight, [0, 1], [0.99, 1.016]);
@@ -527,10 +534,11 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
           opacity: (cascade ? cascade.opacity : enter) * focusOpacity,
           transform: `translateY(${(cascade ? cascade.translateY : interpolate(enter, [0, 1], [20, 0])) + focusLift}px) scale(${focusScale})`,
           clipPath: cascade?.clipPath,
+          filter: cascade?.filter,
         }}
       >
         <CornerBrackets
-          active={isSpot && resolvedSpotlight === "bracket_lock_on"}
+          active={isSpot && isBracketSpotlight(resolvedSpotlight)}
           accent={accent}
           cueFrame={bracketCue}
           isDark={dark}
@@ -643,6 +651,7 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
   // Highlight whichever card matches the latest elapsed narration cue timestamp.
   const activeIdx = activeIndexForFrame(frame, effectiveCues, safeCards.length);
   const dark = isDarkPalette(palette);
+  const energyTier = React.useContext(EnergyTierContext);
   const resolvedSpotlight = spotlightStyle ?? defaultSpotlightForPalette(palette);
 
   const gridCols = isPortrait
@@ -662,14 +671,16 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
     >
       {safeCards.map((card, idx) => {
         const cue = effectiveCues[idx] ?? idx * defaultStagger;
+        const isSpot = idx === activeIdx;
         const entry = resolveCascadeEntry({
           frame,
           fps,
           index: idx,
           cueFrame: cue,
           choreography: choreography ?? "spring_cascade",
+          isActive: isSpot,
+          energyTier,
         });
-        const isSpot = idx === activeIdx;
         // Static crisp spotlight scale elevation without sine-wave wobble.
         const spotScale = isSpot ? 1.018 : 1;
         // Omit redundant body line when a generated scene mirrors title verbatim.
@@ -699,10 +710,11 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
               opacity: entry.opacity,
               transform: `translateY(${entry.translateY + (isSpot ? -3 : 0)}px) scale(${entry.scale * spotScale})`,
               clipPath: entry.clipPath,
+              filter: entry.filter,
             }}
           >
             <CornerBrackets
-              active={isSpot && resolvedSpotlight === "bracket_lock_on"}
+              active={isSpot && isBracketSpotlight(resolvedSpotlight)}
               accent={palette.accent_primary}
               cueFrame={cue}
               isDark={dark}
