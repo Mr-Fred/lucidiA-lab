@@ -17,8 +17,11 @@
       "files_scope": "`lucidia_manim_kit/media.py`, `lucidia_manim_kit/layout.py`, `lucidia_manim_kit/stage.py`, `lucidia_manim_kit/camera_stage.py`, `lucidia_manim_kit/components.py`, `lucidia_manim_kit/__init__.py`, `lucidia_manim_kit/test_manim_kit.py`",
       "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py",
       "est_loc": 340,
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "exit=0 duration=1098ms sha256=d327f1c79398 | ................................                                         [100%]",
+      "exit_code": 0,
+      "duration_ms": 1098,
+      "output_digest": "sha256:d327f1c79398a5860b76b8ec0fcd3e0398f4d9bf7bc7f468d75aea10c624715d"
     },
     {
       "id": "S2",
@@ -27,8 +30,11 @@
       "files_scope": "`src/adapters/manim_renderer_adapter.py`, `src/adapters/_enriching_renderer_adapter.py`, `src/studio/scene_linter.py`, `src/studio/scene_stage_lint.py`, `src/studio/scene_contract_lint.py`, `src/studio/scene_richness_lint.py`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/live_kit_signatures.md`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/spatial_composition.md`, `src/adapters/test_studio_media_enricher.py`, `src/studio/test_studio_core.py`",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py src/studio/test_studio_core.py",
       "est_loc": 320,
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "exit=0 duration=5602ms sha256=edc00686765e | ................................................................         [100%]",
+      "exit_code": 0,
+      "duration_ms": 5602,
+      "output_digest": "sha256:edc00686765e5a35d1b33f0da18e52f15f06f8bceeec3e615cad28d92096bef5"
     },
     {
       "id": "S3",
@@ -37,9 +43,21 @@
       "files_scope": "`src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/studio_cli_runner.py`, `src/adapters/agents/episode_planner/prompt.md`, `src/adapters/test_episode_assembler.py`, `src/adapters/test_episode_orchestrator.py`",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py",
       "est_loc": 180,
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "exit=0 duration=5428ms sha256=0f676cc4634a | ........                                                                 [100%]",
+      "exit_code": 0,
+      "duration_ms": 5428,
+      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
     }
   ],
-  "rubric": []
+  "rubric": [],
+  "last_verified_at": "2026-12-29T06:57:29Z",
+  "verification_summary": {
+    "passed": true,
+    "executed": 3,
+    "passed_count": 3,
+    "failed_count": 0,
+    "skipped_count": 0,
+    "verified_at": "2026-12-29T06:57:29Z"
+  }
 }

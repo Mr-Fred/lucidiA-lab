@@ -219,6 +219,7 @@ def test_pr46_mixed_engine_manim_30fps_and_remotion_60fps_bt709_xfade_normalizat
     tmp_path: Path,
 ) -> None:
     """Mixed Remotion + Manim chapters normalize identically to 1920x1080 @ 60fps bt709."""
+    # Build a 4-chapter mixed episode: Ch.1, 2, 4 Remotion (60fps) + Ch.3 Manim (30fps).
     plan = _sample_plan()
     mixed_chapters = tuple(
         ch.model_copy(
@@ -239,6 +240,7 @@ def test_pr46_mixed_engine_manim_30fps_and_remotion_60fps_bt709_xfade_normalizat
         VisualStyle.MANIM_TECHNICAL,
         VisualStyle.REMOTION_MOTION,
     ]
+    # Construct approved raw chapter artifacts matching mixed-engine durations.
     artifacts = tuple(
         ChapterArtifact(
             chapter_id=ch.chapter_id,
@@ -270,4 +272,5 @@ def test_pr46_mixed_engine_manim_30fps_and_remotion_60fps_bt709_xfade_normalizat
             f"settb=1/60000,setpts=PTS-STARTPTS[v{idx}]"
         )
         assert expected_seg in fc
+    # Confirm 3 sequential 0.35s crossfades bridge Remotion <-> Manim boundaries cleanly.
     assert fc.count("xfade=transition=fade:duration=0.350") == 3
