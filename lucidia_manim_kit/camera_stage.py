@@ -643,18 +643,25 @@ class CameraStage(BeatStage):
             RenderError: If explicit `cue_times` is provided and `len(items) != len(cue_times)`.
             ValueError: If `reveal_style` is unsupported.
         """
-        if cue_times is not None and len(items) != len(cue_times):
-            raise RenderError(f"step_reveal items ({len(items)}) != cue_times ({len(cue_times)}).")
+        # Unwrap tagged DAG nodes or progressive card parts when a composite Group is passed.
+        tagged_parts = getattr(items, "_lucidia_dag_nodes", None) or getattr(
+            items, "_lucidia_progressive_parts", None
+        )
+        seq_items: Sequence[Any] = tuple(tagged_parts) if tagged_parts else items
+        if cue_times is not None and len(seq_items) != len(cue_times):
+            raise RenderError(
+                f"step_reveal items ({len(seq_items)}) != cue_times ({len(cue_times)})."
+            )
         if reveal_style not in {"fade", "create", "write"}:
             raise ValueError(f"Unsupported reveal_style {reveal_style!r}.")
-        if not items:
+        if not seq_items:
             return
         # Auto-spread item cues across beat_span or [elapsed, end_time] when cue_times is None.
         cues = (
             tuple(float(t) for t in cue_times)
             if cue_times is not None
             else resolve_cue_times(
-                len(items),
+                len(seq_items),
                 beat_span=beat_span,
                 start_time=self._elapsed,
                 end_time=end_time,
@@ -663,7 +670,7 @@ class CameraStage(BeatStage):
         )
         manim, dt = _load_manim(), max(0.10, float(run_time))
         # Hold until each spoken word cue before revealing its paired visual item.
-        for item, cue_t in zip(items, cues, strict=True):
+        for item, cue_t in zip(seq_items, cues, strict=True):
             self.hold_until(float(cue_t))
             if item is None:
                 continue

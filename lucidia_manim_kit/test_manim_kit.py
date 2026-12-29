@@ -2809,3 +2809,51 @@ def test_pr46_native_image_mobject_framing_workspace_and_progress_range(
     assert idx_dag._lucidia_dag_edge_pairs == ((0, 1),)
     mh_col = markup_highlight("Hi", layout=ly16, font_profile=ws.font_profile, color="#2563EB")
     assert mh_col.kwargs["color"] == "#2563EB"
+
+
+# PR #46: Verify framed_media_card emits one atomic Gate A box (zero shadow/img/border IoU).
+def test_pr46_framed_media_card_atomic_gate_a_and_dag_step_reveal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm framed_media_card passes Gate A without self-overlap and step_reveal unwraps DAG."""
+    from lucidia_manim_kit import framed_media_card
+
+    mod = _install_living_manim(monkeypatch)
+    base_mob: Any = type(mod.Text("x")).__bases__[0]
+
+    class _FakeImg(base_mob):  # type: ignore[misc]
+        """Fake raster ImageMobject for Gate A atomic-box verification."""
+
+        def __init__(self, filename: str, **kw: Any) -> None:
+            super().__init__(text=filename, width=4.0, height=2.25, **kw)
+
+    setattr(mod, "ImageMobject", _FakeImg)  # noqa: B010
+    img_path = tmp_path / "b2_chip.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(
+        scene, layout=ly, font_profile=en, palette=EDITORIAL_LIGHT, total_duration=6.0
+    )
+    card = framed_media_card(img_path, ly, EDITORIAL_LIGHT)
+    assert getattr(card, "_lucidia_atomic_box", False) is True
+    assert str(getattr(card, "_lucidia_label", "")).startswith("media_card:")
+
+    # Split-right presentation with primary DAG + framed_media_card must pass Gate A cleanly.
+    dag = architecture_dag(["Prefill", "Decode"], layout=ly, font_profile=en)
+    stage.present_with_media(dag, str(img_path), mode="split_right", header="Topology")
+    boxes = extract_scene_bounding_boxes(scene, ly)
+    assert any(b.label.startswith("media_card:") for b in boxes)
+    gate_a = evaluate_gate_a(
+        (FrameTelemetry(frame_index=0, timestamp_seconds=1.0, boxes=boxes),),
+        scene_duration_seconds=6.0,
+        alignment_duration_seconds=6.0,
+        safe_margin=ly.safe_margin,
+    )
+    assert gate_a.passed, f"Gate A failed on split_right media card: {gate_a.violations}"
+
+    # Passing a composite DAG Group to step_reveal unwraps its 2 logical nodes (ignoring arrow).
+    stage.step_reveal(dag, cue_times=[2.0, 3.0])
+    assert stage._elapsed >= 3.0

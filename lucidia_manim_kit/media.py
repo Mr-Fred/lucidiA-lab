@@ -255,8 +255,10 @@ def framed_media_card(
         stroke_width=0.0,
     )
     shadow.move_to([0.07, -0.07, 0.0])
-    # Use Group (never VGroup) because ImageMobject is a raster Mobject.
+    # Use Group (never VGroup) and mark atomic so Gate A never collides shadow/img/border.
     card = manim.Group(shadow, img, border)
+    card._lucidia_atomic_box = True
+    card._lucidia_label = f"media_card:{resolved.stem[:24]}"
     card._lucidia_media_card = True
     card._lucidia_ken_burns_target = img
     return card
