@@ -780,3 +780,39 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
     )
     mix_cmds = [c[0] for c in chime_runner.calls if "amix=" in " ".join(c[0])]
     assert mix_cmds and any("adelay=4000|4000" in tok for tok in mix_cmds[-1])
+
+
+# PR #45 Part A: Verify RemotionRendererAdapter injects episodeProgressRange into input_props.json.
+def test_pr45_remotion_renderer_injects_episode_progress_range(tmp_path: Path) -> None:
+    """Emit `episodeProgressRange` only when configured and reject out-of-range tuples."""
+    from src.studio.exceptions import RenderError
+
+    # Reject inverted or out-of-bounds progress ranges fail-closed at construction time.
+    with pytest.raises(RenderError, match="episode_progress_range"):
+        RemotionRendererAdapter(episode_progress_range=(0.6, 0.4))
+    with pytest.raises(RenderError, match="episode_progress_range"):
+        RemotionRendererAdapter(episode_progress_range=(-0.1, 0.5))
+
+    # Confirm valid episode range is normalized cleanly and written to input_props.json.
+    runner = _FakeRemotionRunner()
+    adapter = RemotionRendererAdapter(
+        runner=runner,
+        kit_dir=tmp_path / "kit",
+        episode_progress_range=(0.25, 0.5),
+    )
+    bp, pack, track = _make_fixtures()
+    audio_wav = tmp_path / "voice.wav"
+    audio_wav.write_bytes(b"RIFF")
+    asyncio.run(
+        adapter.render_scene(
+            _VALID_TSX,
+            bp,
+            pack,
+            track,
+            str(audio_wav),
+            output_dir=str(tmp_path / "renders"),
+        )
+    )
+    props_path = tmp_path / "renders" / bp.scene_id / pack.locale / "input_props.json"
+    props_data = json.loads(props_path.read_text(encoding="utf-8"))
+    assert props_data["episodeProgressRange"] == [0.25, 0.5]

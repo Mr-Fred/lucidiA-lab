@@ -67,6 +67,19 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   // Clamp normalized progress so bar width never overflows or reverses.
   const clampedProgress = Math.min(1, Math.max(0, progress));
+  // Map chapter-local progress [0..1] into episode-wide [start, end] when rendering episodes.
+  const epRange = mediaCtx.episodeProgressRange;
+  const hasValidEpRange =
+    Array.isArray(epRange) &&
+    epRange.length === 2 &&
+    Number.isFinite(epRange[0]) &&
+    Number.isFinite(epRange[1]) &&
+    epRange[0] >= 0 &&
+    epRange[1] <= 1 &&
+    epRange[1] > epRange[0];
+  const barProgress = hasValidEpRange
+    ? Math.min(1, Math.max(0, epRange[0] + clampedProgress * (epRange[1] - epRange[0])))
+    : clampedProgress;
   // Resolve explicit or context-matched media asset and beat-local duration together.
   const resolved = resolveBeatMediaAndDuration(
     beatMedia,
@@ -286,7 +299,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
       >
         <div
           style={{
-            width: `${clampedProgress * 100}%`,
+            width: `${barProgress * 100}%`,
             height: "100%",
             backgroundColor: palette.accent_primary,
           }}

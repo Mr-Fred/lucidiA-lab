@@ -50,6 +50,35 @@ type AssembleEpisodeFn = Callable[
 ]
 
 
+# Compute cumulative [start, end] fraction within [0, 1] for one chapter's progress bar.
+def compute_episode_progress_range(
+    plan: EpisodePlan,
+    chapter: ChapterBrief,
+) -> tuple[float, float]:
+    """Compute `[start, end]` in `[0.0, 1.0]` for `chapter` across `plan.chapters`.
+
+    Args:
+        plan: Parent validated `EpisodePlan` containing all ordered chapters.
+        chapter: Target `ChapterBrief` inside `plan.chapters`.
+
+    Returns:
+        Normalized `(start, end)` progress range summing cleanly from `0.0` to `1.0`.
+    """
+    ordered = sorted(plan.chapters, key=lambda c: c.chapter_index)
+    total_target = sum(float(c.target_duration_seconds) for c in ordered)
+    if total_target <= 0.0:
+        return (0.0, 1.0)
+    cum = 0.0
+    for idx, ch in enumerate(ordered):
+        dur = float(ch.target_duration_seconds)
+        start_frac = round(cum / total_target, 6)
+        cum += dur
+        end_frac = 1.0 if idx == len(ordered) - 1 else round(cum / total_target, 6)
+        if ch.chapter_index == chapter.chapter_index or ch.chapter_id == chapter.chapter_id:
+            return (max(0.0, start_frac), min(1.0, max(start_frac + 1e-4, end_frac)))
+    return (0.0, 1.0)
+
+
 # Copy a file safely when source and destination differ (tolerates re-runs cleanly).
 def _copy_if_distinct(src: Path, dst: Path) -> Path:
     """Copy `src` to `dst` unless both resolve to the same filesystem path."""
@@ -430,6 +459,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
     ) -> ChapterArtifact:
         """Run `StudioGraphOrchestrator` on one chapter with `skip_final_master=True`."""
         ch_brief = build_chapter_synthesis_brief(src_brief, plan, chapter)
+        ep_progress_range = compute_episode_progress_range(plan, chapter)
         ch_work = ch_dir / "work"
         ch_work.mkdir(parents=True, exist_ok=True)
         # Keep ADK SQLite session DB strictly on local disk inside chapter work dir.
@@ -447,6 +477,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 artifact_store=art_store,
                 enable_default_soundscape=False,
                 skip_final_master=True,
+                episode_progress_range=ep_progress_range,
             )
             draft = await draft_orch.start(
                 brief=ch_brief,
@@ -471,6 +502,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 artifact_store=art_store,
                 enable_default_soundscape=False,
                 skip_final_master=True,
+                episode_progress_range=ep_progress_range,
             )
             render = await resume_orch.resume(
                 session_id=draft.session_id,
@@ -586,4 +618,4 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = ["EpisodeOrchestrator", "run_studio_episode"]
+__all__ = ["EpisodeOrchestrator", "compute_episode_progress_range", "run_studio_episode"]

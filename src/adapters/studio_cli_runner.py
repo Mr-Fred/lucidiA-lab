@@ -252,6 +252,7 @@ def _build_studio_orchestrator(
     artifact_store: ArtifactStorePort | None = None,
     enable_default_soundscape: bool = False,
     skip_final_master: bool = False,
+    episode_progress_range: tuple[float, float] | None = None,
 ) -> Any:
     """Lazily import `StudioGraphOrchestrator` and wire dry-run or concrete Studio ports.
 
@@ -360,6 +361,7 @@ def _build_studio_orchestrator(
             postprod_config=postprod_cfg,
             delivery_config=delivery_cfg,
             skip_final_master=skip_final_master,
+            episode_progress_range=episode_progress_range,
         ),
     )
     # Decorate renderer only when Track B CLI flags are explicitly enabled.
