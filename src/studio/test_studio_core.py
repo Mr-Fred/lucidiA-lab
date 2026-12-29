@@ -2601,3 +2601,26 @@ def test_pr46_scene_linter_rejects_stage_in_play_and_top_level_camera_stage() ->
     assert not rep.passed
     assert "Initialize CameraStage(self, ...) inside construct(self)" in joined
     assert "Do NOT wrap stage.hold_until(...) inside self.play(...)" in joined
+
+
+# PR #46 ratchet: reject mobject variables passed to feature_cards or architecture_dag.
+def test_pr46_contract_lint_rejects_mobject_vars_in_feature_cards() -> None:
+    """Catch MarkupText/safe_text variables passed into feature_cards tuples before render."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    bad_src = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import (\n"
+        "    feature_cards, load_scene_workspace, markup_highlight,\n"
+        ")\n"
+        "class S(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        t = markup_highlight(s.get('k1'), layout=lyt, font_profile=fnt)\n"
+        "        feature_cards([(t, s.get('k2'))], layout=lyt, font_profile=fnt)\n"
+    )
+    rep = lint_scene_candidate(
+        bad_src, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    )
+    assert not rep.passed
+    assert any("not mobject variables" in iss for iss in rep.issues)

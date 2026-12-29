@@ -339,6 +339,31 @@ class BeatStage:
         if dt > 0.02:
             self.hold(dt)
 
+    def play(self, *animations: Any, **kwargs: Any) -> None:
+        """Delegate custom Manim animations to the bound scene and track active mobjects.
+
+        Args:
+            *animations: Manim `Animation` objects to play on the scene.
+            **kwargs: Optional Manim `Scene.play` keyword arguments (e.g., `run_time`).
+        """
+        if not animations:
+            return
+        play_fn = getattr(self._scene, "play", None)
+        if callable(play_fn):
+            play_fn(*animations, **kwargs)
+        # Track newly animated mobjects in the active beat so the next beat clears them.
+        for anim in animations:
+            mob = getattr(anim, "mobject", None)
+            if (
+                mob is not None
+                and mob not in self._active_beat
+                and id(mob) not in self._persistent_ids
+            ):
+                self._active_beat.append(mob)
+        run_time = kwargs.get("run_time", 1.0)
+        if isinstance(run_time, (int, float)) and not isinstance(run_time, bool) and run_time > 0:
+            self._elapsed += float(run_time)
+
     def spotlight(self, target: Any, *, duration: float = 0.8, scale_factor: float = 1.04) -> None:
         """Gently pulse `target` up and back to exact `1.0x` scale to maintain visual motion.
 

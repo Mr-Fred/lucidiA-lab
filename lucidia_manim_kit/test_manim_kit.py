@@ -1782,6 +1782,10 @@ def test_safe_text_inherits_active_stage_palette_and_resets(
     assert node_bg.kwargs["fill_color"] == EDITORIAL_LIGHT.surface_alt
     # present_with_media gracefully accepts optional media_cue hints without raising TypeError.
     stage.present_with_media(light_mk, None, mode="backdrop", media_cue={"mode": "backdrop"})
+    # stage.play delegates cleanly to scene.play and advances elapsed time.
+    prev_elapsed = stage._elapsed
+    stage.play(mod.FadeIn(light_mk), run_time=0.5)
+    assert stage._elapsed == pytest.approx(prev_elapsed + 0.5)
 
     # Explicit color override still wins over the active stage palette.
     override_txt = safe_text("Custom", layout=ly, font_profile=en, color="#DC2626")
