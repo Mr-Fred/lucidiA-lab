@@ -35,10 +35,24 @@ class LucidiaPalette:
     footer_bg: str
     footer_text: str
 
+    @property
+    def accent_1(self) -> str:
+        """Alias for `accent_primary` preventing LLM attribute typos."""
+        return self.accent_primary
+
+    @property
+    def accent_2(self) -> str:
+        """Alias for `accent_secondary` preventing LLM attribute typos."""
+        return self.accent_secondary
+
     # Support `palette["accent_primary"]` subscript access for valid palette role fields.
     def __getitem__(self, role: str) -> str:
         """Return hex color string for a valid `LucidiaPalette` field name."""
         key = str(role).strip()
+        if key == "accent_1":
+            return self.accent_primary
+        if key == "accent_2":
+            return self.accent_secondary
         if key in self.__dataclass_fields__:
             return str(getattr(self, key))
         raise KeyError(f"Unknown LucidiaPalette role {role!r}.")

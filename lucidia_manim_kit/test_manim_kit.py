@@ -1328,6 +1328,10 @@ def test_m28_1_palettes_lucide_icons_and_lazy_imports(monkeypatch: pytest.Monkey
     assert resolve_palette("editorial_light") is EDITORIAL_LIGHT
     assert resolve_palette("dark") is STUDIO_DARK
     assert resolve_palette(EDITORIAL_LIGHT) is EDITORIAL_LIGHT
+    assert EDITORIAL_LIGHT.accent_1 == EDITORIAL_LIGHT.accent_primary
+    assert EDITORIAL_LIGHT.accent_2 == EDITORIAL_LIGHT.accent_secondary
+    assert EDITORIAL_LIGHT["accent_1"] == EDITORIAL_LIGHT.accent_primary
+    assert EDITORIAL_LIGHT["accent_2"] == EDITORIAL_LIGHT.accent_secondary
     with pytest.raises(RenderError, match="Unknown palette"):
         resolve_palette("neon")
 
