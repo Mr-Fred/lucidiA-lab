@@ -288,3 +288,56 @@ def test_pr45_compute_episode_progress_range_sweeps_zero_to_one() -> None:
     for idx in range(len(ranges) - 1):
         assert ranges[idx][1] == pytest.approx(ranges[idx + 1][0])
         assert ranges[idx][1] > ranges[idx][0]
+
+
+# PR #46 Slice S3: Verify mixed-engine episode dispatches Remotion + Manim with progress ranges.
+def test_pr46_mixed_engine_episode_routes_styles_and_manim_progress_range(tmp_path: Path) -> None:
+    """Mixed episodes route Ch.3 as MANIM_TECHNICAL and pass episode_progress_range to Manim."""
+    from src.adapters.episode_orchestrator import compute_episode_progress_range
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator
+
+    plan = _make_plan()
+    mixed_chapters = tuple(
+        ch.model_copy(
+            update={
+                "recommended_visual_style": (
+                    VisualStyle.MANIM_TECHNICAL
+                    if ch.chapter_index == 3
+                    else VisualStyle.REMOTION_MOTION
+                )
+            }
+        )
+        for ch in plan.chapters
+    )
+    mixed_plan = plan.model_copy(update={"chapters": mixed_chapters})
+
+    # Verify Manim Chapter 3 gets exact continuous [0.50, 0.75] slice of episode progress.
+    ranges = [compute_episode_progress_range(mixed_plan, ch) for ch in mixed_plan.chapters]
+    assert ranges[2][0] == pytest.approx(ranges[1][1])
+    assert ranges[2][1] == pytest.approx(ranges[3][0])
+    assert ranges[0][0] == pytest.approx(0.0) and ranges[-1][1] == pytest.approx(1.0)
+
+    # Confirm studio_cli_runner forwards episode_progress_range to BOTH Remotion and Manim adapters.
+    from src.adapters.sqlite_repository import SqliteRepository
+
+    parser = lucidia_tool.build_parser()
+    args = parser.parse_args(
+        [
+            "studio-draft",
+            "brief.json",
+            "--profile",
+            "local_l4_v2",
+            "--db",
+            str(tmp_path / "l.db"),
+        ]
+    )
+    repo_db = SqliteRepository(str(tmp_path / "l.db"))
+    orch = _build_studio_orchestrator(
+        args,
+        repo_db,
+        audio_dir=str(tmp_path / "audio"),
+        episode_progress_range=(0.5, 0.75),
+    )
+    dispatcher = orch._steps._renderer_port
+    assert dispatcher.remotion._episode_progress_range == (0.5, 0.75)
+    assert dispatcher.manim._episode_progress_range == (0.5, 0.75)
