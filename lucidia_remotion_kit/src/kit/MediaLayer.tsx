@@ -15,6 +15,7 @@ import {
   useCurrentFrame,
   useVideoConfig,
 } from "remotion";
+import { EnergyTier } from "./motionPresets";
 import {
   AlignmentTrack,
   AspectProfile,
@@ -56,6 +57,19 @@ export const BeatDurationProvider: React.FC<{
   <BeatDurationContext.Provider value={durationInFrames}>
     {children}
   </BeatDurationContext.Provider>
+);
+
+/** Internal React context supplying calibrated `EnergyTier` physics (never exported from index.ts). */
+export const EnergyTierContext = React.createContext<EnergyTier>("cinematic_dramatic");
+
+/** Provider passing the active beat's calibrated `EnergyTier` to child kit components. */
+export const EnergyTierProvider: React.FC<{
+  readonly energyTier: EnergyTier;
+  readonly children: React.ReactNode;
+}> = ({ energyTier, children }) => (
+  <EnergyTierContext.Provider value={energyTier}>
+    {children}
+  </EnergyTierContext.Provider>
 );
 
 /** Provider injecting `props.mediaAssets`, `alignment`, `fps`, and a memoized `BeatClock`. */

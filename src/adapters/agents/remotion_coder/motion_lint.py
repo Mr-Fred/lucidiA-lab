@@ -59,6 +59,51 @@ _PALETTE_PROP_RE = re.compile(r"\bpalette\s*=\s*\{")
 _PALETTE_RESOLVED_RE = re.compile(r"\b(?:resolvePalette\s*\(|PALETTES\s*\[)")
 # Maximum literal frame below which >= 3-item cueFrames are considered clustered.
 _CLUSTERED_CUE_MAX_FRAME = 45.0
+# Canonical PR #47 Motion Grammar v2 prop sets enforced against blueprint enum leakage.
+_VALID_MOTION_PROPS: dict[str, frozenset[str]] = {
+    "cameraMove": frozenset(
+        {
+            "spatial_pan_left",
+            "spatial_pan_right",
+            "depth_zoom_push",
+            "isometric_tilt_3d",
+            "isometric_hud_tilt",
+            "parallax_drift",
+            "whip_slide_transition",
+            "directional_curtain_wipe",
+        }
+    ),
+    "energyTier": frozenset({"calm_editorial", "cinematic_dramatic", "punchy_explainer"}),
+    "atmosphere": frozenset(
+        {
+            "glass_bokeh_particles",
+            "drifting_bokeh_particles",
+            "circuit_grid_parallax",
+            "architectural_parallax_grid",
+            "editorial_paper_grain",
+            "radial_spotlight_sweep",
+        }
+    ),
+    "spotlightStyle": frozenset({"glow", "bracket_lock_on", "luminous_bracket_lock_on"}),
+    "choreography": frozenset(
+        {
+            "spring_cascade",
+            "staggered_spring_cascade",
+            "bracket_lock_on",
+            "luminous_bracket_lock_on",
+            "clip_mask_wipe",
+            "clip_path_mask_reveal",
+            "metric_roll_up",
+            "numeric_counter_rollup",
+            "focus_dimming_spotlight",
+            "packet_pulse_flow",
+        }
+    ),
+}
+_MOTION_PROP_RE = re.compile(
+    r"\b(?P<prop>cameraMove|energyTier|atmosphere|spotlightStyle|choreography)"
+    r"""\s*=\s*(?:\{\s*)?['"](?P<val>[^'"\r\n]+)['"](?:\s*\})?"""
+)
 
 
 # Immutable result carrying line-numbered issues and deduplicated 1-line fix hints.
@@ -550,6 +595,48 @@ def _check_remotion_hook_imports(
         )
 
 
+# Validate Motion Grammar v2 string-literal props on StageFrame and kit components.
+def _check_motion_preset_props(
+    cleaned: str,
+    mask: bytearray,
+    issues: list[str],
+    fix_hints: list[str],
+) -> None:
+    """Reject unknown `cameraMove`, `energyTier`, `atmosphere`, `spotlightStyle`, `choreography`.
+
+    Args:
+        cleaned: Comment-stripped TSX source code.
+        mask: Bytearray mask marking offsets inside string literals.
+        issues: Mutable list collecting `[L<n>]` diagnostic strings.
+        fix_hints: Mutable list collecting deduplicated 1-line fix hints.
+    """
+    bad_props: set[str] = set()
+    for match in _MOTION_PROP_RE.finditer(cleaned):
+        if mask[match.start()]:
+            continue
+        prop = match.group("prop")
+        val = match.group("val").strip()
+        allowed = _VALID_MOTION_PROPS[prop]
+        if val in allowed:
+            continue
+        ln = _line_no(cleaned, match.start())
+        issues.append(
+            f"[L{ln}] Invalid {prop}={val!r}; expected one of: {', '.join(sorted(allowed))}."
+        )
+        bad_props.add(prop)
+    if "cameraMove" in bad_props:
+        fix_hints.append(
+            "Never pass blueprint camera_action (dock_and_zoom/step_reveal/focus_zoom) to "
+            "StageFrame cameraMove; use whip_slide_transition, isometric_hud_tilt, "
+            "directional_curtain_wipe, spatial_pan_left, depth_zoom_push, or parallax_drift."
+        )
+    for prop in sorted(bad_props - {"cameraMove"}):
+        fix_hints.append(
+            f"Use a valid {prop} literal from references/motion_patterns.md: "
+            f"{', '.join(sorted(_VALID_MOTION_PROPS[prop]))}."
+        )
+
+
 # Public entry point invoked inside `remotion_coder/tools.py:check_remotion_source`.
 def lint_remotion_motion(source_code: str) -> MotionLintResult:
     """Run high-precision motion-quality checks on candidate Remotion TSX source.
@@ -590,6 +677,9 @@ def lint_remotion_motion(source_code: str) -> MotionLintResult:
 
     # 4. Verify Remotion hooks/components are imported from 'remotion', not 'react'.
     _check_remotion_hook_imports(cleaned, mask, issues, fix_hints)
+
+    # 5. Validate Motion Grammar v2 literal props (block blueprint camera_action leakage).
+    _check_motion_preset_props(cleaned, mask, issues, fix_hints)
 
     return MotionLintResult(
         issues=tuple(dict.fromkeys(issues)),

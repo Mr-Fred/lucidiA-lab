@@ -1,0 +1,326 @@
+{
+  "schema_version": "2.0",
+  "physics_tiers": {
+    "calm_editorial": {
+      "stiffness": 60,
+      "damping": 14,
+      "mass": 1,
+      "reference": "Vox, Johnny Harris",
+      "best_for": "Multi-minute essays, historical framing, trade-off comparisons"
+    },
+    "cinematic_dramatic": {
+      "stiffness": 170,
+      "damping": 26,
+      "mass": 1,
+      "reference": "Apple, Linear, Stripe",
+      "best_for": "2.5D architecture reveals, product launches, chapter intros"
+    },
+    "punchy_explainer": {
+      "stiffness": 300,
+      "damping": 30,
+      "mass": 1,
+      "reference": "Fireship, Hyperplexed",
+      "best_for": "High-retention 9:16 Shorts, failure-to-fix code diffs, rapid UI lock-ons"
+    },
+    "cascade_stagger": {
+      "stiffness": 150,
+      "damping": 22,
+      "mass": 1,
+      "stagger_ms": 75
+    }
+  },
+  "bucket_a_presets": {
+    "camera_moves": [
+      {
+        "id": "spatial_pan_left",
+        "paired_sfx_id": "whoosh_tactile_paper",
+        "safety_guardrail": "Bounded +140px/-120px pan; RTL mirrors X sign; opening/closing beats never fade to black."
+      },
+      {
+        "id": "spatial_pan_right",
+        "paired_sfx_id": "whoosh_tactile_paper",
+        "safety_guardrail": "Reverse bounded horizontal pan; RTL mirrors X sign."
+      },
+      {
+        "id": "depth_zoom_push",
+        "paired_sfx_id": "camera_whoosh",
+        "safety_guardrail": "Strictly capped at scale(0.92 -> 1.0) incoming and scale(1.0 -> 1.08) outgoing."
+      },
+      {
+        "id": "isometric_tilt_3d",
+        "paired_sfx_id": "camera_whoosh",
+        "safety_guardrail": "Strictly capped at rotateX(6deg -> 2deg) rotateY(-8deg -> -2deg); never 45deg."
+      },
+      {
+        "id": "isometric_hud_tilt",
+        "paired_sfx_id": "camera_whoosh",
+        "safety_guardrail": "Strictly capped at rotateX(6deg -> 2deg) rotateY(-8deg -> -2deg) with perspective(1200px)."
+      },
+      {
+        "id": "parallax_drift",
+        "paired_sfx_id": "whoosh_tactile_paper",
+        "safety_guardrail": "Foreground +18px / backdrop -24px linear drift; zero trig wobble."
+      },
+      {
+        "id": "whip_slide_transition",
+        "paired_sfx_id": "whoosh_tactile_paper",
+        "safety_guardrail": "250ms cubic-bezier(0.16, 1, 0.3, 1) viewport-relative +28%/-24% vw slide; never -1080px."
+      },
+      {
+        "id": "directional_curtain_wipe",
+        "paired_sfx_id": "ui_tick_crisp",
+        "safety_guardrail": "600ms cubic-bezier(0.65, 0, 0.35, 1) clipPath inset reveal; RTL mirrors inset edge."
+      }
+    ],
+    "choreography": [
+      {
+        "id": "spring_cascade",
+        "paired_sfx_id": "ui_tick",
+        "safety_guardrail": "150/22/1 spring with 75ms stagger; zero Math.sin."
+      },
+      {
+        "id": "staggered_spring_cascade",
+        "paired_sfx_id": "ui_tick_crisp",
+        "safety_guardrail": "150/22/1 spring with 75ms (~4.5f @ 60fps) stagger."
+      },
+      {
+        "id": "bracket_lock_on",
+        "paired_sfx_id": "lock_on_ping",
+        "safety_guardrail": "Luminous corner brackets calibrated by EnergyTier; stays inside card bounds."
+      },
+      {
+        "id": "luminous_bracket_lock_on",
+        "paired_sfx_id": "lock_on_ping_glass",
+        "safety_guardrail": "Luminous HUD corner brackets snapped onto active card/node."
+      },
+      {
+        "id": "clip_mask_wipe",
+        "paired_sfx_id": "ui_tick",
+        "safety_guardrail": "Directional inset clip reveal; RTL-aware."
+      },
+      {
+        "id": "clip_path_mask_reveal",
+        "paired_sfx_id": "ui_tick_crisp",
+        "safety_guardrail": "Clean directional clipPath inset reveal synchronized to beat entry."
+      },
+      {
+        "id": "metric_roll_up",
+        "paired_sfx_id": "lock_on_ping",
+        "safety_guardrail": "Deterministic 0 -> target count-up over first 40% of cue window."
+      },
+      {
+        "id": "numeric_counter_rollup",
+        "paired_sfx_id": "lock_on_ping_glass",
+        "safety_guardrail": "Deterministic numeric roll-up for MetricBars."
+      },
+      {
+        "id": "focus_dimming_spotlight",
+        "paired_sfx_id": "ui_tick_crisp",
+        "safety_guardrail": "Active node opacity 1.0 + accent border; inactive siblings opacity 0.72 + saturate(0.7); zero CSS blur."
+      },
+      {
+        "id": "packet_pulse_flow",
+        "paired_sfx_id": "ui_tick_crisp",
+        "safety_guardrail": "Glowing SVG circle traveling connector edges over transition window; RTL reverses travel."
+      }
+    ],
+    "atmospheres": [
+      {
+        "id": "glass_bokeh_particles",
+        "safety_guardrail": "Linear wrap-around motes inset [8%, 92%] clear of Gate A 4% border; zero trig."
+      },
+      {
+        "id": "drifting_bokeh_particles",
+        "safety_guardrail": "Deterministic bokeh motes with frosted-glass specular depth; zero trig."
+      },
+      {
+        "id": "circuit_grid_parallax",
+        "safety_guardrail": "Lightweight tiled CSS gradient grid (0.06-0.09 alpha) with slow diagonal drift."
+      },
+      {
+        "id": "architectural_parallax_grid",
+        "safety_guardrail": "Low-opacity architectural circuit/dot grid inset 4.5% clear of Gate A margins."
+      },
+      {
+        "id": "editorial_paper_grain",
+        "safety_guardrail": "Lightweight CSS radial studio vignette + micro-rule lines; zero heavy SVG noise filters."
+      },
+      {
+        "id": "radial_spotlight_sweep",
+        "safety_guardrail": "Soft CSS radial gradient sweeping -35% -> +35% over 1200ms (RTL mirrors X); subtle alpha safe on cards."
+      }
+    ],
+    "micro_sfx": [
+      {
+        "id": "camera_whoosh",
+        "duration_ms": 280,
+        "peak_dbfs": -20.0
+      },
+      {
+        "id": "whoosh_tactile_paper",
+        "duration_ms": 280,
+        "peak_dbfs": -20.0
+      },
+      {
+        "id": "ui_tick",
+        "duration_ms": 45,
+        "peak_dbfs": -22.0
+      },
+      {
+        "id": "ui_tick_crisp",
+        "duration_ms": 45,
+        "peak_dbfs": -22.0
+      },
+      {
+        "id": "lock_on_ping",
+        "duration_ms": 350,
+        "peak_dbfs": -18.0
+      },
+      {
+        "id": "lock_on_ping_glass",
+        "duration_ms": 350,
+        "peak_dbfs": -18.0
+      },
+      {
+        "id": "chapter_riser_subbass",
+        "duration_ms": 1800,
+        "peak_dbfs": -15.0,
+        "safety_guardrail": "Sub-sine 30Hz -> 80Hz + 120Hz mobile-audible harmonic strictly clamped to -15 dBFS."
+      }
+    ]
+  },
+  "bucket_b_broll_templates": [
+    {
+      "broll_preset_id": "macro_silicon_flyover",
+      "palette_fit": "studio_dark",
+      "prompt_template": "85mm macro optical photography flying low over dark obsidian silicon and glowing amber microscopic circuitry representing {subject_metaphor}, shallow depth of field, cinematic studio rim light",
+      "scrim_note": "Center-weighted radial vignette scrim"
+    },
+    {
+      "broll_preset_id": "isometric_chip_cutaway",
+      "palette_fit": "editorial_light",
+      "prompt_template": "50mm isometric 3D brushed titanium and matte ceramic cutaway sculpture of {subject_metaphor} on warm ivory surface, diffuse architectural studio lighting, crisp soft shadows",
+      "scrim_note": "Clean staging for FlowDiagram / MetricBars"
+    },
+    {
+      "broll_preset_id": "server_rack_dolly_in",
+      "palette_fit": "studio_dark",
+      "prompt_template": "24mm wide architectural dolly shot down a symmetric corridor of dark monolith compute racks symbolizing {subject_metaphor}, subtle cyan and magenta optical status glow, deep vanishing point",
+      "scrim_note": "Dark center vanishing point frames text"
+    },
+    {
+      "broll_preset_id": "cosmic_scale_pullback",
+      "palette_fit": "both",
+      "prompt_template": "Wide orbital cinematic pullback around monumental abstract crystalline geometry depicting {subject_metaphor}, volumetric light rays, balanced negative space, serene monumental scale",
+      "scrim_note": "rgba(0,0,0,0.6) scrim on bright rays"
+    },
+    {
+      "broll_preset_id": "cellular_network_drift",
+      "palette_fit": "editorial_light",
+      "prompt_template": "Microscopic translucent frosted-glass interconnected spheres and delicate filaments evoking {subject_metaphor}, soft lateral studio light on warm cream backdrop, gentle shallow depth of field",
+      "scrim_note": "Naturally low contrast, highly UI safe"
+    },
+    {
+      "broll_preset_id": "factory_belt_isometric",
+      "palette_fit": "editorial_light",
+      "prompt_template": "45-degree tilt-shift isometric photography of a pristine minimalist mechanical conveyor and precision aluminum modules illustrating {subject_metaphor}, soft daylight studio shadows",
+      "scrim_note": "Bottom-up linear scrim under foreground cards"
+    },
+    {
+      "broll_preset_id": "dark_glass_caustics",
+      "palette_fit": "studio_dark",
+      "prompt_template": "Macro fluid light caustics refracting softly across smooth black obsidian glass ripples evoking {subject_metaphor}, subtle cobalt and amber specular reflections, deep dark studio backdrop",
+      "scrim_note": "Safest backdrop for CodeWindow / MockupFrame"
+    },
+    {
+      "broll_preset_id": "fiber_optic_surge",
+      "palette_fit": "studio_dark",
+      "prompt_template": "Ultra-wide optical photograph inside a bundle of glowing glass fiber-optic light conduits pulsing with warm amber and cyan trails representing {subject_metaphor}, dark obsidian void",
+      "scrim_note": "Reserve for Beat 1 hooks or chapter transitions"
+    },
+    {
+      "broll_preset_id": "monolithic_obelisk_orbit",
+      "palette_fit": "both",
+      "prompt_template": "Low-angle worm's-eye architectural photograph of a sleek minimalist brushed-slate monolith embodying {subject_metaphor}, crisp edge rim lighting, clean open upper two-thirds negative space",
+      "scrim_note": "Upper 2/3 negative space ideal for hero titles"
+    },
+    {
+      "broll_preset_id": "neon_wireframe_tunnel",
+      "palette_fit": "studio_dark",
+      "prompt_template": "Geometric optical vanishing-point luminous wireframe architecture receding into deep atmospheric midnight fog depicting {subject_metaphor}, minimal cyan structural lines, calm dark center",
+      "scrim_note": "Align FlowDiagram to vanishing point"
+    },
+    {
+      "broll_preset_id": "archival_film_projector",
+      "palette_fit": "editorial_light",
+      "prompt_template": "16mm warm sepia analog optical study of precision brass gears and vintage photographic lenses symbolizing {subject_metaphor}, soft archival film grain, gentle tungsten key light",
+      "scrim_note": "Disable Bucket A paper grain when active"
+    },
+    {
+      "broll_preset_id": "blueprint_grid_pan",
+      "palette_fit": "editorial_light",
+      "prompt_template": "Top-down macro architectural cyanotype drafting paper with clean geometric compass arcs and fine technical linework suggesting {subject_metaphor}, soft even overhead studio light",
+      "scrim_note": "High-opacity light scrim behind foreground copy"
+    },
+    {
+      "broll_preset_id": "museum_pedestal_dolly",
+      "palette_fit": "editorial_light",
+      "prompt_template": "50mm level gallery tracking shot of a minimalist matte porcelain and brushed brass abstract sculpture representing {subject_metaphor} on a pale stone plinth, soft gallery daylight",
+      "scrim_note": "Clean anchor for ComparisonSplit beats"
+    }
+  ],
+  "mood_playbooks": [
+    {
+      "playbook_id": "systems_hardware_deep_dive",
+      "name": "Systems / Hardware Architecture Deep Dive",
+      "energy_tier": "cinematic_dramatic",
+      "alt_energy_tier": "calm_editorial",
+      "atmosphere": "architectural_parallax_grid",
+      "broll_presets": ["macro_silicon_flyover", "isometric_chip_cutaway"],
+      "camera_sequence": ["depth_zoom_push", "spatial_pan_left", "isometric_hud_tilt"],
+      "choreography": ["packet_pulse_flow", "focus_dimming_spotlight"],
+      "sfx_cadence": ["ui_tick_crisp", "chapter_riser_subbass"]
+    },
+    {
+      "playbook_id": "failure_fix_code_walkthrough",
+      "name": "Failure -> Fix Code Walkthrough",
+      "energy_tier": "punchy_explainer",
+      "atmosphere": "radial_spotlight_sweep",
+      "broll_presets": ["dark_glass_caustics"],
+      "camera_sequence": ["whip_slide_transition", "spatial_pan_left"],
+      "choreography": ["luminous_bracket_lock_on", "clip_path_mask_reveal"],
+      "sfx_cadence": ["whoosh_tactile_paper", "lock_on_ping_glass"]
+    },
+    {
+      "playbook_id": "devtool_api_launch_short",
+      "name": "Developer Tool / API Launch Short",
+      "energy_tier": "punchy_explainer",
+      "alt_energy_tier": "cinematic_dramatic",
+      "atmosphere": "drifting_bokeh_particles",
+      "broll_presets": ["monolithic_obelisk_orbit"],
+      "camera_sequence": ["isometric_hud_tilt", "depth_zoom_push"],
+      "choreography": ["staggered_spring_cascade", "luminous_bracket_lock_on"],
+      "sfx_cadence": ["ui_tick_crisp"]
+    },
+    {
+      "playbook_id": "algorithm_math_visual_proof",
+      "name": "Algorithm / Math Visual Proof",
+      "energy_tier": "calm_editorial",
+      "atmosphere": "editorial_paper_grain",
+      "broll_presets": ["blueprint_grid_pan"],
+      "camera_sequence": ["directional_curtain_wipe", "spatial_pan_left"],
+      "choreography": ["clip_path_mask_reveal"],
+      "sfx_cadence": ["whoosh_tactile_paper"]
+    },
+    {
+      "playbook_id": "editorial_explainer_tradeoff",
+      "name": "Editorial Explainer / Trade-Off Comparison",
+      "energy_tier": "calm_editorial",
+      "atmosphere": "editorial_paper_grain",
+      "broll_presets": ["museum_pedestal_dolly"],
+      "camera_sequence": ["parallax_drift", "spatial_pan_left"],
+      "choreography": ["numeric_counter_rollup", "staggered_spring_cascade"],
+      "sfx_cadence": ["whoosh_tactile_paper"]
+    }
+  ]
+}

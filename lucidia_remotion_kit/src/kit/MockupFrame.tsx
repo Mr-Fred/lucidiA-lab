@@ -6,8 +6,8 @@
 import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { activeIndexForFrame, computeBeatStagger } from "./components";
-import { BeatDurationContext, MediaAssetsContext } from "./MediaLayer";
-import { ChoreographyPreset, resolveCascadeEntry } from "./motionPresets";
+import { BeatDurationContext, EnergyTierContext, MediaAssetsContext } from "./MediaLayer";
+import { ChoreographyPreset, resolveCascadeEntry, springConfigForTier } from "./motionPresets";
 import { AspectProfile, LucidiaPalette } from "./tokens";
 
 /** Presentation chrome variant supported by `MockupFrame`. */
@@ -45,9 +45,10 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
   const beatDurCtx = React.useContext(BeatDurationContext);
   const mediaCtx = React.useContext(MediaAssetsContext);
   const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
-  const enter = spring({ frame, fps, config: { damping: 18, stiffness: 130 } });
+  const energyTier = React.useContext(EnergyTierContext);
+  const enter = spring({ frame, fps, config: springConfigForTier(energyTier) });
   const cascade = choreography
-    ? resolveCascadeEntry({ frame, fps, index: 0, cueFrame: 0, choreography })
+    ? resolveCascadeEntry({ frame, fps, index: 0, cueFrame: 0, choreography, energyTier })
     : undefined;
 
   const safeLines = lines ?? [];

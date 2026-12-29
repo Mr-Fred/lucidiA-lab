@@ -1238,3 +1238,47 @@ def test_pr45_motion_lint_allows_inline_type_scene_input_props_import() -> None:
     res = lint_remotion_motion(inline_type_tsx)
     issues = res.issues
     assert not any("Do not redefine SceneInputProps" in item for item in issues)
+
+
+# PR #47 ratchet: reject blueprint camera_action tokens passed into StageFrame cameraMove.
+def test_pr47_motion_lint_rejects_blueprint_camera_actions_and_unknown_presets() -> None:
+    """Block `dock_and_zoom`/`step_reveal` in `cameraMove` while accepting all v2 presets."""
+    valid_v2 = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { ComparisonSplit, StageFrame, createBeatClock, createStringLookup, "
+        "resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} progress={clock.progressAtFrame(frame)} "
+        "beatDurationInFrames={b1.durationInFrames} energyTier='punchy_explainer' "
+        "cameraMove='whip_slide_transition' atmosphere='radial_spotlight_sweep'>\n"
+        "        <ComparisonSplit palette={palette} aspectProfile={props.aspectProfile} "
+        "leftTitle={t('a')} leftItems={[t('b')]} rightTitle={t('c')} rightItems={[t('d')]} "
+        "spotlightStyle='luminous_bracket_lock_on' choreography='focus_dimming_spotlight' />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    allowed = ("a", "b", "c", "d")
+    assert check_remotion_source(valid_v2, allowed) == {"ok": True}
+
+    leaked = valid_v2.replace("cameraMove='whip_slide_transition'", "cameraMove='dock_and_zoom'")
+    bad = check_remotion_source(leaked, allowed)
+    assert bad["ok"] is False and bad["error_type"] == "LINT_FAILED"
+    assert any("Invalid cameraMove='dock_and_zoom'" in iss for iss in bad["issues"])
+    assert any("whip_slide_transition" in h for h in bad["fix_hints"])
+
+    bad_tier = valid_v2.replace("energyTier='punchy_explainer'", "energyTier='turbo_mode'")
+    res_tier = check_remotion_source(bad_tier, allowed)
+    assert res_tier["ok"] is False
+    assert any("Invalid energyTier='turbo_mode'" in iss for iss in res_tier["issues"])

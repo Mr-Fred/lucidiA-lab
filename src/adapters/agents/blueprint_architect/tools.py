@@ -22,7 +22,7 @@ from src.studio.exceptions import StudioError
 _KEY_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 # Optional beat and media_cue fields auto-stripped when an LLM passes explicit JSON null.
 _OPTIONAL_BEAT_FIELDS = frozenset({"code_snippet", "math_tex", "media_cue"})
-_OPTIONAL_CUE_FIELDS = frozenset({"mode", "ken_burns", "opacity"})
+_OPTIONAL_CUE_FIELDS = frozenset({"mode", "ken_burns", "opacity", "broll_preset_id"})
 # Max BeatMediaCue backdrop opacity (planner promotes >= 0.45 to 0.92 for Remotion).
 _BACKDROP_MODEL_MAX_OPACITY = 0.5
 

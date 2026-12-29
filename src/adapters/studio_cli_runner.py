@@ -13,7 +13,7 @@ import json
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -29,7 +29,9 @@ from src.adapters.fakes.fake_studio_ports import (
     FakeVisionCriticPort,
 )
 from src.adapters.ffmpeg_postprod import (
+    VALID_MICRO_SFX_KINDS,
     AudioPostProdConfig,
+    MicroSfxKind,
     VideoDeliveryConfig,
     synthesize_ambient_bgm_wav,
     synthesize_micro_sfx_wav,
@@ -220,19 +222,24 @@ def _seed_dry_run_asr(state: Mapping[str, Any] | None) -> FakeAudioTranscription
 
 # Synthesize default warm stereo ambient bed and beat-transition chime inside audio_dir.
 def _build_default_soundscape_config(
-    audio_dir: str | Path, *, volume_db: float = -14.0
+    audio_dir: str | Path,
+    *,
+    volume_db: float = -14.0,
+    accent_sfx_kind: MicroSfxKind = "lock_on_ping",
 ) -> AudioPostProdConfig:
-    """Create the default ducked editorial ambient BGM + transition chime config."""
+    """Create the default ducked editorial ambient BGM + transition/accent SFX config."""
+    if accent_sfx_kind not in VALID_MICRO_SFX_KINDS:
+        raise StudioError(f"Unsupported --accent-sfx kind: {accent_sfx_kind!r}")
     audio_root = Path(audio_dir).resolve()
     ambient_wav = audio_root / ".bgm_ambient_v2.wav"
     whoosh_wav = audio_root / ".sfx_camera_whoosh_v1.wav"
-    ping_wav = audio_root / ".sfx_lock_on_ping_v1.wav"
+    accent_wav = audio_root / f".sfx_{accent_sfx_kind}_v1.wav"
     if not ambient_wav.is_file():
         synthesize_ambient_bgm_wav(ambient_wav, work_dir=audio_root)
     if not whoosh_wav.is_file():
         synthesize_micro_sfx_wav("camera_whoosh", whoosh_wav, work_dir=audio_root)
-    if not ping_wav.is_file():
-        synthesize_micro_sfx_wav("lock_on_ping", ping_wav, work_dir=audio_root)
+    if not accent_wav.is_file():
+        synthesize_micro_sfx_wav(accent_sfx_kind, accent_wav, work_dir=audio_root)
     return AudioPostProdConfig(
         true_peak_db=-2.8,
         bgm_path=str(ambient_wav),
@@ -240,7 +247,7 @@ def _build_default_soundscape_config(
         duck_threshold=0.02,
         duck_ratio=4.0,
         transition_sfx_path=str(whoosh_wav),
-        accent_sfx_path=str(ping_wav),
+        accent_sfx_path=str(accent_wav),
     )
 
 
@@ -333,14 +340,24 @@ def _build_studio_orchestrator(
     if raw_bgm.lower() in {"none", "off"}:
         postprod_cfg = None
     elif raw_bgm.lower() == "ambient":
-        postprod_cfg = _build_default_soundscape_config(audio_dir, volume_db=bgm_vol)
+        raw_accent = str(getattr(args, "accent_sfx", None) or "lock_on_ping").strip()
+        if raw_accent not in VALID_MICRO_SFX_KINDS:
+            raise StudioError(f"Unsupported --accent-sfx value: {raw_accent!r}")
+        postprod_cfg = _build_default_soundscape_config(
+            audio_dir, volume_db=bgm_vol, accent_sfx_kind=cast(MicroSfxKind, raw_accent)
+        )
     elif raw_bgm:
         bgm_file = Path(raw_bgm).resolve()
         if not bgm_file.is_file():
             raise StudioError(f"Configured --bgm-path does not exist: {raw_bgm}")
         postprod_cfg = AudioPostProdConfig(bgm_path=str(bgm_file), bgm_volume_db=bgm_vol)
     elif enable_default_soundscape:
-        postprod_cfg = _build_default_soundscape_config(audio_dir, volume_db=bgm_vol)
+        raw_accent = str(getattr(args, "accent_sfx", None) or "lock_on_ping").strip()
+        if raw_accent not in VALID_MICRO_SFX_KINDS:
+            raise StudioError(f"Unsupported --accent-sfx value: {raw_accent!r}")
+        postprod_cfg = _build_default_soundscape_config(
+            audio_dir, volume_db=bgm_vol, accent_sfx_kind=cast(MicroSfxKind, raw_accent)
+        )
     raw_palette = str(getattr(args, "palette", None) or "editorial_light").strip()
     palette_mood: Literal["editorial_light", "studio_dark"] = (
         "studio_dark" if raw_palette == "studio_dark" else "editorial_light"

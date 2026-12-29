@@ -1,43 +1,89 @@
 /**
- * @fileoverview Curated 15-preset executable Motion Grammar Library helpers
- * (camera moves, choreography, atmospheres, bracket lock-on, and numeric roll-up).
- * Pure, deterministic, zero-Math.sin, FPS-scaled, and RTL-aware.
+ * @fileoverview Motion Grammar Library v2 executable helpers: calibrated 3-tier spring
+ * physics (`calm_editorial`, `cinematic_dramatic`, `punchy_explainer`), 75ms staggered
+ * spring cascade, QA-sanitized camera moves, choreography, atmospheres, and RTL parity.
+ * Pure, deterministic, zero-Math.sin, zero-Math.cos, and FPS-scaled.
  */
 
 import { interpolate, spring } from "remotion";
-import { LucidiaPalette, ScriptDirection } from "./tokens";
+import { AspectProfile, LucidiaPalette, ScriptDirection } from "./tokens";
 
-/** Curated beat-level spatial camera move presets (5 presets). */
+/** Three calibrated physics energy tiers governing Remotion spring feel. */
+export type EnergyTier = "calm_editorial" | "cinematic_dramatic" | "punchy_explainer";
+
+/** Spring configuration triple consumed by Remotion `spring()`. */
+export interface SpringPhysicsConfig {
+  readonly stiffness: number;
+  readonly damping: number;
+  readonly mass: number;
+}
+
+/** Calibrated spring physics table for the 3 PR #47 Energy Tiers. */
+export const ENERGY_SPRING_CONFIGS: Readonly<Record<EnergyTier, SpringPhysicsConfig>> = {
+  calm_editorial: { stiffness: 60, damping: 14, mass: 1 },
+  cinematic_dramatic: { stiffness: 170, damping: 26, mass: 1 },
+  punchy_explainer: { stiffness: 300, damping: 30, mass: 1 },
+};
+
+/** Standardized cascade spring config and 75ms (~4.5f @ 60fps) stagger cadence. */
+export const CASCADE_SPRING_CONFIG: SpringPhysicsConfig = {
+  stiffness: 150,
+  damping: 22,
+  mass: 1,
+};
+export const CASCADE_STAGGER_MS = 75;
+
+/** Curated beat-level spatial camera move presets (v1 + v2 QA-sanitized moves & aliases). */
 export type CameraMovePreset =
   | "spatial_pan_left"
   | "spatial_pan_right"
   | "depth_zoom_push"
   | "isometric_tilt_3d"
-  | "parallax_drift";
+  | "isometric_hud_tilt"
+  | "parallax_drift"
+  | "whip_slide_transition"
+  | "directional_curtain_wipe";
 
-/** Curated component-level choreography presets (4 presets). */
+/** Curated component-level choreography presets (v1 + v2 presets & playbook aliases). */
 export type ChoreographyPreset =
   | "spring_cascade"
+  | "staggered_spring_cascade"
   | "bracket_lock_on"
+  | "luminous_bracket_lock_on"
   | "clip_mask_wipe"
-  | "metric_roll_up";
+  | "clip_path_mask_reveal"
+  | "metric_roll_up"
+  | "numeric_counter_rollup"
+  | "focus_dimming_spotlight"
+  | "packet_pulse_flow";
 
-/** Curated ambient background atmosphere presets (3 presets). */
+/** Curated ambient background atmosphere presets (v1 + v2 presets & playbook aliases). */
 export type AtmospherePreset =
   | "glass_bokeh_particles"
+  | "drifting_bokeh_particles"
   | "circuit_grid_parallax"
-  | "editorial_paper_grain";
+  | "architectural_parallax_grid"
+  | "editorial_paper_grain"
+  | "radial_spotlight_sweep";
 
 /** Active card/node spotlight style selector. */
-export type SpotlightStyle = "glow" | "bracket_lock_on";
+export type SpotlightStyle = "glow" | "bracket_lock_on" | "luminous_bracket_lock_on";
 
-/** Procedural micro-SFX preset identifiers mirrored by Python `ffmpeg_postprod`. */
-export type MicroSfxPreset = "camera_whoosh" | "ui_tick" | "lock_on_ping";
+/** Procedural micro-SFX preset identifiers mirrored by Python `ffmpeg_postprod` (`_micro_sfx`). */
+export type MicroSfxPreset =
+  | "camera_whoosh"
+  | "whoosh_tactile_paper"
+  | "ui_tick"
+  | "ui_tick_crisp"
+  | "lock_on_ping"
+  | "lock_on_ping_glass"
+  | "chapter_riser_subbass";
 
-/** Resolved per-frame camera transform and parallax drift offsets for `StageFrame`. */
+/** Resolved per-frame camera transform, optional curtain clip-path, and parallax offsets. */
 export interface CameraTransformResult {
   readonly opacity: number;
   readonly transform: string;
+  readonly clipPath?: string;
   readonly backdropOffsetX: number;
   readonly foregroundOffsetX: number;
   readonly depthShadow: boolean;
@@ -53,17 +99,37 @@ export interface BracketStyleResult {
   readonly glowColor: string;
 }
 
-/** Resolved cascade/clip-wipe entrance style for card/node/window items. */
+/** Resolved cascade, clip-wipe, and focus-dimming entrance style for child items. */
 export interface CascadeEntryResult {
   readonly opacity: number;
   readonly translateY: number;
   readonly scale: number;
   readonly clipPath?: string;
+  readonly filter?: string;
 }
 
-/**
- * Normalize explicit or blueprint-derived cameraMove strings cleanly into one of the 5 presets.
- */
+/** Default `EnergyTier` by aspect ratio (`punchy_explainer` on 9:16, `cinematic_dramatic` on 16:9). */
+export function defaultEnergyTierForAspect(aspectProfile: AspectProfile): EnergyTier {
+  return aspectProfile === "PORTRAIT_9X16" ? "punchy_explainer" : "cinematic_dramatic";
+}
+
+/** Resolve valid `EnergyTier` string or aspect-based default. */
+export function resolveEnergyTier(
+  raw: string | undefined,
+  aspectProfile: AspectProfile,
+): EnergyTier {
+  if (raw === "calm_editorial" || raw === "cinematic_dramatic" || raw === "punchy_explainer") {
+    return raw;
+  }
+  return defaultEnergyTierForAspect(aspectProfile);
+}
+
+/** Return calibrated Remotion `spring()` physics config for an `EnergyTier`. */
+export function springConfigForTier(tier: EnergyTier): SpringPhysicsConfig {
+  return ENERGY_SPRING_CONFIGS[tier];
+}
+
+/** Normalize explicit or playbook cameraMove strings cleanly into canonical executable moves. */
 export function normalizeCameraMove(
   raw: string | undefined,
   isOpeningBeat: boolean,
@@ -73,20 +139,44 @@ export function normalizeCameraMove(
     raw === "spatial_pan_right" ||
     raw === "depth_zoom_push" ||
     raw === "isometric_tilt_3d" ||
-    raw === "parallax_drift"
+    raw === "parallax_drift" ||
+    raw === "whip_slide_transition" ||
+    raw === "directional_curtain_wipe"
   ) {
     return raw;
   }
+  if (raw === "isometric_hud_tilt" || raw === "dock_and_zoom") {
+    return "isometric_tilt_3d";
+  }
   if (raw === "focus_zoom") {
     return "depth_zoom_push";
-  }
-  if (raw === "dock_and_zoom") {
-    return "isometric_tilt_3d";
   }
   if (raw === "step_reveal") {
     return "spatial_pan_left";
   }
   return isOpeningBeat ? "depth_zoom_push" : "spatial_pan_left";
+}
+
+/** Normalize v1/v2 atmosphere alias names into canonical `AmbientBackdrop` render modes. */
+export function normalizeAtmosphere(
+  raw: string | undefined,
+  palette: LucidiaPalette,
+): AtmospherePreset {
+  if (raw === "drifting_bokeh_particles" || raw === "glass_bokeh_particles") {
+    return "glass_bokeh_particles";
+  }
+  if (raw === "architectural_parallax_grid" || raw === "circuit_grid_parallax") {
+    return "circuit_grid_parallax";
+  }
+  if (raw === "editorial_paper_grain" || raw === "radial_spotlight_sweep") {
+    return raw;
+  }
+  return defaultAtmosphereForPalette(palette);
+}
+
+/** Return True when a spotlight style enables luminous corner brackets. */
+export function isBracketSpotlight(style: SpotlightStyle): boolean {
+  return style === "bracket_lock_on" || style === "luminous_bracket_lock_on";
 }
 
 /** Detect whether a `LucidiaPalette` is a dark studio theme. */
@@ -120,6 +210,34 @@ function safeFinite(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
 }
 
+// Deterministic cubic Bezier easing solver in [0, 1] without trig oscillation.
+function evalCubicBezier(t: number, x1: number, y1: number, x2: number, y2: number): number {
+  const clamped = Math.min(1, Math.max(0, t));
+  if (clamped <= 0) {
+    return 0;
+  }
+  if (clamped >= 1) {
+    return 1;
+  }
+  const cx = 3 * x1;
+  const bx = 3 * (x2 - x1) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * y1;
+  const by = 3 * (y2 - y1) - cy;
+  const ay = 1 - cy - by;
+  // 5 fixed Newton-Raphson iterations converge to < 1e-6 for monotonic CSS easing curves.
+  let u = clamped;
+  for (let i = 0; i < 5; i += 1) {
+    const x = ((ax * u + bx) * u + cx) * u - clamped;
+    const dx = (3 * ax * u + 2 * bx) * u + cx;
+    if (Math.abs(dx) < 1e-6) {
+      break;
+    }
+    u = Math.min(1, Math.max(0, u - x / dx));
+  }
+  return ((ay * u + by) * u + cy) * u;
+}
+
 // Smooth deterministic cubic ease-out in [0, 1] without trig oscillation.
 function easeOutCubic(t: number): number {
   const clamped = Math.min(1, Math.max(0, t));
@@ -134,7 +252,7 @@ function easeInCubic(t: number): number {
 }
 
 /**
- * Compute per-frame beat opacity, CSS transform, and parallax offsets for a `CameraMovePreset`.
+ * Compute per-frame beat opacity, CSS transform, optional clipPath, and parallax offsets.
  * Opening/closing beats stay opaque at global boundaries so Gate A never detects black frames.
  */
 export function resolveCameraTransform(params: {
@@ -192,6 +310,62 @@ export function resolveCameraTransform(params: {
         }),
       );
 
+  if (preset === "whip_slide_transition") {
+    // QA-sanitized 250ms cubic-bezier(0.16, 1, 0.3, 1) viewport-relative (+28% -> 0 / 0 -> -24%).
+    const whipFrames = Math.max(4, Math.round(safeFps * 0.25));
+    const whipOutStart = Math.max(0, beatDur - whipFrames);
+    const inRaw = isOpeningBeat
+      ? 1
+      : interpolate(safeFrame, [0, whipFrames], [0, 1], {
+          extrapolateLeft: "clamp",
+          extrapolateRight: "clamp",
+        });
+    const outRaw = isClosingBeat
+      ? 0
+      : interpolate(safeFrame, [whipOutStart, beatDur], [0, 1], {
+          extrapolateLeft: "clamp",
+          extrapolateRight: "clamp",
+        });
+    const inEase = evalCubicBezier(inRaw, 0.16, 1, 0.3, 1);
+    const outEase = evalCubicBezier(outRaw, 0.16, 1, 0.3, 1);
+    const inPct = isOpeningBeat ? 0 : (1 - inEase) * 28 * dirSign;
+    const outPct = outEase * -24 * dirSign;
+    const txPct = inPct + outPct;
+    return {
+      opacity,
+      transform: `translateX(${txPct.toFixed(2)}%)`,
+      backdropOffsetX: -txPct * 1.2,
+      foregroundOffsetX: txPct * 4,
+      depthShadow: false,
+    };
+  }
+
+  if (preset === "directional_curtain_wipe") {
+    // QA-sanitized 600ms cubic-bezier(0.65, 0, 0.35, 1) directional inset curtain wipe.
+    const wipeFrames = Math.max(6, Math.round(safeFps * 0.6));
+    const rawWipe = isOpeningBeat
+      ? 1
+      : interpolate(safeFrame, [0, wipeFrames], [0, 1], {
+          extrapolateLeft: "clamp",
+          extrapolateRight: "clamp",
+        });
+    const wipeT = evalCubicBezier(rawWipe, 0.65, 0, 0.35, 1);
+    const hiddenPct = ((1 - wipeT) * 100).toFixed(2);
+    const clipPath = isOpeningBeat
+      ? undefined
+      : direction === "RTL"
+        ? `inset(0% 0% 0% ${hiddenPct}%)`
+        : `inset(0% ${hiddenPct}% 0% 0%)`;
+    return {
+      opacity: isOpeningBeat ? 1 : Math.min(Math.max(0.2, fadeIn), fadeOut),
+      transform: "translateX(0px)",
+      clipPath,
+      backdropOffsetX: 0,
+      foregroundOffsetX: 0,
+      depthShadow: false,
+    };
+  }
+
   if (preset === "spatial_pan_left" || preset === "spatial_pan_right") {
     const panSign = preset === "spatial_pan_left" ? dirSign : -dirSign;
     const enterX = isOpeningBeat ? 0 : (1 - enterT) * 140 * panSign;
@@ -215,16 +389,18 @@ export function resolveCameraTransform(params: {
   }
 
   if (preset === "depth_zoom_push") {
-    // Smooth 0.93 -> 1.0 Z-depth push-in over beat entry (0.95 -> 1.0 on opening beat).
+    // Safety-capped 0.92 -> 1.0 incoming / 1.0 -> 1.08 outgoing Z-depth push (never 4.5x).
     const pushFrames = Math.max(tf, Math.round(safeFps * 0.6));
-    const startScale = isOpeningBeat ? 0.95 : 0.93;
+    const startScale = isOpeningBeat ? 0.95 : 0.92;
     const pushT = easeOutCubic(
       interpolate(safeFrame, [0, pushFrames], [0, 1], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       }),
     );
-    const scale = interpolate(pushT, [0, 1], [startScale, 1.0]);
+    const inScale = interpolate(pushT, [0, 1], [startScale, 1.0]);
+    const outScale = interpolate(exitT, [0, 1], [1.0, 1.08]);
+    const scale = Math.min(1.08, Math.max(0.92, inScale * outScale));
     return {
       opacity,
       transform: `scale(${scale.toFixed(4)})`,
@@ -234,8 +410,8 @@ export function resolveCameraTransform(params: {
     };
   }
 
-  if (preset === "isometric_tilt_3d") {
-    // Perspective HUD tilt settling smoothly from (6deg, -5deg) toward (2deg, -2deg).
+  if (preset === "isometric_tilt_3d" || preset === "isometric_hud_tilt") {
+    // Safety-capped HUD tilt: rotateX(6deg -> 2deg) rotateY(-8deg -> -2deg), never 45deg.
     const settleFrames = Math.max(tf, Math.round(beatDur * 0.4));
     const tiltT = easeOutCubic(
       interpolate(safeFrame, [0, settleFrames], [0, 1], {
@@ -244,10 +420,10 @@ export function resolveCameraTransform(params: {
       }),
     );
     const rotX = interpolate(tiltT, [0, 1], [6, 2]);
-    const rotY = interpolate(tiltT, [0, 1], [-5 * dirSign, -2 * dirSign]);
+    const rotY = interpolate(tiltT, [0, 1], [-8 * dirSign, -2 * dirSign]);
     return {
       opacity,
-      transform: `perspective(1200px) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`,
+      transform: `perspective(1200px) scale(0.95) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`,
       backdropOffsetX: 0,
       foregroundOffsetX: 0,
       depthShadow: true,
@@ -271,7 +447,7 @@ export function resolveCameraTransform(params: {
 }
 
 /**
- * Compute snapping L-shaped corner bracket parameters around an active spotlighted card/node.
+ * Compute snapping L-shaped corner bracket parameters calibrated by `EnergyTier`.
  */
 export function resolveBracketStyle(params: {
   readonly accent: string;
@@ -280,8 +456,17 @@ export function resolveBracketStyle(params: {
   readonly fps: number;
   readonly cueFrame: number;
   readonly isDark: boolean;
+  readonly energyTier?: EnergyTier;
 }): BracketStyleResult {
-  const { accent, isActive, frame, fps, cueFrame, isDark } = params;
+  const {
+    accent,
+    isActive,
+    frame,
+    fps,
+    cueFrame,
+    isDark,
+    energyTier = "cinematic_dramatic",
+  } = params;
   if (!isActive) {
     return {
       visible: false,
@@ -295,7 +480,7 @@ export function resolveBracketStyle(params: {
   const snap = spring({
     frame: Math.max(0, frame - cueFrame),
     fps,
-    config: { damping: 16, stiffness: 185 },
+    config: ENERGY_SPRING_CONFIGS[energyTier],
   });
   return {
     visible: true,
@@ -308,7 +493,9 @@ export function resolveBracketStyle(params: {
 }
 
 /**
- * Compute staggered spring cascade or directional clip-mask wipe entrance for child items.
+ * Compute staggered spring cascade (75ms, 150/22/1), clip-path wipe, or focus-dimming spotlight.
+ * `focus_dimming_spotlight` keeps inactive siblings crisp (`opacity: 0.72`, `saturate(0.7)`,
+ * strictly zero CSS blur filter so Gate B never flags blurry text).
  */
 export function resolveCascadeEntry(params: {
   readonly frame: number;
@@ -317,22 +504,38 @@ export function resolveCascadeEntry(params: {
   readonly cueFrame: number;
   readonly choreography?: ChoreographyPreset;
   readonly direction?: ScriptDirection;
+  readonly isActive?: boolean;
+  readonly energyTier?: EnergyTier;
 }): CascadeEntryResult {
-  const { frame, fps, index, cueFrame, choreography, direction = "LTR" } = params;
-  // Stagger spring_cascade items by ~120ms scaled cleanly to FPS.
-  const cascadeDelay =
-    choreography === "spring_cascade" ? Math.round(fps * 0.12) * index : 0;
+  const {
+    frame,
+    fps,
+    index,
+    cueFrame,
+    choreography,
+    direction = "LTR",
+    isActive = true,
+    energyTier = "cinematic_dramatic",
+  } = params;
   const safeFps = safePositive(fps, 60);
   const safeFrame = safeFinite(frame, 0);
   const safeCue = Math.max(0, safeFinite(cueFrame, 0));
+  const isCascade =
+    choreography === "spring_cascade" || choreography === "staggered_spring_cascade";
+  const isClipWipe =
+    choreography === "clip_mask_wipe" || choreography === "clip_path_mask_reveal";
+  const isFocusDim = choreography === "focus_dimming_spotlight";
+
+  // Standardize staggered cascade at 75ms (~4.5 frames @ 60fps) with 150/22/1 spring config.
+  const cascadeDelay = isCascade ? Math.round((safeFps * CASCADE_STAGGER_MS) / 1000) * index : 0;
   const effectiveDelay = Math.max(0, safeCue + cascadeDelay);
   const enter = spring({
     frame: Math.max(0, safeFrame - effectiveDelay),
     fps: safeFps,
-    config: { damping: 18, stiffness: 145 },
+    config: isCascade ? CASCADE_SPRING_CONFIG : ENERGY_SPRING_CONFIGS[energyTier],
   });
 
-  if (choreography === "clip_mask_wipe") {
+  if (isClipWipe) {
     const wipeFrames = Math.max(6, Math.round(safeFps * 0.32));
     const wipeT = easeOutCubic(
       interpolate(safeFrame, [effectiveDelay, effectiveDelay + wipeFrames], [0, 1], {
@@ -353,9 +556,19 @@ export function resolveCascadeEntry(params: {
     };
   }
 
+  const baseOpacity = interpolate(enter, [0, 1], [0.62, 1]);
+  if (isFocusDim) {
+    return {
+      opacity: isActive ? baseOpacity : Math.min(baseOpacity, 0.72),
+      translateY: 0,
+      scale: interpolate(enter, [0, 1], [0.97, 1]),
+      filter: isActive ? undefined : "saturate(0.7)",
+    };
+  }
+
   return {
-    opacity: interpolate(enter, [0, 1], [0.62, 1]),
-    translateY: choreography === "spring_cascade" ? interpolate(enter, [0, 1], [18, 0]) : 0,
+    opacity: baseOpacity,
+    translateY: isCascade ? interpolate(enter, [0, 1], [18, 0]) : 0,
     scale: interpolate(enter, [0, 1], [0.96, 1]),
   };
 }

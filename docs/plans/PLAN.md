@@ -1,32 +1,38 @@
-# Execution Plan: PR #46 — Manim Native ImageMobject Framing & Mixed-Engine Multi-Chapter Episodes
+# Execution Plan: PR #47 — Motion Grammar v2: Calibrated Physics Tiers, Bucket B Camera Templates & Director Mood Playbooks
 
-- **Design Document:** `0013-pr46-manim-native-media-and-mixed-episodes.md`
+- **Design Document:** `0014-pr47-motion-grammar-v2-playbooks.md`
 - **Tier:** `brief`
-- **Total Slices:** 3
-- **Total Est. LOC:** 840
-- **Max Slice LOC:** 340
+- **Total Slices:** 4
+- **Total Est. LOC:** 970
+- **Max Slice LOC:** 320
 
 ## Slice Summary
 
 | ID | Slice | Layer | Files / Scope | Verification Command | Est. LOC |
 | --- | --- | --- | --- | --- | --- |
-| S1 | Slice 1 | Kit | `lucidia_manim_kit/media.py`, `lucidia_manim_kit/layout.py`, `lucidia_manim_kit/stage.py`, `lucidia_manim_kit/camera_stage.py`, `lucidia_manim_kit/components.py`, `lucidia_manim_kit/__init__.py`, `lucidia_manim_kit/test_manim_kit.py` | `.venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py` | 340 |
-| S2 | Slice 2 | Adapter | `src/adapters/manim_renderer_adapter.py`, `src/adapters/_enriching_renderer_adapter.py`, `src/studio/scene_linter.py`, `src/studio/scene_stage_lint.py`, `src/studio/scene_contract_lint.py`, `src/studio/scene_richness_lint.py`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/live_kit_signatures.md`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/spatial_composition.md`, `src/adapters/test_studio_media_enricher.py`, `src/studio/test_studio_core.py` | `.venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py src/studio/test_studio_core.py` | 320 |
-| S3 | Slice 3 | Episode | `src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/studio_cli_runner.py`, `src/adapters/agents/episode_planner/prompt.md`, `src/adapters/test_episode_assembler.py`, `src/adapters/test_episode_orchestrator.py` | `.venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py` | 180 |
+| S1 | Slice 1 | Remotion Kit | `lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/MediaLayer.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `lucidia_remotion_kit/src/kit/MockupFrame.tsx`, `lucidia_remotion_kit/src/kit/index.ts`, `src/studio/test_remotion_linter.py` | `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py` | 290 |
+| S2 | Slice 2 | Audio SFX | `src/adapters/_micro_sfx.py`, `src/adapters/ffmpeg_postprod.py`, `src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/test_ffmpeg_postprod.py` | `.venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py src/adapters/test_episode_assembler.py` | 150 |
+| S3 | Slice 3 | Bucket B & Planner | `src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_grammar_v2.json`, `src/studio/models.py`, `src/adapters/_motion_grammar_catalog.py`, `src/adapters/_media_enrichment_planner.py`, `src/adapters/agents/blueprint_architect/tools.py`, `src/adapters/test_studio_media_enricher.py` | `.venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/studio/test_studio_core.py` | 320 |
+| S4 | Slice 4 | Playbooks & Schema Gate | `src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_catalog.md`, `src/adapters/agents/blueprint_architect/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/kit_components.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_studio_agents.py` | `.venv/bin/pytest -q src/adapters/agents/test_studio_agents.py` | 210 |
 
 ## Execution Checklist
 
-### S1: Slice 1 (Kit, ~340 LOC)
-- [x] Implement scoped files: `lucidia_manim_kit/media.py`, `lucidia_manim_kit/layout.py`, `lucidia_manim_kit/stage.py`, `lucidia_manim_kit/camera_stage.py`, `lucidia_manim_kit/components.py`, `lucidia_manim_kit/__init__.py`, `lucidia_manim_kit/test_manim_kit.py`
+### S1: Slice 1 (Remotion Kit, ~290 LOC)
+- [x] Implement scoped files: `lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/MediaLayer.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `lucidia_remotion_kit/src/kit/MockupFrame.tsx`, `lucidia_remotion_kit/src/kit/index.ts`, `src/studio/test_remotion_linter.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py`
+- [x] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py`
 
-### S2: Slice 2 (Adapter, ~320 LOC)
-- [x] Implement scoped files: `src/adapters/manim_renderer_adapter.py`, `src/adapters/_enriching_renderer_adapter.py`, `src/studio/scene_linter.py`, `src/studio/scene_stage_lint.py`, `src/studio/scene_contract_lint.py`, `src/studio/scene_richness_lint.py`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/live_kit_signatures.md`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/spatial_composition.md`, `src/adapters/test_studio_media_enricher.py`, `src/studio/test_studio_core.py`
+### S2: Slice 2 (Audio SFX, ~150 LOC)
+- [x] Implement scoped files: `src/adapters/_micro_sfx.py`, `src/adapters/ffmpeg_postprod.py`, `src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/test_ffmpeg_postprod.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py src/studio/test_studio_core.py`
+- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py src/adapters/test_episode_assembler.py`
 
-### S3: Slice 3 (Episode, ~180 LOC)
-- [x] Implement scoped files: `src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/studio_cli_runner.py`, `src/adapters/agents/episode_planner/prompt.md`, `src/adapters/test_episode_assembler.py`, `src/adapters/test_episode_orchestrator.py`
+### S3: Slice 3 (Bucket B & Planner, ~320 LOC)
+- [x] Implement scoped files: `src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_grammar_v2.json`, `src/studio/models.py`, `src/adapters/_motion_grammar_catalog.py`, `src/adapters/_media_enrichment_planner.py`, `src/adapters/agents/blueprint_architect/tools.py`, `src/adapters/test_studio_media_enricher.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py`
+- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/studio/test_studio_core.py`
+
+### S4: Slice 4 (Playbooks & Schema Gate, ~210 LOC)
+- [x] Implement scoped files: `src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_catalog.md`, `src/adapters/agents/blueprint_architect/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/kit_components.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_studio_agents.py`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/agents/test_studio_agents.py`

@@ -18,6 +18,7 @@ from typing import Any
 
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_ports import FakeBatchTriageLlm
+from src.adapters.ffmpeg_postprod import VALID_MICRO_SFX_KINDS
 from src.adapters.gemini_triage_adapter import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_OLLAMA_MODEL,
@@ -40,6 +41,11 @@ logger = logging.getLogger("lucidia_tool")
 _DEFAULT_DB = "data/lucidia.db"
 
 # Shared Studio delivery, runtime, budget, and Phase 3 Track B enrichment flags.
+_ASPECT_CHOICES = ("auto", "16:9", "9:16", "LANDSCAPE_16X9", "PORTRAIT_9X16")
+_ASPECT_FLAG: tuple[str, dict[str, Any]] = (
+    "--aspect",
+    {"choices": _ASPECT_CHOICES, "default": "auto"},
+)
 _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     ("--agent-framework", {"default": "google_adk"}),
     ("--preview-quality", {"choices": ("low", "medium"), "default": "low"}),
@@ -47,6 +53,7 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     ("--encoding-profile", {"choices": ("standard", "data_saver"), "default": "standard"}),
     ("--bgm-path", {"default": None}),
     ("--bgm-volume-db", {"type": float, "default": None}),
+    ("--accent-sfx", {"choices": tuple(sorted(VALID_MICRO_SFX_KINDS)), "default": "lock_on_ping"}),
     (
         "--palette",
         {"choices": ("editorial_light", "studio_dark"), "default": "editorial_light"},
@@ -112,13 +119,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--target-minutes", {"type": float, "default": 4.0}),
         ("--episode-checkpoint-dir", {"default": None}),
         ("--drive-checkpoint-dir", {"default": None}),
-        (
-            "--aspect",
-            {
-                "choices": ("auto", "16:9", "9:16", "LANDSCAPE_16X9", "PORTRAIT_9X16"),
-                "default": "auto",
-            },
-        ),
+        _ASPECT_FLAG,
         *_STUDIO_COMMON_FLAGS,
     ],
     "studio-resume": [
@@ -142,13 +143,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--profile", {"default": "local_ollama_gpu_v1"}),
         ("--locales", {"default": "en-US"}),
         ("--style", {"default": "MANIM_TECHNICAL"}),
-        (
-            "--aspect",
-            {
-                "choices": ("auto", "16:9", "9:16", "LANDSCAPE_16X9", "PORTRAIT_9X16"),
-                "default": "auto",
-            },
-        ),
+        _ASPECT_FLAG,
         ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         *_STUDIO_COMMON_FLAGS,
     ],

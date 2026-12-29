@@ -6,19 +6,22 @@
  */
 
 import React from "react";
-import { AbsoluteFill, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, interpolate, useCurrentFrame, useVideoConfig } from "remotion";
+import { EnergyTierContext } from "./MediaLayer";
 import {
   AtmospherePreset,
   isDarkPalette,
+  normalizeAtmosphere,
   resolveBracketStyle,
 } from "./motionPresets";
-import { LucidiaPalette } from "./tokens";
+import { LucidiaPalette, ScriptDirection } from "./tokens";
 
 /** Props accepted by internal `AmbientBackdrop`. */
 export interface AmbientBackdropProps {
   readonly preset: AtmospherePreset;
   readonly palette: LucidiaPalette;
   readonly parallaxOffsetX?: number;
+  readonly direction?: ScriptDirection;
 }
 
 // Deterministic seeded bokeh dust motes positioned strictly inside safe central margins.
@@ -57,14 +60,16 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
   preset,
   palette,
   parallaxOffsetX = 0,
+  direction = "LTR",
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const elapsedSec = frame / Math.max(1, fps);
   const safeParallax = Number.isFinite(parallaxOffsetX) ? parallaxOffsetX : 0;
   const dark = isDarkPalette(palette);
+  const canonPreset = normalizeAtmosphere(preset, palette);
 
-  if (preset === "glass_bokeh_particles") {
+  if (canonPreset === "glass_bokeh_particles") {
     return (
       <AbsoluteFill
         style={{
@@ -110,7 +115,46 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
     );
   }
 
-  if (preset === "circuit_grid_parallax") {
+  if (canonPreset === "radial_spotlight_sweep") {
+    // Lightweight CSS radial gradient sweeping -35% -> +35% over 1200ms (RTL mirrors X; zero SVG filter noise).
+    const dirSign = direction === "RTL" ? -1 : 1;
+    const sweepFrames = Math.max(12, Math.round(Math.max(1, fps) * 1.2));
+    const sweepT = interpolate(frame, [0, sweepFrames], [0, 1], {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    });
+    const sweepPct = interpolate(sweepT, [0, 1], [-35 * dirSign, 35 * dirSign]);
+    const glowAlpha = dark ? "26" : "14";
+    return (
+      <AbsoluteFill
+        style={{
+          zIndex: 0,
+          pointerEvents: "none",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            position: "absolute",
+            inset: "4.5% 4.5%",
+            overflow: "hidden",
+            borderRadius: 24,
+          }}
+        >
+          <div
+            style={{
+              position: "absolute",
+              inset: 0,
+              background: `radial-gradient(ellipse 52% 60% at 50% 42%, ${palette.accent_primary}${glowAlpha} 0%, transparent 72%)`,
+              transform: `translate3d(${sweepPct.toFixed(2)}%, 0, 0)`,
+            }}
+          />
+        </div>
+      </AbsoluteFill>
+    );
+  }
+
+  if (canonPreset === "circuit_grid_parallax") {
     // Fast CSS-gradient tiled circuit/dot grid with slow diagonal linear drift (zero SVG raster).
     const tile = 64;
     const dx = (((elapsedSec * 9) % tile) + safeParallax * 0.4) % tile;
@@ -216,6 +260,7 @@ export const CornerBrackets: React.FC<CornerBracketsProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
+  const energyTier = React.useContext(EnergyTierContext);
   const spec = resolveBracketStyle({
     accent,
     isActive: active,
@@ -223,6 +268,7 @@ export const CornerBrackets: React.FC<CornerBracketsProps> = ({
     fps,
     cueFrame,
     isDark,
+    energyTier,
   });
   if (!spec.visible) {
     return null;

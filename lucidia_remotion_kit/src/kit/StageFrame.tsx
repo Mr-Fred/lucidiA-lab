@@ -10,13 +10,17 @@ import { AmbientBackdrop } from "./AmbientBackdrop";
 import {
   AtmospherePreset,
   CameraMovePreset,
-  defaultAtmosphereForPalette,
+  EnergyTier,
+  normalizeAtmosphere,
   normalizeCameraMove,
   resolveCameraTransform,
+  resolveEnergyTier,
+  springConfigForTier,
 } from "./motionPresets";
 import {
   BackdropMediaLayer,
   BeatDurationProvider,
+  EnergyTierProvider,
   CutawayMediaPanel,
   MediaAssetsContext,
   SplitMediaPanel,
@@ -48,6 +52,7 @@ export interface StageFrameProps {
   readonly hasBottomCaption?: boolean;
   readonly cameraMove?: CameraMovePreset;
   readonly atmosphere?: AtmospherePreset;
+  readonly energyTier?: EnergyTier;
   readonly children: React.ReactNode;
 }
 
@@ -70,6 +75,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   hasBottomCaption = true,
   cameraMove,
   atmosphere,
+  energyTier,
   children,
 }) => {
   const frame = useCurrentFrame();
@@ -120,9 +126,9 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   // Scale transition duration with fps and resolve Motion Grammar camera & atmosphere defaults.
   const safeTfProp = Number.isFinite(transitionFrames) && transitionFrames > 0 ? transitionFrames : 14;
   const scaledTf = Math.max(2, Math.round((safeTfProp / 60) * fps));
+  const resolvedEnergyTier: EnergyTier = resolveEnergyTier(energyTier, resolvedAspect);
   const resolvedCameraMove: CameraMovePreset = normalizeCameraMove(cameraMove, isOpeningBeat);
-  const resolvedAtmosphere: AtmospherePreset =
-    atmosphere ?? defaultAtmosphereForPalette(palette);
+  const resolvedAtmosphere: AtmospherePreset = normalizeAtmosphere(atmosphere, palette);
   const cam = resolveCameraTransform({
     preset: resolvedCameraMove,
     frame,
@@ -152,7 +158,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   const headerEnter = spring({
     frame,
     fps,
-    config: { damping: 20, stiffness: 140 },
+    config: springConfigForTier(resolvedEnergyTier),
   });
   const headerY = interpolate(headerEnter, [0, 1], [-18, 0]);
   const dirAttr = direction === "RTL" ? "rtl" : "ltr";
@@ -183,6 +189,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           preset={resolvedAtmosphere}
           palette={palette}
           parallaxOffsetX={cam.backdropOffsetX}
+          direction={direction}
         />
 
         {/* Safe-zone content container carrying spatial camera transform clear of outer chrome */}
@@ -193,13 +200,14 @@ export const StageFrame: React.FC<StageFrameProps> = ({
             zIndex: 2,
             display: "flex",
             flexDirection: "column",
-            paddingLeft: safe.paddingX,
-            paddingRight: safe.paddingX,
+            paddingLeft: safe.paddingX + (isPortrait ? 12 : 28),
+            paddingRight: safe.paddingX + (isPortrait ? 12 : 28),
             paddingTop: safe.paddingTop,
             paddingBottom: contentBottomPadding,
             boxSizing: "border-box",
             gap: isPortrait ? 28 : 24,
             transform: cam.transform,
+            clipPath: cam.clipPath,
             transformOrigin: "center center",
             filter: cam.depthShadow
               ? "drop-shadow(0 22px 42px rgba(15, 23, 42, 0.24))"
@@ -264,9 +272,11 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                   ...(isPortrait ? { width: "100%" } : {}),
                 }}
               >
-                <BeatDurationProvider durationInFrames={beatDur}>
-                  <SplitPaneContext.Provider value={true}>{children}</SplitPaneContext.Provider>
-                </BeatDurationProvider>
+                <EnergyTierProvider energyTier={resolvedEnergyTier}>
+                  <BeatDurationProvider durationInFrames={beatDur}>
+                    <SplitPaneContext.Provider value={true}>{children}</SplitPaneContext.Provider>
+                  </BeatDurationProvider>
+                </EnergyTierProvider>
               </div>
               <div
                 style={{
@@ -310,7 +320,9 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 minHeight: 0,
               }}
             >
-              <BeatDurationProvider durationInFrames={beatDur}>{children}</BeatDurationProvider>
+              <EnergyTierProvider energyTier={resolvedEnergyTier}>
+                <BeatDurationProvider durationInFrames={beatDur}>{children}</BeatDurationProvider>
+              </EnergyTierProvider>
             </div>
           )}
         </div>

@@ -7,6 +7,7 @@ alignment tracks, scene blueprints, Gate B visual critiques, and scene artifacts
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from enum import StrEnum
 from typing import Literal
@@ -285,6 +286,7 @@ class BeatMediaCue(BaseModel):
     mode: Literal["pip_card", "cutaway", "backdrop"] = "pip_card"
     ken_burns: StrictBool = False
     opacity: StrictFloat = Field(default=1.0, gt=0.0, le=1.0)
+    broll_preset_id: str | None = None
 
     @field_validator("prompt")
     @classmethod
@@ -303,6 +305,24 @@ class BeatMediaCue(BaseModel):
         cleaned = _require_non_blank(value, "prompt")
         if len(cleaned) > 400:
             raise ValueError("BeatMediaCue.prompt must be <= 400 characters.")
+        return cleaned
+
+    @field_validator("broll_preset_id")
+    @classmethod
+    def _validate_broll_preset_id(cls, value: str | None) -> str | None:
+        """Validate optional Bucket B optical preset slug (`[a-z0-9_]{2,64}`)."""
+        if value is None:
+            return None
+        if value != value.strip() or any(ord(ch) < 32 for ch in value):
+            raise ValueError(
+                "BeatMediaCue.broll_preset_id must not contain control/whitespace chars, "
+                f"got {value!r}."
+            )
+        cleaned = value.lower()
+        if not cleaned or re.fullmatch(r"[a-z0-9][a-z0-9_]{1,63}", cleaned) is None:
+            raise ValueError(
+                f"BeatMediaCue.broll_preset_id must be a lowercase slug, got {value!r}."
+            )
         return cleaned
 
     @model_validator(mode="after")

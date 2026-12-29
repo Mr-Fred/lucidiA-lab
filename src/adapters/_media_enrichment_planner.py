@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from src.adapters._motion_grammar_catalog import render_broll_preset_prompt
 from src.ports.media_worker_port import (
     DEFAULT_NEGATIVE_PROMPT,
     OverlayMode,
@@ -225,9 +226,16 @@ def _compose_prompt(
     config: MediaEnrichmentConfig,
     aspect: AspectProfile,
     mode: OverlayMode = "pip_card",
+    *,
+    broll_preset_id: str | None = None,
 ) -> str:
-    """Combine sanitized cue/intent text with palette mood, slot mode, and anti-chrome rules."""
+    """Combine sanitized cue/intent text and optional Bucket B optical template for diffusion."""
     cleaned = _sanitize_diffusion_prompt(base_text)
+    # Apply optional PR #47 Bucket B camera template and re-sanitize before FLUX diffusion.
+    if broll_preset_id:
+        templated = render_broll_preset_prompt(broll_preset_id, cleaned)
+        if templated:
+            cleaned = _sanitize_diffusion_prompt(templated)
     return (
         f"{cleaned}. {_MOOD_SUFFIX[config.palette_mood]}, "
         f"{_MODE_SUFFIX[mode]}, {_ASPECT_SUFFIX[aspect]}, "
@@ -322,7 +330,10 @@ def _select_visual_job(
     if kind is None:
         return None
     seed = derive_media_seed(blueprint.brief_id, blueprint.scene_id, beat.beat_id)
-    prompt = _compose_prompt(prompt_src, config, blueprint.aspect_profile, mode)
+    broll_preset = cue.broll_preset_id if cue is not None else None
+    prompt = _compose_prompt(
+        prompt_src, config, blueprint.aspect_profile, mode, broll_preset_id=broll_preset
+    )
     if kind == "keyframe":
         # Match pip_card generation aspect ratio to its split-pane slot to avoid cropping.
         req_kf_size = (

@@ -3068,3 +3068,103 @@ def test_pr46_manim_coder_repair_hints_for_barrier_mobjects_and_latex_markup() -
     )
     res_co = check_scene_source(dup_co, VisualStyle.MANIM_TECHNICAL, ("k1",))
     assert "DELETE callout_pointer" in " ".join(res_co["fix_hints"])
+
+
+# PR #47: Cross-language schema validation for motion_grammar_v2.json <-> TS <-> Python SFX.
+def test_pr47_motion_grammar_v2_cross_language_schema_contract() -> None:
+    """Verify motion_grammar_v2.json matches motionPresets.ts, ffmpeg_postprod.py & playbooks."""
+    from src.adapters._motion_grammar_catalog import load_motion_grammar_v2
+    from src.adapters.ffmpeg_postprod import VALID_MICRO_SFX_KINDS
+
+    catalog = load_motion_grammar_v2()
+    assert catalog["schema_version"] == "2.0"
+
+    # 1. Exact 3 Energy Tiers + 75ms staggered cascade calibration.
+    tiers = catalog["physics_tiers"]
+    assert tiers["calm_editorial"]["stiffness"] == 60
+    assert tiers["calm_editorial"]["damping"] == 14
+    assert tiers["cinematic_dramatic"]["stiffness"] == 170
+    assert tiers["cinematic_dramatic"]["damping"] == 26
+    assert tiers["punchy_explainer"]["stiffness"] == 300
+    assert tiers["punchy_explainer"]["damping"] == 30
+    assert tiers["cascade_stagger"]["stiffness"] == 150
+    assert tiers["cascade_stagger"]["damping"] == 22
+    assert tiers["cascade_stagger"]["stagger_ms"] == 75
+
+    # 2. Cross-language sync: every Bucket A ID exists in motionPresets.ts; every SFX in postprod.
+    repo_root = Path(__file__).resolve().parents[3]
+    motion_ts = (repo_root / "lucidia_remotion_kit" / "src" / "kit" / "motionPresets.ts").read_text(
+        encoding="utf-8"
+    )
+    bucket_a = catalog["bucket_a_presets"]
+    cam_ids = {p["id"] for p in bucket_a["camera_moves"]}
+    choreo_ids = {p["id"] for p in bucket_a["choreography"]}
+    atmo_ids = {p["id"] for p in bucket_a["atmospheres"]}
+    sfx_ids = {p["id"] for p in bucket_a["micro_sfx"]}
+
+    for preset_id in cam_ids | choreo_ids | atmo_ids | sfx_ids:
+        assert f'"{preset_id}"' in motion_ts, (
+            f"Bucket A ID {preset_id!r} missing in motionPresets.ts"
+        )
+    assert sfx_ids <= VALID_MICRO_SFX_KINDS
+    for section in ("camera_moves", "choreography"):
+        for item in bucket_a[section]:
+            sfx = item.get("paired_sfx_id")
+            assert sfx in VALID_MICRO_SFX_KINDS, (
+                f"{item['id']} paired_sfx_id={sfx!r} missing in ffmpeg_postprod"
+            )
+
+    # 3. Exact 13 Bucket B optical camera templates with safe {subject_metaphor} & zero UI chrome.
+    broll = catalog["bucket_b_broll_templates"]
+    assert len(broll) == 13
+    broll_ids = {t["broll_preset_id"] for t in broll}
+    assert len(broll_ids) == 13
+    for tpl in broll:
+        text = tpl["prompt_template"]
+        assert "{subject_metaphor}" in text
+        low = text.lower()
+        for banned in ("browser tab", "address bar", "url bar", "toolbar", "window title"):
+            assert banned not in low, f"UI chrome leak {banned!r} in {tpl['broll_preset_id']}"
+
+    # 4. Exact 5 Director Mood Playbooks referencing ONLY valid tier, Bucket A, Bucket B, SFX IDs.
+    playbooks = catalog["mood_playbooks"]
+    assert len(playbooks) == 5
+    valid_tiers = {"calm_editorial", "cinematic_dramatic", "punchy_explainer"}
+    for pb in playbooks:
+        assert pb["energy_tier"] in valid_tiers
+        if "alt_energy_tier" in pb:
+            assert pb["alt_energy_tier"] in valid_tiers
+        assert pb["atmosphere"] in atmo_ids
+        assert pb["broll_presets"] and set(pb["broll_presets"]) <= broll_ids
+        assert pb["camera_sequence"] and set(pb["camera_sequence"]) <= cam_ids
+        assert pb["choreography"] and set(pb["choreography"]) <= choreo_ids
+        assert pb["sfx_cadence"] and set(pb["sfx_cadence"]) <= VALID_MICRO_SFX_KINDS
+
+    # 5. motion_catalog.md stays synchronized with all 5 playbooks and 13 Bucket B templates.
+    cat_md = (
+        Path(__file__).resolve().parent
+        / "blueprint_architect"
+        / "skills"
+        / "blueprint-architect"
+        / "references"
+        / "motion_catalog.md"
+    ).read_text(encoding="utf-8")
+    for tok in (
+        *valid_tiers,
+        *broll_ids,
+        *(pb["playbook_id"] for pb in playbooks),
+        "whip_slide_transition",
+        "directional_curtain_wipe",
+        "focus_dimming_spotlight",
+        "radial_spotlight_sweep",
+        "chapter_riser_subbass",
+    ):
+        assert tok in cat_md, f"Missing {tok!r} in motion_catalog.md"
+
+    # 6. motion_lint._VALID_MOTION_PROPS stays 100% synced with motion_grammar_v2.json.
+    from src.adapters.agents.remotion_coder.motion_lint import _VALID_MOTION_PROPS
+
+    assert cam_ids <= _VALID_MOTION_PROPS["cameraMove"]
+    assert atmo_ids <= _VALID_MOTION_PROPS["atmosphere"]
+    assert choreo_ids <= _VALID_MOTION_PROPS["choreography"]
+    assert valid_tiers == _VALID_MOTION_PROPS["energyTier"]
