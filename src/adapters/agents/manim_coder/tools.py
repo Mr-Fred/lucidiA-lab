@@ -431,6 +431,11 @@ def _build_scene_lint_hints(
                 "Render LaTeX equations with dim_and_reveal_tex([r'...'], layout=layout, "
                 "palette=...) or MathTex(r'...') instead of markup_highlight(...)."
             )
+    if "callout_pointer duplicates" in joined_all:
+        hints.append(
+            "DELETE callout_pointer(...) from Beat 1 completely and use stage.focus_zoom(...) "
+            "instead — never repeat Beat 1 keys or borrow a key from Beat 2."
+        )
     if "barrier_split" in joined_all and "plain str" in joined_all:
         hints.append(
             "Pass plain strings.get('<key>') strings directly to barrier_split("

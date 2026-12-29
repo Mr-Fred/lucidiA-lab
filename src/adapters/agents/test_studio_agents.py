@@ -3049,3 +3049,22 @@ def test_pr46_manim_coder_repair_hints_for_barrier_mobjects_and_latex_markup() -
     hints_joined = " ".join(res["fix_hints"])
     assert "never wrap titles or items in markup_highlight or safe_text" in hints_joined
     assert "dim_and_reveal_tex" in hints_joined
+    # Confirm callout_pointer Beat 1 key duplication emits DELETE callout_pointer hint.
+    dup_co = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, callout_pointer, load_scene_workspace, markup_highlight,\n"
+        ")\n"
+        "class D(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='16:9')\n"
+        "        stage = CameraStage(self, layout=layout, font_profile=font, "
+        "attribution_text='Demo', total_duration=clock.total_duration)\n"
+        "        h = markup_highlight(strings.get('k1'), layout=layout, font_profile=font)\n"
+        "        c = callout_pointer(h, strings.get('k1'), layout=layout, font_profile=font)\n"
+        "        stage.present(h)\n"
+        "        stage.present(c)\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res_co = check_scene_source(dup_co, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert "DELETE callout_pointer" in " ".join(res_co["fix_hints"])
