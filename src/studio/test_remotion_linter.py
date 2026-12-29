@@ -563,3 +563,6 @@ def test_pr47_motion_grammar_v2_physics_and_safety_guardrails() -> None:
     assert "safe.paddingX + (isPortrait ? 12 : 28)" in stage_ts
     assert "scale(0.95)" in motion_ts
     assert 'overflow: "hidden"' in ambient_ts
+    # 6. ZTV ratchets: EnergyTierProvider covers BOTH StageFrame branches & no double-dim.
+    assert stage_ts.count("<EnergyTierProvider") == stage_ts.count("<BeatDurationProvider") == 2
+    assert 'choreography === "focus_dimming_spotlight" && cascade' in comps_ts

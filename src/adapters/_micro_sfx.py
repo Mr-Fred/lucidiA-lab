@@ -81,8 +81,8 @@ def _write_stereo_wav_atomic(
     if not out_str or "\x00" in out_str:
         raise RenderError("output_path must be a clean non-blank path.")
     raw_out = Path(out_str)
-    if raw_out.is_symlink():
-        raise RenderError(f"Micro-SFX output path must not be a symlink: {raw_out}")
+    if raw_out.is_symlink() or raw_out.parent.is_symlink():
+        raise RenderError(f"Micro-SFX output path must not traverse a symlink: {raw_out}")
     out_path = raw_out.resolve()
     if work_dir is not None and not out_path.is_relative_to(work_dir.resolve()):
         raise RenderError(f"Micro-SFX path {out_path} escapes workspace {work_dir.resolve()}.")
@@ -258,7 +258,8 @@ def synthesize_micro_sfx_wav(
     """Synthesize a deterministic Motion Grammar micro-SFX stereo PCM16 RIFF WAV.
 
     Args:
-        sfx_kind: Preset identifier (`"camera_whoosh"`, `"ui_tick"`, or `"lock_on_ping"`).
+        sfx_kind: Preset ID (`"camera_whoosh"`, `"ui_tick"`, `"lock_on_ping"`,
+            `"chapter_riser_subbass"`, or PR #47 canonical alias).
         output_path: Target `.wav` file path.
         sample_rate: Output sample rate in Hz (`>= 8000`, default `24000`).
         work_dir: Optional bounded workspace directory enforcing containment.
@@ -296,7 +297,7 @@ def synthesize_micro_sfx_wav(
     for idx, (lv, rv) in enumerate(zip(left, right, strict=True)):
         s_l = max(-1.0, min(1.0, lv * gain))
         s_r = max(-1.0, min(1.0, rv * gain))
-        struct.pack_into("<hh", pcm, idx * 4, round(s_l * 32767.0), round(s_r * 32767.0))
+        struct.pack_into("<hh", pcm, idx * 4, math.trunc(s_l * 32767.0), math.trunc(s_r * 32767.0))
 
     return _write_stereo_wav_atomic(
         output_path,

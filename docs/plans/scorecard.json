@@ -18,9 +18,9 @@
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py",
       "est_loc": 290,
       "status": "passed",
-      "evidence": "exit=0 duration=6757ms sha256=0b9813dc4bdc | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ......................                                                   [100%]",
+      "evidence": "exit=0 duration=5425ms sha256=0b9813dc4bdc | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ......................                                                   [100%]",
       "exit_code": 0,
-      "duration_ms": 6757,
+      "duration_ms": 5425,
       "output_digest": "sha256:0b9813dc4bdc1a19dfa31e90c41cabd044b3449c7c64344f7107de34915df89e"
     },
     {
@@ -31,9 +31,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py src/adapters/test_episode_assembler.py",
       "est_loc": 150,
       "status": "passed",
-      "evidence": "exit=0 duration=6382ms sha256=5d6f6e6a89f2 | ............                                                             [100%]",
+      "evidence": "exit=0 duration=6384ms sha256=5d6f6e6a89f2 | ............                                                             [100%]",
       "exit_code": 0,
-      "duration_ms": 6382,
+      "duration_ms": 6384,
       "output_digest": "sha256:5d6f6e6a89f2e22822a0bd6cda411395c127d122db55c05df9161b0d8aaa25e1"
     },
     {
@@ -44,9 +44,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/studio/test_studio_core.py",
       "est_loc": 320,
       "status": "passed",
-      "evidence": "exit=0 duration=3734ms sha256=e14662aaa2e6 | ............................................                             [100%]",
+      "evidence": "exit=0 duration=3601ms sha256=e14662aaa2e6 | ............................................                             [100%]",
       "exit_code": 0,
-      "duration_ms": 3734,
+      "duration_ms": 3601,
       "output_digest": "sha256:e14662aaa2e62da1e60ee6239110a1cf48ac3c9e7d36029e5da1447989a4d166"
     },
     {
@@ -57,9 +57,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/agents/test_studio_agents.py",
       "est_loc": 210,
       "status": "passed",
-      "evidence": "exit=0 duration=3738ms sha256=67d8a88efc74 | ..........................                                               [100%]",
+      "evidence": "exit=0 duration=3806ms sha256=67d8a88efc74 | ..........................                                               [100%]",
       "exit_code": 0,
-      "duration_ms": 3738,
+      "duration_ms": 3806,
       "output_digest": "sha256:67d8a88efc7490a69753356779a2b86363cf37055352a312b25d87bb57b01355"
     }
   ],
@@ -69,9 +69,9 @@
       "criterion": "Calibrated physics tiers (60/14/1, 170/26/1, 300/30/1; 150/22/1 75ms cascade) and all 5 QA safety guardrails verified with zero Math.sin and 16 locked runtime exports.",
       "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py -k test_pr47_motion_grammar_v2_physics_and_safety_guardrails",
       "status": "passed",
-      "evidence": "exit=0 duration=593ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=616ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 593,
+      "duration_ms": 616,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
@@ -79,9 +79,9 @@
       "criterion": "chapter_riser_subbass (30->80Hz + 120Hz harmonic, 1.8s, clamped <= -15 dBFS) and v2 SFX aliases synthesize deterministically and reject path escapes / invalid kinds.",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py -k test_pr47_chapter_riser_subbass_and_sfx_aliases",
       "status": "passed",
-      "evidence": "exit=0 duration=1104ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=1152ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 1104,
+      "duration_ms": 1152,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
@@ -89,9 +89,9 @@
       "criterion": "Bucket B broll_preset_id lookup interpolates safely without format-string injection and sanitizes UI chrome/text before FLUX.",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py -k test_pr47_broll_preset_lookup_sanitization_and_negative_controls",
       "status": "passed",
-      "evidence": "exit=0 duration=2295ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=2299ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 2295,
+      "duration_ms": 2299,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
@@ -99,9 +99,9 @@
       "criterion": "Cross-language schema validation: motion_grammar_v2.json loads 3 tiers, 13 Bucket B templates, 5 playbooks; all Bucket A IDs exist in motionPresets.ts and all paired_sfx_ids exist in ffmpeg_postprod.py.",
       "verification_command": ".venv/bin/pytest -q src/adapters/agents/test_studio_agents.py -k test_pr47_motion_grammar_v2_cross_language_schema_contract",
       "status": "passed",
-      "evidence": "exit=0 duration=2218ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=2192ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 2218,
+      "duration_ms": 2192,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
@@ -109,19 +109,19 @@
       "criterion": "Protected invariants: REMOTION_KIT_EXPORTS locked at 16 and hb arch-check --strict passes (< 1000 LOC kill-switch).",
       "verification_command": "hb arch-check --strict .",
       "status": "passed",
-      "evidence": "exit=0 duration=2738ms sha256=f34ddbb13b1b | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2300 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
+      "evidence": "exit=0 duration=2727ms sha256=810a13035220 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2300 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
       "exit_code": 0,
-      "duration_ms": 2738,
-      "output_digest": "sha256:f34ddbb13b1bcbf1b9bd4b774bf5f04da0787d88dbaffa68e4670264f8885f55"
+      "duration_ms": 2727,
+      "output_digest": "sha256:810a130352204502b9d9c14409b7c95713192197aab96cf7ce7ada1d81baaa82"
     }
   ],
-  "last_verified_at": "2026-12-29T12:22:47Z",
+  "last_verified_at": "2026-12-29T12:29:07Z",
   "verification_summary": {
     "passed": true,
     "executed": 9,
     "passed_count": 9,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-29T12:22:47Z"
+    "verified_at": "2026-12-29T12:29:07Z"
   }
 }

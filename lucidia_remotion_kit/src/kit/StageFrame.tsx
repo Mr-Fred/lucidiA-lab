@@ -273,10 +273,10 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 }}
               >
                 <EnergyTierProvider energyTier={resolvedEnergyTier}>
-              <BeatDurationProvider durationInFrames={beatDur}>
-                  <SplitPaneContext.Provider value={true}>{children}</SplitPaneContext.Provider>
-                </BeatDurationProvider>
-            </EnergyTierProvider>
+                  <BeatDurationProvider durationInFrames={beatDur}>
+                    <SplitPaneContext.Provider value={true}>{children}</SplitPaneContext.Provider>
+                  </BeatDurationProvider>
+                </EnergyTierProvider>
               </div>
               <div
                 style={{
@@ -320,7 +320,9 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 minHeight: 0,
               }}
             >
-              <BeatDurationProvider durationInFrames={beatDur}>{children}</BeatDurationProvider>
+              <EnergyTierProvider energyTier={resolvedEnergyTier}>
+                <BeatDurationProvider durationInFrames={beatDur}>{children}</BeatDurationProvider>
+              </EnergyTierProvider>
             </div>
           )}
         </div>

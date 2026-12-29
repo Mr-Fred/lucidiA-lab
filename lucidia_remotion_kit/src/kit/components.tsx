@@ -531,7 +531,10 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
           flexDirection: "column",
           justifyContent: "flex-start",
           gap: 24,
-          opacity: (cascade ? cascade.opacity : enter) * focusOpacity,
+          opacity:
+            choreography === "focus_dimming_spotlight" && cascade
+              ? cascade.opacity
+              : (cascade ? cascade.opacity : enter) * focusOpacity,
           transform: `translateY(${(cascade ? cascade.translateY : interpolate(enter, [0, 1], [20, 0])) + focusLift}px) scale(${focusScale})`,
           clipPath: cascade?.clipPath,
           filter: cascade?.filter,

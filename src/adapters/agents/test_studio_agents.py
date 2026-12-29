@@ -3160,3 +3160,11 @@ def test_pr47_motion_grammar_v2_cross_language_schema_contract() -> None:
         "chapter_riser_subbass",
     ):
         assert tok in cat_md, f"Missing {tok!r} in motion_catalog.md"
+
+    # 6. motion_lint._VALID_MOTION_PROPS stays 100% synced with motion_grammar_v2.json.
+    from src.adapters.agents.remotion_coder.motion_lint import _VALID_MOTION_PROPS
+
+    assert cam_ids <= _VALID_MOTION_PROPS["cameraMove"]
+    assert atmo_ids <= _VALID_MOTION_PROPS["atmosphere"]
+    assert choreo_ids <= _VALID_MOTION_PROPS["choreography"]
+    assert valid_tiers == _VALID_MOTION_PROPS["energyTier"]

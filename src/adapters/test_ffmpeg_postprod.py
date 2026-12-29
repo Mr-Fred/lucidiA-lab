@@ -712,9 +712,11 @@ def test_pr47_chapter_riser_subbass_and_sfx_aliases(tmp_path: Path) -> None:
         raw = wf.readframes(n_frames)
     samples = struct.unpack(f"<{n_frames * 2}h", raw)
     left = [samples[i] / 32767.0 for i in range(0, len(samples), 2)]
-    peak_dbfs = 20.0 * math.log10(max(abs(v) for v in left))
-    # Strictly clamped <= -15.0 dBFS (never -10 dBFS) while staying audible (>= -15.6 dBFS).
-    assert -15.6 <= peak_dbfs <= -14.95
+    right = [samples[i + 1] / 32767.0 for i in range(0, len(samples), 2)]
+    peak_l = 20.0 * math.log10(max(abs(v) for v in left))
+    peak_r = 20.0 * math.log10(max(abs(v) for v in right))
+    # Strictly clamped <= -15.0 dBFS on BOTH L and R channels while staying audible (>= -15.6 dBFS).
+    assert -15.6 <= peak_l <= -15.0 and -15.6 <= peak_r <= -15.0
 
     # Confirm measurable 120Hz harmonic energy (audible on mobile speakers) in the middle window.
     mid = left[12000:24000]
@@ -744,8 +746,15 @@ def test_pr47_chapter_riser_subbass_and_sfx_aliases(tmp_path: Path) -> None:
         )
     sym_out = tmp_path / "sym.wav"
     sym_out.symlink_to(tmp_path / "riser_a.wav")
-    with pytest.raises(RenderError, match="must not be a symlink"):
+    with pytest.raises(RenderError, match="symlink"):
         synthesize_micro_sfx_wav("chapter_riser_subbass", sym_out, work_dir=tmp_path)
+    # Also reject symlinked parent directory even when work_dir=None.
+    ext_dir = tmp_path / "ext_target"
+    ext_dir.mkdir()
+    link_parent = tmp_path / "link_parent"
+    link_parent.symlink_to(ext_dir)
+    with pytest.raises(RenderError, match="symlink"):
+        synthesize_micro_sfx_wav("chapter_riser_subbass", link_parent / "sub.wav")
 
 
 def test_pr47_cli_accent_sfx_flag_and_soundscape_wiring(tmp_path: Path) -> None:

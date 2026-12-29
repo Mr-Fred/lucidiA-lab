@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from src.studio.exceptions import StudioError
+
+_logger = logging.getLogger(__name__)
 
 # Canonical location of the committed Motion Grammar v2 JSON catalog.
 _MOTION_GRAMMAR_V2_PATH = (
@@ -103,6 +106,7 @@ def render_broll_preset_prompt(
         return None
     entry = get_broll_preset_templates().get(key)
     if entry is None:
+        _logger.warning("Unknown broll_preset_id %r; falling back to base media prompt.", key)
         return None
     # Strip curly braces from subject text so residual template markers never leak to FLUX.
     safe_subject = (

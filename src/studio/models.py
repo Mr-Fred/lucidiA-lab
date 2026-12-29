@@ -313,7 +313,12 @@ class BeatMediaCue(BaseModel):
         """Validate optional Bucket B optical preset slug (`[a-z0-9_]{2,64}`)."""
         if value is None:
             return None
-        cleaned = value.strip().lower()
+        if value != value.strip() or any(ord(ch) < 32 for ch in value):
+            raise ValueError(
+                "BeatMediaCue.broll_preset_id must not contain control/whitespace chars, "
+                f"got {value!r}."
+            )
+        cleaned = value.lower()
         if not cleaned or re.fullmatch(r"[a-z0-9][a-z0-9_]{1,63}", cleaned) is None:
             raise ValueError(
                 f"BeatMediaCue.broll_preset_id must be a lowercase slug, got {value!r}."

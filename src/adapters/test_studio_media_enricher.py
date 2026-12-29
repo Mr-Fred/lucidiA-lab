@@ -2384,3 +2384,5 @@ def test_pr47_broll_preset_lookup_sanitization_and_negative_controls() -> None:
     assert inj is not None and "{" not in inj and "}" not in inj and "graph" in inj
     with pytest.raises(ValidationError):
         BeatMediaCue(kind="keyframe", prompt="test", broll_preset_id="../escape")
+    with pytest.raises(ValidationError, match="control/whitespace"):
+        BeatMediaCue(kind="keyframe", prompt="abstract glass", broll_preset_id="ab\n")
