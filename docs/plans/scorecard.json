@@ -18,9 +18,9 @@
       "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py",
       "est_loc": 340,
       "status": "passed",
-      "evidence": "exit=0 duration=1527ms sha256=caf820c22b0a | .................................                                        [100%]",
+      "evidence": "exit=0 duration=1101ms sha256=caf820c22b0a | .................................                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 1527,
+      "duration_ms": 1101,
       "output_digest": "sha256:caf820c22b0a888976dcd2c38232565446bf46e4d156aaf6e7fc8719e57fa7c0"
     },
     {
@@ -31,9 +31,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py src/studio/test_studio_core.py",
       "est_loc": 320,
       "status": "passed",
-      "evidence": "exit=0 duration=6369ms sha256=6648a2a9fb00 | ...................................................................      [100%]",
+      "evidence": "exit=0 duration=5767ms sha256=6648a2a9fb00 | ...................................................................      [100%]",
       "exit_code": 0,
-      "duration_ms": 6369,
+      "duration_ms": 5767,
       "output_digest": "sha256:6648a2a9fb00e794d148084096037a5f55fc6a658c4cd9c86f75534c3209144b"
     },
     {
@@ -44,20 +44,20 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py",
       "est_loc": 180,
       "status": "passed",
-      "evidence": "exit=0 duration=5521ms sha256=0f676cc4634a | ........                                                                 [100%]",
+      "evidence": "exit=0 duration=5550ms sha256=0f676cc4634a | ........                                                                 [100%]",
       "exit_code": 0,
-      "duration_ms": 5521,
+      "duration_ms": 5550,
       "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
     }
   ],
   "rubric": [],
-  "last_verified_at": "2026-12-29T10:26:13Z",
+  "last_verified_at": "2026-12-29T10:28:11Z",
   "verification_summary": {
     "passed": true,
     "executed": 3,
     "passed_count": 3,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-29T10:26:13Z"
+    "verified_at": "2026-12-29T10:28:11Z"
   }
 }
