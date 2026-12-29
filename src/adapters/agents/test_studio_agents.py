@@ -2978,3 +2978,35 @@ def test_pr45_format_attribution_footer_dedupes_publisher_and_keeps_license() ->
         )
         == "Source: Google Developers Blog · CC-BY-4.0"
     )
+
+
+# PR #45: Confirm assemble_pack drops opaque X1000X placeholder phonetic entries.
+def test_pr45_assemble_pack_drops_placeholder_glossary_entries() -> None:
+    """Drop opaque X1000X placeholder glossary entries while preserving real acronym hints."""
+    from src.adapters.agents.locale_translator.schemas import (
+        TranslationSubmission,
+        assemble_pack,
+    )
+    from src.studio.locale_pack import PhoneticEntry
+
+    brief = _make_brief()
+    sub = TranslationSubmission(
+        strings={"k1": "X1000X overview"},
+        narration_beats={"b1": "X1000X accelerates TP8 decode."},
+        title="X1000X",
+        description="Overview of X1000X",
+        hashtags=("#ai",),
+        phonetic_glossary=(
+            PhoneticEntry(term="X1000X", display="X1000X", tts_hint="X-one-thousand-X"),
+            PhoneticEntry(term="TP8", display="TP8", tts_hint="T-P-8"),
+        ),
+    )
+    pack = assemble_pack(
+        sub,
+        brief,
+        resolve_locale_font_profile("en-US"),
+        {"X1000X": "MoE"},
+        beat_order=("b1",),
+    )
+    assert [e.term for e in pack.phonetic_glossary] == ["TP8"]
+    assert pack.phonetic_glossary[0].tts_hint == "T-P-8"
