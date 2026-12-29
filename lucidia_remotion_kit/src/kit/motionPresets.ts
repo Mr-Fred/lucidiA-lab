@@ -309,6 +309,11 @@ export function resolveCameraTransform(params: {
           extrapolateRight: "clamp",
         }),
       );
+  // Continuous normalized beat timeline [0..1] preventing static mid-beat holds.
+  const lifeT = interpolate(safeFrame, [0, Math.max(1, beatDur)], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
 
   if (preset === "whip_slide_transition") {
     // QA-sanitized 250ms cubic-bezier(0.16, 1, 0.3, 1) viewport-relative (+28% -> 0 / 0 -> -24%).
@@ -331,10 +336,11 @@ export function resolveCameraTransform(params: {
     const inPct = isOpeningBeat ? 0 : (1 - inEase) * 28 * dirSign;
     const outPct = outEase * -24 * dirSign;
     const txPct = inPct + outPct;
+    const lifeScale = interpolate(lifeT, [0, 1], [0.985, 1.016]);
     return {
       opacity,
-      transform: `translateX(${txPct.toFixed(2)}%)`,
-      backdropOffsetX: -txPct * 1.2,
+      transform: `translateX(${txPct.toFixed(2)}%) scale(${lifeScale.toFixed(4)})`,
+      backdropOffsetX: -txPct * 1.2 - lifeT * 18 * dirSign,
       foregroundOffsetX: txPct * 4,
       depthShadow: false,
     };
@@ -356,11 +362,13 @@ export function resolveCameraTransform(params: {
       : direction === "RTL"
         ? `inset(0% 0% 0% ${hiddenPct}%)`
         : `inset(0% ${hiddenPct}% 0% 0%)`;
+    const lifeScale = interpolate(lifeT, [0, 1], [0.988, 1.016]);
+    const lifeY = interpolate(lifeT, [0, 1], [5, -5]);
     return {
       opacity: isOpeningBeat ? 1 : Math.min(Math.max(0.2, fadeIn), fadeOut),
-      transform: "translateX(0px)",
+      transform: `translateY(${lifeY.toFixed(2)}px) scale(${lifeScale.toFixed(4)})`,
       clipPath,
-      backdropOffsetX: 0,
+      backdropOffsetX: -lifeT * 16 * dirSign,
       foregroundOffsetX: 0,
       depthShadow: false,
     };
@@ -379,10 +387,13 @@ export function resolveCameraTransform(params: {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         });
+    const lifeScale = interpolate(lifeT, [0, 1], [0.988, 1.015]);
+    const lifeY = interpolate(lifeT, [0, 1], [5, -5]);
+    const combinedScale = scale * lifeScale;
     return {
       opacity,
-      transform: `translateX(${tx.toFixed(2)}px) scale(${scale.toFixed(4)})`,
-      backdropOffsetX: -tx * 0.18,
+      transform: `translateX(${tx.toFixed(2)}px) translateY(${lifeY.toFixed(2)}px) scale(${combinedScale.toFixed(4)})`,
+      backdropOffsetX: -tx * 0.18 - lifeT * 16 * panSign,
       foregroundOffsetX: tx,
       depthShadow: false,
     };
@@ -399,8 +410,9 @@ export function resolveCameraTransform(params: {
       }),
     );
     const inScale = interpolate(pushT, [0, 1], [startScale, 1.0]);
-    const outScale = interpolate(exitT, [0, 1], [1.0, 1.08]);
-    const scale = Math.min(1.08, Math.max(0.92, inScale * outScale));
+    const holdScale = interpolate(lifeT, [0, 1], [1.0, 1.028]);
+    const outScale = interpolate(exitT, [0, 1], [1.0, 1.05]);
+    const scale = Math.min(1.08, Math.max(0.92, inScale * holdScale * outScale));
     return {
       opacity,
       transform: `scale(${scale.toFixed(4)})`,
@@ -435,11 +447,12 @@ export function resolveCameraTransform(params: {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
-  const fgX = interpolate(driftT, [0, 1], [-6 * dirSign, 12 * dirSign]);
-  const bgX = interpolate(driftT, [0, 1], [8 * dirSign, -16 * dirSign]);
+  const fgX = interpolate(driftT, [0, 1], [-10 * dirSign, 16 * dirSign]);
+  const bgX = interpolate(driftT, [0, 1], [22 * dirSign, -26 * dirSign]);
+  const lifeScale = interpolate(driftT, [0, 1], [0.99, 1.016]);
   return {
     opacity,
-    transform: `translateX(${fgX.toFixed(2)}px)`,
+    transform: `translateX(${fgX.toFixed(2)}px) scale(${lifeScale.toFixed(4)})`,
     backdropOffsetX: bgX,
     foregroundOffsetX: fgX,
     depthShadow: false,
@@ -599,4 +612,137 @@ export function resolveMetricRollUp(params: {
   });
   const current = targetValue * easeOutCubic(rawT);
   return Math.round(current * 10) / 10;
+}
+/** Computed 4-stage kinetic entrance & living hold transforms for `HeroCallout`. */
+export interface HeroChoreographyResult {
+  readonly cardOpacity: number;
+  readonly cardScale: number;
+  readonly cardY: number;
+  readonly iconScale: number;
+  readonly iconRotateDeg: number;
+  readonly badgeOpacity: number;
+  readonly badgeY: number;
+  readonly titleClipPath: string;
+  readonly titleY: number;
+  readonly ruleScaleX: number;
+  readonly subtitleOpacity: number;
+  readonly subtitleY: number;
+  readonly sheenPct: number;
+}
+
+/**
+ * Compute staggered 4-stage `HeroCallout` entrance, continuous push, and mid-beat sheen.
+ */
+export function resolveHeroChoreography(params: {
+  readonly frame: number;
+  readonly fps: number;
+  readonly beatDurationInFrames: number;
+  readonly energyTier?: EnergyTier;
+}): HeroChoreographyResult {
+  const { frame, fps, beatDurationInFrames, energyTier = "cinematic_dramatic" } = params;
+  const safeFps = safePositive(fps, 60);
+  const safeFrame = safeFinite(frame, 0);
+  const beatDur = Math.max(1, safePositive(beatDurationInFrames, Math.round(safeFps * 6)));
+  const cfg = ENERGY_SPRING_CONFIGS[energyTier];
+
+  const cardEnter = spring({ frame: Math.max(0, safeFrame), fps: safeFps, config: cfg });
+  const iconEnter = spring({
+    frame: Math.max(0, safeFrame - Math.round(safeFps * 0.08)),
+    fps: safeFps,
+    config: cfg,
+  });
+  const badgeEnter = spring({
+    frame: Math.max(0, safeFrame - Math.round(safeFps * 0.16)),
+    fps: safeFps,
+    config: cfg,
+  });
+  const titleDelay = Math.round(safeFps * 0.2);
+  const titleWipe = easeOutCubic(
+    interpolate(safeFrame, [titleDelay, titleDelay + Math.max(8, Math.round(safeFps * 0.36))], [0, 1], {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    }),
+  );
+  const ruleDelay = Math.round(safeFps * 0.34);
+  const ruleScaleX = easeOutCubic(
+    interpolate(safeFrame, [ruleDelay, ruleDelay + Math.max(8, Math.round(safeFps * 0.32))], [0, 1], {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    }),
+  );
+  const subEnter = spring({
+    frame: Math.max(0, safeFrame - Math.round(safeFps * 0.42)),
+    fps: safeFps,
+    config: cfg,
+  });
+  // Continuous subtle push & mid-beat luminous sheen sweep keep Beat 1 alive across hold.
+  const holdPush = interpolate(safeFrame, [0, beatDur], [1.0, 1.026], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const sheenStart = Math.round(beatDur * 0.22);
+  const sheenEnd = Math.max(sheenStart + 12, Math.round(beatDur * 0.72));
+  const sheenPct = interpolate(safeFrame, [sheenStart, sheenEnd], [-135, 135], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const hiddenBottom = ((1 - titleWipe) * 100).toFixed(2);
+  return {
+    cardOpacity: interpolate(cardEnter, [0, 1], [0.25, 1]),
+    cardScale: interpolate(cardEnter, [0, 1], [0.94, 1.0]) * holdPush,
+    cardY: interpolate(cardEnter, [0, 1], [24, 0]),
+    iconScale: interpolate(iconEnter, [0, 1], [0.68, 1.0]),
+    iconRotateDeg: interpolate(iconEnter, [0, 1], [-8, 0]),
+    badgeOpacity: badgeEnter,
+    badgeY: interpolate(badgeEnter, [0, 1], [14, 0]),
+    titleClipPath: `inset(0% 0% ${hiddenBottom}% 0%)`,
+    titleY: interpolate(titleWipe, [0, 1], [20, 0]),
+    ruleScaleX,
+    subtitleOpacity: subEnter,
+    subtitleY: interpolate(subEnter, [0, 1], [16, 0]),
+    sheenPct,
+  };
+}
+
+/**
+ * Compute smooth `0..1` active spotlight progress bar fill over an item's cue span.
+ */
+export function resolveSpotlightProgress(params: {
+  readonly frame: number;
+  readonly startFrame: number;
+  readonly endFrame: number;
+  readonly isActive: boolean;
+}): number {
+  const { frame, startFrame, endFrame, isActive } = params;
+  if (!isActive) {
+    return 0;
+  }
+  const safeStart = safeFinite(startFrame, 0);
+  const safeEnd = Math.max(safeStart + 1, safeFinite(endFrame, safeStart + 60));
+  return interpolate(safeFinite(frame, 0), [safeStart, safeEnd], [0.06, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+}
+
+/**
+ * Compute tactile spring icon scale pop when a card or diagram node enters spotlight.
+ */
+export function resolveIconPopScale(params: {
+  readonly frame: number;
+  readonly fps: number;
+  readonly cueFrame: number;
+  readonly isActive: boolean;
+  readonly energyTier?: EnergyTier;
+}): number {
+  const { frame, fps, cueFrame, isActive, energyTier = "cinematic_dramatic" } = params;
+  if (!isActive) {
+    return 1;
+  }
+  const pop = spring({
+    frame: Math.max(0, safeFinite(frame, 0) - Math.max(0, safeFinite(cueFrame, 0))),
+    fps: safePositive(fps, 60),
+    config: ENERGY_SPRING_CONFIGS[energyTier],
+  });
+  return interpolate(pop, [0, 0.55, 1], [0.84, 1.09, 1.0]);
 }

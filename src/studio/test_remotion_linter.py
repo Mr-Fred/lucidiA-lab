@@ -597,3 +597,36 @@ def test_pr48_remotion_flow_arrow_and_components_loc_headroom() -> None:
         if ln.strip() and not ln.strip().startswith(("//", "/*", "*"))
     ]
     assert len(non_empty) < 750, f"components.tsx exceeded 750 LOC headroom: {len(non_empty)}"
+
+
+# PR #49 R1: Verify living kinetic motion primitives, animated light atmosphere & safety invariants.
+def test_pr49_kinetic_motion_primitives_and_light_atmosphere() -> None:
+    """Verify continuous camera life, Hero choreography, spotlight rail, and light grain."""
+    mp_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
+    ab_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
+    sf_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
+
+    # 1. Living camera curves + kinetic helpers present with zero trig/blur/SVG noise.
+    for tok in (
+        "resolveHeroChoreography",
+        "resolveSpotlightProgress",
+        "resolveIconPopScale",
+        "const lifeT = interpolate",
+        "sheenPct",
+    ):
+        assert tok in mp_ts, f"Missing PR #49 kinetic helper token: {tok}"
+    for fname, body in (
+        ("motionPresets.ts", mp_ts),
+        ("AmbientBackdrop.tsx", ab_ts),
+        ("StageFrame.tsx", sf_ts),
+    ):
+        assert "Math.sin(" not in body and "Math.cos(" not in body, f"Trig wobble in {fname}"
+        assert "feTurbulence" not in body, f"Heavy SVG filter in {fname}"
+        assert "blur(" not in body, f"Forbidden CSS blur in {fname}"
+
+    # 2. Animated light atmosphere + looping sweep stay clipped inside 4.5% safe box.
+    assert "const dotTile = 56;" in ab_ts
+    assert "const beadPct =" in ab_ts
+    assert "const cycleFrames =" in ab_ts
+    assert 'inset: "4.5% 4.5%"' in ab_ts
+    assert "scaleY(" in sf_ts

@@ -226,7 +226,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 transform: `translateY(${headerY}px)`,
               }}
             >
-              {/* Logical inline-end margin flips cleanly between LTR and RTL */}
+              {/* Animated vertical header accent bar growing crisply on beat entry */}
               <div
                 style={{
                   width: 8,
@@ -235,6 +235,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                   backgroundColor: palette.accent_primary,
                   marginInlineEnd: 18,
                   flexShrink: 0,
+                  transform: `scaleY(${Math.min(1, Math.max(0, headerEnter)).toFixed(3)})`,
+                  transformOrigin: "top center",
                 }}
               />
               <span

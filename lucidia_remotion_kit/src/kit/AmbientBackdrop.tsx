@@ -92,8 +92,8 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
         />
         {/* Deterministic linear wrap-around bokeh spots using fast radial gradients (zero blur) */}
         {BOKEH_MOTES.map((mote, idx) => {
-          const leftPct = wrapSafePercent(mote.x0 + mote.vx * elapsedSec);
-          const topPct = wrapSafePercent(mote.y0 + mote.vy * elapsedSec);
+          const leftPct = wrapSafePercent(mote.x0 + mote.vx * 1.8 * elapsedSec);
+          const topPct = wrapSafePercent(mote.y0 + mote.vy * 1.8 * elapsedSec);
           const color = mote.warm ? palette.accent_secondary : palette.accent_primary;
           return (
             <div
@@ -118,13 +118,15 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
   if (canonPreset === "radial_spotlight_sweep") {
     // Lightweight CSS radial gradient sweeping -35% -> +35% over 1200ms (RTL mirrors X; zero SVG filter noise).
     const dirSign = direction === "RTL" ? -1 : 1;
-    const sweepFrames = Math.max(12, Math.round(Math.max(1, fps) * 1.2));
-    const sweepT = interpolate(frame, [0, sweepFrames], [0, 1], {
+    const cycleFrames = Math.max(36, Math.round(Math.max(1, fps) * 3.6));
+    const cyclePos = ((frame % cycleFrames) + cycleFrames) % cycleFrames;
+    const sweepT = cyclePos / cycleFrames;
+    const sweepPct = interpolate(sweepT, [0, 1], [-35 * dirSign, 35 * dirSign]);
+    const sweepFade = interpolate(sweepT, [0, 0.14, 0.86, 1], [0.25, 1, 1, 0.25], {
       extrapolateLeft: "clamp",
       extrapolateRight: "clamp",
     });
-    const sweepPct = interpolate(sweepT, [0, 1], [-35 * dirSign, 35 * dirSign]);
-    const glowAlpha = dark ? "26" : "14";
+    const glowAlpha = dark ? "26" : "1C";
     return (
       <AbsoluteFill
         style={{
@@ -146,6 +148,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
               position: "absolute",
               inset: 0,
               background: `radial-gradient(ellipse 52% 60% at 50% 42%, ${palette.accent_primary}${glowAlpha} 0%, transparent 72%)`,
+              opacity: sweepFade,
               transform: `translate3d(${sweepPct.toFixed(2)}%, 0, 0)`,
             }}
           />
@@ -194,36 +197,95 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
     );
   }
 
-  // editorial_paper_grain: warm radial studio vignette + crisp micro-rule accent lines.
+  // editorial_paper_grain: living architectural dot drift + warm sunlit orbs + gliding rule bead.
+  const dotTile = 56;
+  const dotDx = (((elapsedSec * 12) % dotTile) + safeParallax * 0.35) % dotTile;
+  const dotDy = (elapsedSec * 8) % dotTile;
+  const orb1X = wrapSafePercent(22 + elapsedSec * 2.4);
+  const orb1Y = wrapSafePercent(26 + elapsedSec * 1.1);
+  const orb2X = wrapSafePercent(78 - elapsedSec * 2.1);
+  const orb2Y = wrapSafePercent(72 - elapsedSec * 1.3);
+  const beadPct = 6 + (((elapsedSec * 14) % 88) + 88) % 88;
+  const dotInk = dark ? "rgba(56, 189, 248, 0.11)" : "rgba(37, 99, 235, 0.10)";
   return (
     <AbsoluteFill
       style={{
         zIndex: 0,
         pointerEvents: "none",
         overflow: "hidden",
-        transform: `translate3d(${(safeParallax * 0.35).toFixed(2)}px, 0, 0)`,
       }}
     >
+      {/* Clipped strictly inside 4.5% safe margins so Gate A outer border stays spotless */}
       <div
         style={{
           position: "absolute",
-          inset: "5% 5%",
+          inset: "4.5% 4.5%",
+          overflow: "hidden",
           borderRadius: 24,
           background: dark
-            ? "radial-gradient(ellipse at 50% 45%, rgba(56, 189, 248, 0.05) 0%, rgba(11, 17, 32, 0.22) 100%)"
-            : "radial-gradient(ellipse at 50% 42%, rgba(255, 255, 255, 0.55) 0%, rgba(214, 207, 194, 0.20) 100%)",
+            ? "radial-gradient(ellipse at 50% 45%, rgba(56, 189, 248, 0.06) 0%, rgba(11, 17, 32, 0.22) 100%)"
+            : "radial-gradient(ellipse at 50% 42%, rgba(255, 255, 255, 0.62) 0%, rgba(214, 207, 194, 0.18) 100%)",
         }}
-      />
-      {/* Crisp subtle editorial registration rules inset safely clear of outer margins */}
+      >
+        <div
+          style={{
+            position: "absolute",
+            inset: -dotTile,
+            backgroundImage: `radial-gradient(circle at 1.5px 1.5px, ${dotInk} 1.8px, transparent 2.2px)`,
+            backgroundSize: `${dotTile}px ${dotTile}px`,
+            transform: `translate3d(${dotDx.toFixed(2)}px, ${dotDy.toFixed(2)}px, 0)`,
+          }}
+        />
+        <div
+          style={{
+            position: "absolute",
+            left: `${orb1X.toFixed(2)}%`,
+            top: `${orb1Y.toFixed(2)}%`,
+            width: 340,
+            height: 340,
+            marginLeft: -170,
+            marginTop: -170,
+            borderRadius: 999,
+            background: `radial-gradient(circle, ${palette.accent_primary}${dark ? "1A" : "18"} 0%, transparent 68%)`,
+          }}
+        />
+        <div
+          style={{
+            position: "absolute",
+            left: `${orb2X.toFixed(2)}%`,
+            top: `${orb2Y.toFixed(2)}%`,
+            width: 300,
+            height: 300,
+            marginLeft: -150,
+            marginTop: -150,
+            borderRadius: 999,
+            background: `radial-gradient(circle, ${palette.accent_warning}${dark ? "14" : "14"} 0%, transparent 68%)`,
+          }}
+        />
+      </div>
+      {/* Crisp editorial registration rules with a gliding accent bead inside safe bounds */}
       <div
         style={{
           position: "absolute",
           top: "6%",
           left: "6%",
           right: "6%",
-          height: 1,
+          height: 1.5,
           backgroundColor: palette.border,
-          opacity: 0.32,
+          opacity: 0.42,
+        }}
+      />
+      <div
+        style={{
+          position: "absolute",
+          top: "6%",
+          left: `${beadPct.toFixed(2)}%`,
+          width: 44,
+          height: 3,
+          marginTop: -1,
+          borderRadius: 999,
+          background: `linear-gradient(90deg, transparent, ${palette.accent_primary}, transparent)`,
+          opacity: dark ? 0.85 : 0.72,
         }}
       />
       <div
@@ -234,7 +296,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
           right: "6%",
           height: 1,
           backgroundColor: palette.border,
-          opacity: 0.28,
+          opacity: 0.34,
         }}
       />
     </AbsoluteFill>
