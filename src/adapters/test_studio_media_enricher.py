@@ -2323,3 +2323,64 @@ def test_pr46_manim_media_security_symlinks_ast_detection_and_pre_mkdir(tmp_path
             )
         )
     assert not (tmp_path / "escape").exists()
+
+
+# PR #47: Verify Bucket B broll_preset_id lookup, anti-chrome sanitization & negative controls.
+def test_pr47_broll_preset_lookup_sanitization_and_negative_controls() -> None:
+    """Verify Bucket B template interpolation, chrome stripping, and injection/slug guards."""
+    from pydantic import ValidationError
+
+    from src.adapters._media_enrichment_planner import (
+        MediaEnrichmentConfig,
+        _compose_prompt,
+        plan_media_enrichment,
+    )
+    from src.adapters._motion_grammar_catalog import (
+        get_broll_preset_templates,
+        render_broll_preset_prompt,
+    )
+    from src.studio.models import BeatMediaCue
+
+    # 1. All 13 Bucket B optical presets load cleanly from motion_grammar_v2.json.
+    templates = get_broll_preset_templates()
+    assert len(templates) == 13
+    assert "dark_glass_caustics" in templates and "macro_silicon_flyover" in templates
+
+    # 2. Planner resolves BeatMediaCue.broll_preset_id and strips browser/URL-bar chrome.
+    cfg = MediaEnrichmentConfig(enabled=True, enable_keyframes=True, palette_mood="studio_dark")
+    composed = _compose_prompt(
+        'browser tab address bar showing "https://api.dev" async mutex race',
+        cfg,
+        AspectProfile.PORTRAIT_9X16,
+        "backdrop",
+        broll_preset_id="dark_glass_caustics",
+    )
+    low = composed.lower()
+    assert "obsidian glass" in low and "async mutex race" in low
+    body_part = low.split("no browser chrome")[0]
+    assert "browser tab" not in body_part and "address bar" not in body_part
+    assert "https://api.dev" not in low
+    assert "no browser chrome" in low and "no lettering" in low
+
+    # End-to-end plan_media_enrichment uses BeatMediaCue.broll_preset_id cleanly.
+    bp = _make_blueprint(style=VisualStyle.REMOTION_MOTION)
+    cue = BeatMediaCue(
+        kind="keyframe",
+        prompt="high-bandwidth silicon cache tiles",
+        mode="backdrop",
+        opacity=0.5,
+        broll_preset_id="macro_silicon_flyover",
+    )
+    bp_broll = bp.model_copy(
+        update={"beats": (bp.beats[0].model_copy(update={"media_cue": cue}), *bp.beats[1:])}
+    )
+    plan = plan_media_enrichment(bp_broll, _make_alignment("en-US"), cfg)
+    assert plan.visual_jobs and plan.visual_jobs[0].visual_request is not None
+    assert "85mm macro" in plan.visual_jobs[0].visual_request.prompt.lower()
+
+    # 3. Negative controls: unknown preset falls back safely; format braces never inject/crash.
+    assert render_broll_preset_prompt("unknown_preset_xyz", "pipeline") is None
+    inj = render_broll_preset_prompt("blueprint_grid_pan", "{0.__class__.__mro__} graph")
+    assert inj is not None and "{" not in inj and "}" not in inj and "graph" in inj
+    with pytest.raises(ValidationError):
+        BeatMediaCue(kind="keyframe", prompt="test", broll_preset_id="../escape")
