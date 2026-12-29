@@ -865,3 +865,55 @@ def test_pr45_finalizer_expands_whoosh_and_lock_on_ping(tmp_path: Path) -> None:
     assert "/tmp/camera_whoosh.wav" in joined
     assert "/tmp/lock_on_ping.wav" in joined
     assert "adelay=4000|4000" in joined and "adelay=8000|8000" in joined
+
+
+# PR #49 Pillar C: Verify RemotionRendererAdapter writes verified motion_audit.json atomically.
+def test_pr49_remotion_renderer_writes_motion_audit_json(tmp_path: Path) -> None:
+    """Verify RemotionRendererAdapter writes work_dir/motion_audit.json with broll_preset_id."""
+    from src.studio.models import BeatMediaCue
+
+    bp, pack, track = _make_fixtures()
+    cue = BeatMediaCue(
+        kind="keyframe",
+        prompt="ceramic architecture",
+        mode="backdrop",
+        opacity=0.45,
+        broll_preset_id="isometric_chip_cutaway",
+    )
+    bp_broll = bp.model_copy(
+        update={"beats": (bp.beats[0].model_copy(update={"media_cue": cue}), *bp.beats[1:])}
+    )
+    audio = tmp_path / "narr.wav"
+    audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+    work_dir = tmp_path / "out" / bp_broll.scene_id / pack.locale
+    work_dir.mkdir(parents=True, exist_ok=True)
+    # Seed stale motion_audit.json to verify it is replaced cleanly.
+    (work_dir / "motion_audit.json").write_text('{"stale": true}', encoding="utf-8")
+
+    tsx_src = _VALID_TSX.replace(
+        "attributionFooter={props.attributionFooter}>",
+        'attributionFooter={props.attributionFooter} cameraMove="whip_slide_transition" '
+        'atmosphere="editorial_paper_grain" energyTier="punchy_explainer">',
+    )
+    runner = _FakeRemotionRunner()
+    adapter = RemotionRendererAdapter(runner=runner, default_output_dir=str(tmp_path / "out"))
+    asyncio.run(
+        adapter.render_scene(
+            tsx_src,
+            bp_broll,
+            pack,
+            track,
+            str(audio),
+            output_dir=str(tmp_path / "out"),
+        )
+    )
+
+    audit_path = work_dir / "motion_audit.json"
+    assert audit_path.is_file()
+    payload = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert "stale" not in payload
+    assert payload["summary"]["beat_count"] == 1
+    assert payload["summary"]["distinct_camera_moves"] == 1
+    assert payload["beats"][0]["cameraMove"] == "whip_slide_transition"
+    assert payload["beats"][0]["atmosphere"] == "editorial_paper_grain"
+    assert payload["beats"][0]["broll_preset_id"] == "isometric_chip_cutaway"

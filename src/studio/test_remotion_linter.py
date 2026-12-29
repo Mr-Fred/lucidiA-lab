@@ -604,7 +604,7 @@ def test_pr48_remotion_flow_arrow_and_components_loc_headroom() -> None:
     assert len(non_empty) < 750, f"components.tsx exceeded 750 LOC headroom: {len(non_empty)}"
 
 
-# PR #49 Slice 2a: Living motion presets, Ken Burns pan floor, clipped light atmosphere & header wipe.
+# PR #49 Slice 2a: Living motion presets, Ken Burns pan floor, light atmosphere & header wipe.
 def test_pr49_living_motion_core_and_ken_burns_pan_floor() -> None:
     """Verify living camera push/drift, Ken Burns 1.05->1.11 pan, and clipped editorial bead."""
     mp_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
@@ -626,9 +626,9 @@ def test_pr49_living_motion_core_and_ken_burns_pan_floor() -> None:
     assert "[1.05, 1.11]" in ml_ts and "kenBurnsPanX" in ml_ts
 
 
-# PR #49 Slice 2b: All-kit forbidden-token scan, FlowDiagram extraction, MetricBars spacing & diff sweep.
+# PR #49 Slice 2b: Kit forbidden-token scan, FlowDiagram extraction, MetricBars & diff sweep.
 def test_pr49_kit_kinetic_v3_and_polish_contracts() -> None:
-    """Verify all kit files are free of forbidden tokens and PR #49 Pillar B/D kit contracts hold."""
+    """Verify all kit files have zero forbidden tokens and PR #49 Pillar B/D contracts hold."""
     for kit_file in sorted(_REMOTION_KIT_DIR.glob("*.ts*")):
         body = kit_file.read_text(encoding="utf-8")
         for forbidden in (

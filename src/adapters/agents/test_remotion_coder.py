@@ -1288,3 +1288,101 @@ def test_pr47_motion_lint_rejects_blueprint_camera_actions_and_unknown_presets()
     res_tier = check_remotion_source(bad_tier, allowed)
     assert res_tier["ok"] is False
     assert any("Invalid energyTier='turbo_mode'" in iss for iss in res_tier["issues"])
+
+
+# PR #49 Pillar C: Verify motion_audit spread resolution, alias canonicalization & anti-monotony.
+def test_pr49_motion_audit_spread_resolution_and_anti_monotony_lint() -> None:
+    """Verify {...shell} resolution, override precedence, alias canonicalization & >=3-beat gate."""
+    from src.adapters.agents.remotion_coder.motion_audit import extract_motion_audit
+    from src.adapters.agents.remotion_coder.motion_lint import lint_remotion_motion
+
+    def _mk_scene(shell_decl: str, stage_attrs: list[str]) -> str:
+        seqs = []
+        for idx, attrs in enumerate(stage_attrs, 1):
+            seqs.append(
+                f"      <Sequence from={{b{idx}.from}} "
+                f"durationInFrames={{b{idx}.durationInFrames}}>\n"
+                f"        <StageFrame {attrs} beatDurationInFrames={{b{idx}.durationInFrames}} "
+                f"beatMedia={{props.mediaAssets?.['b{idx}']}}>\n"
+                f"          <FeatureGrid palette={{palette}} aspectProfile={{props.aspectProfile}} "
+                'spotlightStyle="luminous_bracket_lock_on" '
+                'choreography="staggered_spring_cascade" '
+                f"cards={{[{{ title: t('k{idx}') }}]}} />\n"
+                f"        </StageFrame>\n"
+                f"      </Sequence>"
+            )
+        wins = "\n".join(
+            f"  const b{i} = clock.beatWindow('b{i}');" for i in range(1, len(stage_attrs) + 1)
+        )
+        return (
+            "import React from 'react';\n"
+            "import { Sequence, useCurrentFrame } from 'remotion';\n"
+            "import { FeatureGrid, StageFrame, createBeatClock, createStringLookup, "
+            "resolvePalette } from './kit';\n"
+            "import type { SceneInputProps } from './kit';\n"
+            "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+            "  const frame = useCurrentFrame();\n"
+            "  const palette = resolvePalette(props.palette);\n"
+            "  const clock = createBeatClock(props.alignment, props.fps);\n"
+            "  const t = createStringLookup(props.strings);\n"
+            f"{wins}\n"
+            f"{shell_decl}\n"
+            "  return (<>\n" + "\n".join(seqs) + "\n  </>);\n"
+            "};\n"
+        )
+
+    # (a) Uniform {...shell} across 3 beats fails BOTH cameraMove & atmosphere anti-monotony.
+    uniform_shell = (
+        "  const base = { cameraMove: 'parallax_drift', nested: { a: 1, b: 2 } } as const;\n"
+        "  const shell = { ...base, atmosphere: 'editorial_paper_grain', "
+        "energyTier: 'punchy_explainer' } as const;"
+    )
+    uniform_src = _mk_scene(uniform_shell, ["{...shell}"] * 3)
+    res_uni = lint_remotion_motion(uniform_src)
+    joined_uni = " ".join(res_uni.issues)
+    assert "Anti-monotony: 3-beat scene uses only 1 distinct cameraMove" in joined_uni
+    assert "Anti-monotony: 3-beat scene uses only 1 distinct atmosphere" in joined_uni
+    audit_uni = extract_motion_audit(uniform_src)
+    assert audit_uni.beat_count == 3
+    assert audit_uni.distinct_camera_moves == 1 and audit_uni.distinct_atmospheres == 1
+    assert audit_uni.v2_preset_coverage_pct == 100.0
+
+    # (b) Alias-only swapping cannot spoof anti-monotony (canonicalized to 1 distinct).
+    alias_src = _mk_scene(
+        "",
+        [
+            'cameraMove="isometric_hud_tilt" atmosphere="architectural_parallax_grid"',
+            'cameraMove="isometric_tilt_3d" atmosphere="circuit_grid_parallax"',
+            'cameraMove="isometric_hud_tilt" atmosphere="circuit_grid_parallax"',
+        ],
+    )
+    audit_alias = extract_motion_audit(alias_src)
+    assert audit_alias.distinct_camera_moves == 1 and audit_alias.distinct_atmospheres == 1
+    assert lint_remotion_motion(alias_src).issues
+
+    # (c) Left-to-right precedence: attr AFTER {...shell} wins; BEFORE is overridden.
+    varied_src = _mk_scene(
+        uniform_shell,
+        [
+            '{...shell} cameraMove="depth_zoom_push" atmosphere="radial_spotlight_sweep"',
+            '{...shell} cameraMove="whip_slide_transition"',
+            'cameraMove="spatial_pan_left" {...shell}',
+        ],
+    )
+    audit_var = extract_motion_audit(varied_src)
+    assert [b.cameraMove for b in audit_var.beats] == [
+        "depth_zoom_push",
+        "whip_slide_transition",
+        "parallax_drift",
+    ]
+    assert audit_var.distinct_camera_moves == 3 and audit_var.distinct_atmospheres == 2
+    assert lint_remotion_motion(varied_src).issues == ()
+
+    # (d) Invalid preset hidden inside {...shell} is rejected cleanly.
+    bad_shell_src = _mk_scene("  const bad = { cameraMove: 'dock_and_zoom' };", ["{...bad}"])
+    res_bad = lint_remotion_motion(bad_shell_src)
+    assert any("Invalid spread prop cameraMove='dock_and_zoom'" in i for i in res_bad.issues)
+
+    # (e) Negative control: 2-beat uniform scene is NOT rejected by anti-monotony.
+    two_beat_src = _mk_scene(uniform_shell, ["{...shell}"] * 2)
+    assert lint_remotion_motion(two_beat_src).issues == ()
