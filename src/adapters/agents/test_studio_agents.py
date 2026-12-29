@@ -2856,6 +2856,7 @@ def test_pr41_blueprint_visual_intent_and_media_cue_fix_hints() -> None:
     assert "never 'description'" in hints_txt
     assert "visual_media_cue" in hints_txt
 
+
 # PR #43 §1.4: Targeted Manim attribution_footer hint, omit-header hint, and static DAG checks.
 def test_pr43_manim_coder_attribution_hint_and_static_dag_checks() -> None:
     """Catch attribution_footer key misuse, unknown DAG edges, and blank labels before Manim."""
@@ -2905,7 +2906,6 @@ def test_pr43_manim_coder_attribution_hint_and_static_dag_checks() -> None:
     assert "OMIT the optional header=" in joined_hints
     assert "exact same literal node_id strings in edges" in joined_hints
     assert "non-blank localized string" in joined_hints
-
 
     # Catch wildcard imports and multi-present beats missing header= with targeted hints.
     star_src = (

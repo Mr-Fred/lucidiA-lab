@@ -1145,6 +1145,7 @@ def test_pr41_motion_lint_rejects_missing_kit_imports_and_raw_palette() -> None:
     assert dup_res["ok"] is False
     assert any("OMIT the optional `header`" in h for h in dup_res["fix_hints"])
 
+
 # PR #43: Verify MockupFrame lint acceptance, missing-import catch, and kit primitive upgrades.
 def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
     """Accept valid `MockupFrame` scenes, reject missing import, and verify PR #43 kit cues."""
@@ -1191,9 +1192,9 @@ def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
     assert any("MockupFrame" in iss for iss in bad_res["issues"])
 
     # Verify ComparisonSplit neutral defaults, >= 0.72 legibility, and CodeWindow auto-advance.
-    comp_tsx = (
-        _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "components.tsx"
-    ).read_text(encoding="utf-8")
+    comp_tsx = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "components.tsx").read_text(
+        encoding="utf-8"
+    )
     assert 'leftTone = "neutral"' in comp_tsx and 'rightTone = "neutral"' in comp_tsx
     assert "beatDur * 0.48" in comp_tsx
     assert "0.76" in comp_tsx

@@ -2904,6 +2904,7 @@ def test_cli_artifacts_dir_wiring_and_guard(tmp_path: Path) -> None:
     with pytest.raises(StudioError, match="/content/drive"):
         _build_studio_orchestrator(bad_args, repo, audio_dir=audio_dir)  # type: ignore[arg-type]
 
+
 # PR #43 §1.4: Resolve sibling `.venv/bin/manim` cleanly when running without venv PATH activation.
 def test_pr43_resolve_venv_bin_prefers_interpreter_sibling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

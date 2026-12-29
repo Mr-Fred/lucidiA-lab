@@ -2076,6 +2076,7 @@ def test_colab_media_worker_waits_for_cuda_vram_and_unloads_ollama_every_call(
     assert len(unload_calls) == 2
     assert len(vram_waits) == 2
 
+
 # PR #43 §2.4: Strip UI-chrome trigger phrases and inject explicit anti-chrome cues before FLUX.
 def test_pr43_flux_sanitizer_strips_browser_chrome_and_appends_anti_chrome_cues() -> None:
     """Verify browser tab, address/URL bar, toolbar, menu, dashboard & text-label sanitization."""
