@@ -2764,3 +2764,8 @@ def test_pr46_native_image_mobject_framing_workspace_and_progress_range(
     fallback_mob = mod.Text("Fallback")
     stage9.present_with_media(fallback_mob, None, mode="split_right", header="No Media")
     assert fallback_mob in stage9._active_beat
+    # architecture_dag auto-chains adjacent nodes cleanly when edges is omitted.
+    auto_dag = architecture_dag(
+        [("a", "Prefill"), ("b", "Decode")], layout=ly16, font_profile=ws.font_profile
+    )
+    assert auto_dag._lucidia_dag_edge_pairs == ((0, 1),)

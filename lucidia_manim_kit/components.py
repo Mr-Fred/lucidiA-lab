@@ -467,7 +467,7 @@ def _build_dag_arrow(
 # Left-to-right (16:9) or top-to-bottom (9:16) node-and-arrow DAG layout builder.
 def architecture_dag(
     nodes: Sequence[tuple[str, str]],
-    edges: Sequence[tuple[str, str]],
+    edges: Sequence[tuple[str, str]] | None = None,
     *,
     layout: CanvasLayout,
     font_profile: LocaleFontProfile,
@@ -526,8 +526,13 @@ def architecture_dag(
         h_gap=0.65,
         v_gap=0.55,
     )
+    resolved_edges = (
+        tuple((nodes[i][0], nodes[i + 1][0]) for i in range(len(nodes) - 1))
+        if edges is None
+        else edges
+    )
     arrows: list[Any] = []
-    for src_id, dst_id in edges:
+    for src_id, dst_id in resolved_edges:
         if src_id not in node_groups or dst_id not in node_groups:
             raise RenderError(
                 f"architecture_dag edge references unknown node: {(src_id, dst_id)!r}"
@@ -540,7 +545,7 @@ def architecture_dag(
     # Tag DAG nodes, edges, and index pairs for progressive CameraStage & animate_flow.
     fitted._lucidia_dag_nodes = tuple(ordered_nodes)
     fitted._lucidia_dag_edges = tuple(arrows)
-    fitted._lucidia_dag_edge_pairs = tuple((idx_by_id[s], idx_by_id[d]) for s, d in edges)
+    fitted._lucidia_dag_edge_pairs = tuple((idx_by_id[s], idx_by_id[d]) for s, d in resolved_edges)
     return fitted
 
 

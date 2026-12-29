@@ -88,7 +88,7 @@ animate_flow(stage: 'Any', dag: 'Any', edges: 'Sequence[tuple[int, int]] | None'
 Builds a clean-room Manim `Group` node-and-edge diagram within safe canvas bounds.
 
 ```python
-architecture_dag(nodes: 'Sequence[tuple[str, str]]', edges: 'Sequence[tuple[str, str]]', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', palette: 'LucidiaPalette | str | None' = None) -> 'Any'
+architecture_dag(nodes: 'Sequence[tuple[str, str]]', edges: 'Sequence[tuple[str, str]] | None' = None, *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', palette: 'LucidiaPalette | str | None' = None) -> 'Any'
 ```
 
 ### `attribution_footer`
