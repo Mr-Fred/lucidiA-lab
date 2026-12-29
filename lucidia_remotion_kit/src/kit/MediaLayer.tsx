@@ -245,14 +245,26 @@ export const BackdropMediaLayer: React.FC<BackdropMediaLayerProps> = ({
   // Keep margin artwork vivid under the radial scrim (0.92 default opacity).
   const targetOpacity = Math.min(1.0, Math.max(0.15, asset.opacity ?? 0.92));
 
-  // Subtle Ken Burns zoom over the beat-local duration unless explicitly disabled.
-  const kenBurnsScale =
-    asset.kenBurns !== false
-      ? interpolate(frame, [0, durationInFrames], [1.0, 1.07], {
-          extrapolateLeft: "clamp",
-          extrapolateRight: "clamp",
-        })
-      : 1.0;
+  // Continuous Ken Burns zoom (1.05 -> 1.11) + ±16px pan so scale floor prevents blank edges.
+  const kbEnabled = asset.kenBurns !== false;
+  const kenBurnsScale = kbEnabled
+    ? interpolate(frame, [0, durationInFrames], [1.05, 1.11], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      })
+    : 1.0;
+  const kenBurnsPanX = kbEnabled
+    ? interpolate(frame, [0, durationInFrames], [-16, 16], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      })
+    : 0;
+  const kenBurnsPanY = kbEnabled
+    ? interpolate(frame, [0, durationInFrames], [-8, 8], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      })
+    : 0;
 
   // Center-focused radial scrim preserves crisp foreground typography and vivid outer margins.
   const isEditorialLight =
@@ -275,7 +287,7 @@ export const BackdropMediaLayer: React.FC<BackdropMediaLayerProps> = ({
           style={{
             width: "100%",
             height: "100%",
-            transform: `scale(${kenBurnsScale})`,
+            transform: `translate(${kenBurnsPanX.toFixed(2)}px, ${kenBurnsPanY.toFixed(2)}px) scale(${kenBurnsScale.toFixed(4)})`,
             transformOrigin: "center center",
           }}
         >
@@ -330,14 +342,27 @@ export const SplitMediaPanel: React.FC<SplitMediaPanelProps> = ({
     ? `translateY(${interpolate(enter, [0, 1], [28, 0])}px)`
     : `translateX(${interpolate(enter, [0, 1], [direction === "RTL" ? -32 : 32, 0])}px)`;
 
-  // Gentle 1.0 -> 1.06 Ken Burns zoom over the beat-local duration when enabled.
-  const kenBurnsScale =
-    asset.kenBurns !== false
-      ? interpolate(frame, [0, durationInFrames], [1.0, 1.06], {
-          extrapolateLeft: "clamp",
-          extrapolateRight: "clamp",
-        })
-      : 1.0;
+  // Continuous Ken Burns zoom (1.05 -> 1.11) + ±16px directional pan clipped inside overflow:hidden.
+  const kbEnabled = asset.kenBurns !== false;
+  const panSign = direction === "RTL" ? -1 : 1;
+  const kenBurnsScale = kbEnabled
+    ? interpolate(frame, [0, durationInFrames], [1.05, 1.11], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      })
+    : 1.0;
+  const kenBurnsPanX = kbEnabled
+    ? interpolate(frame, [0, durationInFrames], [-16 * panSign, 16 * panSign], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      })
+    : 0;
+  const kenBurnsPanY = kbEnabled
+    ? interpolate(frame, [0, durationInFrames], [-6, 6], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      })
+    : 0;
 
   return (
     <div
@@ -357,7 +382,7 @@ export const SplitMediaPanel: React.FC<SplitMediaPanelProps> = ({
         style={{
           width: "100%",
           height: "100%",
-          transform: `scale(${kenBurnsScale})`,
+          transform: `translate(${kenBurnsPanX.toFixed(2)}px, ${kenBurnsPanY.toFixed(2)}px) scale(${kenBurnsScale.toFixed(4)})`,
           transformOrigin: "center center",
         }}
       >

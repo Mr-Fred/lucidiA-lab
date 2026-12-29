@@ -597,3 +597,25 @@ def test_pr48_remotion_flow_arrow_and_components_loc_headroom() -> None:
         if ln.strip() and not ln.strip().startswith(("//", "/*", "*"))
     ]
     assert len(non_empty) < 750, f"components.tsx exceeded 750 LOC headroom: {len(non_empty)}"
+
+
+# PR #49 Slice 2a: Living motion presets, Ken Burns pan floor, clipped light atmosphere & header wipe.
+def test_pr49_living_motion_core_and_ken_burns_pan_floor() -> None:
+    """Verify living camera push/drift, Ken Burns 1.05->1.11 pan, and clipped editorial bead."""
+    mp_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
+    ab_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
+    sf_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
+    ml_ts = (_REMOTION_KIT_DIR / "MediaLayer.tsx").read_text(encoding="utf-8")
+    for tok in (
+        "lifeScale",
+        "lifeDriftX",
+        "resolveSpotlightProgress",
+        "resolveIconPopScale",
+        "resolveProgressiveCardEntry",
+        "palette?.name",
+        "scale(0.91)",
+    ):
+        assert tok in mp_ts, f"Missing {tok!r} in motionPresets.ts"
+    assert 'transform: "translateX(-50%)"' in ab_ts and "height: 4," in ab_ts
+    assert "scaleY(" in sf_ts and "scaleX(" in sf_ts and "insetInline: 0" in sf_ts
+    assert "[1.05, 1.11]" in ml_ts and "kenBurnsPanX" in ml_ts

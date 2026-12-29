@@ -180,15 +180,15 @@ export function isBracketSpotlight(style: SpotlightStyle): boolean {
 }
 
 /** Detect whether a `LucidiaPalette` is a dark studio theme. */
-export function isDarkPalette(palette: LucidiaPalette): boolean {
-  const name = (palette.name || "").toLowerCase();
+export function isDarkPalette(palette?: LucidiaPalette | null): boolean {
+  const name = (palette?.name || "").toLowerCase();
   if (name.includes("dark")) {
     return true;
   }
   if (name.includes("light") || name.includes("editorial")) {
     return false;
   }
-  return palette.background.toUpperCase() === "#0B1120";
+  return (palette?.background || "").toUpperCase() === "#0B1120";
 }
 
 /** Resolve default ambient atmosphere preset from palette mood. */
@@ -264,6 +264,7 @@ export function resolveCameraTransform(params: {
   readonly isOpeningBeat: boolean;
   readonly isClosingBeat: boolean;
   readonly direction: ScriptDirection;
+  readonly aspectProfile?: AspectProfile;
 }): CameraTransformResult {
   const {
     preset,
@@ -274,6 +275,7 @@ export function resolveCameraTransform(params: {
     isOpeningBeat,
     isClosingBeat,
     direction,
+    aspectProfile,
   } = params;
   const safeFrame = safeFinite(frame, 0);
   const safeFps = safePositive(fps, 60);
@@ -310,6 +312,17 @@ export function resolveCameraTransform(params: {
         }),
       );
 
+  // Beat-long living push (0.985 -> 1.015) & clamped micro-drift (±8px) strictly within Gate A 4% bounds.
+  const lifeT = easeOutCubic(
+    interpolate(safeFrame, [0, Math.max(1, beatDur)], [0, 1], {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    }),
+  );
+  const lifeScale = interpolate(lifeT, [0, 1], [0.985, 1.015]);
+  const lifeDriftX = interpolate(lifeT, [0, 1], [-8 * dirSign, 8 * dirSign]);
+  const lifeBgX = interpolate(lifeT, [0, 1], [10 * dirSign, -14 * dirSign]);
+
   if (preset === "whip_slide_transition") {
     // QA-sanitized 250ms cubic-bezier(0.16, 1, 0.3, 1) viewport-relative (+28% -> 0 / 0 -> -24%).
     const whipFrames = Math.max(4, Math.round(safeFps * 0.25));
@@ -333,9 +346,9 @@ export function resolveCameraTransform(params: {
     const txPct = inPct + outPct;
     return {
       opacity,
-      transform: `translateX(${txPct.toFixed(2)}%)`,
-      backdropOffsetX: -txPct * 1.2,
-      foregroundOffsetX: txPct * 4,
+      transform: `translateX(${txPct.toFixed(2)}%) translateX(${lifeDriftX.toFixed(2)}px) scale(${lifeScale.toFixed(4)})`,
+      backdropOffsetX: -txPct * 1.2 + lifeBgX,
+      foregroundOffsetX: txPct * 4 + lifeDriftX,
       depthShadow: false,
     };
   }
@@ -358,10 +371,10 @@ export function resolveCameraTransform(params: {
         : `inset(0% ${hiddenPct}% 0% 0%)`;
     return {
       opacity: isOpeningBeat ? 1 : Math.min(Math.max(0.2, fadeIn), fadeOut),
-      transform: "translateX(0px)",
+      transform: `translateX(${(lifeDriftX * 0.75).toFixed(2)}px) scale(${lifeScale.toFixed(4)})`,
       clipPath,
-      backdropOffsetX: 0,
-      foregroundOffsetX: 0,
+      backdropOffsetX: lifeBgX,
+      foregroundOffsetX: lifeDriftX * 0.75,
       depthShadow: false,
     };
   }
@@ -370,51 +383,53 @@ export function resolveCameraTransform(params: {
     const panSign = preset === "spatial_pan_left" ? dirSign : -dirSign;
     const enterX = isOpeningBeat ? 0 : (1 - enterT) * 140 * panSign;
     const exitX = exitT * -120 * panSign;
-    const tx = enterX + exitX;
-    // Subtle 1.0 -> 0.985 settle over beat entry returning smoothly to 1.0 at mid-beat.
+    const tx = enterX + exitX + lifeDriftX * (preset === "spatial_pan_left" ? 1 : -1);
+    // Continuous Gate-A-safe beat-long push without multiplying on top of exit scales.
     const settleFrames = Math.max(4, Math.round(safeFps * 0.45));
-    const scale = isOpeningBeat
-      ? 1
-      : interpolate(safeFrame, [0, tf, tf + settleFrames], [1.0, 0.985, 1.0], {
+    const entryDip = isOpeningBeat
+      ? 0
+      : interpolate(safeFrame, [0, tf, tf + settleFrames], [0, -0.01, 0], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         });
+    const scale = Math.min(1.015, Math.max(0.975, lifeScale + entryDip));
     return {
       opacity,
       transform: `translateX(${tx.toFixed(2)}px) scale(${scale.toFixed(4)})`,
-      backdropOffsetX: -tx * 0.18,
+      backdropOffsetX: -tx * 0.18 + lifeBgX * 0.5,
       foregroundOffsetX: tx,
       depthShadow: false,
     };
   }
 
   if (preset === "depth_zoom_push") {
-    // Safety-capped 0.92 -> 1.0 incoming / 1.0 -> 1.08 outgoing Z-depth push (never 4.5x).
+    // Safety-capped Z-depth push kept strictly inside Gate A 4% margins (never 4.5x).
     const pushFrames = Math.max(tf, Math.round(safeFps * 0.6));
-    const startScale = isOpeningBeat ? 0.95 : 0.92;
+    const startScale = isOpeningBeat ? 0.96 : 0.93;
     const pushT = easeOutCubic(
       interpolate(safeFrame, [0, pushFrames], [0, 1], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       }),
     );
-    const inScale = interpolate(pushT, [0, 1], [startScale, 1.0]);
-    const outScale = interpolate(exitT, [0, 1], [1.0, 1.08]);
+    const holdPush = interpolate(lifeT, [0, 1], [0, 0.012]);
+    const inScale = interpolate(pushT, [0, 1], [startScale, 1.0]) + holdPush;
+    const outScale = interpolate(exitT, [0, 1], [1.0, 1.008]);
     const scale = Math.min(1.08, Math.max(0.92, inScale * outScale));
     return {
       opacity,
       transform: `scale(${scale.toFixed(4)})`,
-      backdropOffsetX: 0,
+      backdropOffsetX: lifeBgX * 0.6,
       foregroundOffsetX: 0,
       depthShadow: false,
     };
   }
 
   if (preset === "isometric_tilt_3d" || preset === "isometric_hud_tilt") {
-    // Safety-capped HUD tilt: rotateX(6deg -> 2deg) rotateY(-8deg -> -2deg), never 45deg.
-    const settleFrames = Math.max(tf, Math.round(beatDur * 0.4));
+    // Safety-capped HUD tilt (scale 0.91 on 16:9 / 0.95 on 9:16) settling smoothly across beat.
+    const isoScaleToken = aspectProfile === "PORTRAIT_9X16" ? "scale(0.95)" : "scale(0.91)";
     const tiltT = easeOutCubic(
-      interpolate(safeFrame, [0, settleFrames], [0, 1], {
+      interpolate(safeFrame, [0, Math.max(tf, Math.round(beatDur * 0.85))], [0, 1], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       }),
@@ -423,23 +438,23 @@ export function resolveCameraTransform(params: {
     const rotY = interpolate(tiltT, [0, 1], [-8 * dirSign, -2 * dirSign]);
     return {
       opacity,
-      transform: `perspective(1200px) scale(0.95) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`,
-      backdropOffsetX: 0,
+      transform: `perspective(1200px) ${isoScaleToken} rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`,
+      backdropOffsetX: lifeBgX * 0.8,
       foregroundOffsetX: 0,
       depthShadow: true,
     };
   }
 
-  // parallax_drift: foreground drifts +18px while backdrop drifts -24px across the beat.
+  // parallax_drift: calm living push + clamped ±9px horizontal foreground / opposite backdrop drift.
   const driftT = interpolate(safeFrame, [0, Math.max(1, beatDur)], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
-  const fgX = interpolate(driftT, [0, 1], [-6 * dirSign, 12 * dirSign]);
-  const bgX = interpolate(driftT, [0, 1], [8 * dirSign, -16 * dirSign]);
+  const fgX = interpolate(driftT, [0, 1], [-9 * dirSign, 9 * dirSign]);
+  const bgX = interpolate(driftT, [0, 1], [12 * dirSign, -18 * dirSign]);
   return {
     opacity,
-    transform: `translateX(${fgX.toFixed(2)}px)`,
+    transform: `translateX(${fgX.toFixed(2)}px) scale(${lifeScale.toFixed(4)})`,
     backdropOffsetX: bgX,
     foregroundOffsetX: fgX,
     depthShadow: false,
@@ -599,4 +614,120 @@ export function resolveMetricRollUp(params: {
   });
   const current = targetValue * easeOutCubic(rawT);
   return Math.round(current * 10) / 10;
+}
+
+
+/** Compute beat-local stagger interval spanning ~55% of beat so early/late frames show growth. */
+export function computeBeatStagger(
+  fps: number,
+  beatDurationInFrames: number | undefined,
+  itemCount: number,
+): number {
+  const fallback = Math.round(safePositive(fps, 60) * 0.35);
+  if (!beatDurationInFrames || beatDurationInFrames <= 0 || itemCount <= 1) {
+    return fallback;
+  }
+  return Math.max(10, Math.round((beatDurationInFrames * 0.55) / itemCount));
+}
+
+/** Return the highest cue index whose cueFrame is <= current frame (or -1 if empty). */
+export function activeIndexForFrame(
+  frame: number,
+  cueFrames: readonly number[] | undefined,
+  count: number,
+): number {
+  if (count <= 0) {
+    return -1;
+  }
+  if (!cueFrames || cueFrames.length === 0) {
+    return count - 1;
+  }
+  let active = 0;
+  for (let i = 0; i < Math.min(count, cueFrames.length); i += 1) {
+    if (frame >= cueFrames[i]) {
+      active = i;
+    }
+  }
+  return active;
+}
+
+/** Progress fraction in [0, 1] filling an active card's bottom spotlight rail across its cue span. */
+export function resolveSpotlightProgress(params: {
+  readonly frame: number;
+  readonly startFrame: number;
+  readonly endFrame: number;
+  readonly isActive: boolean;
+}): number {
+  const { frame, startFrame, endFrame, isActive } = params;
+  if (!isActive) {
+    return 0;
+  }
+  const span = Math.max(1, safeFinite(endFrame, startFrame + 1) - safeFinite(startFrame, 0));
+  return interpolate(safeFinite(frame, 0), [startFrame, startFrame + span], [0.06, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+}
+
+/** Crisp spring icon scale pop when an item takes active spotlight focus. */
+export function resolveIconPopScale(params: {
+  readonly frame: number;
+  readonly fps: number;
+  readonly cueFrame: number;
+  readonly isActive: boolean;
+  readonly energyTier?: EnergyTier;
+}): number {
+  const { frame, fps, cueFrame, isActive, energyTier = "cinematic_dramatic" } = params;
+  if (!isActive) {
+    return 1;
+  }
+  const pop = spring({
+    frame: Math.max(0, safeFinite(frame, 0) - Math.max(0, safeFinite(cueFrame, 0))),
+    fps: safePositive(fps, 60),
+    config: ENERGY_SPRING_CONFIGS[energyTier],
+  });
+  return interpolate(pop, [0, 0.55, 1], [0.88, 1.12, 1.04], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+}
+
+/** Progressive cue-synced card entrance keeping item 0 visible at frame 0 (never blank). */
+export function resolveProgressiveCardEntry(params: {
+  readonly frame: number;
+  readonly fps: number;
+  readonly index: number;
+  readonly cueFrame: number;
+  readonly energyTier?: EnergyTier;
+}): { readonly opacity: number; readonly translateY: number; readonly scale: number } {
+  const { frame, fps, index, cueFrame, energyTier = "cinematic_dramatic" } = params;
+  const safeFrame = safeFinite(frame, 0);
+  const safeFps = safePositive(fps, 60);
+  // Keep Beat-0 item immediately visible on frame 0 so Gate A never observes a blank opening frame.
+  if (index <= 0) {
+    const settle = spring({
+      frame: Math.max(0, safeFrame),
+      fps: safeFps,
+      config: ENERGY_SPRING_CONFIGS[energyTier],
+    });
+    return {
+      opacity: interpolate(settle, [0, 1], [0.94, 1]),
+      translateY: interpolate(settle, [0, 1], [8, 0]),
+      scale: interpolate(settle, [0, 1], [0.985, 1]),
+    };
+  }
+  const safeCue = Math.max(0, safeFinite(cueFrame, 0));
+  if (safeFrame < safeCue) {
+    return { opacity: 0, translateY: 22, scale: 0.96 };
+  }
+  const enter = spring({
+    frame: Math.max(0, safeFrame - safeCue),
+    fps: safeFps,
+    config: ENERGY_SPRING_CONFIGS[energyTier],
+  });
+  return {
+    opacity: Math.min(1, Math.max(0, enter)),
+    translateY: interpolate(enter, [0, 1], [22, 0]),
+    scale: interpolate(enter, [0, 1], [0.96, 1]),
+  };
 }
