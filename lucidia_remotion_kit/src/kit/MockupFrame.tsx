@@ -5,9 +5,14 @@
 
 import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
-import { activeIndexForFrame, computeBeatStagger } from "./components";
 import { BeatDurationContext, EnergyTierContext, MediaAssetsContext } from "./MediaLayer";
-import { ChoreographyPreset, resolveCascadeEntry, springConfigForTier } from "./motionPresets";
+import {
+  ChoreographyPreset,
+  activeIndexForFrame,
+  computeBeatStagger,
+  resolveCascadeEntry,
+  springConfigForTier,
+} from "./motionPresets";
 import { AspectProfile, LucidiaPalette } from "./tokens";
 
 /** Presentation chrome variant supported by `MockupFrame`. */
@@ -101,8 +106,10 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
         unicodeBidi: isMonospaceVariant ? "isolate" : undefined,
         backgroundColor: frameBg,
         borderRadius: 22,
-        border: `2px solid ${chromeBorder}`,
-        boxShadow: "0 18px 44px rgba(15, 23, 42, 0.14)",
+        border: `2px solid ${isEditorialLight && isMonospaceVariant ? "#CBD5E1" : chromeBorder}`,
+        boxShadow: isEditorialLight
+          ? "0 18px 42px rgba(15, 23, 42, 0.16)"
+          : "0 18px 44px rgba(2, 6, 23, 0.45)",
         overflow: "hidden",
         opacity: cascade ? cascade.opacity : enter,
         transform: `translateY(${cascade ? cascade.translateY : interpolate(enter, [0, 1], [16, 0])}px)`,
@@ -247,28 +254,49 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
 
           // Display body without duplicating leading diff symbol in the gutter.
           const displayLine = isAdd || isDel ? rawLine.replace(/^\s*[+-]/, "") : rawLine;
-          // Keep unrevealed rows softly visible as context while elevating revealed lines.
-          const rowOpacity = isRevealed ? interpolate(lineEnter, [0, 1], [0.55, 1]) : 0.36;
+          // Keep unrevealed rows softly visible; softly dim & strike-through revealed `-` deletions.
+          const rowOpacity = isRevealed
+            ? isDel
+              ? interpolate(lineEnter, [0, 1], [0.85, 0.68])
+              : interpolate(lineEnter, [0, 1], [0.55, 1])
+            : 0.36;
+          const addSweepScale = isAdd && isRevealed ? Math.min(1, Math.max(0.05, lineEnter)) : 0;
 
           return (
             <div
               key={`${idx}-${rawLine.slice(0, 16)}`}
               style={{
+                position: "relative",
+                overflow: "hidden",
                 display: "flex",
                 alignItems: "baseline",
                 gap: 16,
                 padding: isPortrait ? "10px 14px" : "9px 16px",
                 borderRadius: 10,
                 borderLeft: `4px solid ${leftBorderColor}`,
-                backgroundColor: rowBg,
+                backgroundColor: isAdd ? "transparent" : rowBg,
                 opacity: rowOpacity,
                 transform: `translateX(${isRevealed ? interpolate(lineEnter, [0, 1], [10, 0]) : 10}px)`,
                 whiteSpace: "pre-wrap",
                 wordBreak: "break-word",
               }}
             >
+              {isAdd ? (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    backgroundColor: rowBg,
+                    transform: `scaleX(${addSweepScale.toFixed(3)})`,
+                    transformOrigin: "left center",
+                    pointerEvents: "none",
+                  }}
+                />
+              ) : null}
               <span
                 style={{
+                  position: "relative",
                   minWidth: 24,
                   textAlign: "right",
                   fontWeight: 800,
@@ -278,7 +306,15 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
               >
                 {gutterGlyph}
               </span>
-              <span style={{ flex: 1, minWidth: 0, fontWeight: isCurrent ? 700 : 500 }}>
+              <span
+                style={{
+                  position: "relative",
+                  flex: 1,
+                  minWidth: 0,
+                  fontWeight: isCurrent ? 700 : 500,
+                  textDecoration: isDel && isRevealed ? "line-through" : undefined,
+                }}
+              >
                 {displayLine || " "}
               </span>
             </div>

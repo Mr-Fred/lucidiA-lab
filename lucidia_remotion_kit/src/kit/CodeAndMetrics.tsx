@@ -5,9 +5,15 @@
 
 import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
-import { activeIndexForFrame, computeBeatStagger } from "./components";
 import { BeatDurationContext, MediaAssetsContext } from "./MediaLayer";
-import { ChoreographyPreset, resolveCascadeEntry, resolveMetricRollUp } from "./motionPresets";
+import {
+  ChoreographyPreset,
+  activeIndexForFrame,
+  computeBeatStagger,
+  isDarkPalette,
+  resolveCascadeEntry,
+  resolveMetricRollUp,
+} from "./motionPresets";
 import { AspectProfile, LucidiaPalette } from "./tokens";
 
 /** Props for `CodeWindow`. */
@@ -96,16 +102,27 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
   // Support 0-based ranges gracefully if an LLM emits [0, 1] instead of 1-based [1, 2].
   const zeroBasedOffset = safeRanges.some(([start]) => start === 0) ? 1 : 0;
 
-  // Isolate code direction strictly as LTR to preserve syntax & line-number order in RTL.
+  const dark = isDarkPalette(palette);
+  const activeCueFrame = rangeIdx >= 0 ? (effectiveCues[rangeIdx] ?? 0) : 0;
+  const bandSweep = spring({
+    frame: Math.max(0, frame - activeCueFrame),
+    fps,
+    config: { damping: 22, stiffness: 160 },
+  });
+
+  // Isolate code direction strictly as LTR; softly elevate slate surface on editorial_light.
   return (
     <div
       dir="ltr"
       style={{
         width: "100%",
         unicodeBidi: "isolate",
-        backgroundColor: "#1E1F29",
+        backgroundColor: dark ? "#1E1F29" : "#1E2430",
         borderRadius: 22,
-        border: `2px solid ${palette.border}`,
+        border: `2px solid ${dark ? palette.border : "#CBD5E1"}`,
+        boxShadow: dark
+          ? "0 18px 42px rgba(2, 6, 23, 0.45)"
+          : "0 18px 40px rgba(15, 23, 42, 0.16)",
         overflow: "hidden",
         opacity: cascade ? cascade.opacity : enter,
         transform: `translateY(${cascade ? cascade.translateY : interpolate(enter, [0, 1], [18, 0])}px)`,
@@ -153,21 +170,35 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
             <div
               key={lineNo}
               style={{
+                position: "relative",
                 display: "flex",
                 gap: 20,
                 padding: "3px 12px",
                 borderRadius: 6,
                 borderLeft: isBand ? "3px solid #38BDF8" : "3px solid transparent",
-                backgroundColor: isBand ? "rgba(56, 189, 248, 0.20)" : "transparent",
+                overflow: "hidden",
                 opacity: highlighted ? 1 : 0.72,
                 whiteSpace: "pre-wrap",
                 wordBreak: "break-word",
               }}
             >
-              <span style={{ color: "#94A3B8", minWidth: 32, textAlign: "right", flexShrink: 0 }}>
+              {isBand ? (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    backgroundColor: "rgba(56, 189, 248, 0.20)",
+                    transform: `scaleX(${Math.min(1, Math.max(0.05, bandSweep)).toFixed(3)})`,
+                    transformOrigin: "left center",
+                    pointerEvents: "none",
+                  }}
+                />
+              ) : null}
+              <span style={{ position: "relative", color: "#94A3B8", minWidth: 32, textAlign: "right", flexShrink: 0 }}>
                 {lineNo}
               </span>
-              <span>{renderHighlightedCodeLine(line)}</span>
+              <span style={{ position: "relative" }}>{renderHighlightedCodeLine(line)}</span>
             </div>
           );
         })}
@@ -175,6 +206,30 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
     </div>
   );
 };
+
+// Compact measurement suffixes attached tightly without space (checked before prose word regex).
+const COMPACT_METRIC_UNITS = new Set([
+  "%", "x", "×", "ms", "s", "k", "K", "M", "B", "T",
+  "KB", "MB", "GB", "TB", "Hz", "kHz", "MHz", "GHz", "fps", "px", "em", "rem", "dB", "dBFS", "LUFS",
+]);
+
+/** Format numeric metric value with smart spacing for compact units vs prose descriptions. */
+export function formatMetricValue(displayVal: number, unit?: string): string {
+  const raw = unit ?? "";
+  if (!raw) {
+    return `${displayVal}`;
+  }
+  if (/^\s/.test(raw)) {
+    return `${displayVal}${raw}`;
+  }
+  if (COMPACT_METRIC_UNITS.has(raw)) {
+    return `${displayVal}${raw}`;
+  }
+  if (/^[A-Za-z]{3,}/.test(raw)) {
+    return `${displayVal} ${raw}`;
+  }
+  return `${displayVal}${raw}`;
+}
 
 /** Single quantitative bar datum rendered by `MetricBars`. */
 export interface MetricBarItem {
@@ -251,7 +306,7 @@ export const MetricBars: React.FC<MetricBarsProps> = ({
                 {bar.label}
               </span>
               <span style={{ fontSize: isPortrait ? 28 : 26, fontWeight: 800, color: fill }}>
-                {`${displayVal}${bar.unit ?? ""}`}
+                {formatMetricValue(displayVal, bar.unit)}
               </span>
             </div>
             <div
