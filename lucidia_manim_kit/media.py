@@ -361,21 +361,28 @@ def present_with_media_on_stage(
     bottom_limit = stage._content_y_min + (0.65 if is_port else 0.18)
     new_items: list[Any] = []
 
-    if header is not None and header.strip():
-        hdr = safe_text(
-            header,
-            layout=layout,
-            font_profile=stage._font_profile,
-            font_size=26.0 if is_port else 30.0,
-            max_width_ratio=0.92,
-            wrap_chars=24 if is_port else 52,
-            color=stage._accent_color,
-        )
-        hdr_h = _dim(hdr, "height", 0.45)
-        hdr_y = top_limit - hdr_h / 2.0
-        hdr.move_to([0.0, hdr_y, 0.0])
-        top_limit = hdr_y - hdr_h / 2.0 - 0.18
-        new_items.append(hdr)
+    if header is not None:
+        hdr: Any = None
+        if isinstance(header, str):
+            if header.strip():
+                hdr = safe_text(
+                    header,
+                    layout=layout,
+                    font_profile=stage._font_profile,
+                    font_size=26.0 if is_port else 30.0,
+                    max_width_ratio=0.92,
+                    wrap_chars=24 if is_port else 52,
+                    color=stage._accent_color,
+                )
+        else:
+            # Accept pre-built Manim mobject headers gracefully without failing on .strip().
+            hdr = _fit_to_safe_zone(header, layout, max_width_ratio=0.92, max_height_ratio=0.14)
+        if hdr is not None:
+            hdr_h = _dim(hdr, "height", 0.45)
+            hdr_y = top_limit - hdr_h / 2.0
+            hdr.move_to([0.0, hdr_y, 0.0])
+            top_limit = hdr_y - hdr_h / 2.0 - 0.18
+            new_items.append(hdr)
 
     manim = _load_manim()
     fade_in = getattr(manim, "FadeIn", None)

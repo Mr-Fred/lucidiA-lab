@@ -223,22 +223,30 @@ class BeatStage:
         bottom_limit = self._content_y_min + (0.65 if is_port else 0.18)
         new_items: list[Any] = []
 
-        # Optionally anchor beat section headline at top safe margin.
-        if header is not None and header.strip():
-            hdr = safe_text(
-                header,
-                layout=self._layout,
-                font_profile=self._font_profile,
-                font_size=26.0 if is_port else 30.0,
-                max_width_ratio=0.92,
-                wrap_chars=24 if is_port else 52,
-                color=self._accent_color,
-            )
-            hdr_h = _mob_dim(hdr, "height", 0.45)
-            hdr_y = top_limit - hdr_h / 2.0
-            hdr.move_to([0.0, hdr_y, 0.0])
-            top_limit = hdr_y - hdr_h / 2.0 - 0.18
-            new_items.append(hdr)
+        # Optionally anchor beat section headline (str or pre-built mobject) at top safe margin.
+        if header is not None:
+            hdr: Any = None
+            if isinstance(header, str):
+                if header.strip():
+                    hdr = safe_text(
+                        header,
+                        layout=self._layout,
+                        font_profile=self._font_profile,
+                        font_size=26.0 if is_port else 30.0,
+                        max_width_ratio=0.92,
+                        wrap_chars=24 if is_port else 52,
+                        color=self._accent_color,
+                    )
+            else:
+                hdr = _fit_to_safe_zone(
+                    header, self._layout, max_width_ratio=0.92, max_height_ratio=0.14
+                )
+            if hdr is not None:
+                hdr_h = _mob_dim(hdr, "height", 0.45)
+                hdr_y = top_limit - hdr_h / 2.0
+                hdr.move_to([0.0, hdr_y, 0.0])
+                top_limit = hdr_y - hdr_h / 2.0 - 0.18
+                new_items.append(hdr)
 
         self._fit_content(content, top_limit, bottom_limit)
         new_items.append(content)

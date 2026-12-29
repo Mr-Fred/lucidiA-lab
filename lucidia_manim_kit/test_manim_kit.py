@@ -2769,3 +2769,7 @@ def test_pr46_native_image_mobject_framing_workspace_and_progress_range(
         [("a", "Prefill"), ("b", "Decode")], layout=ly16, font_profile=ws.font_profile
     )
     assert auto_dag._lucidia_dag_edge_pairs == ((0, 1),)
+    # Pre-built mobject headers work gracefully on present_with_media without .strip() error.
+    mob_hdr = mod.Text("Header Mobject")
+    stage.present_with_media(mod.Text("Body"), "b2_core", mode="split_right", header=mob_hdr)
+    assert mob_hdr in stage._active_beat
