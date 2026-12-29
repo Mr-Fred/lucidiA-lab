@@ -1497,7 +1497,16 @@ def test_pr26_agent_contracts_budgets_prompts_and_vision_rubric() -> None:
     assert vc_bundle.config.shared_tools == () and vc_bundle.config.local_tools == ()
     vc_prompt = (agents_dir / "vision_critic" / "prompt.md").read_text(encoding="utf-8")
     vc_lower = vc_prompt.lower()
-    for needle in ("nx2", "revise", "consecutive", "uncompacted url", "low-contrast"):
+    assert len(vc_prompt.splitlines()) <= 35
+    for needle in (
+        "nx2",
+        "2xn",
+        "static_slide_freeze",
+        "revise",
+        "consecutive",
+        "uncompacted url",
+        "low-contrast",
+    ):
         assert needle in vc_lower
     # R4: vision_critic clarifies padding/margin tile borders so intact cards/footers don't clip.
     assert "padding" in vc_lower or "margin" in vc_lower
@@ -2846,3 +2855,99 @@ def test_pr41_blueprint_visual_intent_and_media_cue_fix_hints() -> None:
     assert "string_keys" in hints_txt
     assert "never 'description'" in hints_txt
     assert "visual_media_cue" in hints_txt
+
+
+# PR #43 §1.4: Targeted Manim attribution_footer hint, omit-header hint, and static DAG checks.
+def test_pr43_manim_coder_attribution_hint_and_static_dag_checks() -> None:
+    """Catch attribution_footer key misuse, unknown DAG edges, and blank labels before Manim."""
+    from src.adapters.agents.manim_coder.tools import check_scene_source
+
+    bad_attr_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, resolve_palette, "
+        "safe_text\n"
+        "class S(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette('EDITORIAL_LIGHT')\n"
+        "        stage = CameraStage(self, layout=layout, font_profile=font, "
+        "attribution_text=strings.get('attribution_footer'), total_duration=clock.total_duration, "
+        "palette=pal)\n"
+        "        stage.present(safe_text(strings.get('k1'), layout=layout, font_profile=font))\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res_attr = check_scene_source(bad_attr_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert res_attr["ok"] is False and res_attr["error_type"] == "LINT_FAILED"
+    assert any("attribution_footer" in h and "attribution_text" in h for h in res_attr["fix_hints"])
+
+    # Catch B3 runtime crashes statically: unknown edge node ID and blank node label "".
+    bad_dag_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, architecture_dag, load_scene_workspace, "
+        "resolve_palette\n"
+        "class S(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette('EDITORIAL_LIGHT')\n"
+        "        stage = CameraStage(self, layout=layout, font_profile=font, "
+        "attribution_text='Source: Test', total_duration=clock.total_duration, palette=pal)\n"
+        "        dag = architecture_dag([(strings.get('k1'), strings.get('k1')), ('GRPO', '')], "
+        "[('Pool W', 'GRPO')], layout=layout, font_profile=font, palette=pal)\n"
+        "        stage.present(dag, header=strings.get('k1'))\n"
+        "        stage.animate_flow(dag, cue_times=[0.5, 1.5])\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res_dag = check_scene_source(bad_dag_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert res_dag["ok"] is False and res_dag["error_type"] == "LINT_FAILED"
+    joined_issues = "\n".join(res_dag["issues"])
+    assert "architecture_dag edge references unknown node 'Pool W'" in joined_issues
+    assert "architecture_dag node label must not be blank" in joined_issues
+    joined_hints = "\n".join(res_dag["fix_hints"])
+    assert "OMIT the optional header=" in joined_hints
+    assert "exact same literal node_id strings in edges" in joined_hints
+    assert "non-blank localized string" in joined_hints
+
+    # Catch wildcard imports and multi-present beats missing header= with targeted hints.
+    star_src = (
+        "from manim import *\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, resolve_palette, "
+        "safe_text\n"
+        "class S(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette('EDITORIAL_LIGHT')\n"
+        "        stage = CameraStage(self, layout=layout, font_profile=font, "
+        "attribution_text='Source: Test', total_duration=clock.total_duration, palette=pal)\n"
+        "        stage.present(safe_text(strings.get('k1'), layout=layout, font_profile=font), "
+        "cue_times=[0.5])\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res_star = check_scene_source(star_src, VisualStyle.MANIM_TECHNICAL, ("k1",))
+    assert res_star["ok"] is False and res_star["error_type"] == "LINT_FAILED"
+    assert "Replace wildcard imports" in "\n".join(res_star["fix_hints"])
+
+    no_hdr_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, feature_cards, load_scene_workspace, "
+        "resolve_palette, safe_text\n"
+        "class S(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        pal = resolve_palette('EDITORIAL_LIGHT')\n"
+        "        stage = CameraStage(self, layout=layout, font_profile=font, "
+        "attribution_text='Source: Test', total_duration=clock.total_duration, palette=pal)\n"
+        "        stage.present(safe_text(strings.get('k1'), layout=layout, font_profile=font), "
+        "cue_times=[0.5])\n"
+        "        cards2 = feature_cards([(strings.get('k2'), strings.get('k3'))], layout=layout, "
+        "font_profile=font, palette=pal)\n"
+        "        stage.present(cards2, header=strings.get('k4'), cue_times=[1.5])\n"
+        "        cards3 = feature_cards([(strings.get('k5'), strings.get('k6'))], layout=layout, "
+        "font_profile=font, palette=pal)\n"
+        "        stage.present(cards3, cue_times=[2.5])\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res_nh = check_scene_source(
+        no_hdr_src, VisualStyle.MANIM_TECHNICAL, ("k1", "k2", "k3", "k4", "k5", "k6")
+    )
+    assert res_nh["ok"] is False and res_nh["error_type"] == "LINT_FAILED"
+    assert "Call stage.present(...) ONCE per beat" in "\n".join(res_nh["fix_hints"])

@@ -14,14 +14,14 @@ from dataclasses import dataclass
 # Detect forbidden trigonometric ambient wobble calls in TSX motion expressions.
 _TRIG_WOBBLE_RE = re.compile(r"\bMath\.(sin|cos)\s*\(")
 # Match target multi-item kit components checked for clustered literal cueFrames.
-_CUE_COMPONENT_RE = re.compile(r"<(?P<tag>FlowDiagram|FeatureGrid)\b")
+_CUE_COMPONENT_RE = re.compile(r"<(?P<tag>FlowDiagram|FeatureGrid|MockupFrame)\b")
 # Match numeric literals inside literal cueFrames arrays (int/float, optional sign).
 _NUM_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 # Match Sequence/StageFrame tags for beat-local duration prop enforcement.
 _SEQ_OR_STAGE_RE = re.compile(r"</Sequence\s*>|<(?P<tag>Sequence|StageFrame)\b")
 # Match JSX prop headers for cueFrames, nodes/cards, and beatDurationInFrames.
 _CUE_PROP_RE = re.compile(r"\bcueFrames\s*=\s*\{")
-_ITEMS_PROP_RE = re.compile(r"\b(?:nodes|cards)\s*=\s*\{")
+_ITEMS_PROP_RE = re.compile(r"\b(?:nodes|cards|lines)\s*=\s*\{")
 _BEAT_DUR_PROP_RE = re.compile(r"\bbeatDurationInFrames\s*=")
 # Remotion runtime APIs frequently mis-imported from 'react' or left unimported.
 _REMOTION_RUNTIME_APIS: frozenset[str] = frozenset(
@@ -48,6 +48,7 @@ _KIT_JSX_TAGS: tuple[str, ...] = (
     "CodeWindow",
     "MathCard",
     "MetricBars",
+    "MockupFrame",
     "MetricStrip",
     "IconBadge",
     "MediaLayer",
@@ -369,7 +370,7 @@ def _check_clustered_cues(
     if flagged:
         fix_hints.append(
             "Compute cueFrames via clock.wordFrameInBeat(...) across the beat or omit "
-            "cueFrames on FlowDiagram/FeatureGrid to auto-distribute across the beat."
+            "cueFrames on FlowDiagram/FeatureGrid/MockupFrame to auto-distribute across the beat."
         )
 
 

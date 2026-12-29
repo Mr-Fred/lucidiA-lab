@@ -2075,3 +2075,50 @@ def test_colab_media_worker_waits_for_cuda_vram_and_unloads_ollama_every_call(
     assert len(pipe_loads) == 1
     assert len(unload_calls) == 2
     assert len(vram_waits) == 2
+
+
+# PR #43 §2.4: Strip UI-chrome trigger phrases and inject explicit anti-chrome cues before FLUX.
+def test_pr43_flux_sanitizer_strips_browser_chrome_and_appends_anti_chrome_cues() -> None:
+    """Verify browser tab, address/URL bar, toolbar, menu, dashboard & text-label sanitization."""
+    from src.adapters._media_enrichment_planner import _compose_prompt, _sanitize_diffusion_prompt
+
+    dirty = (
+        "Glowing browser tab with address bar, URL bar, toolbar, menu bar, window title, "
+        "dashboard screen, and crisp text labels showing DevTools panel state"
+    )
+    sanitized = _sanitize_diffusion_prompt(dirty)
+    low = sanitized.lower()
+    for banned in (
+        "browser tab",
+        "address bar",
+        "url bar",
+        "toolbar",
+        "menu bar",
+        "window title",
+        "dashboard screen",
+        "text labels",
+        "devtools panel",
+    ):
+        assert banned not in low, f"Chrome trigger {banned!r} leaked into {sanitized!r}"
+    assert "optical glass prism" in low
+
+    # Composed prompt appends explicit anti-chrome cues while preserving clean topics.
+    cfg = MediaEnrichmentConfig(enabled=True, enable_keyframes=True, palette_mood="editorial_light")
+    composed = _compose_prompt(dirty, cfg, AspectProfile.LANDSCAPE_16X9, mode="backdrop")
+    for cue in (
+        "no browser chrome",
+        "no address bars",
+        "no tabs",
+        "no lettering",
+        "no typography",
+        "no glyphs",
+    ):
+        assert cue in composed.lower()
+
+    term_dirty = "A sleek terminal window displaying four syntax-highlighted CLI commands"
+    term_san = _sanitize_diffusion_prompt(term_dirty).lower()
+    assert "terminal window" not in term_san and "cli commands" not in term_san
+    assert "syntax-highlighted" not in term_san and "optical glass prism" in term_san
+
+    clean_hw = "isometric TPU silicon wafer with cobalt optical fibers"
+    assert _sanitize_diffusion_prompt(clean_hw) == clean_hw

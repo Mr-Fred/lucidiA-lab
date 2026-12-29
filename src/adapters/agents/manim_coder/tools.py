@@ -198,6 +198,84 @@ def _check_manim_harness_rules(
             "synchronize beats with stage.hold_until(clock.beat_end('<beat_id>')) "
             "and stage.hold_until(clock.total_duration)."
         )
+    # Catch architecture_dag unknown edge IDs and blank node/card labels before Manim runs.
+    issues.extend(_check_manim_dag_and_card_args(tree))
+    return issues
+
+
+# Inspect architecture_dag and feature_cards AST calls for runtime-crashing edge/label errors.
+def _check_manim_dag_and_card_args(tree: ast.AST) -> list[str]:
+    """Flag unknown `architecture_dag` edge node IDs and blank node/card string literals."""
+    issues: list[str] = []
+    # Scan all kit calls for static DAG edge mismatches and blank node/card text literals.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        callee = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if callee == "architecture_dag":
+            # Extract positional or keyword nodes/edges arguments for static validation.
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            nodes_arg = node.args[0] if len(node.args) >= 1 else kw_map.get("nodes")
+            edges_arg = node.args[1] if len(node.args) >= 2 else kw_map.get("edges")
+            if isinstance(nodes_arg, (ast.List, ast.Tuple)):
+                if not nodes_arg.elts:
+                    issues.append(
+                        f"[L{node.lineno}] architecture_dag requires at least one "
+                        "(node_id, label) tuple."
+                    )
+                # Collect literal node_id keys and reject blank node labels before Manim runs.
+                literal_ids: set[str] = set()
+                for elem in nodes_arg.elts:
+                    if not isinstance(elem, (ast.Tuple, ast.List)) or len(elem.elts) != 2:
+                        continue
+                    id_expr, lbl_expr = elem.elts
+                    if isinstance(id_expr, ast.Constant) and isinstance(id_expr.value, str):
+                        literal_ids.add(id_expr.value)
+                    if (
+                        isinstance(lbl_expr, ast.Constant)
+                        and isinstance(lbl_expr.value, str)
+                        and not lbl_expr.value.strip()
+                    ):
+                        issues.append(
+                            f"[L{lbl_expr.lineno}] architecture_dag node label must not be blank "
+                            "(safe_text requires non-blank text); pass strings.get('<key>')."
+                        )
+                # Verify every literal edge endpoint references a declared literal node_id.
+                if isinstance(edges_arg, (ast.List, ast.Tuple)):
+                    for edge in edges_arg.elts:
+                        if not isinstance(edge, (ast.Tuple, ast.List)) or len(edge.elts) != 2:
+                            continue
+                        for ep in edge.elts:
+                            if (
+                                isinstance(ep, ast.Constant)
+                                and isinstance(ep.value, str)
+                                and ep.value not in literal_ids
+                            ):
+                                issues.append(
+                                    f"[L{ep.lineno}] architecture_dag edge references unknown "
+                                    f"node {ep.value!r}; edge endpoints must match exact literal "
+                                    "node_id keys declared in nodes."
+                                )
+        elif callee == "feature_cards":
+            # Reject blank literal card titles or bodies that crash safe_text at runtime.
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            cards_arg = node.args[0] if len(node.args) >= 1 else kw_map.get("cards")
+            if isinstance(cards_arg, (ast.List, ast.Tuple)):
+                for elem in cards_arg.elts:
+                    if not isinstance(elem, (ast.Tuple, ast.List)) or len(elem.elts) != 2:
+                        continue
+                    for idx_part, part_name in ((0, "title"), (1, "body")):
+                        part = elem.elts[idx_part]
+                        if (
+                            isinstance(part, ast.Constant)
+                            and isinstance(part.value, str)
+                            and not part.value.strip()
+                        ):
+                            issues.append(
+                                f"[L{part.lineno}] feature_cards {part_name} must not be blank "
+                                "(safe_text requires non-blank text)."
+                            )
     return issues
 
 
@@ -270,6 +348,12 @@ def _build_scene_lint_hints(
             "safe_text, code_card, architecture_dag, feature_cards, barrier_split, "
             "mini_bar_chart, callout_pointer, markup_highlight, and attribution_footer."
         )
+    if any("Bad key 'attribution" in issue for issue in rpt_issues):
+        hints.append(
+            "Do NOT call strings.get('attribution_footer'): pass the literal attribution_footer "
+            "string from the prompt directly to CameraStage(..., attribution_text=...) or "
+            "attribution_footer(...)."
+        )
     if any("Bad key " in issue for issue in rpt_issues):
         hints.append(
             "Every strings.get('<key>') call (including header=strings.get('<key>')) "
@@ -279,8 +363,9 @@ def _build_scene_lint_hints(
         )
     if any("Duplicate header-vs-body" in issue or "Recycled text" in issue for issue in rpt_issues):
         hints.append(
-            "Use distinct string_keys for each beat's header and body (never reuse "
-            "Beat 1 keys in later beats or repeat the beat header inside card/DAG labels)."
+            "Use distinct string_keys for each beat's header and body, or OMIT the optional "
+            "header= argument on stage.present(...) when every key in that beat is already shown "
+            "in the body (never reuse Beat 1 keys in later beats or repeat a body key in header)."
         )
     hints.extend(_missing_symbol_hints(rpt_issues))
     if any("card title and body repeat" in issue for issue in all_issues):
@@ -345,6 +430,28 @@ def _build_scene_lint_hints(
         hints.append(
             "Synchronize Beats 1..N-1 with stage.hold_until(clock.beat_end('<beat_id>')) "
             "and finish the final beat with stage.hold_until(clock.total_duration)."
+        )
+    if "architecture_dag edge references unknown" in joined_all:
+        hints.append(
+            "In architecture_dag([(node_id, label), ...], [(src_id, dst_id), ...]), pair short "
+            "literal node_id keys like ('pool_w', strings.get('pool_w_title')) with non-blank "
+            "labels and reference those exact same literal node_id strings in edges."
+        )
+    if "Wildcard import" in joined_all:
+        hints.append(
+            "Replace wildcard imports (`from manim import *`, `from lucidia_manim_kit import *`) "
+            "with explicit named imports for every symbol you reference."
+        )
+    if "omits header=" in joined_all:
+        hints.append(
+            "Call stage.present(...) ONCE per beat (group multi-part visuals like "
+            "Group(dag, math_tex) into a single present() call) and pass "
+            "header=strings.get('<header_key>') on Beat 2+."
+        )
+    if "must not be blank" in joined_all:
+        hints.append(
+            "Every node/card label passed to architecture_dag or feature_cards must be a "
+            "non-blank localized string via strings.get('<key>') (never '')."
         )
     if aspect_issues and expected_aspect is not None:
         hints.append(

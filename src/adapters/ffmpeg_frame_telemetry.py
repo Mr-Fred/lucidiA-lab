@@ -51,15 +51,17 @@ class ContactSheetPlan:
     tile_scale: str
     sample_times: tuple[float, ...]
     beat_labels: tuple[str, ...]
+    frames_per_beat: int = 1
 
 
-# Compute uniform 2x2 or beat-midpoint Nx2 contact-sheet sampling plan (`<= 5 MB` PNG).
+# Compute uniform 2x2, 1-frame midpoint, or 2-frame early/late 2xN contact sheet (`<= 5 MB` PNG).
 def compute_contact_sheet_plan(
     alignment: AlignmentTrack,
     duration_seconds: float,
     aspect_profile: AspectProfile,
     *,
     max_tile_cols: int = 2,
+    frames_per_beat: int = 2,
 ) -> ContactSheetPlan:
     """Compute a contact-sheet sampling plan covering 100% of `alignment.beat_spans`.
 
@@ -68,12 +70,13 @@ def compute_contact_sheet_plan(
         duration_seconds: Effective rendered video duration in seconds (`> 0.0`).
         aspect_profile: Target `AspectProfile` (`LANDSCAPE_16X9` or `PORTRAIT_9X16`).
         max_tile_cols: Maximum contact-sheet columns (`>= 1`, default `2`).
+        frames_per_beat: Sampled frames per beat (`2` early/late paired rows default; `1` legacy).
 
     Returns:
         Frozen `ContactSheetPlan` with exact FFmpeg `tile=WxH`, scale, and sample times.
 
     Raises:
-        RenderError: If `duration_seconds`, `max_tile_cols`, or `aspect_profile` is invalid.
+        RenderError: If duration, columns, `frames_per_beat`, or `aspect_profile` is invalid.
     """
     if (
         isinstance(duration_seconds, bool)
@@ -83,6 +86,8 @@ def compute_contact_sheet_plan(
         raise RenderError(f"duration_seconds must be positive finite, got {duration_seconds!r}.")
     if isinstance(max_tile_cols, bool) or max_tile_cols < 1:
         raise RenderError(f"max_tile_cols must be an integer >= 1, got {max_tile_cols!r}.")
+    if isinstance(frames_per_beat, bool) or frames_per_beat not in (1, 2):
+        raise RenderError(f"frames_per_beat must be 1 or 2, got {frames_per_beat!r}.")
     _, _, default_scale, _ = resolve_manim_aspect_args(aspect_profile, preview_quality=True)
 
     # Preserve exact legacy 4-frame uniform 2x2 contact sheet when no beat_spans exist.
@@ -94,31 +99,74 @@ def compute_contact_sheet_plan(
             tile_scale=default_scale,
             sample_times=uniform_times,
             beat_labels=(),
+            frames_per_beat=1,
         )
 
-    # Sample 100% of beat midpoints strictly inside [0.04, duration - 0.08] to avoid black edges.
-    max_ts = max(0.04, duration_seconds - 0.08)
     times: list[float] = []
     labels: list[str] = []
-    for idx, span in enumerate(alignment.beat_spans):
-        midpoint = round((span.start_seconds + span.end_seconds) / 2.0, 3)
-        clamped_t = round(min(max_ts, max(0.04, midpoint)), 3)
-        times.append(clamped_t)
-        labels.append(f"B{idx + 1}:{span.beat_id}@{clamped_t:.1f}s")
+    if frames_per_beat == 1:
+        # Legacy 1-midpoint-per-beat sampling strictly inside [0.04, duration - 0.08].
+        max_ts = max(0.04, duration_seconds - 0.08)
+        for idx, span in enumerate(alignment.beat_spans):
+            midpoint = round((span.start_seconds + span.end_seconds) / 2.0, 3)
+            clamped_t = round(min(max_ts, max(0.04, midpoint)), 3)
+            times.append(clamped_t)
+            labels.append(f"B{idx + 1}:{span.beat_id}@{clamped_t:.1f}s")
+        cols = int(max_tile_cols)
+        rows = max(2, math.ceil(len(times) / cols))
+        if aspect_profile == AspectProfile.LANDSCAPE_16X9:
+            tile_scale = "640:360" if rows <= 4 else "480:270"
+        else:
+            tile_scale = "360:640" if rows <= 4 else "270:480"
+        return ContactSheetPlan(
+            use_uniform_fps=False,
+            tile_layout=f"{cols}x{rows}",
+            tile_scale=tile_scale,
+            sample_times=tuple(times),
+            beat_labels=tuple(labels),
+            frames_per_beat=1,
+        )
 
-    cols = int(max_tile_cols)
-    rows = max(2, math.ceil(len(times) / cols))
-    # Shrink tile dimensions when rows > 4 so multi-beat PNGs stay well under the 5 MB cap.
+    # Sample 2 frames per beat (25% early, 78% late) clamped to [0.08, duration - 0.12].
+    min_ts = 0.08
+    max_ts = max(min_ts, duration_seconds - 0.12)
+    n_beats = len(alignment.beat_spans)
+    for idx, span in enumerate(alignment.beat_spans):
+        start_s, end_s = float(span.start_seconds), float(span.end_seconds)
+        span_dur = max(0.0, end_s - start_s)
+        # Keep interior beat samples clear of ~0.25s crossfade overlaps when beat >= 1.2s.
+        lo = max(min_ts, start_s + (0.25 if idx > 0 and span_dur >= 1.2 else 0.08))
+        hi = min(max_ts, end_s - (0.25 if idx < n_beats - 1 and span_dur >= 1.2 else 0.12))
+        if lo > hi:
+            lo = max(min_ts, min(max_ts, start_s))
+            hi = max(lo, min(max_ts, end_s))
+        t_early = round(min(hi, max(lo, start_s + 0.25 * span_dur)), 3)
+        t_late = round(min(hi, max(lo, start_s + 0.78 * span_dur)), 3)
+        if times and t_early <= times[-1]:
+            t_early = round(min(max_ts, times[-1] + 0.02), 3)
+        if t_late <= t_early:
+            t_late = round(min(max_ts, t_early + 0.02), 3)
+        times.extend((t_early, t_late))
+        labels.extend(
+            (
+                f"B{idx + 1}_early:{span.beat_id}@{t_early:.1f}s",
+                f"B{idx + 1}_late:{span.beat_id}@{t_late:.1f}s",
+            )
+        )
+
+    # Pair each beat side-by-side on its own horizontal row (2xN) and scale smoothly for N > 6.
+    rows = n_beats
     if aspect_profile == AspectProfile.LANDSCAPE_16X9:
-        tile_scale = "640:360" if rows <= 4 else "480:270"
+        tile_scale = "640:360" if rows <= 6 else ("480:270" if rows <= 10 else "384:216")
     else:
-        tile_scale = "360:640" if rows <= 4 else "270:480"
+        tile_scale = "360:640" if rows <= 6 else ("270:480" if rows <= 10 else "216:384")
     return ContactSheetPlan(
         use_uniform_fps=False,
-        tile_layout=f"{cols}x{rows}",
+        tile_layout=f"2x{rows}",
         tile_scale=tile_scale,
         sample_times=tuple(times),
         beat_labels=tuple(labels),
+        frames_per_beat=2,
     )
 
 

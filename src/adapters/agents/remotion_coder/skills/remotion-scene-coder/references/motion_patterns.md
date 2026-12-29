@@ -6,9 +6,10 @@
 | :--- | :--- | :--- |
 | Opening hook (Beat 1) | `HeroCallout` (omit `StageFrame header`) | Spring entrance on mount; pass distinct `badge`, `title`, `subtitle` keys. |
 | Pipeline / sequence | `FlowDiagram` (pass `direction={props.direction}`) | `cueFrames` via `wordFrameInBeat` for each node index; `edges` link adjacent IDs. |
-| Before vs after / trade-off | `ComparisonSplit` | 2-item `cueFrames` staggering left warning card then right positive card. |
+| Before vs after / trade-off | `ComparisonSplit` | Consumes `BeatDurationContext` to shift focus left->right at ~48%; omit `leftTone`/`rightTone` (staying `"neutral"`) for peer option comparisons (A vs B), and set `"warning"`/`"positive"` ONLY for genuine problem-vs-fix contrasts. |
 | Feature or concept grid | `FeatureGrid` | Per-card `cueFrames` spotlighting one card at a time across the beat window. |
-| Code walkthrough | `CodeWindow` (pass `codeFontFamily={props.codeFontFamily}`) | `highlightRanges={[[1, 2], [3, 4]]}` paired with matching `cueFrames`. |
+| Code walkthrough | `CodeWindow` (pass `codeFontFamily={props.codeFontFamily}`) | `highlightRanges={[[1, 2], [3, 4]]}` (omit `cueFrames` to auto-advance via `BeatDurationContext`). |
+| Browser / CLI / code diff (even if archetype is `cards`/`code`) | `MockupFrame` (`variant="browser" \| "terminal" \| "diff"`) | Crisp vector chrome (`title={t(...)}`, `lines={[t(...), ...]}`) with `BeatDurationContext` progressive reveal (`+`/`-` diff prefixes). |
 | Quantitative comparison | `MetricBars` | Per-bar `cueFrames` triggering spring width growth; final bar highlights emerald. |
 
 ## 2. Beat-Local Cue Timing Inside `<Sequence>`
@@ -40,7 +41,7 @@ Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late
 | `Disallowed import` / `re-export` | Import only from `'react'`, `'remotion'`, or `'./kit'`. |
 | `Namespace import from 'remotion'` | Replace `import * as R from 'remotion'` with explicit named imports. |
 | `Forbidden Remotion media import` | Remove `Audio`/`IFrame`/`Img`/`OffthreadVideo`/`Video`. |
-| `Unknown kit export` | Check section 1 of `references/kit_components.md` (15 valid names). |
+| `Unknown kit export` | Check section 1 of `references/kit_components.md` (16 valid names). |
 | `Scene must export GeneratedScene` | Export `export const GeneratedScene: React.FC<SceneInputProps> = ...`. |
 | `Bad key '...'` | Replace with an exact key from prompt `string_keys` (never a `beat_id`). |
 | `Hardcoded UI string` / `Hardcoded JSX text` | Replace prose literal with `t('<key>')` (including inside `cards`/`nodes`/`bars`). |

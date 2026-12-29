@@ -1052,10 +1052,11 @@ def test_pr41_motion_lint_and_remotion_kit_runtime_contracts() -> None:
     assert res_redef["ok"] is False and res_redef["error_type"] == "LINT_FAILED"
     assert any("Do not redefine SceneInputProps" in iss for iss in res_redef["issues"])
 
-    # (d) Remotion kit invariants: 15-export lock, internal BeatDurationContext, StageFrame props.
+    # (d) Remotion kit invariants: 16-export lock, internal BeatDurationContext, StageFrame props.
     kit_dir = _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit"
     index_ts = (kit_dir / "index.ts").read_text(encoding="utf-8")
-    assert len(REMOTION_KIT_EXPORTS) == 15
+    assert len(REMOTION_KIT_EXPORTS) == 16
+    assert "MockupFrame" in REMOTION_KIT_EXPORTS and "MockupFrameProps" in index_ts
     assert "BeatDurationContext" not in index_ts and "BeatDurationProvider" not in index_ts
     stage_tsx = (kit_dir / "StageFrame.tsx").read_text(encoding="utf-8")
     assert "isOpeningBeat?: boolean;" in stage_tsx and "isClosingBeat?: boolean;" in stage_tsx
@@ -1143,3 +1144,63 @@ def test_pr41_motion_lint_rejects_missing_kit_imports_and_raw_palette() -> None:
     dup_res = check_remotion_source(dup_hdr_src, ("step_1", "step_2"))
     assert dup_res["ok"] is False
     assert any("OMIT the optional `header`" in h for h in dup_res["fix_hints"])
+
+
+# PR #43: Verify MockupFrame lint acceptance, missing-import catch, and kit primitive upgrades.
+def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
+    """Accept valid `MockupFrame` scenes, reject missing import, and verify PR #43 kit cues."""
+    valid_mockup_tsx = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { ComparisonSplit, FlowDiagram, MockupFrame, StageFrame, "
+        "createBeatClock, createStringLookup, resolvePalette } from './kit';\n"
+        "import type { SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const b1 = clock.beatWindow('b1');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} fontFamily={props.fontFamily} "
+        "header={t('b1_hdr')} progress={clock.progressAtFrame(frame)} "
+        "attributionFooter={props.attributionFooter} beatDurationInFrames={b1.durationInFrames}>\n"
+        "        <MockupFrame variant='diff' title={t('b1_win')} "
+        "lines={[t('b1_l1'), t('b1_l2')]} palette={palette} aspectProfile={props.aspectProfile} "
+        "codeFontFamily={props.codeFontFamily} />\n"
+        "        <ComparisonSplit palette={palette} aspectProfile={props.aspectProfile} "
+        "leftTitle={t('b1_l1')} leftItems={[t('b1_l2')]} leftTone='warning' "
+        "rightTitle={t('b1_l1')} rightItems={[t('b1_l2')]} rightTone='positive' />\n"
+        "        <FlowDiagram palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} nodes={[{ id: 'a', label: t('b1_l1') }, "
+        "{ id: 'b', label: t('b1_l2') }]} edges={[['a', 'b']]} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    allowed = ("b1_hdr", "b1_win", "b1_l1", "b1_l2")
+    ok_res = check_remotion_source(valid_mockup_tsx, allowed)
+    assert ok_res == {"ok": True}, f"Expected valid MockupFrame scene to pass: {ok_res}"
+
+    # Omitting MockupFrame from './kit' import must trigger motion_lint missing-import error.
+    missing_imp = valid_mockup_tsx.replace("MockupFrame, ", "")
+    bad_res = check_remotion_source(missing_imp, allowed)
+    assert bad_res["ok"] is False and bad_res["error_type"] == "LINT_FAILED"
+    assert any("MockupFrame" in iss for iss in bad_res["issues"])
+
+    # Verify ComparisonSplit neutral defaults, >= 0.72 legibility, and CodeWindow auto-advance.
+    comp_tsx = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "components.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert 'leftTone = "neutral"' in comp_tsx and 'rightTone = "neutral"' in comp_tsx
+    assert "beatDur * 0.48" in comp_tsx
+    assert "0.76" in comp_tsx
+    assert "zeroBasedOffset" in comp_tsx
+    mockup_tsx = (
+        _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "MockupFrame.tsx"
+    ).read_text(encoding="utf-8")
+    assert 'variant === "browser"' in mockup_tsx and 'variant === "terminal"' in mockup_tsx
+    assert 'variant === "diff"' in mockup_tsx

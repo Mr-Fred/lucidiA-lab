@@ -2,7 +2,7 @@
 
 Exact contract synced with `lucidia_remotion_kit/src/kit/{index.ts,tokens.ts,icons.tsx,StageFrame.tsx,components.tsx}`.
 
-## 1. All 15 Runtime Exports from `./kit`
+## 1. All 16 Runtime Exports from `./kit`
 
 | Export | Kind | Purpose |
 | :--- | :--- | :--- |
@@ -20,6 +20,7 @@ Exact contract synced with `lucidia_remotion_kit/src/kit/{index.ts,tokens.ts,ico
 | `FeatureGrid` | component | Responsive 2-column (`16:9`) or 1-column (`9:16`) card grid with cue spotlighting. |
 | `CodeWindow` | component | Dark monospace code card strictly isolated as `dir="ltr"` with line-range highlight bands. |
 | `MetricBars` | component | Animated horizontal bar chart scaled relative to the largest value. |
+| `MockupFrame` | component | Crisp vector `browser` / `terminal` / `diff` window chrome with `BeatDurationContext` progressive line reveal. |
 | `LucideGlyph` | component | Inline `<svg>` vector glyph (zero remote URLs). |
 
 ## 2. `SceneInputProps`, `BeatMediaAsset` & `BeatClock`
@@ -64,10 +65,11 @@ Import types with `import type { BeatMediaAsset, LucidiaPalette, SceneInputProps
 
 - **`StageFrame`**: `palette`, `aspectProfile`, `direction`, `fontFamily`, `header?`, `progress`, `attributionFooter`, `beatMedia?: BeatMediaAsset` (pass `beatMedia={props.mediaAssets?.["<beat_id>"]}` explicitly on every beat; also auto-resolves from `MediaAssetsContext`), `beatDurationInFrames?: number` (REQUIRED inside `<Sequence>` — pass matching `win.durationInFrames`; also feeds internal `BeatDurationContext`), `isOpeningBeat?: boolean`, `isClosingBeat?: boolean`, `transitionFrames?: number` (default `14`), `hasBottomCaption?: boolean` (default `true`), `children`.
 - **`HeroCallout`**: `palette`, `aspectProfile`, `title`, `subtitle?`, `icon?: LucideIconName` (string, e.g. `"cpu"` — NEVER `<LucideGlyph />`), `badge?`.
-- **`FlowDiagram`**: `palette`, `aspectProfile`, `nodes: readonly { id: string; label: string; icon?: LucideIconName }[]`, `edges: readonly (readonly [string, string])[]`, `cueFrames?`, `direction?`.
-- **`ComparisonSplit`**: `palette`, `aspectProfile`, `leftTitle`, `leftItems: readonly string[]`, `rightTitle`, `rightItems: readonly string[]`, `leftIcon?: LucideIconName`, `rightIcon?: LucideIconName`, `cueFrames?`.
+- **`FlowDiagram`**: `palette`, `aspectProfile`, `nodes: readonly { id: string; label: string; icon?: LucideIconName }[]`, `edges: readonly (readonly [string, string])[]`, `cueFrames?`, `direction?` (renders animated SVG data-packet pulses along connectors; mirrors cleanly on `RTL`).
+- **`ComparisonSplit`**: `palette`, `aspectProfile`, `leftTitle`, `leftItems: readonly string[]`, `rightTitle`, `rightItems: readonly string[]`, `leftIcon?: LucideIconName`, `rightIcon?: LucideIconName`, `leftTone?: "neutral" | "positive" | "warning"`, `rightTone?: "neutral" | "positive" | "warning"` (both default `"neutral"`; set explicitly only for real bad-vs-good contrasts), `cueFrames?` (auto-transitions left->right spotlight at ~48% via `BeatDurationContext`).
 - **`FeatureGrid`**: `palette`, `aspectProfile`, `cards: readonly { title: string; body: string; icon?: LucideIconName }[]`, `cueFrames?`.
-- **`CodeWindow`**: `palette`, `aspectProfile`, `codeFontFamily`, `code`, `language?`, `highlightRanges?: readonly (readonly [number, number])[]`, `cueFrames?`.
+- **`CodeWindow`**: `palette`, `aspectProfile`, `codeFontFamily`, `code`, `language?`, `highlightRanges?: readonly (readonly [number, number])[]`, `cueFrames?` (auto-advances `highlightRanges` via `BeatDurationContext` when `cueFrames` is omitted).
+- **`MockupFrame`**: `variant: "browser" | "terminal" | "diff"`, `title` (via `t("...")`), `lines: readonly string[]` (`diff` supports leading `+` / `-` prefixes), `highlightLineIndices?: readonly number[]`, `cueFrames?` (auto-distributed across 75% of beat duration via `BeatDurationContext`), `palette`, `aspectProfile`, `codeFontFamily?`.
 - **`MetricBars`**: `palette`, `aspectProfile`, `bars: readonly { label: string; value: number; unit? }[]`, `cueFrames?`.
 - **`LucideGlyph`**: `name: LucideIconName`, `color?`, `size?`, `strokeWidth?`.
 
