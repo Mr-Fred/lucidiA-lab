@@ -592,12 +592,16 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
     assert "spans[matchIdx + 1].start_seconds" in tokens_ts
     assert ": totalFrames;" in tokens_ts
 
-    # 3. components.tsx removes ghosted 0.22 / 0.25 opacities and keeps ambient motion active.
+    # 3. components.tsx + motionPresets.ts avoid ghosted 0.22 / 0.25 opacities cleanly.
     comps_ts = (_REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "components.tsx").read_text(
         encoding="utf-8"
     )
+    motion_ts = (
+        _REPO_ROOT / "lucidia_remotion_kit" / "src" / "kit" / "motionPresets.ts"
+    ).read_text(encoding="utf-8")
     assert "[0.22, 1]" not in comps_ts and "[0.25, 1]" not in comps_ts
-    assert "interpolate(enter, [0, 1], [0.62, 1])" in comps_ts
+    assert "[0.22, 1]" not in motion_ts and "[0.25, 1]" not in motion_ts
+    assert "interpolate(enter, [0, 1], [0.62, 1])" in motion_ts
 
     # 4. Longer real PCM WAV extends input_props alignment duration and tpad delta.
     long_wav = tmp_path / "long_narr.wav"
@@ -816,3 +820,48 @@ def test_pr45_remotion_renderer_injects_episode_progress_range(tmp_path: Path) -
     props_path = tmp_path / "renders" / bp.scene_id / pack.locale / "input_props.json"
     props_data = json.loads(props_path.read_text(encoding="utf-8"))
     assert props_data["episodeProgressRange"] == [0.25, 0.5]
+
+
+# PR #45 Part B.3: Verify finalize_rendered_media schedules both camera_whoosh and lock_on_ping.
+def test_pr45_finalizer_expands_whoosh_and_lock_on_ping(tmp_path: Path) -> None:
+    """Confirm beat boundaries schedule transition SFX and closing beat schedules accent SFX."""
+    from src.studio.models import BeatSpan
+
+    runner = _FakeRemotionRunner(probed_duration="12.00")
+    adapter = RemotionRendererAdapter(
+        runner=runner,
+        kit_dir=tmp_path / "kit",
+        postprod_config=AudioPostProdConfig(
+            transition_sfx_path="/tmp/camera_whoosh.wav",
+            accent_sfx_path="/tmp/lock_on_ping.wav",
+        ),
+    )
+    bp, pack, track = _make_fixtures()
+    audio_wav = tmp_path / "voice.wav"
+    audio_wav.write_bytes(b"RIFF")
+    track_3 = track.model_copy(
+        update={
+            "beat_spans": (
+                BeatSpan(beat_id="b1", start_seconds=0.0, end_seconds=4.0),
+                BeatSpan(beat_id="b2", start_seconds=4.0, end_seconds=8.0),
+                BeatSpan(beat_id="b3", start_seconds=8.0, end_seconds=12.0),
+            )
+        }
+    )
+    asyncio.run(
+        adapter.render_scene(
+            _VALID_TSX,
+            bp,
+            pack,
+            track_3,
+            str(audio_wav),
+            output_dir=str(tmp_path / "out_sfx"),
+            preview_quality=True,
+        )
+    )
+    mix_cmds = [c[0] for c in runner.calls if "amix=" in " ".join(c[0])]
+    assert mix_cmds
+    joined = " ".join(mix_cmds[-1])
+    assert "/tmp/camera_whoosh.wav" in joined
+    assert "/tmp/lock_on_ping.wav" in joined
+    assert "adelay=4000|4000" in joined and "adelay=8000|8000" in joined

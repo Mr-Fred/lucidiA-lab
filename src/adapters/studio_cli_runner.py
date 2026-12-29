@@ -32,7 +32,7 @@ from src.adapters.ffmpeg_postprod import (
     AudioPostProdConfig,
     VideoDeliveryConfig,
     synthesize_ambient_bgm_wav,
-    synthesize_transition_sfx_wav,
+    synthesize_micro_sfx_wav,
 )
 from src.adapters.manim_renderer_adapter import ManimRendererAdapter
 from src.adapters.remotion_renderer_adapter import (
@@ -225,18 +225,22 @@ def _build_default_soundscape_config(
     """Create the default ducked editorial ambient BGM + transition chime config."""
     audio_root = Path(audio_dir).resolve()
     ambient_wav = audio_root / ".bgm_ambient_v2.wav"
-    chime_wav = audio_root / ".sfx_transition_v1.wav"
+    whoosh_wav = audio_root / ".sfx_camera_whoosh_v1.wav"
+    ping_wav = audio_root / ".sfx_lock_on_ping_v1.wav"
     if not ambient_wav.is_file():
         synthesize_ambient_bgm_wav(ambient_wav, work_dir=audio_root)
-    if not chime_wav.is_file():
-        synthesize_transition_sfx_wav(chime_wav, work_dir=audio_root)
+    if not whoosh_wav.is_file():
+        synthesize_micro_sfx_wav("camera_whoosh", whoosh_wav, work_dir=audio_root)
+    if not ping_wav.is_file():
+        synthesize_micro_sfx_wav("lock_on_ping", ping_wav, work_dir=audio_root)
     return AudioPostProdConfig(
         true_peak_db=-2.8,
         bgm_path=str(ambient_wav),
         bgm_volume_db=volume_db,
         duck_threshold=0.02,
         duck_ratio=4.0,
-        transition_sfx_path=str(chime_wav),
+        transition_sfx_path=str(whoosh_wav),
+        accent_sfx_path=str(ping_wav),
     )
 
 

@@ -324,21 +324,32 @@ async def finalize_rendered_media(
         mux_audio_path = audio_path.strip()
     else:
         effective_cfg = postprod_config
+        auto_events: list[tuple[str, float]] = []
         if postprod_config.transition_sfx_path and len(alignment.beat_spans) > 1:
-            chime_events = tuple(
+            auto_events.extend(
                 (postprod_config.transition_sfx_path, max(0.0, float(span.start_seconds)))
                 for span in alignment.beat_spans[1:]
             )
+        if postprod_config.accent_sfx_path and len(alignment.beat_spans) > 1:
+            # Schedule subtle lock_on_ping on the final takeaway/hero beat boundary.
+            auto_events.append(
+                (
+                    postprod_config.accent_sfx_path,
+                    max(0.0, float(alignment.beat_spans[-1].start_seconds)),
+                )
+            )
+        if auto_events:
             effective_cfg = AudioPostProdConfig(
                 target_lufs=postprod_config.target_lufs,
                 true_peak_db=postprod_config.true_peak_db,
                 lra=postprod_config.lra,
                 bgm_path=postprod_config.bgm_path,
                 bgm_volume_db=postprod_config.bgm_volume_db,
-                sfx_events=(*postprod_config.sfx_events, *chime_events),
+                sfx_events=(*postprod_config.sfx_events, *auto_events),
                 duck_threshold=postprod_config.duck_threshold,
                 duck_ratio=postprod_config.duck_ratio,
                 transition_sfx_path=postprod_config.transition_sfx_path,
+                accent_sfx_path=postprod_config.accent_sfx_path,
             )
         needs_mix = effective_cfg.bgm_path is not None or bool(effective_cfg.sfx_events)
         if needs_mix:
