@@ -1035,8 +1035,11 @@ def test_m26_2_attribution_compaction_group_blind_spots_and_dividers(
         layout=ly,
         font_profile=en,
     )
-    footer_text = next(ch for ch in footer.children if type(ch).__name__ == "Text")
-    assert footer_text.kwargs["text"] == "Example Org • CC-BY-4.0 • developer.chrome.com"
+    footer_texts = [ch for ch in footer.children if type(ch).__name__ == "Text"]
+    assert [t.kwargs["text"] for t in footer_texts] == [
+        "Lucidia Lab",
+        "Source: Example Org • CC-BY-4.0 • developer.chrome.com",
+    ]
 
     def _frame(w: float, h: float) -> Any:
         rect = mod.RoundedRectangle(width=w, height=h).move_to([0.0, 0.0, 0.0])
@@ -2927,3 +2930,79 @@ def test_pr46_media_path_containment_symlink_and_null_byte_guards(
         assert _resolve_image_path("ok", media_assets=loaded, work_dir=ws) == ok_img.resolve()
     finally:
         set_active_workspace_context(media_assets={}, episode_progress_range=None, work_dir=None)
+
+
+# PR #49 Pillar D (Nits 4 & 6): Verify two-column Remotion-aligned footer & nested \text{} scrub.
+def test_pr49_manim_two_column_footer_and_tex_underscore_scrub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r"""Verify LTR/RTL two-column footer alignment and nested \text{...\_...} scrubbing."""
+    from lucidia_manim_kit.components import _sanitize_tex_text_underscores
+
+    # 1. Nested \text{...} scrubbing handles escaped underscores, raw underscores & inner math.
+    assert _sanitize_tex_text_underscores(r"\text{crossover\_point}") == r"\text{crossover point}"
+    assert (
+        _sanitize_tex_text_underscores(r"\text{outer \textbf{a\_b} c_d} + x_{i}")
+        == r"\text{outer \textbf{a b} c d} + x_{i}"
+    )
+    assert (
+        _sanitize_tex_text_underscores(r"\text{cost $a_1$ and \{ok\_tag\}}")
+        == r"\text{cost $a_1$ and \{ok tag\}}"
+    )
+    assert _sanitize_tex_text_underscores(r"\sum_{i=1}^{n} x_i") == r"\sum_{i=1}^{n} x_i"
+
+    # 2. dim_and_reveal_tex passes scrubbed expression to Manim MathTex cleanly.
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    ar = resolve_locale_font_profile("ar-SA")
+    captured_tex: list[str] = []
+
+    class _TexNode:
+        def __init__(self, expr: str) -> None:
+            self.width, self.height = 4.0, 0.8
+            captured_tex.append(expr)
+
+        def set_opacity(self, _op: float) -> _TexNode:
+            return self
+
+        def scale(self, _f: float) -> _TexNode:
+            return self
+
+    class _TexGroup:
+        def __init__(self, *items: Any) -> None:
+            self.children = items
+            self.width, self.height = 4.0, 1.0
+
+        def arrange(self, *_a: Any, **_kw: Any) -> _TexGroup:
+            return self
+
+        def scale(self, _f: float) -> _TexGroup:
+            return self
+
+    fake_tex_mod = types.SimpleNamespace(
+        DOWN=[0.0, -1.0, 0.0],
+        MathTex=lambda expr, **_kw: _TexNode(expr),
+        Group=_TexGroup,
+    )
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name: fake_tex_mod if name == "manim" else importlib.import_module(name),
+    )
+    dim_and_reveal_tex([r"y = \text{crossover\_point} + x_{i}"], layout=ly, font_profile=en)
+    assert captured_tex == [r"y = \text{crossover point} + x_{i}"]
+
+    # 3. Two-column footer positions Lucidia Lab left and Source right (mirrored in RTL).
+    mod = _install_geo_manim(monkeypatch)
+    ltr_footer = attribution_footer("Google Developers Blog", layout=ly, font_profile=en)
+    ltr_texts = [ch for ch in ltr_footer.children if type(ch).__name__ == "Text"]
+    assert ltr_texts[0].kwargs["text"] == "Lucidia Lab"
+    assert ltr_texts[1].kwargs["text"] == "Source: Google Developers Blog"
+    assert ltr_texts[0].pos[0] < ltr_texts[1].pos[0]
+    assert ltr_texts[0].pos[1] == pytest.approx(ltr_texts[1].pos[1], abs=1e-6)
+    assert ltr_footer._lucidia_label == "footer:CC-BY-4.0"
+
+    rtl_footer = attribution_footer("Google Developers Blog", layout=ly, font_profile=ar)
+    rtl_texts = [ch for ch in rtl_footer.children if type(ch).__name__ == "Text"]
+    assert rtl_texts[0].pos[0] > rtl_texts[1].pos[0]
+    assert mod is not None
