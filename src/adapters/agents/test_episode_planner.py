@@ -194,7 +194,7 @@ def test_episode_planner_self_repair_and_ollama_hint_isolation() -> None:
     assert plan.episode_id == "hybrid-moe-ep"
     assert len(plan.chapters) == 4
     assert len(transport.recorded_messages) == 2
-    first_user = '\n'.join(m.content for m in transport.recorded_messages[0])
+    first_user = "\n".join(m.content for m in transport.recorded_messages[0])
     assert "runtime_payload_budget=ollama_gemma4" not in first_user
     # Second turn must receive the structured +/-15% tool repair feedback.
     tool_msgs = [m.content for m in transport.recorded_messages[1] if m.role == "tool"]

@@ -247,7 +247,6 @@ def test_graceful_tool_failure_json_contracts() -> None:
     )
     assert good_bp["ok"] is True
 
-
     # Exercise episode_planner submit_episode_plan tool with invalid and valid payloads.
     ep_tool = build_submit_episode_plan_tool(brief, EpisodeConfig(target_total_seconds=180.0))
     bad_ep = ep_tool.handler("ep-1", "", "Ceramic blocks", [])

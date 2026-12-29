@@ -192,9 +192,7 @@ class ChapterBrief(BaseModel):
         """Ensure `chapter_id` is a safe lowercase slug usable for checkpoint paths."""
         cleaned = value.strip().lower()
         if _SLUG_RE.fullmatch(cleaned) is None or ".." in cleaned:
-            raise ValueError(
-                f"chapter_id must match ^[a-z0-9][a-z0-9._-]{{0,63}}$, got {value!r}."
-            )
+            raise ValueError(f"chapter_id must match ^[a-z0-9][a-z0-9._-]{{0,63}}$, got {value!r}.")
         return cleaned
 
     @field_validator("title", "source_excerpt")
@@ -240,9 +238,7 @@ class EpisodePlan(BaseModel):
         """Ensure `episode_id` is a safe lowercase filesystem slug."""
         cleaned = value.strip().lower()
         if _SLUG_RE.fullmatch(cleaned) is None or ".." in cleaned:
-            raise ValueError(
-                f"episode_id must match ^[a-z0-9][a-z0-9._-]{{0,63}}$, got {value!r}."
-            )
+            raise ValueError(f"episode_id must match ^[a-z0-9][a-z0-9._-]{{0,63}}$, got {value!r}.")
         return cleaned
 
     @field_validator("title")

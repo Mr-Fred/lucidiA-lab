@@ -448,9 +448,7 @@ class FfmpegEpisodeAssembler:
             crossfade_seconds=self._crossfade_seconds,
             ffmpeg_bin=self._ffmpeg_bin,
         )
-        stitch_res = await self._runner.run(
-            stitch_cmd, cwd=work_dir, env=env, timeout_seconds=60.0
-        )
+        stitch_res = await self._runner.run(stitch_cmd, cwd=work_dir, env=env, timeout_seconds=60.0)
         if stitch_res.returncode != 0:
             raise RenderError(f"Episode audio stitch failed: {stitch_res.stderr}")
 

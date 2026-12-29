@@ -86,9 +86,7 @@ def build_submit_episode_plan_tool(
         except ValidationError as err:
             # Translate Pydantic validation errors into compact targeted repair hints.
             errors = err.errors()
-            issues = [
-                f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in errors
-            ]
+            issues = [f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in errors]
             joined = " ".join(issues)
             hints: list[str] = []
             if "+/-15%" in joined:
@@ -99,9 +97,7 @@ def build_submit_episode_plan_tool(
                     f"falls in [{lo}s, {hi}s] (+/-15% of {config.target_total_seconds:.0f}s)."
                 )
             if "duplicate the same core topic" in joined:
-                hints.append(
-                    "Give every chapter a distinct title and sub-topic with no overlap."
-                )
+                hints.append("Give every chapter a distinct title and sub-topic with no overlap.")
             if "expected sequential index" in joined:
                 hints.append("Number chapter_index sequentially starting at 1 (1, 2, 3, ...).")
             if "key_points" in joined:
