@@ -1,114 +1,91 @@
 {
   "schema_version": "1.0",
-  "design_doc": "0013-pr46-manim-native-media-and-mixed-episodes.md",
-  "title": "PR #46 \u2014 Manim Native ImageMobject Framing & Mixed-Engine Multi-Chapter Episodes",
+  "design_doc": "0014-pr47-motion-grammar-v2-playbooks.md",
+  "title": "PR #47 \u2014 Motion Grammar v2: Calibrated Physics Tiers, Bucket B Camera Templates & Director Mood Playbooks",
   "tier": "brief",
   "summary": {
-    "total_slices": 3,
-    "total_est_loc": 840,
-    "max_slice_loc": 340,
+    "total_slices": 4,
+    "total_est_loc": 970,
+    "max_slice_loc": 320,
     "rubric_count": 5
   },
   "slices": [
     {
       "id": "S1",
       "name": "Slice 1",
-      "layer": "Kit",
-      "files_scope": "`lucidia_manim_kit/media.py`, `lucidia_manim_kit/layout.py`, `lucidia_manim_kit/stage.py`, `lucidia_manim_kit/camera_stage.py`, `lucidia_manim_kit/components.py`, `lucidia_manim_kit/__init__.py`, `lucidia_manim_kit/test_manim_kit.py`",
-      "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py",
-      "est_loc": 340,
-      "status": "passed",
-      "evidence": "exit=0 duration=1110ms sha256=9df9e3746051 | ..................................                                       [100%]",
-      "exit_code": 0,
-      "duration_ms": 1110,
-      "output_digest": "sha256:9df9e37460515e26bfc87edc7c54295abf22a0b236aeba376f7d2e406c886eec"
+      "layer": "Remotion Kit",
+      "files_scope": "`lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/MediaLayer.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `lucidia_remotion_kit/src/kit/MockupFrame.tsx`, `lucidia_remotion_kit/src/kit/index.ts`, `src/studio/test_remotion_linter.py`",
+      "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py",
+      "est_loc": 290,
+      "status": "pending",
+      "evidence": ""
     },
     {
       "id": "S2",
       "name": "Slice 2",
-      "layer": "Adapter",
-      "files_scope": "`src/adapters/manim_renderer_adapter.py`, `src/adapters/_enriching_renderer_adapter.py`, `src/studio/scene_linter.py`, `src/studio/scene_stage_lint.py`, `src/studio/scene_contract_lint.py`, `src/studio/scene_richness_lint.py`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/live_kit_signatures.md`, `src/adapters/agents/manim_coder/skills/manim-scene-coder/references/spatial_composition.md`, `src/adapters/test_studio_media_enricher.py`, `src/studio/test_studio_core.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py src/studio/test_studio_core.py",
-      "est_loc": 320,
-      "status": "passed",
-      "evidence": "exit=0 duration=5750ms sha256=748b3c089a46 | ....................................................................     [100%]",
-      "exit_code": 0,
-      "duration_ms": 5750,
-      "output_digest": "sha256:748b3c089a4607f9616da4c5f6e3e422cc98adec556ec469f2f5b24bc00ff91d"
+      "layer": "Audio SFX",
+      "files_scope": "`src/adapters/_micro_sfx.py`, `src/adapters/ffmpeg_postprod.py`, `src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/test_ffmpeg_postprod.py`",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py src/adapters/test_episode_assembler.py",
+      "est_loc": 150,
+      "status": "pending",
+      "evidence": ""
     },
     {
       "id": "S3",
       "name": "Slice 3",
-      "layer": "Episode",
-      "files_scope": "`src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/studio_cli_runner.py`, `src/adapters/agents/episode_planner/prompt.md`, `src/adapters/test_episode_assembler.py`, `src/adapters/test_episode_orchestrator.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py",
-      "est_loc": 180,
-      "status": "passed",
-      "evidence": "exit=0 duration=5447ms sha256=0f676cc4634a | ........                                                                 [100%]",
-      "exit_code": 0,
-      "duration_ms": 5447,
-      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
+      "layer": "Bucket B & Planner",
+      "files_scope": "`src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_grammar_v2.json`, `src/studio/models.py`, `src/adapters/_motion_grammar_catalog.py`, `src/adapters/_media_enrichment_planner.py`, `src/adapters/agents/blueprint_architect/tools.py`, `src/adapters/test_studio_media_enricher.py`",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/studio/test_studio_core.py",
+      "est_loc": 320,
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "S4",
+      "name": "Slice 4",
+      "layer": "Playbooks & Schema Gate",
+      "files_scope": "`src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_catalog.md`, `src/adapters/agents/blueprint_architect/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/kit_components.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_studio_agents.py`",
+      "verification_command": ".venv/bin/pytest -q src/adapters/agents/test_studio_agents.py",
+      "est_loc": 210,
+      "status": "pending",
+      "evidence": ""
     }
   ],
   "rubric": [
     {
       "id": "R1",
-      "criterion": "Negative security control: media path containment rejects traversal, symlinks, outside dict entries, and null bytes.",
-      "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py -k test_pr46_media_path_containment_symlink_and_null_byte_guards",
-      "status": "passed",
-      "evidence": "exit=0 duration=709ms sha256=920e42254833 | .                                                                        [100%]",
-      "exit_code": 0,
-      "duration_ms": 709,
-      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
+      "criterion": "Calibrated physics tiers (60/14/1, 170/26/1, 300/30/1; 150/22/1 75ms cascade) and all 5 QA safety guardrails verified with zero Math.sin and 16 locked runtime exports.",
+      "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py -k test_pr47_motion_grammar_v2_physics_and_safety_guardrails",
+      "status": "pending",
+      "evidence": ""
     },
     {
       "id": "R2",
-      "criterion": "Negative security control: Manim staging rejects symlinks and pre-mkdir traversal; AST detection ignores comments/docstrings.",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py -k test_pr46_manim_media_security_symlinks_ast_detection_and_pre_mkdir",
-      "status": "passed",
-      "evidence": "exit=0 duration=2650ms sha256=920e42254833 | .                                                                        [100%]",
-      "exit_code": 0,
-      "duration_ms": 2650,
-      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
+      "criterion": "chapter_riser_subbass (30->80Hz + 120Hz harmonic, 1.8s, clamped <= -15 dBFS) and v2 SFX aliases synthesize deterministically and reject path escapes / invalid kinds.",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py -k test_pr47_chapter_riser_subbass_and_sfx_aliases",
+      "status": "pending",
+      "evidence": ""
     },
     {
       "id": "R3",
-      "criterion": "Mixed-engine episode assembly normalizes 30fps Manim + 60fps Remotion chapters to 60fps bt709 before xfade.",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_episode_assembler.py src/adapters/test_episode_orchestrator.py",
-      "status": "passed",
-      "evidence": "exit=0 duration=5362ms sha256=0f676cc4634a | ........                                                                 [100%]",
-      "exit_code": 0,
-      "duration_ms": 5362,
-      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
+      "criterion": "Bucket B broll_preset_id lookup interpolates safely without format-string injection and sanitizes UI chrome/text before FLUX.",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py -k test_pr47_broll_preset_lookup_sanitization_and_negative_controls",
+      "status": "pending",
+      "evidence": ""
     },
     {
       "id": "R4",
-      "criterion": "Protected invariant: REMOTION_KIT_EXPORTS stays locked at 16 runtime exports.",
-      "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py",
-      "status": "passed",
-      "evidence": "exit=0 duration=747ms sha256=0f676cc4634a | ........                                                                 [100%]",
-      "exit_code": 0,
-      "duration_ms": 747,
-      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
+      "criterion": "Cross-language schema validation: motion_grammar_v2.json loads 3 tiers, 13 Bucket B templates, 5 playbooks; all Bucket A IDs exist in motionPresets.ts and all paired_sfx_ids exist in ffmpeg_postprod.py.",
+      "verification_command": ".venv/bin/pytest -q src/adapters/agents/test_studio_agents.py -k test_pr47_motion_grammar_v2_cross_language_schema_contract",
+      "status": "pending",
+      "evidence": ""
     },
     {
       "id": "R5",
-      "criterion": "Protected invariant: lucidia_manim_kit keeps zero top-level manim imports (Cairo-free CI).",
-      "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py -k test_m1_kit_lazy_manim_imports_and_banned_exports",
-      "status": "passed",
-      "evidence": "exit=0 duration=836ms sha256=920e42254833 | .                                                                        [100%]",
-      "exit_code": 0,
-      "duration_ms": 836,
-      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
+      "criterion": "Protected invariants: REMOTION_KIT_EXPORTS locked at 16 and hb arch-check --strict passes (< 1000 LOC kill-switch).",
+      "verification_command": "hb arch-check --strict .",
+      "status": "pending",
+      "evidence": ""
     }
-  ],
-  "last_verified_at": "2026-12-29T10:36:28Z",
-  "verification_summary": {
-    "passed": true,
-    "executed": 8,
-    "passed_count": 8,
-    "failed_count": 0,
-    "skipped_count": 0,
-    "verified_at": "2026-12-29T10:36:28Z"
-  }
+  ]
 }
