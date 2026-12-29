@@ -466,8 +466,8 @@ def _build_dag_arrow(
 
 # Left-to-right (16:9) or top-to-bottom (9:16) node-and-arrow DAG layout builder.
 def architecture_dag(
-    nodes: Sequence[tuple[str, str]],
-    edges: Sequence[tuple[str, str]] | None = None,
+    nodes: Sequence[tuple[str, str] | str],
+    edges: Sequence[tuple[str | int, str | int]] | None = None,
     *,
     layout: CanvasLayout,
     font_profile: LocaleFontProfile,

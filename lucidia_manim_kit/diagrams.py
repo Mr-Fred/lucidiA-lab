@@ -133,7 +133,7 @@ def markup_highlight(
         safe_markup,
         font=font_profile.font_family,
         font_size=float(font_size),
-        color=pal.text_primary,
+        color=color or pal.text_primary,
     )
     return _fit_to_safe_zone(mob, layout, max_width_ratio=max_width_ratio)
 
