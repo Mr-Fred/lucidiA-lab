@@ -618,3 +618,57 @@ def test_video_delivery_burn_captions_and_mobile_data_saver_mux(tmp_path: Path) 
         ren.render_scene(_CLEAN_MANIM_CODE, bp_169, _make_pack("en-US"), align, str(audio_file))
     )
     assert not manim_cfg.exists()
+
+
+# PR #45 Part B.3: Verify procedural Micro-SFX presets (whoosh, tick, ping) and pure default config.
+def test_pr45_synthesize_micro_sfx_wav_presets_and_pure_config(tmp_path: Path) -> None:
+    """Confirm Micro-SFX WAV presets meet duration, stereo, peak dBFS, and containment rules."""
+    import math
+    import struct
+    import wave
+
+    from src.adapters.ffmpeg_postprod import synthesize_micro_sfx_wav
+
+    # Default AudioPostProdConfig() must stay strictly pure (no implicit BGM or SFX paths).
+    pure_cfg = AudioPostProdConfig()
+    assert pure_cfg.bgm_path is None
+    assert pure_cfg.sfx_events == ()
+    assert pure_cfg.transition_sfx_path is None
+    assert pure_cfg.accent_sfx_path is None
+
+    expected_specs = {
+        "camera_whoosh": (0.28, -20.0),
+        "ui_tick": (0.045, -22.0),
+        "lock_on_ping": (0.35, -18.0),
+    }
+    for kind, (exp_dur, exp_dbfs) in expected_specs.items():
+        out_wav = tmp_path / f"{kind}.wav"
+        written = synthesize_micro_sfx_wav(
+            kind,  # type: ignore[arg-type]
+            out_wav,
+            sample_rate=24000,
+            work_dir=tmp_path,
+        )
+        assert written == out_wav.resolve() and written.is_file()
+        with wave.open(str(written), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == 24000
+            assert wf.getnframes() == round(exp_dur * 24000)
+            raw = wf.readframes(wf.getnframes())
+        samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+        peak_norm = max(abs(s) for s in samples) / 32767.0
+        assert peak_norm > 0.01
+        peak_dbfs = 20.0 * math.log10(peak_norm)
+        # Peak level stays strictly within +/-0.6 dB of the preset ceiling.
+        assert abs(peak_dbfs - exp_dbfs) <= 0.6, f"{kind}: peak {peak_dbfs:.2f} vs {exp_dbfs}"
+
+    # Invalid preset names, bad sample rates, blank accent paths, and work_dir escapes fail closed.
+    with pytest.raises(RenderError):
+        synthesize_micro_sfx_wav("laser_zap", tmp_path / "bad.wav", work_dir=tmp_path)  # type: ignore[arg-type]
+    with pytest.raises(RenderError):
+        synthesize_micro_sfx_wav("ui_tick", tmp_path / "bad_sr.wav", sample_rate=4000)
+    with pytest.raises(RenderError):
+        synthesize_micro_sfx_wav("camera_whoosh", tmp_path.parent / "escape.wav", work_dir=tmp_path)
+    with pytest.raises(RenderError):
+        AudioPostProdConfig(accent_sfx_path="   ")

@@ -7,6 +7,7 @@ import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { activeIndexForFrame, computeBeatStagger } from "./components";
 import { BeatDurationContext, MediaAssetsContext } from "./MediaLayer";
+import { ChoreographyPreset, resolveCascadeEntry } from "./motionPresets";
 import { AspectProfile, LucidiaPalette } from "./tokens";
 
 /** Presentation chrome variant supported by `MockupFrame`. */
@@ -22,6 +23,8 @@ export interface MockupFrameProps {
   readonly palette: LucidiaPalette;
   readonly aspectProfile: AspectProfile;
   readonly codeFontFamily?: string;
+  readonly choreography?: ChoreographyPreset;
+  readonly children?: React.ReactNode;
 }
 
 /** Crisp vector browser, terminal, or code-diff frame with BeatDurationContext line reveal. */
@@ -34,13 +37,18 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
   palette,
   aspectProfile,
   codeFontFamily,
+  choreography,
+  children,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
   const mediaCtx = React.useContext(MediaAssetsContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   const enter = spring({ frame, fps, config: { damping: 18, stiffness: 130 } });
+  const cascade = choreography
+    ? resolveCascadeEntry({ frame, fps, index: 0, cueFrame: 0, choreography })
+    : undefined;
 
   const safeLines = lines ?? [];
   const defaultStagger = computeBeatStagger(fps, beatDurCtx ?? compDuration, safeLines.length);
@@ -95,8 +103,9 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
         border: `2px solid ${chromeBorder}`,
         boxShadow: "0 18px 44px rgba(15, 23, 42, 0.14)",
         overflow: "hidden",
-        opacity: enter,
-        transform: `translateY(${interpolate(enter, [0, 1], [16, 0])}px)`,
+        opacity: cascade ? cascade.opacity : enter,
+        transform: `translateY(${cascade ? cascade.translateY : interpolate(enter, [0, 1], [16, 0])}px)`,
+        clipPath: cascade?.clipPath,
       }}
     >
       {/* Crisp vector window chrome bar (traffic lights + URL/prompt/filename pill) */}
@@ -174,12 +183,12 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
               whiteSpace: "nowrap",
             }}
           >
-            {title}
+            {title || ""}
           </span>
         </div>
       </div>
 
-      {/* Progressive BeatDurationContext body rows with variant-specific accents */}
+      {/* Progressive BeatDurationContext body rows (or graceful children fallback) */}
       <div
         style={{
           display: "flex",
@@ -192,7 +201,7 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
           color: bodyColor,
         }}
       >
-        {safeLines.map((rawLine, idx) => {
+        {safeLines.length === 0 && children ? children : safeLines.map((rawLine, idx) => {
           // Spring-reveal each body row smoothly in step with its beat-local cue frame.
           const lineCue = effectiveCues[idx] ?? idx * defaultStagger;
           const lineEnter = spring({

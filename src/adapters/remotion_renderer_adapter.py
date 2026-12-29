@@ -182,6 +182,7 @@ class RemotionRendererAdapter:
         postprod_config: AudioPostProdConfig | None = None,
         delivery_config: VideoDeliveryConfig | None = None,
         skip_final_master: bool = False,
+        episode_progress_range: tuple[float, float] | None = None,
     ) -> None:
         """Initialize the sandboxed Remotion + FFmpeg renderer adapter.
 
@@ -240,6 +241,21 @@ class RemotionRendererAdapter:
         self._postprod_config = postprod_config or AudioPostProdConfig()
         self._delivery_config = delivery_config or VideoDeliveryConfig()
         self._skip_final_master = bool(skip_final_master)
+        # Validate optional episode-wide [start, end] progress bar range strictly inside [0, 1].
+        self._episode_progress_range: tuple[float, float] | None = None
+        if episode_progress_range is not None:
+            lo, hi = episode_progress_range
+            if (
+                isinstance(lo, bool)
+                or isinstance(hi, bool)
+                or not (math.isfinite(lo) and math.isfinite(hi))
+                or not (0.0 <= float(lo) < float(hi) <= 1.0)
+            ):
+                raise RenderError(
+                    "episode_progress_range must satisfy 0 <= start < end <= 1, "
+                    f"got {episode_progress_range!r}."
+                )
+            self._episode_progress_range = (round(float(lo), 6), round(float(hi), 6))
 
     async def render_scene(
         self,
@@ -345,6 +361,8 @@ class RemotionRendererAdapter:
         # Inject native Track B media asset descriptors only when present.
         if media_assets:
             props_payload["mediaAssets"] = {str(k): dict(v) for k, v in media_assets.items()}
+        if self._episode_progress_range is not None:
+            props_payload["episodeProgressRange"] = list(self._episode_progress_range)
         props_path = atomic_write_text(
             work_dir / "input_props.json",
             work_dir,

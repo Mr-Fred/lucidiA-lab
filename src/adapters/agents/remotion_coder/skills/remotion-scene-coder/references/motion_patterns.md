@@ -27,6 +27,12 @@ const cue2 = Math.max(cue1 + 12, Math.round(b2.durationInFrames * 0.6));
 
 Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late beats would wait past the end of the sequence or appear already finished. Keep `ComparisonSplit` second-column cues tightly staggered (`<= Math.round(props.fps * 0.6)`), never write `Math.sin` / `Math.cos` ambient wobble, and use `clock.progressAtFrame(frame)` computed **outside** `<Sequence>` for the monotonic `<StageFrame progress={progress}>` bar.
 
+## 2.5 Motion Grammar v1 Presets (Optional Props & Smart Defaults)
+
+- **`StageFrame` `cameraMove`:** `"depth_zoom_push"` (default Beat 1), `"spatial_pan_left"` (default Beats `2..N`), `"spatial_pan_right"`, `"isometric_tilt_3d"` (architecture/hardware/metrics), `"parallax_drift"` (calm takeaways).
+- **`StageFrame` `atmosphere`:** `"glass_bokeh_particles"` (default `STUDIO_DARK`), `"editorial_paper_grain"` (default `EDITORIAL_LIGHT`), `"circuit_grid_parallax"` (systems/hardware).
+- **Component `spotlightStyle` & `choreography`:** `"bracket_lock_on"` (default on `STUDIO_DARK` for `FlowDiagram`/`ComparisonSplit`/`FeatureGrid`), `"glow"` (default `EDITORIAL_LIGHT`), `"spring_cascade"`, `"clip_mask_wipe"` (`CodeWindow`/`MockupFrame`), and `MetricBars` `animateNumbers={true}` (`metric_roll_up`). Runtime kit exports remain strictly locked at 16.
+
 ## 3. Dual-Aspect (`16:9` / `9:16`) & RTL Rules
 
 - **Safe Margins:** Always wrap every beat inside `<StageFrame>` — it automatically insets the progress bar and CC-BY-4.0 footer above Shorts bottom UI chrome in `PORTRAIT_9X16` and inside Gate A's 4% border margin in `LANDSCAPE_16X9`.

@@ -1204,3 +1204,37 @@ def test_pr43_mockup_frame_lint_and_kit_primitives() -> None:
     ).read_text(encoding="utf-8")
     assert 'variant === "browser"' in mockup_tsx and 'variant === "terminal"' in mockup_tsx
     assert 'variant === "diff"' in mockup_tsx
+
+
+# PR #45: Allow valid TypeScript inline `import { ..., type SceneInputProps } from './kit'`.
+def test_pr45_motion_lint_allows_inline_type_scene_input_props_import() -> None:
+    """Inline `type SceneInputProps` import specifier must not trigger local-redefinition lint."""
+    from src.adapters.agents.remotion_coder.motion_lint import lint_remotion_motion
+
+    inline_type_tsx = (
+        "import React from 'react';\n"
+        "import { Sequence, useCurrentFrame } from 'remotion';\n"
+        "import { HeroCallout, StageFrame, createBeatClock, createStringLookup, "
+        "resolvePalette, type SceneInputProps } from './kit';\n"
+        "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const palette = resolvePalette(props.palette);\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  const clock = createBeatClock(props.alignment, props.fps);\n"
+        "  const b1 = clock.beatWindow('b1_intro_hook');\n"
+        "  return (\n"
+        "    <Sequence from={b1.from} durationInFrames={b1.durationInFrames}>\n"
+        "      <StageFrame palette={palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} progress={clock.progressAtFrame(frame)} "
+        "attributionFooter={props.attributionFooter} beatDurationInFrames={b1.durationInFrames} "
+        "isOpeningBeat={true}>\n"
+        "        <HeroCallout palette={palette} aspectProfile={props.aspectProfile} "
+        "title={t('k1')} />\n"
+        "      </StageFrame>\n"
+        "    </Sequence>\n"
+        "  );\n"
+        "};\n"
+    )
+    res = lint_remotion_motion(inline_type_tsx)
+    issues = res.issues
+    assert not any("Do not redefine SceneInputProps" in item for item in issues)

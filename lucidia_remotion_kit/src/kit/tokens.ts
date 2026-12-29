@@ -169,6 +169,7 @@ export interface SceneInputProps {
   readonly alignment: AlignmentTrack;
   readonly fps: number;
   readonly mediaAssets?: Readonly<Record<string, BeatMediaAsset>>;
+  readonly episodeProgressRange?: readonly [number, number];
 }
 
 /** Frame-converted timing helpers for synchronizing Remotion choreography to audio. */

@@ -273,3 +273,18 @@ def test_cli_episode_mode_flags_and_dry_run_execution(tmp_path: Path) -> None:
     manifest = EpisodeManifest.model_validate_json(manifest_file.read_text(encoding="utf-8"))
     assert len(manifest.chapters) == 4
     assert manifest.duration_seconds == pytest.approx(240.0)
+
+
+# PR #45 Part A: Verify contiguous [0.0..1.0] episode progress ranges across all chapters.
+def test_pr45_compute_episode_progress_range_sweeps_zero_to_one() -> None:
+    """Confirm per-chapter progress ranges tile `[0.0, 1.0]` seamlessly without resets."""
+    from src.adapters.episode_orchestrator import compute_episode_progress_range
+
+    plan = _make_plan()
+    # Compute ranges across all 4 chapters and assert exact contiguous boundary tiling.
+    ranges = [compute_episode_progress_range(plan, ch) for ch in plan.chapters]
+    assert ranges[0][0] == pytest.approx(0.0)
+    assert ranges[-1][1] == pytest.approx(1.0)
+    for idx in range(len(ranges) - 1):
+        assert ranges[idx][1] == pytest.approx(ranges[idx + 1][0])
+        assert ranges[idx][1] > ranges[idx][0]

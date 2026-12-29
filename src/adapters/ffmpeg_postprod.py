@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
+from src.adapters._micro_sfx import MicroSfxKind, synthesize_micro_sfx_wav
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
 
@@ -127,6 +128,7 @@ class AudioPostProdConfig:
     duck_threshold: float = 0.03
     duck_ratio: float = 4.0
     transition_sfx_path: str | None = None
+    accent_sfx_path: str | None = None
 
     def __post_init__(self) -> None:
         """Validate loudness targets, sidechain ducking ratios, and optional asset paths.
@@ -152,6 +154,9 @@ class AudioPostProdConfig:
         )
         if self.transition_sfx_path is not None and not cleaned_trans:
             raise RenderError("transition_sfx_path must not be blank when provided.")
+        cleaned_accent = None if self.accent_sfx_path is None else self.accent_sfx_path.strip()
+        if self.accent_sfx_path is not None and not cleaned_accent:
+            raise RenderError("accent_sfx_path must not be blank when provided.")
         cleaned_sfx: list[tuple[str, float]] = []
         for sfx_path, delay_s in self.sfx_events:
             cleaned_path = str(sfx_path).strip()
@@ -168,6 +173,7 @@ class AudioPostProdConfig:
             "duck_threshold": thresh,
             "duck_ratio": ratio,
             "transition_sfx_path": cleaned_trans,
+            "accent_sfx_path": cleaned_accent,
         }
         for attr, val in updates.items():
             object.__setattr__(self, attr, val)
@@ -767,6 +773,7 @@ def build_video_encoding_args(config: VideoDeliveryConfig | None = None) -> list
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "AudioPostProdConfig",
+    "MicroSfxKind",
     "PostProdRunner",
     "VideoDeliveryConfig",
     "build_burn_captions_filter",
@@ -776,5 +783,6 @@ __all__ = [
     "parse_loudnorm_stats",
     "postprocess_audio",
     "synthesize_ambient_bgm_wav",
+    "synthesize_micro_sfx_wav",
     "synthesize_transition_sfx_wav",
 ]

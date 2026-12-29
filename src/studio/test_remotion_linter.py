@@ -310,14 +310,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "api_gateway_node" not in joined
     assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
 
-    # Verify all 12 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    # Verify all 14 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
     kit_root = _REPO_ROOT / "lucidia_remotion_kit"
     ts_files = sorted(
         p
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 12
+    assert len(ts_files) == 14
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
@@ -345,6 +345,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "<circle" in comps_ts and "packetX" in comps_ts
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
     assert "bottomChromeOffset" in stage_ts
+    assert "cameraMove?: CameraMovePreset;" in stage_ts
+    assert "atmosphere?: AtmospherePreset;" in stage_ts
+    motion_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
+    ambient_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
+    assert "Math.sin(" not in motion_ts and "Math.sin(" not in ambient_ts
+    assert "spotlightStyle?: SpotlightStyle;" in comps_ts
+    assert "animateNumbers?: boolean;" in comps_ts
+    assert "AmbientBackdrop" not in index_ts and "CornerBrackets" not in index_ts
     pkg_json = (kit_root / "package.json").read_text(encoding="utf-8")
     design_md = (
         _REPO_ROOT / "docs" / "designs" / "0011-phase3-remotion-motion-engine.md"
@@ -467,3 +475,29 @@ def test_remotion_beat_media_prop_allowed_while_media_imports_stay_blocked() -> 
         issues = lint_remotion_source(bad_media_tsx, allowed_string_keys=())
         assert any(f"Forbidden Remotion media import {media_sym!r}" in msg for msg in issues)
         assert not lint_scene_candidate(bad_media_tsx, VisualStyle.REMOTION_MOTION).passed
+
+
+# PR #45: Catch inverted <StageFrame><Sequence> nesting and misplaced child header= props.
+def test_pr45_linter_rejects_inverted_stageframe_nesting_and_child_header_prop() -> None:
+    """Reject <Sequence> nested inside <StageFrame> and header= props on child kit components."""
+    bad_tsx = (
+        "import React from 'react';\n"
+        "import { Sequence } from 'remotion';\n"
+        "import { FeatureGrid, StageFrame, createStringLookup } from './kit';\n"
+        "export const GeneratedScene = (props: any) => {\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  return (\n"
+        "    <StageFrame palette={props.palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} progress={0.5} attributionFooter={props.attributionFooter}>\n"
+        "      <Sequence from={0} durationInFrames={60}>\n"
+        "        <FeatureGrid palette={props.palette} aspectProfile={props.aspectProfile} "
+        "header={t('h1')} cards={[{ title: t('c1'), body: t('b1') }]} />\n"
+        "      </Sequence>\n"
+        "    </StageFrame>\n"
+        "  );\n"
+        "};\n"
+    )
+    issues = lint_remotion_source(bad_tsx, allowed_string_keys=("h1", "c1", "b1"))
+    joined = "\n".join(issues)
+    assert "Inverted nesting: wrap <StageFrame> INSIDE <Sequence" in joined
+    assert "<FeatureGrid> does not accept a 'header' prop" in joined

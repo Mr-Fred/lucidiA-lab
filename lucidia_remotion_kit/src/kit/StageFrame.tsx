@@ -6,6 +6,14 @@
 
 import React from "react";
 import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
+import { AmbientBackdrop } from "./AmbientBackdrop";
+import {
+  AtmospherePreset,
+  CameraMovePreset,
+  defaultAtmosphereForPalette,
+  normalizeCameraMove,
+  resolveCameraTransform,
+} from "./motionPresets";
 import {
   BackdropMediaLayer,
   BeatDurationProvider,
@@ -38,6 +46,8 @@ export interface StageFrameProps {
   readonly isClosingBeat?: boolean;
   readonly transitionFrames?: number;
   readonly hasBottomCaption?: boolean;
+  readonly cameraMove?: CameraMovePreset;
+  readonly atmosphere?: AtmospherePreset;
   readonly children: React.ReactNode;
 }
 
@@ -58,15 +68,37 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   isClosingBeat: explicitClosingBeat,
   transitionFrames = 14,
   hasBottomCaption = true,
+  cameraMove,
+  atmosphere,
   children,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const mediaCtx = React.useContext(MediaAssetsContext);
-  const safe = SAFE_ZONES[aspectProfile];
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  // Fall back to canvas dimensions if an LLM passes undefined or shorthand aspectProfile.
+  const resolvedAspect: AspectProfile =
+    aspectProfile === "PORTRAIT_9X16" || aspectProfile === "LANDSCAPE_16X9"
+      ? aspectProfile
+      : height > width
+        ? "PORTRAIT_9X16"
+        : "LANDSCAPE_16X9";
+  const safe = SAFE_ZONES[resolvedAspect];
+  const isPortrait = resolvedAspect === "PORTRAIT_9X16";
   // Clamp normalized progress so bar width never overflows or reverses.
-  const clampedProgress = Math.min(1, Math.max(0, progress));
+  const clampedProgress = Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
+  // Map chapter-local progress [0..1] into episode-wide [start, end] when rendering episodes.
+  const epRange = mediaCtx.episodeProgressRange;
+  const hasValidEpRange =
+    Array.isArray(epRange) &&
+    epRange.length === 2 &&
+    Number.isFinite(epRange[0]) &&
+    Number.isFinite(epRange[1]) &&
+    epRange[0] >= 0 &&
+    epRange[1] <= 1 &&
+    epRange[1] > epRange[0];
+  const barProgress = hasValidEpRange
+    ? Math.min(1, Math.max(0, epRange[0] + clampedProgress * (epRange[1] - epRange[0])))
+    : clampedProgress;
   // Resolve explicit or context-matched media asset and beat-local duration together.
   const resolved = resolveBeatMediaAndDuration(
     beatMedia,
@@ -75,7 +107,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
     mediaCtx,
   );
   const activeMedia = resolved.asset;
-  const beatDur = Math.max(1, resolved.durationInFrames ?? compDuration);
+  const rawBeatDur = resolved.durationInFrames ?? compDuration;
+  const beatDur = Number.isFinite(rawBeatDur) && rawBeatDur > 0 ? Math.max(1, rawBeatDur) : Math.max(1, compDuration);
 
   // Guard opening & closing beats against fading dark palettes into blackdetect frames.
   const totalFrames = Math.max(1, mediaCtx.clock?.totalFrames ?? compDuration);
@@ -84,22 +117,23 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   // Explicit opening/closing overrides keep fades exact even when progress is constant.
   const isOpeningBeat = explicitOpeningBeat ?? seqStart <= 1;
   const isClosingBeat = explicitClosingBeat ?? seqStart + beatDur >= totalFrames - 1;
-  // Scale crossfade duration with fps so 15fps draft previews match beatWindow overlap.
-  const scaledTf = Math.max(2, Math.round((transitionFrames / 60) * fps));
-  const tf = Math.max(1, Math.min(scaledTf, Math.max(1, Math.floor(beatDur / 3))));
-  const fadeIn = isOpeningBeat
-    ? 1
-    : interpolate(frame, [0, tf], [0, 1], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      });
-  const fadeOut = isClosingBeat
-    ? 1
-    : interpolate(frame, [Math.max(0, beatDur - tf), beatDur], [1, 0], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      });
-  const contentOpacity = beatDur <= 2 ? 1 : Math.min(fadeIn, fadeOut);
+  // Scale transition duration with fps and resolve Motion Grammar camera & atmosphere defaults.
+  const safeTfProp = Number.isFinite(transitionFrames) && transitionFrames > 0 ? transitionFrames : 14;
+  const scaledTf = Math.max(2, Math.round((safeTfProp / 60) * fps));
+  const resolvedCameraMove: CameraMovePreset = normalizeCameraMove(cameraMove, isOpeningBeat);
+  const resolvedAtmosphere: AtmospherePreset =
+    atmosphere ?? defaultAtmosphereForPalette(palette);
+  const cam = resolveCameraTransform({
+    preset: resolvedCameraMove,
+    frame,
+    fps,
+    beatDurationInFrames: beatDur,
+    transitionFrames: scaledTf,
+    isOpeningBeat,
+    isClosingBeat,
+    direction,
+  });
+  const contentOpacity = cam.opacity;
 
   // Lift progress bar & footer inside Gate A's 4% safe margin (and clear Shorts UI in 9:16).
   const bottomChromeOffset = isPortrait
@@ -144,7 +178,14 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           />
         ) : null}
 
-        {/* Safe-zone content container keeping visuals clear of header, captions, and footer */}
+        {/* Studio atmosphere layer (bokeh particles, circuit grid, or editorial paper grain) */}
+        <AmbientBackdrop
+          preset={resolvedAtmosphere}
+          palette={palette}
+          parallaxOffsetX={cam.backdropOffsetX}
+        />
+
+        {/* Safe-zone content container carrying spatial camera transform clear of outer chrome */}
         <div
           style={{
             position: "absolute",
@@ -158,6 +199,11 @@ export const StageFrame: React.FC<StageFrameProps> = ({
             paddingBottom: contentBottomPadding,
             boxSizing: "border-box",
             gap: isPortrait ? 28 : 24,
+            transform: cam.transform,
+            transformOrigin: "center center",
+            filter: cam.depthShadow
+              ? "drop-shadow(0 22px 42px rgba(15, 23, 42, 0.24))"
+              : undefined,
           }}
         >
           {header ? (
@@ -233,7 +279,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 <SplitMediaPanel
                   asset={activeMedia}
                   palette={palette}
-                  aspectProfile={aspectProfile}
+                  aspectProfile={resolvedAspect}
                   direction={direction}
                   beatDurationInFrames={beatDur}
                 />
@@ -286,7 +332,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
       >
         <div
           style={{
-            width: `${clampedProgress * 100}%`,
+            width: `${barProgress * 100}%`,
             height: "100%",
             backgroundColor: palette.accent_primary,
           }}

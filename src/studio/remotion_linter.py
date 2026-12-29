@@ -108,6 +108,11 @@ _GLYPH_NAME_RE = re.compile(
 )
 _STAGE_OPEN_RE = re.compile(r"<StageFrame\b")
 _HEADER_ATTR_RE = re.compile(r"\bheader\s*=\s*\{")
+_SEQ_TAG_RE = re.compile(r"<Sequence\b")
+_CHILD_HEADER_PROP_RE = re.compile(
+    r"<(?P<comp>HeroCallout|FlowDiagram|ComparisonSplit|FeatureGrid|CodeWindow|MetricBars|MockupFrame)\b"
+    r"[^<>]*\bheader\s*="
+)
 
 
 # Convert 0-based character offset to 1-based line number.
@@ -451,6 +456,16 @@ def _check_stage_frame_duplication(cleaned: str, issues: list[str]) -> None:
         open_tag = cleaned[start : tag_end + 1]
         if open_tag.endswith("/>"):
             continue
+        close_idx = cleaned.find("</StageFrame>", tag_end + 1)
+        if close_idx == -1:
+            continue
+        body_slice = cleaned[tag_end + 1 : close_idx]
+        # Catch inverted `<StageFrame><Sequence>` nesting that mounts all beats simultaneously.
+        if _SEQ_TAG_RE.search(body_slice):
+            issues.append(
+                f"[L{ln}] Inverted nesting: wrap <StageFrame> INSIDE <Sequence from={{b.from}} "
+                "durationInFrames={b.durationInFrames}> (never nest <Sequence> in <StageFrame>)."
+            )
         hdr_match = _HEADER_ATTR_RE.search(open_tag)
         if hdr_match is None:
             continue
@@ -461,10 +476,8 @@ def _check_stage_frame_duplication(cleaned: str, issues: list[str]) -> None:
         hdr_keys = {
             _match_key(m).strip() for m in _STRING_KEY_RE.finditer(open_tag[brace_idx:brace_end])
         }
-        close_idx = cleaned.find("</StageFrame>", tag_end + 1)
-        if close_idx == -1 or not hdr_keys:
+        if not hdr_keys:
             continue
-        body_slice = cleaned[tag_end + 1 : close_idx]
         body_keys = {_match_key(m).strip() for m in _STRING_KEY_RE.finditer(body_slice)}
         overlap = sorted((hdr_keys & body_keys) - {""})
         if overlap:
@@ -473,6 +486,14 @@ def _check_stage_frame_duplication(cleaned: str, issues: list[str]) -> None:
                 f"[L{ln}] Duplicate header-vs-body text ({formatted}): "
                 "header must NOT repeat a key already shown inside StageFrame body."
             )
+    # Reject misplaced `header=` prop on child kit components (belongs on <StageFrame>).
+    for child_hdr in _CHILD_HEADER_PROP_RE.finditer(cleaned):
+        ch_ln = _line_no(cleaned, child_hdr.start())
+        comp = child_hdr.group("comp")
+        issues.append(
+            f"[L{ch_ln}] <{comp}> does not accept a 'header' prop; "
+            "move header={t('...')} onto the enclosing <StageFrame> instead."
+        )
 
 
 # Public deterministic entry point for Remotion TSX linting.

@@ -25,7 +25,7 @@ from src.adapters.ffmpeg_postprod import (
     build_video_encoding_args,
     postprocess_audio,
     synthesize_ambient_bgm_wav,
-    synthesize_transition_sfx_wav,
+    synthesize_micro_sfx_wav,
 )
 from src.adapters.manim_renderer_adapter import (
     SAFE_SUBPROCESS_ENV_KEYS,
@@ -456,8 +456,8 @@ class FfmpegEpisodeAssembler:
         ambient_wav = synthesize_ambient_bgm_wav(
             work_dir / ".episode_bgm_ambient.wav", work_dir=work_dir
         )
-        chime_wav = synthesize_transition_sfx_wav(
-            work_dir / ".episode_chime_sfx.wav", work_dir=work_dir
+        chime_wav = synthesize_micro_sfx_wav(
+            "lock_on_ping", work_dir / ".episode_lock_on_ping.wav", work_dir=work_dir
         )
         chime_events = tuple((str(chime_wav), max(0.0, off)) for off in offsets[1:])
         post_cfg = AudioPostProdConfig(

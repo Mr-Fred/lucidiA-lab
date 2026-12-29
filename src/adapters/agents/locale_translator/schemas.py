@@ -38,6 +38,7 @@ _URL_RE = re.compile(r"https?://\S+")
 _LEADING_SOURCE_RE = re.compile(r"^\s*sources?\s*:\s*", re.IGNORECASE)
 _PAREN_LICENSE_RE = re.compile(r"\(([^()]+)\)")
 _SNAKE_SLUG_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+_PLACEHOLDER_TOKEN_RE = re.compile(r"X\d{4,}X")
 # Human-readable brand mappings for known Context A source_id slugs.
 _SOURCE_SLUG_LABELS: dict[str, str] = {
     "android_ai": "Android Developers",
@@ -88,12 +89,31 @@ def format_attribution_footer(lines: Sequence[str]) -> str:
 
         text = _SNAKE_SLUG_RE.sub(_replace_slug, text)
         # Collapse stray separator punctuation and extra whitespace cleanly.
-        text = re.sub(r"\s*[\u2014\u2013|•]+\s*", " ", text)
+        text = re.sub(r"\s*[\u2014\u2013|•]+\s*", " \u00b7 ", text)
         text = re.sub(r"\s*\u00b7\s*", " \u00b7 ", text)
         text = re.sub(r"\s+", " ", text).strip(" \u00b7-|,;:")
-        if text and text.casefold() not in seen:
-            seen.add(text.casefold())
-            cleaned_parts.append(text)
+        # Deduplicate publisher segments and drop redundant "<Publisher> Attribution" suffixes.
+        dedup_segs: list[str] = []
+        seen_segs: set[str] = set()
+        for raw_seg in text.split(" \u00b7 "):
+            seg = raw_seg.strip(" \u00b7-|,;:")
+            if not seg:
+                continue
+            base_seg = re.sub(r"\s+attribution$", "", seg, flags=re.IGNORECASE).strip()
+            if base_seg and base_seg.casefold() in seen_segs:
+                continue
+            if seg.casefold() in seen_segs:
+                continue
+            # Prefer clean publisher label when trailing "Attribution" is the sole difference.
+            chosen = base_seg if (base_seg and base_seg != seg and not seen_segs) else seg
+            seen_segs.add(chosen.casefold())
+            if base_seg:
+                seen_segs.add(base_seg.casefold())
+            dedup_segs.append(chosen)
+        final_line = " \u00b7 ".join(dedup_segs)
+        if final_line and final_line.casefold() not in seen:
+            seen.add(final_line.casefold())
+            cleaned_parts.append(final_line)
 
     if not cleaned_parts:
         return "Source: CC-BY-4.0"
@@ -374,6 +394,12 @@ def assemble_pack(
     # Preserve canonical storyboard beat order even if an LLM emits array items reversed.
     ordered_beats = [b for b in beat_order if b in submission.narration_beats]
     ordered_beats.extend(k for k in submission.narration_beats if k not in ordered_beats)
+    # Drop any opaque X1000X placeholder entries an LLM tried to sound out verbatim.
+    cleaned_glossary = tuple(
+        entry
+        for entry in submission.phonetic_glossary
+        if entry.term not in token_map and not _PLACEHOLDER_TOKEN_RE.fullmatch(entry.term.strip())
+    )
     return LocalizedScriptPack(
         brief_id=brief.brief_id,
         locale=font_profile.locale,
@@ -383,7 +409,7 @@ def assemble_pack(
         visual_qa_supported=font_profile.visual_qa_supported,
         strings={k: _restore_field(v) for k, v in submission.strings.items()},
         narration_beats={k: _restore_field(submission.narration_beats[k]) for k in ordered_beats},
-        phonetic_glossary=submission.phonetic_glossary,
+        phonetic_glossary=cleaned_glossary,
         title=_restore_field(submission.title),
         description=_restore_field(submission.description),
         hashtags=tuple(_restore_field(tag) for tag in submission.hashtags),

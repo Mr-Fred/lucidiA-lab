@@ -33,6 +33,7 @@ export interface MediaAssetsContextValue {
   readonly attributionFooter?: string;
   readonly fontFamily?: string;
   readonly codeFontFamily?: string;
+  readonly episodeProgressRange?: readonly [number, number];
   readonly clock?: BeatClock;
 }
 
@@ -60,7 +61,16 @@ export const BeatDurationProvider: React.FC<{
 /** Provider injecting `props.mediaAssets`, `alignment`, `fps`, and a memoized `BeatClock`. */
 export const MediaAssetsProvider: React.FC<
   Omit<MediaAssetsContextValue, "clock"> & { readonly children: React.ReactNode }
-> = ({ mediaAssets, alignment, fps, attributionFooter, fontFamily, codeFontFamily, children }) => {
+> = ({
+  mediaAssets,
+  alignment,
+  fps,
+  attributionFooter,
+  fontFamily,
+  codeFontFamily,
+  episodeProgressRange,
+  children,
+}) => {
   // Memoize BeatClock once per timeline/fps so per-frame lookups never reallocate.
   const clock = React.useMemo<BeatClock | undefined>(
     () => (alignment ? createBeatClock(alignment, fps) : undefined),
@@ -68,8 +78,17 @@ export const MediaAssetsProvider: React.FC<
   );
   // Memoize context payload so unchanged props keep consumer references stable.
   const value = React.useMemo<MediaAssetsContextValue>(
-    () => ({ mediaAssets, alignment, fps, attributionFooter, fontFamily, codeFontFamily, clock }),
-    [mediaAssets, alignment, fps, attributionFooter, fontFamily, codeFontFamily, clock],
+    () => ({
+      mediaAssets,
+      alignment,
+      fps,
+      attributionFooter,
+      fontFamily,
+      codeFontFamily,
+      episodeProgressRange,
+      clock,
+    }),
+    [mediaAssets, alignment, fps, attributionFooter, fontFamily, codeFontFamily, episodeProgressRange, clock],
   );
   return (
     <MediaAssetsContext.Provider value={value}>
