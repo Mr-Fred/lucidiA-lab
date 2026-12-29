@@ -22,7 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
-from src.adapters._micro_sfx import MicroSfxKind, synthesize_micro_sfx_wav
+from src.adapters._micro_sfx import (
+    VALID_MICRO_SFX_KINDS,
+    MicroSfxKind,
+    synthesize_micro_sfx_wav,
+)
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
 
@@ -772,6 +776,7 @@ def build_video_encoding_args(config: VideoDeliveryConfig | None = None) -> list
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
+    "VALID_MICRO_SFX_KINDS",
     "AudioPostProdConfig",
     "MicroSfxKind",
     "PostProdRunner",

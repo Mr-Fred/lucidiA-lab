@@ -19,13 +19,33 @@ from typing import Literal
 
 from src.studio.exceptions import RenderError
 
-MicroSfxKind = Literal["camera_whoosh", "ui_tick", "lock_on_ping"]
-_VALID_SFX_KINDS: frozenset[str] = frozenset({"camera_whoosh", "ui_tick", "lock_on_ping"})
-# Target durations (seconds) and peak ceiling levels (dBFS) per PR #45 Motion Grammar spec.
+MicroSfxKind = Literal[
+    "camera_whoosh",
+    "whoosh_tactile_paper",
+    "ui_tick",
+    "ui_tick_crisp",
+    "lock_on_ping",
+    "lock_on_ping_glass",
+    "chapter_riser_subbass",
+]
+# Map PR #47 canonical playbook SFX names to their procedural synthesis families.
+_SFX_ALIASES: dict[str, str] = {
+    "camera_whoosh": "camera_whoosh",
+    "whoosh_tactile_paper": "camera_whoosh",
+    "ui_tick": "ui_tick",
+    "ui_tick_crisp": "ui_tick",
+    "lock_on_ping": "lock_on_ping",
+    "lock_on_ping_glass": "lock_on_ping",
+    "chapter_riser_subbass": "chapter_riser_subbass",
+}
+VALID_MICRO_SFX_KINDS: frozenset[str] = frozenset(_SFX_ALIASES.keys())
+_VALID_SFX_KINDS: frozenset[str] = VALID_MICRO_SFX_KINDS
+# Target durations (seconds) and peak ceiling levels (dBFS) per PR #45 + PR #47 specs.
 _SFX_SPEC: dict[str, tuple[float, float]] = {
     "camera_whoosh": (0.28, -20.0),
     "ui_tick": (0.045, -22.0),
     "lock_on_ping": (0.35, -18.0),
+    "chapter_riser_subbass": (1.80, -15.0),
 }
 
 
@@ -58,9 +78,12 @@ def _write_stereo_wav_atomic(
         RenderError: If `output_path` is blank, escapes `work_dir`, or write fails.
     """
     out_str = str(output_path).strip()
-    if not out_str:
-        raise RenderError("output_path must not be blank.")
-    out_path = Path(out_str).resolve()
+    if not out_str or "\x00" in out_str:
+        raise RenderError("output_path must be a clean non-blank path.")
+    raw_out = Path(out_str)
+    if raw_out.is_symlink():
+        raise RenderError(f"Micro-SFX output path must not be a symlink: {raw_out}")
+    out_path = raw_out.resolve()
     if work_dir is not None and not out_path.is_relative_to(work_dir.resolve()):
         raise RenderError(f"Micro-SFX path {out_path} escapes workspace {work_dir.resolve()}.")
     buf = io.BytesIO()
@@ -191,7 +214,40 @@ def _render_lock_on_ping(n_samples: int, sample_rate: int) -> tuple[list[float],
     return left, right
 
 
-# Public entry point for PR #45 Motion Grammar procedural micro-SFX WAV generation.
+# Synthesize a sub-sine 30Hz -> 80Hz riser + subtle 120Hz mobile-audible harmonic (1.8s, -15 dBFS).
+def _render_chapter_riser_subbass(
+    n_samples: int, sample_rate: int
+) -> tuple[list[float], list[float]]:
+    """Generate stereo float samples for `chapter_riser_subbass`."""
+    left: list[float] = []
+    right: list[float] = []
+    two_pi = 2.0 * math.pi
+    inv_sr = 1.0 / sample_rate
+    inv_n = 1.0 / max(1, n_samples - 1)
+    phase_sub_l = 0.0
+    phase_sub_r = 0.0
+    phase_harm = 0.0
+    for i in range(n_samples):
+        u = i * inv_n
+        # Smooth upward frequency sweep 30Hz -> 80Hz with slight stereo width on sub-sine.
+        freq_sub = 30.0 + 50.0 * (u * u)
+        phase_sub_l += two_pi * (freq_sub - 0.35) * inv_sr
+        phase_sub_r += two_pi * (freq_sub + 0.35) * inv_sr
+        # Subtle 120Hz harmonic layer stays audible on compact laptop/mobile speakers.
+        phase_harm += two_pi * 120.0 * inv_sr
+        # Smooth rise over first 88% followed by rapid click-free release over final 12%.
+        if u < 0.88:
+            env = (0.5 - 0.5 * math.cos(math.pi * (u / 0.88))) ** 1.15
+        else:
+            tail = (u - 0.88) / 0.12
+            env = 0.5 + 0.5 * math.cos(math.pi * tail)
+        harm = 0.24 * math.sin(phase_harm)
+        left.append((0.76 * math.sin(phase_sub_l) + harm) * env)
+        right.append((0.76 * math.sin(phase_sub_r) + harm) * env)
+    return left, right
+
+
+# Public entry point for PR #45 + PR #47 Motion Grammar procedural micro-SFX WAV generation.
 def synthesize_micro_sfx_wav(
     sfx_kind: MicroSfxKind,
     output_path: Path | str,
@@ -221,12 +277,15 @@ def synthesize_micro_sfx_wav(
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate < 8000:
         raise RenderError(f"sample_rate must be an integer >= 8000, got {sample_rate!r}.")
 
-    duration_s, target_dbfs = _SFX_SPEC[sfx_kind]
+    canonical = _SFX_ALIASES[sfx_kind]
+    duration_s, target_dbfs = _SFX_SPEC[canonical]
     n_samples = max(1, round(duration_s * sample_rate))
-    if sfx_kind == "camera_whoosh":
+    if canonical == "camera_whoosh":
         left, right = _render_camera_whoosh(n_samples, sample_rate)
-    elif sfx_kind == "ui_tick":
+    elif canonical == "ui_tick":
         left, right = _render_ui_tick(n_samples, sample_rate)
+    elif canonical == "chapter_riser_subbass":
+        left, right = _render_chapter_riser_subbass(n_samples, sample_rate)
     else:
         left, right = _render_lock_on_ping(n_samples, sample_rate)
 
@@ -247,4 +306,4 @@ def synthesize_micro_sfx_wav(
     )
 
 
-__all__ = ["MicroSfxKind", "synthesize_micro_sfx_wav"]
+__all__ = ["VALID_MICRO_SFX_KINDS", "MicroSfxKind", "synthesize_micro_sfx_wav"]
