@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import re
 import unicodedata
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
@@ -152,8 +153,13 @@ def score_transcript_alignment(
     recall = round(matched_count / len(expected_tokens), 6)
     precision = round(matched_count / len(transcribed_tokens), 6)
 
-    # Track the longest streak of hallucinated/unknown tokens in transcript order.
+    # Track longest unknown-word streak; recognize ASR splits of alphanumeric tokens (TP8 -> tp 8).
     expected_vocab = set(expected_tokens)
+    for tok in expected_tokens:
+        if any(ch.isdigit() for ch in tok) and any(ch.isalpha() for ch in tok):
+            expected_vocab.update(re.findall(r"[^\W\d_]+|\d+", tok))
+            if (mx := re.fullmatch(r"([1-9]\d*)x([a-z]{2,})(\d*)", tok)) is not None:
+                expected_vocab.update({"x", "times", mx.group(2)})
     max_run = 0
     current_run = 0
     for token in transcribed_tokens:
