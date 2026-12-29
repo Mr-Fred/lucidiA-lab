@@ -83,6 +83,15 @@ export function defaultSpotlightForPalette(palette: LucidiaPalette): SpotlightSt
   return isDarkPalette(palette) ? "bracket_lock_on" : "glow";
 }
 
+// Guard against LLM-emitted NaN/Infinity numeric props before passing ranges to interpolate().
+function safePositive(value: number, fallback: number): number {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function safeFinite(value: number, fallback: number): number {
+  return Number.isFinite(value) ? value : fallback;
+}
+
 // Smooth deterministic cubic ease-out in [0, 1] without trig oscillation.
 function easeOutCubic(t: number): number {
   const clamped = Math.min(1, Math.max(0, t));
@@ -120,21 +129,26 @@ export function resolveCameraTransform(params: {
     isClosingBeat,
     direction,
   } = params;
-  const beatDur = Math.max(1, beatDurationInFrames);
-  const tf = Math.max(1, Math.min(transitionFrames, Math.max(1, Math.floor(beatDur / 3))));
+  const safeFrame = safeFinite(frame, 0);
+  const safeFps = safePositive(fps, 60);
+  const beatDur = Math.max(1, safePositive(beatDurationInFrames, 60));
+  const rawTf = safePositive(transitionFrames, Math.max(2, Math.round((14 / 60) * safeFps)));
+  const tf = Math.max(1, Math.min(rawTf, Math.max(1, Math.floor(beatDur / 3))));
   // Mirror horizontal motion signs cleanly for RTL scripts.
   const dirSign = direction === "RTL" ? -1 : 1;
 
   // Compute fade envelope guarding opening/closing beats against blackdetect frames.
+  const fadeOutStart = Math.max(0, beatDur - tf);
+  const fadeOutEnd = Math.max(fadeOutStart + 1, beatDur);
   const fadeIn = isOpeningBeat
     ? 1
-    : interpolate(frame, [0, tf], [0, 1], {
+    : interpolate(safeFrame, [0, tf], [0, 1], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       });
   const fadeOut = isClosingBeat
     ? 1
-    : interpolate(frame, [Math.max(0, beatDur - tf), beatDur], [1, 0], {
+    : interpolate(safeFrame, [fadeOutStart, fadeOutEnd], [1, 0], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       });
@@ -144,7 +158,7 @@ export function resolveCameraTransform(params: {
   const exitT = isClosingBeat
     ? 0
     : easeInCubic(
-        interpolate(frame, [Math.max(0, beatDur - tf), beatDur], [0, 1], {
+        interpolate(safeFrame, [fadeOutStart, fadeOutEnd], [0, 1], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         }),
@@ -156,10 +170,10 @@ export function resolveCameraTransform(params: {
     const exitX = exitT * -120 * panSign;
     const tx = enterX + exitX;
     // Subtle 1.0 -> 0.985 settle over beat entry returning smoothly to 1.0 at mid-beat.
-    const settleFrames = Math.max(4, Math.round(fps * 0.45));
+    const settleFrames = Math.max(4, Math.round(safeFps * 0.45));
     const scale = isOpeningBeat
       ? 1
-      : interpolate(frame, [0, tf, tf + settleFrames], [1.0, 0.985, 1.0], {
+      : interpolate(safeFrame, [0, tf, tf + settleFrames], [1.0, 0.985, 1.0], {
           extrapolateLeft: "clamp",
           extrapolateRight: "clamp",
         });
@@ -174,10 +188,10 @@ export function resolveCameraTransform(params: {
 
   if (preset === "depth_zoom_push") {
     // Smooth 0.93 -> 1.0 Z-depth push-in over beat entry (0.95 -> 1.0 on opening beat).
-    const pushFrames = Math.max(tf, Math.round(fps * 0.6));
+    const pushFrames = Math.max(tf, Math.round(safeFps * 0.6));
     const startScale = isOpeningBeat ? 0.95 : 0.93;
     const pushT = easeOutCubic(
-      interpolate(frame, [0, pushFrames], [0, 1], {
+      interpolate(safeFrame, [0, pushFrames], [0, 1], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       }),
@@ -196,7 +210,7 @@ export function resolveCameraTransform(params: {
     // Perspective HUD tilt settling smoothly from (6deg, -5deg) toward (2deg, -2deg).
     const settleFrames = Math.max(tf, Math.round(beatDur * 0.4));
     const tiltT = easeOutCubic(
-      interpolate(frame, [0, settleFrames], [0, 1], {
+      interpolate(safeFrame, [0, settleFrames], [0, 1], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       }),
@@ -213,7 +227,7 @@ export function resolveCameraTransform(params: {
   }
 
   // parallax_drift: foreground drifts +18px while backdrop drifts -24px across the beat.
-  const driftT = interpolate(frame, [0, beatDur], [0, 1], {
+  const driftT = interpolate(safeFrame, [0, Math.max(1, beatDur)], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
@@ -280,17 +294,20 @@ export function resolveCascadeEntry(params: {
   // Stagger spring_cascade items by ~120ms scaled cleanly to FPS.
   const cascadeDelay =
     choreography === "spring_cascade" ? Math.round(fps * 0.12) * index : 0;
-  const effectiveDelay = Math.max(0, cueFrame + cascadeDelay);
+  const safeFps = safePositive(fps, 60);
+  const safeFrame = safeFinite(frame, 0);
+  const safeCue = Math.max(0, safeFinite(cueFrame, 0));
+  const effectiveDelay = Math.max(0, safeCue + cascadeDelay);
   const enter = spring({
-    frame: Math.max(0, frame - effectiveDelay),
-    fps,
+    frame: Math.max(0, safeFrame - effectiveDelay),
+    fps: safeFps,
     config: { damping: 18, stiffness: 145 },
   });
 
   if (choreography === "clip_mask_wipe") {
-    const wipeFrames = Math.max(6, Math.round(fps * 0.32));
+    const wipeFrames = Math.max(6, Math.round(safeFps * 0.32));
     const wipeT = easeOutCubic(
-      interpolate(frame, [effectiveDelay, effectiveDelay + wipeFrames], [0, 1], {
+      interpolate(safeFrame, [effectiveDelay, effectiveDelay + wipeFrames], [0, 1], {
         extrapolateLeft: "clamp",
         extrapolateRight: "clamp",
       }),
@@ -330,8 +347,12 @@ export function resolveMetricRollUp(params: {
   if (!animateNumbers) {
     return Math.round(targetValue * 10) / 10;
   }
-  const rollFrames = Math.max(Math.round(fps * 0.35), Math.round(cueWindowFrames * 0.4));
-  const rawT = interpolate(frame, [cueFrame, cueFrame + rollFrames], [0, 1], {
+  const safeFps = safePositive(fps, 60);
+  const safeFrame = safeFinite(frame, 0);
+  const safeCue = Math.max(0, safeFinite(cueFrame, 0));
+  const safeWin = safePositive(cueWindowFrames, Math.round(safeFps * 0.6));
+  const rollFrames = Math.max(1, Math.round(safeFps * 0.35), Math.round(safeWin * 0.4));
+  const rawT = interpolate(safeFrame, [safeCue, safeCue + rollFrames], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });

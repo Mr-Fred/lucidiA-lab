@@ -475,3 +475,29 @@ def test_remotion_beat_media_prop_allowed_while_media_imports_stay_blocked() -> 
         issues = lint_remotion_source(bad_media_tsx, allowed_string_keys=())
         assert any(f"Forbidden Remotion media import {media_sym!r}" in msg for msg in issues)
         assert not lint_scene_candidate(bad_media_tsx, VisualStyle.REMOTION_MOTION).passed
+
+
+# PR #45: Catch inverted <StageFrame><Sequence> nesting and misplaced child header= props.
+def test_pr45_linter_rejects_inverted_stageframe_nesting_and_child_header_prop() -> None:
+    """Reject <Sequence> nested inside <StageFrame> and header= props on child kit components."""
+    bad_tsx = (
+        "import React from 'react';\n"
+        "import { Sequence } from 'remotion';\n"
+        "import { FeatureGrid, StageFrame, createStringLookup } from './kit';\n"
+        "export const GeneratedScene = (props: any) => {\n"
+        "  const t = createStringLookup(props.strings);\n"
+        "  return (\n"
+        "    <StageFrame palette={props.palette} aspectProfile={props.aspectProfile} "
+        "direction={props.direction} progress={0.5} attributionFooter={props.attributionFooter}>\n"
+        "      <Sequence from={0} durationInFrames={60}>\n"
+        "        <FeatureGrid palette={props.palette} aspectProfile={props.aspectProfile} "
+        "header={t('h1')} cards={[{ title: t('c1'), body: t('b1') }]} />\n"
+        "      </Sequence>\n"
+        "    </StageFrame>\n"
+        "  );\n"
+        "};\n"
+    )
+    issues = lint_remotion_source(bad_tsx, allowed_string_keys=("h1", "c1", "b1"))
+    joined = "\n".join(issues)
+    assert "Inverted nesting: wrap <StageFrame> INSIDE <Sequence" in joined
+    assert "<FeatureGrid> does not accept a 'header' prop" in joined

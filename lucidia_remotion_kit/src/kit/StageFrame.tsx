@@ -77,7 +77,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   const safe = SAFE_ZONES[aspectProfile];
   const isPortrait = aspectProfile === "PORTRAIT_9X16";
   // Clamp normalized progress so bar width never overflows or reverses.
-  const clampedProgress = Math.min(1, Math.max(0, progress));
+  const clampedProgress = Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
   // Map chapter-local progress [0..1] into episode-wide [start, end] when rendering episodes.
   const epRange = mediaCtx.episodeProgressRange;
   const hasValidEpRange =
@@ -99,7 +99,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
     mediaCtx,
   );
   const activeMedia = resolved.asset;
-  const beatDur = Math.max(1, resolved.durationInFrames ?? compDuration);
+  const rawBeatDur = resolved.durationInFrames ?? compDuration;
+  const beatDur = Number.isFinite(rawBeatDur) && rawBeatDur > 0 ? Math.max(1, rawBeatDur) : Math.max(1, compDuration);
 
   // Guard opening & closing beats against fading dark palettes into blackdetect frames.
   const totalFrames = Math.max(1, mediaCtx.clock?.totalFrames ?? compDuration);
@@ -109,7 +110,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   const isOpeningBeat = explicitOpeningBeat ?? seqStart <= 1;
   const isClosingBeat = explicitClosingBeat ?? seqStart + beatDur >= totalFrames - 1;
   // Scale transition duration with fps and resolve Motion Grammar camera & atmosphere defaults.
-  const scaledTf = Math.max(2, Math.round((transitionFrames / 60) * fps));
+  const safeTfProp = Number.isFinite(transitionFrames) && transitionFrames > 0 ? transitionFrames : 14;
+  const scaledTf = Math.max(2, Math.round((safeTfProp / 60) * fps));
   const resolvedCameraMove: CameraMovePreset =
     cameraMove ?? (isOpeningBeat ? "depth_zoom_push" : "spatial_pan_left");
   const resolvedAtmosphere: AtmospherePreset =

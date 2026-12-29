@@ -1,7 +1,8 @@
 /**
- * @fileoverview Internal ambient studio atmosphere textures (`glass_bokeh_particles`,
- * `circuit_grid_parallax`, `editorial_paper_grain`) and `CornerBrackets` HUD lock-on
- * overlay. Never re-exported from `kit/index.ts` so `REMOTION_KIT_EXPORTS` stays at 16.
+ * @fileoverview Internal GPU-friendly ambient studio atmosphere textures
+ * (`glass_bokeh_particles`, `circuit_grid_parallax`, `editorial_paper_grain`) and
+ * `CornerBrackets` HUD lock-on overlay. Zero `Math.sin`, zero heavy software blurs,
+ * and never re-exported from `kit/index.ts` so `REMOTION_KIT_EXPORTS` stays at 16.
  */
 
 import React from "react";
@@ -30,18 +31,16 @@ const BOKEH_MOTES: readonly {
   readonly alpha: number;
   readonly warm: boolean;
 }[] = [
-  { x0: 14, y0: 18, vx: 0.9, vy: -0.5, size: 7, alpha: 0.28, warm: false },
-  { x0: 27, y0: 74, vx: -0.7, vy: -0.6, size: 5, alpha: 0.22, warm: true },
-  { x0: 41, y0: 28, vx: 0.6, vy: 0.4, size: 9, alpha: 0.18, warm: false },
-  { x0: 58, y0: 66, vx: -0.8, vy: -0.4, size: 6, alpha: 0.26, warm: false },
-  { x0: 72, y0: 22, vx: 0.7, vy: 0.5, size: 8, alpha: 0.2, warm: true },
-  { x0: 84, y0: 54, vx: -0.6, vy: -0.7, size: 5, alpha: 0.24, warm: false },
-  { x0: 19, y0: 48, vx: 0.5, vy: 0.6, size: 11, alpha: 0.14, warm: false },
-  { x0: 63, y0: 36, vx: -0.5, vy: 0.5, size: 6, alpha: 0.22, warm: true },
-  { x0: 35, y0: 82, vx: 0.8, vy: -0.3, size: 7, alpha: 0.2, warm: false },
-  { x0: 79, y0: 78, vx: -0.7, vy: -0.5, size: 9, alpha: 0.16, warm: false },
-  { x0: 49, y0: 16, vx: 0.4, vy: 0.7, size: 5, alpha: 0.24, warm: true },
-  { x0: 88, y0: 31, vx: -0.5, vy: 0.4, size: 6, alpha: 0.18, warm: false },
+  { x0: 14, y0: 18, vx: 0.9, vy: -0.5, size: 18, alpha: 0.36, warm: false },
+  { x0: 27, y0: 74, vx: -0.7, vy: -0.6, size: 14, alpha: 0.3, warm: true },
+  { x0: 41, y0: 28, vx: 0.6, vy: 0.4, size: 22, alpha: 0.26, warm: false },
+  { x0: 58, y0: 66, vx: -0.8, vy: -0.4, size: 16, alpha: 0.34, warm: false },
+  { x0: 72, y0: 22, vx: 0.7, vy: 0.5, size: 20, alpha: 0.28, warm: true },
+  { x0: 84, y0: 54, vx: -0.6, vy: -0.7, size: 14, alpha: 0.32, warm: false },
+  { x0: 19, y0: 48, vx: 0.5, vy: 0.6, size: 24, alpha: 0.22, warm: false },
+  { x0: 63, y0: 36, vx: -0.5, vy: 0.5, size: 16, alpha: 0.3, warm: true },
+  { x0: 35, y0: 82, vx: 0.8, vy: -0.3, size: 18, alpha: 0.28, warm: false },
+  { x0: 79, y0: 78, vx: -0.7, vy: -0.5, size: 22, alpha: 0.24, warm: false },
 ];
 
 // Wrap percentage coordinate linearly inside [8, 92] so motes stay clear of Gate A 4% border.
@@ -52,7 +51,7 @@ function wrapSafePercent(value: number): number {
 }
 
 /**
- * Render subtle, deterministic ambient studio texture behind beat content.
+ * Render subtle, deterministic, fast-composited ambient studio texture behind beat content.
  */
 export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
   preset,
@@ -62,6 +61,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const elapsedSec = frame / Math.max(1, fps);
+  const safeParallax = Number.isFinite(parallaxOffsetX) ? parallaxOffsetX : 0;
   const dark = isDarkPalette(palette);
 
   if (preset === "glass_bokeh_particles") {
@@ -71,7 +71,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
           zIndex: 0,
           pointerEvents: "none",
           overflow: "hidden",
-          transform: `translateX(${parallaxOffsetX.toFixed(2)}px)`,
+          transform: `translate3d(${safeParallax.toFixed(2)}px, 0, 0)`,
         }}
       >
         {/* Subtle top radial studio glow staying well inside Gate A safe bounds */}
@@ -85,7 +85,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
               : `radial-gradient(ellipse at 50% 18%, ${palette.accent_primary}12 0%, transparent 66%)`,
           }}
         />
-        {/* Deterministic linear wrap-around dust motes (zero Math.sin) */}
+        {/* Deterministic linear wrap-around bokeh spots using fast radial gradients (zero blur) */}
         {BOKEH_MOTES.map((mote, idx) => {
           const leftPct = wrapSafePercent(mote.x0 + mote.vx * elapsedSec);
           const topPct = wrapSafePercent(mote.y0 + mote.vy * elapsedSec);
@@ -100,9 +100,8 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
                 width: mote.size,
                 height: mote.size,
                 borderRadius: 999,
-                backgroundColor: color,
+                background: `radial-gradient(circle, ${color} 0%, ${color}55 38%, transparent 72%)`,
                 opacity: dark ? mote.alpha : mote.alpha * 0.72,
-                boxShadow: `0 0 ${mote.size * 2.2}px ${color}`,
               }}
             />
           );
@@ -112,12 +111,12 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
   }
 
   if (preset === "circuit_grid_parallax") {
-    // Slow diagonal linear drift wrapped cleanly to the 64px tile period.
+    // Fast CSS-gradient tiled circuit/dot grid with slow diagonal linear drift (zero SVG raster).
     const tile = 64;
-    const dx = ((elapsedSec * 9) % tile) + parallaxOffsetX * 0.4;
+    const dx = (((elapsedSec * 9) % tile) + safeParallax * 0.4) % tile;
     const dy = (elapsedSec * 6) % tile;
-    const strokeOpacity = dark ? 0.085 : 0.068;
-    const gridColor = dark ? palette.accent_primary : palette.text_secondary;
+    const lineColor = dark ? "rgba(56, 189, 248, 0.085)" : "rgba(37, 99, 235, 0.068)";
+    const dotColor = dark ? "rgba(129, 140, 248, 0.15)" : "rgba(37, 99, 235, 0.11)";
     return (
       <AbsoluteFill
         style={{
@@ -126,44 +125,27 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
           overflow: "hidden",
         }}
       >
-        <svg
-          width="100%"
-          height="100%"
+        <div
           style={{
             position: "absolute",
             inset: "4.5% 4.5%",
-            width: "91%",
-            height: "91%",
-            opacity: strokeOpacity,
+            overflow: "hidden",
+            borderRadius: 16,
           }}
-          aria-hidden="true"
         >
-          <defs>
-            <pattern
-              id="lucidia-circuit-grid"
-              width={tile}
-              height={tile}
-              patternUnits="userSpaceOnUse"
-              patternTransform={`translate(${dx.toFixed(2)} ${dy.toFixed(2)})`}
-            >
-              <path
-                d={`M ${tile} 0 L 0 0 0 ${tile}`}
-                fill="none"
-                stroke={gridColor}
-                strokeWidth="1"
-              />
-              <circle cx="0" cy="0" r="2.2" fill={palette.accent_primary} />
-              <path
-                d="M 16 32 H 36 V 48"
-                fill="none"
-                stroke={palette.accent_secondary}
-                strokeWidth="1"
-              />
-              <circle cx="36" cy="48" r="1.8" fill={palette.accent_secondary} />
-            </pattern>
-          </defs>
-          <rect width="100%" height="100%" fill="url(#lucidia-circuit-grid)" />
-        </svg>
+          <div
+            style={{
+              position: "absolute",
+              inset: -tile,
+              backgroundImage:
+                `radial-gradient(circle at 1px 1px, ${dotColor} 2px, transparent 2.5px), ` +
+                `linear-gradient(to right, ${lineColor} 1px, transparent 1px), ` +
+                `linear-gradient(to bottom, ${lineColor} 1px, transparent 1px)`,
+              backgroundSize: `${tile}px ${tile}px`,
+              transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)`,
+            }}
+          />
+        </div>
       </AbsoluteFill>
     );
   }
@@ -175,7 +157,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
         zIndex: 0,
         pointerEvents: "none",
         overflow: "hidden",
-        transform: `translateX(${(parallaxOffsetX * 0.35).toFixed(2)}px)`,
+        transform: `translate3d(${(safeParallax * 0.35).toFixed(2)}px, 0, 0)`,
       }}
     >
       <div
@@ -251,7 +233,6 @@ export const CornerBrackets: React.FC<CornerBracketsProps> = ({
     height: spec.armPx,
     pointerEvents: "none",
     opacity: spec.opacity,
-    filter: `drop-shadow(0 0 6px ${spec.glowColor})`,
   };
   const borderSpec = `${spec.thicknessPx}px solid ${spec.glowColor}`;
   return (
