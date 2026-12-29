@@ -363,9 +363,9 @@ def _build_scene_lint_hints(
         )
     if any("Duplicate header-vs-body" in issue or "Recycled text" in issue for issue in rpt_issues):
         hints.append(
-            "Use distinct string_keys for each beat's header and body, or OMIT the optional "
-            "header= argument on stage.present(...) when every key in that beat is already shown "
-            "in the body (never reuse Beat 1 keys in later beats or repeat a body key in header)."
+            "On Beats 2+, REMOVE the duplicated header key from the beat's body mobject/Group "
+            "and keep it ONLY in header=strings.get('<key>') (or OMIT the optional header= "
+            "argument on Beat 1; never reuse Beat 1 keys in later beats)."
         )
     hints.extend(_missing_symbol_hints(rpt_issues))
     if any("card title and body repeat" in issue for issue in all_issues):

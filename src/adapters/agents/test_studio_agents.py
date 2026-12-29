@@ -2904,6 +2904,7 @@ def test_pr43_manim_coder_attribution_hint_and_static_dag_checks() -> None:
     assert "architecture_dag node label must not be blank" in joined_issues
     joined_hints = "\n".join(res_dag["fix_hints"])
     assert "OMIT the optional header=" in joined_hints
+    assert "REMOVE the duplicated header key from the beat's body" in joined_hints
     assert "exact same literal node_id strings in edges" in joined_hints
     assert "non-blank localized string" in joined_hints
 
