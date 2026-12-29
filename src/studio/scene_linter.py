@@ -317,6 +317,12 @@ class _SceneAstChecker:
                     self._check_attr_write(s.target)
                 self._expr(s.value, scope)
             elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if self._cls_state is None and s.name in _KIT_CALLS:
+                    self._err(
+                        s.lineno,
+                        f"Do NOT redefine kit helper {s.name!r} locally; "
+                        "import it directly from lucidia_manim_kit.",
+                    )
                 scope.add(s.name)
                 if defer:
                     self.deferred.append((s, scope, self._cls_state))

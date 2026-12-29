@@ -2596,6 +2596,8 @@ def test_pr46_scene_linter_rejects_stage_in_play_and_top_level_camera_stage() ->
         "    def construct(self) -> None:\n"
         "        self.play(stage.hold_until(clk.total_duration))\n"
         "        _t = clk.at('b3_decode_topology')\n"
+        "def load_scene_workspace(aspect='16:9'):\n"
+        "    return ({}, {}, {}, {})\n"
     )
     rep = lint_scene_candidate(bad_src, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1",))
     joined = "\n".join(rep.issues)
@@ -2603,6 +2605,7 @@ def test_pr46_scene_linter_rejects_stage_in_play_and_top_level_camera_stage() ->
     assert "Initialize CameraStage(self, ...) inside construct(self)" in joined
     assert "Do NOT wrap stage.hold_until(...) inside self.play(...)" in joined
     assert "BeatClock.at('b3_decode_topology') expects a spoken word, not a beat_id" in joined
+    assert "Do NOT redefine kit helper 'load_scene_workspace' locally" in joined
 
 
 # PR #46 ratchet: reject mobject variables passed to feature_cards or architecture_dag.
