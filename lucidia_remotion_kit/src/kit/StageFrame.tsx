@@ -72,10 +72,17 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   children,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const mediaCtx = React.useContext(MediaAssetsContext);
-  const safe = SAFE_ZONES[aspectProfile];
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  // Fall back to canvas dimensions if an LLM passes undefined or shorthand aspectProfile.
+  const resolvedAspect: AspectProfile =
+    aspectProfile === "PORTRAIT_9X16" || aspectProfile === "LANDSCAPE_16X9"
+      ? aspectProfile
+      : height > width
+        ? "PORTRAIT_9X16"
+        : "LANDSCAPE_16X9";
+  const safe = SAFE_ZONES[resolvedAspect];
+  const isPortrait = resolvedAspect === "PORTRAIT_9X16";
   // Clamp normalized progress so bar width never overflows or reverses.
   const clampedProgress = Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
   // Map chapter-local progress [0..1] into episode-wide [start, end] when rendering episodes.
@@ -272,7 +279,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 <SplitMediaPanel
                   asset={activeMedia}
                   palette={palette}
-                  aspectProfile={aspectProfile}
+                  aspectProfile={resolvedAspect}
                   direction={direction}
                   beatDurationInFrames={beatDur}
                 />

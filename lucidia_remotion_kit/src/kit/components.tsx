@@ -68,8 +68,8 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
   badge,
 }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const { fps, width, height } = useVideoConfig();
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   // Crisp spring entrance with zero ambient sine wobble.
   const enter = spring({ frame, fps, config: { damping: 16, stiffness: 120 } });
   const scale = interpolate(enter, [0, 1], [0.94, 1]);
@@ -190,10 +190,10 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   choreography,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const inSplitPane = React.useContext(SplitPaneContext);
   const beatDurCtx = React.useContext(BeatDurationContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   // Stack vertically inside portrait Shorts and narrow 16:9 split panes to prevent overflow.
   const stackVertical = isPortrait || inSplitPane;
   const isRtlLandscape = !stackVertical && direction === "RTL";
@@ -454,9 +454,9 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   choreography,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   // Accept both array items and singular body strings so LLM prop drift never crashes runtime.
   const resolvedLeft = leftItems ?? (leftBody ? [leftBody] : []);
   const resolvedRight = rightItems ?? (rightBody ? [rightBody] : []);
@@ -629,9 +629,9 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
   choreography,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   // Guard optional cards array so undefined runtime props fail gracefully.
   const safeCards = cards ?? [];
   const defaultStagger = computeBeatStagger(fps, beatDurCtx ?? compDuration, safeCards.length);
@@ -807,10 +807,10 @@ export const CodeWindow: React.FC<CodeWindowProps> = ({
   choreography,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
   const mediaCtx = React.useContext(MediaAssetsContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   const enter = spring({ frame, fps, config: { damping: 18, stiffness: 130 } });
   const cascade = choreography
     ? resolveCascadeEntry({ frame, fps, index: 0, cueFrame: 0, choreography })
@@ -934,9 +934,9 @@ export const MetricBars: React.FC<MetricBarsProps> = ({
   animateNumbers = true,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   // Guard maxVal >= 1 and optional bars array so empty or undefined charts never throw.
   const safeBars = bars ?? [];
   const maxVal = Math.max(1, ...safeBars.map((bar) => Math.max(0, bar.value)));

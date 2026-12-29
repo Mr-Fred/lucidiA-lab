@@ -39,10 +39,10 @@ export const MockupFrame: React.FC<MockupFrameProps> = ({
   choreography,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames: compDuration } = useVideoConfig();
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
   const mediaCtx = React.useContext(MediaAssetsContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16";
+  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   const enter = spring({ frame, fps, config: { damping: 18, stiffness: 130 } });
   const cascade = choreography
     ? resolveCascadeEntry({ frame, fps, index: 0, cueFrame: 0, choreography })
