@@ -1836,7 +1836,7 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
     ):
         assert expected in joined_l, f"Missing {expected!r} in:\n{joined_l}"
 
-    # 4. Strict DAG/card shape lint rejects non-2-tuples, mobject labels, int edges & dup keys.
+    # 4. Strict DAG/card shape lint rejects bad shapes/mobjects/float edges, allows int edges.
     bad_shapes = (
         "from manim import Scene\n"
         "from lucidia_manim_kit import (\n"
@@ -1846,10 +1846,10 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
         "    def construct(self) -> None:\n"
         "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
         "        lbl = safe_text(s.get('k1'), layout=lyt, font_profile=fnt)\n"
-        "        architecture_dag(['a', 'b'], [], layout=lyt, font_profile=fnt)\n"
+        "        feature_cards(['only_one'], layout=lyt, font_profile=fnt)\n"
         "        architecture_dag(\n"
         "            [('a', safe_text(s.get('k1'), layout=lyt, font_profile=fnt))],\n"
-        "            [('a', 1)],\n"
+        "            [('a', 1.5)],\n"
         "            layout=lyt,\n"
         "            font_profile=fnt,\n"
         "        )\n"
@@ -1863,10 +1863,23 @@ def test_pr22a_beat_sync_srt_gate_a_and_stage_lint() -> None:
     for expected in (
         "items must be 2-tuples of strings",
         "not Manim mobjects",
-        "edges=...) endpoints must be node_id strings",
+        "edges=...) endpoints must be node_id strings or integer node indices",
         "repeat the same value",
     ):
         assert expected in joined_s, f"Missing {expected!r} in:\n{joined_s}"
+    # PR #46: Confirm plain-str DAG nodes and integer edge indices pass lint cleanly.
+    ok_dag = (
+        "from manim import Scene\n"
+        "from lucidia_manim_kit import architecture_dag, load_scene_workspace\n"
+        "class OkDag(Scene):\n"
+        "    def construct(self) -> None:\n"
+        "        lyt, clk, s, fnt = load_scene_workspace(aspect='LANDSCAPE_16X9')\n"
+        "        architecture_dag([s.get('k1'), s.get('k2')], [(0, 1)], "
+        "layout=lyt, font_profile=fnt)\n"
+    )
+    assert lint_scene_candidate(
+        ok_dag, VisualStyle.MANIM_TECHNICAL, allowed_string_keys=("k1", "k2")
+    ).passed
 
 
 # Verify universal emoji-literal and center-anchored arrow AST lint (PR #24).

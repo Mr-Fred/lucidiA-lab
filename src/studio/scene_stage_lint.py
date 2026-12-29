@@ -257,7 +257,28 @@ def _check_pair_sequence(
     # For architecture_dag, inspect ONLY label index 1 for prose so ASCII node_id stays allowed.
     prose_idx = (0, 1) if canon == "feature_cards" else (1,)
     for elt in seq_node.elts:
-        if not isinstance(elt, (ast.List, ast.Tuple)) or len(elt.elts) != 2:
+        if not isinstance(elt, (ast.List, ast.Tuple)):
+            # architecture_dag accepts plain string labels in addition to (node_id, label) pairs.
+            if canon == "architecture_dag":
+                if _is_mobject_call(elt, aliases):
+                    issues.append(
+                        f"[L{ln}] {canon}(...) expects plain str values "
+                        "(e.g. strings.get('<key>')), not Manim mobjects."
+                    )
+                elif isinstance(elt, ast.Constant) and not isinstance(elt.value, str):
+                    issues.append(
+                        f"[L{ln}] {canon}(...) items must be strings, "
+                        f"not {type(elt.value).__name__}."
+                    )
+                else:
+                    _flag_prose(elt, ln, f"{canon}(...)", issues)
+                continue
+            issues.append(
+                f"[L{ln}] {canon}(...) items must be 2-tuples of strings "
+                "(never raw strings or 3-tuples)."
+            )
+            continue
+        if len(elt.elts) != 2:
             issues.append(
                 f"[L{ln}] {canon}(...) items must be 2-tuples of strings "
                 "(never raw strings or 3-tuples)."
@@ -296,14 +317,18 @@ def _check_dag_edges(
                 "2-tuples of node_id strings."
             )
             continue
-        # Reject mobject calls or non-string constants passed as DAG edge endpoints.
+        # Reject mobject calls or non-(str|int) constants passed as DAG edge endpoints.
         if any(
             _is_mobject_call(ep, aliases)
-            or (isinstance(ep, ast.Constant) and not isinstance(ep.value, str))
+            or (
+                isinstance(ep, ast.Constant)
+                and (isinstance(ep.value, bool) or not isinstance(ep.value, (str, int)))
+            )
             for ep in elt.elts
         ):
             issues.append(
-                f"[L{ln}] architecture_dag(..., edges=...) endpoints must be node_id strings."
+                f"[L{ln}] architecture_dag(..., edges=...) endpoints must be node_id strings "
+                "or integer node indices."
             )
 
 

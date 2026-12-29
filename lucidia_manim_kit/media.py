@@ -335,12 +335,14 @@ def present_with_media_on_stage(
     duration: float = 1.0,
     width_ratio: float = 0.40,
     backdrop_opacity: float = 0.28,
+    media_cue: Any = None,
 ) -> Any:
     """Present `primary_mobject` alongside a native `ImageMobject` card or backdrop.
 
     Falls back cleanly to `stage.present(...)` when `image_path` is `None` or missing
     so scenes remain 100% functional whether Track B enrichment is enabled or off.
     """
+    del media_cue
     if mode not in {"split_right", "backdrop"}:
         raise ValueError(f"Unsupported media mode {mode!r}; expected 'split_right' or 'backdrop'.")
     resolved = _resolve_image_path(

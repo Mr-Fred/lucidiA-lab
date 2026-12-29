@@ -938,6 +938,7 @@ class CameraStage(BeatStage):
         duration: float = 1.0,
         width_ratio: float = 0.40,
         backdrop_opacity: float = 0.28,
+        media_cue: Any = None,
     ) -> Any:
         """Present `primary_mobject` with a native `ImageMobject` card or Beat 1 backdrop.
 
@@ -964,6 +965,7 @@ class CameraStage(BeatStage):
             duration=duration,
             width_ratio=width_ratio,
             backdrop_opacity=backdrop_opacity,
+            media_cue=media_cue,
         )
 
 

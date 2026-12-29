@@ -337,7 +337,7 @@ def code_card(
         )
     )
     wrapped_code, line_map = _wrap_code_lines(code, wrap_limit)
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     manim = _load_manim()
     # Style Manim CE v0.20+ Code native background directly to avoid double-border offset.
     code_kwargs: dict[str, Any] = {
@@ -491,7 +491,7 @@ def architecture_dag(
     """
     if not nodes:
         raise RenderError("architecture_dag requires at least one node.")
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     manim = _load_manim()
     vertical = layout.aspect_profile == AspectProfile.PORTRAIT_9X16 and len(nodes) >= 2
     lbl_ratio = 0.78 if vertical else min(0.28, round(0.76 / max(1, len(nodes)), 4))
@@ -593,7 +593,7 @@ def feature_cards(
         raise RenderError("feature_cards requires at least one card.")
     if cols is not None and (isinstance(cols, bool) or not isinstance(cols, int) or cols < 1):
         raise ValueError(f"cols must be an integer >= 1, got {cols!r}.")
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     stroke = (
         pal.accent_primary if (palette is not None and accent_color == "#38BDF8") else accent_color
     )
@@ -688,7 +688,8 @@ def dim_and_reveal_tex(
         raise RenderError(f"active_index {active_index} out of range for {len(tex_lines)} lines.")
     if not (0.0 <= dim_opacity <= 1.0):
         raise ValueError(f"dim_opacity must be in [0.0, 1.0], got {dim_opacity!r}.")
-    pal = resolve_palette(palette) if palette is not None else None
+    eff_pal = palette if palette is not None else get_active_palette()
+    pal = resolve_palette(eff_pal) if eff_pal is not None else None
     manim = _load_manim()
     items: list[Any] = []
     # Stack MathTex equations vertically and tint ink when palette is supplied.
@@ -773,7 +774,7 @@ def attribution_footer(
     Raises:
         RenderError: If `manim` is unavailable or `attribution_text` is blank.
     """
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     compact = _compact_attribution_text(attribution_text)
     txt = _lbl(compact, layout, font_profile, font_size, 0.92, None, pal.footer_text)
     manim = _load_manim()
