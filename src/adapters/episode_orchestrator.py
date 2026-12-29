@@ -401,6 +401,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         _open_artifact_store,
         _open_session_service,
         _resolve_aspect_profile,
+        check_agy_cli_preflight,
     )
     from src.studio.graph import load_session_state
 
@@ -428,6 +429,8 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         locale=brief.target_locales[0],
     )
     routing = get_model_routing_profile(args.profile)
+    if not args.dry_run_studio:
+        check_agy_cli_preflight(routing)
     out_dir = Path(args.output_dir).resolve()
     raw_ckpt = getattr(args, "episode_checkpoint_dir", None)
     ckpt_dir = Path(raw_ckpt).resolve() if raw_ckpt else (out_dir / "episode_checkpoint")

@@ -8,10 +8,7 @@ multi-turn provider transport, and pluggable backend registry with zero
 from __future__ import annotations
 
 # Headless `agy` CLI subagent transport & preflight helpers.
-from src.adapters.agent_runtime._agy_cli_chat import (
-    AgyCliUnavailableError,
-    check_agy_cli_preflight,
-)
+from src.adapters.agent_runtime._agy_cli_chat import AgyCliUnavailableError
 
 # Framework-agnostic runtime contracts and bundle loader.
 from src.adapters.agent_runtime.backend import (
@@ -77,7 +74,6 @@ __all__ = [
     "ToolRegistry",
     "ToolSpec",
     "build_default_shared_tool_registry",
-    "check_agy_cli_preflight",
     "default_backend_registry",
     "escalate_to_human",
     "graceful_tool_error",

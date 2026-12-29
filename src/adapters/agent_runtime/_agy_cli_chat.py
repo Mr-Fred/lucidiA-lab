@@ -15,7 +15,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -23,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.studio.exceptions import StudioError
-from src.studio.model_routing import ModelEndpointSpec, ModelRoutingProfile, NodeRole
+from src.studio.model_routing import ModelEndpointSpec
 
 if TYPE_CHECKING:
     from src.adapters.agent_runtime.transport import ChatMessage, ChatResponse, ToolDeclaration
@@ -401,47 +400,10 @@ async def call_agy_cli_chat(
         )
 
 
-# Log one clean startup banner for active `agy_cli` bindings without secrets or emails.
-def check_agy_cli_preflight(
-    profile: ModelRoutingProfile,
-    *,
-    agy_bin: str | None = None,
-    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-) -> dict[str, Any] | None:
-    """Verify `agy --version` once at CLI startup for profiles using `agy_cli` routes."""
-    bindings = {
-        role.value: ep.model_name
-        for role in NodeRole
-        if (ep := profile.routes.get(role)) is not None and ep.provider == "agy_cli"
-    }
-    if not bindings:
-        return None
-    # Probe `agy --version` with `shell=False` and bounded 5s timeout (never prints PII).
-    try:
-        exe = resolve_agy_bin(agy_bin)
-        res = (run_cmd or subprocess.run)(
-            [exe, "--version"], capture_output=True, text=True, timeout=5.0, check=False
-        )
-        raw_out = (res.stdout or res.stderr or "").strip()
-        ver = raw_out.splitlines()[0] if (res.returncode == 0 and raw_out) else ""
-    except (AgyCliUnavailableError, OSError, subprocess.SubprocessError) as err:
-        _logger.warning("agy_cli preflight unavailable (%s); local Ollama fallbacks active.", err)
-        return {"available": False, "version": "", "bindings": bindings}
-    if not ver:
-        _logger.warning(
-            "agy_cli --version returned rc=%d; local Ollama fallbacks active.", res.returncode
-        )
-        return {"available": False, "version": "", "bindings": bindings}
-    summary = ", ".join(f"{k}={v}" for k, v in bindings.items())
-    _logger.info("agy_cli v%s ready for profile %s (%s)", ver, profile.profile_id, summary)
-    return {"available": True, "version": ver, "bindings": bindings}
-
-
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "AgyCliUnavailableError",
     "build_agy_cli_argv",
     "call_agy_cli_chat",
-    "check_agy_cli_preflight",
     "resolve_agy_bin",
 ]

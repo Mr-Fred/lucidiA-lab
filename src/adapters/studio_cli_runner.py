@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
+import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -17,7 +19,8 @@ from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 
-from src.adapters.agent_runtime import DefaultStudioChatTransport
+from src.adapters.agent_runtime import AgyCliUnavailableError, DefaultStudioChatTransport
+from src.adapters.agent_runtime._agy_cli_chat import resolve_agy_bin
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_studio_ports import (
     FakeArtifactStorePort,
@@ -55,8 +58,14 @@ from src.studio.graph_state import (
     hitl_kind_for_interrupt,
     load_run_state,
 )
-from src.studio.model_routing import get_model_routing_profile
+from src.studio.model_routing import (
+    ModelRoutingProfile,
+    NodeRole,
+    get_model_routing_profile,
+)
 from src.studio.models import AlignmentTrack, AspectProfile, VisualStyle, WordTiming
+
+_logger = logging.getLogger(__name__)
 
 
 # Normalize optional CLI `--aspect` flag into an `AspectProfile` override or `None` (`auto`).
@@ -427,6 +436,52 @@ async def _close_orchestrator_resources(orch: Any) -> None:
         await orch.aclose()
 
 
+# Probe `agy --version` once at CLI startup and log non-PII role->model bindings.
+def check_agy_cli_preflight(
+    profile: ModelRoutingProfile,
+    *,
+    agy_bin: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Verify `agy` CLI availability once for profiles containing `agy_cli` routes.
+
+    Args:
+        profile: Active `ModelRoutingProfile` resolved from `--profile`.
+        agy_bin: Optional executable override used in hermetic tests.
+        run_cmd: Optional synchronous subprocess runner override for tests.
+
+    Returns:
+        Preflight summary dict (`available`, `version`, `bindings`), or `None` when
+        the profile defines no `agy_cli` routes.
+    """
+    bindings = {
+        role.value: ep.model_name
+        for role in NodeRole
+        if (ep := profile.routes.get(role)) is not None and ep.provider == "agy_cli"
+    }
+    if not bindings:
+        return None
+    # Invoke unmodified `agy --version` (`shell=False`, 5s cap); never print tokens/emails.
+    try:
+        exe = resolve_agy_bin(agy_bin)
+        res = (run_cmd or subprocess.run)(
+            [exe, "--version"], capture_output=True, text=True, timeout=5.0, check=False
+        )
+        raw_out = (res.stdout or res.stderr or "").strip()
+        ver = raw_out.splitlines()[0] if (res.returncode == 0 and raw_out) else ""
+    except (AgyCliUnavailableError, OSError, subprocess.SubprocessError) as err:
+        _logger.warning("agy_cli preflight unavailable (%s); local Ollama fallbacks active.", err)
+        return {"available": False, "version": "", "bindings": bindings}
+    if not ver:
+        _logger.warning(
+            "agy_cli --version returned rc=%d; local Ollama fallbacks active.", res.returncode
+        )
+        return {"available": False, "version": "", "bindings": bindings}
+    summary = ", ".join(f"{k}={v}" for k, v in bindings.items())
+    _logger.info("agy_cli v%s ready for profile %s (%s)", ver, profile.profile_id, summary)
+    return {"available": True, "version": ver, "bindings": bindings}
+
+
 # Construct shared Studio chat transport honoring optional --openai-base-url override.
 def _make_chat_transport(args: argparse.Namespace) -> DefaultStudioChatTransport | None:
     """Return `DefaultStudioChatTransport` for live runs, or `None` in dry-run mode."""
@@ -450,6 +505,8 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
         await run_studio_episode(args, repo)
         return
     # Open ADK SQLite session storage on local disk and launch Stage A draft.
+    if not args.dry_run_studio:
+        check_agy_cli_preflight(get_model_routing_profile(args.profile))
     brief = _load_verified_brief(Path(args.brief_json))
     style = VisualStyle[args.style.strip().upper()]
     svc = _open_session_service(args.session_db)
@@ -525,6 +582,8 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
     else:
         response = {"answer": args.notes, "skip_unclear_items": bool(args.skip_unclear)}
 
+    if not args.dry_run_studio:
+        check_agy_cli_preflight(get_model_routing_profile(args.profile))
     chat_transport = _make_chat_transport(args)
     audio_root = str(Path(args.session_db).resolve().parent / "audio")
     orch = _build_studio_orchestrator(
@@ -632,6 +691,8 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
             else _open_artifact_store(tmp / "artifacts")
         )
         # Share one transport across draft & resume orchestrators so model transitions flush VRAM.
+        if not args.dry_run_studio:
+            check_agy_cli_preflight(get_model_routing_profile(args.profile))
         chat_transport = _make_chat_transport(args)
         draft_orch: Any = None
         resume_orch: Any = None
@@ -700,4 +761,10 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = ["build_smoke_brief", "run_studio_draft", "run_studio_resume", "run_studio_smoke"]
+__all__ = [
+    "build_smoke_brief",
+    "check_agy_cli_preflight",
+    "run_studio_draft",
+    "run_studio_resume",
+    "run_studio_smoke",
+]
