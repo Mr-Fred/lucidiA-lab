@@ -60,3 +60,12 @@ export type {
   ScriptDirection,
   WordTiming,
 } from "./tokens";
+
+/** Motion Grammar v1 preset union types (type-only; runtime exports remain locked at 16). */
+export type {
+  AtmospherePreset,
+  CameraMovePreset,
+  ChoreographyPreset,
+  MicroSfxPreset,
+  SpotlightStyle,
+} from "./motionPresets";

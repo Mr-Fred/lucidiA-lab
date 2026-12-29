@@ -310,14 +310,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "api_gateway_node" not in joined
     assert "Duplicate header-vs-body text (strings['dup_k'])" in joined
 
-    # Verify all 12 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
+    # Verify all 14 TS/TSX kit files carry `@fileoverview` and >= 5% comment lines.
     kit_root = _REPO_ROOT / "lucidia_remotion_kit"
     ts_files = sorted(
         p
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 12
+    assert len(ts_files) == 14
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
@@ -345,6 +345,14 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     assert "<circle" in comps_ts and "packetX" in comps_ts
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
     assert "bottomChromeOffset" in stage_ts
+    assert "cameraMove?: CameraMovePreset;" in stage_ts
+    assert "atmosphere?: AtmospherePreset;" in stage_ts
+    motion_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
+    ambient_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
+    assert "Math.sin(" not in motion_ts and "Math.sin(" not in ambient_ts
+    assert "spotlightStyle?: SpotlightStyle;" in comps_ts
+    assert "animateNumbers?: boolean;" in comps_ts
+    assert "AmbientBackdrop" not in index_ts and "CornerBrackets" not in index_ts
     pkg_json = (kit_root / "package.json").read_text(encoding="utf-8")
     design_md = (
         _REPO_ROOT / "docs" / "designs" / "0011-phase3-remotion-motion-engine.md"

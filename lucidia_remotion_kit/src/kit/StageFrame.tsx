@@ -6,6 +6,13 @@
 
 import React from "react";
 import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
+import { AmbientBackdrop } from "./AmbientBackdrop";
+import {
+  AtmospherePreset,
+  CameraMovePreset,
+  defaultAtmosphereForPalette,
+  resolveCameraTransform,
+} from "./motionPresets";
 import {
   BackdropMediaLayer,
   BeatDurationProvider,
@@ -38,6 +45,8 @@ export interface StageFrameProps {
   readonly isClosingBeat?: boolean;
   readonly transitionFrames?: number;
   readonly hasBottomCaption?: boolean;
+  readonly cameraMove?: CameraMovePreset;
+  readonly atmosphere?: AtmospherePreset;
   readonly children: React.ReactNode;
 }
 
@@ -58,6 +67,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   isClosingBeat: explicitClosingBeat,
   transitionFrames = 14,
   hasBottomCaption = true,
+  cameraMove,
+  atmosphere,
   children,
 }) => {
   const frame = useCurrentFrame();
@@ -97,22 +108,23 @@ export const StageFrame: React.FC<StageFrameProps> = ({
   // Explicit opening/closing overrides keep fades exact even when progress is constant.
   const isOpeningBeat = explicitOpeningBeat ?? seqStart <= 1;
   const isClosingBeat = explicitClosingBeat ?? seqStart + beatDur >= totalFrames - 1;
-  // Scale crossfade duration with fps so 15fps draft previews match beatWindow overlap.
+  // Scale transition duration with fps and resolve Motion Grammar camera & atmosphere defaults.
   const scaledTf = Math.max(2, Math.round((transitionFrames / 60) * fps));
-  const tf = Math.max(1, Math.min(scaledTf, Math.max(1, Math.floor(beatDur / 3))));
-  const fadeIn = isOpeningBeat
-    ? 1
-    : interpolate(frame, [0, tf], [0, 1], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      });
-  const fadeOut = isClosingBeat
-    ? 1
-    : interpolate(frame, [Math.max(0, beatDur - tf), beatDur], [1, 0], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      });
-  const contentOpacity = beatDur <= 2 ? 1 : Math.min(fadeIn, fadeOut);
+  const resolvedCameraMove: CameraMovePreset =
+    cameraMove ?? (isOpeningBeat ? "depth_zoom_push" : "spatial_pan_left");
+  const resolvedAtmosphere: AtmospherePreset =
+    atmosphere ?? defaultAtmosphereForPalette(palette);
+  const cam = resolveCameraTransform({
+    preset: resolvedCameraMove,
+    frame,
+    fps,
+    beatDurationInFrames: beatDur,
+    transitionFrames: scaledTf,
+    isOpeningBeat,
+    isClosingBeat,
+    direction,
+  });
+  const contentOpacity = cam.opacity;
 
   // Lift progress bar & footer inside Gate A's 4% safe margin (and clear Shorts UI in 9:16).
   const bottomChromeOffset = isPortrait
@@ -157,7 +169,14 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           />
         ) : null}
 
-        {/* Safe-zone content container keeping visuals clear of header, captions, and footer */}
+        {/* Studio atmosphere layer (bokeh particles, circuit grid, or editorial paper grain) */}
+        <AmbientBackdrop
+          preset={resolvedAtmosphere}
+          palette={palette}
+          parallaxOffsetX={cam.backdropOffsetX}
+        />
+
+        {/* Safe-zone content container carrying spatial camera transform clear of outer chrome */}
         <div
           style={{
             position: "absolute",
@@ -171,6 +190,11 @@ export const StageFrame: React.FC<StageFrameProps> = ({
             paddingBottom: contentBottomPadding,
             boxSizing: "border-box",
             gap: isPortrait ? 28 : 24,
+            transform: cam.transform,
+            transformOrigin: "center center",
+            filter: cam.depthShadow
+              ? "drop-shadow(0 22px 42px rgba(15, 23, 42, 0.24))"
+              : undefined,
           }}
         >
           {header ? (
