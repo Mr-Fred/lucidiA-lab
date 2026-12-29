@@ -1,127 +1,127 @@
 {
   "schema_version": "1.0",
-  "design_doc": "0014-pr47-motion-grammar-v2-playbooks.md",
-  "title": "PR #47 \u2014 Motion Grammar v2: Calibrated Physics Tiers, Bucket B Camera Templates & Director Mood Playbooks",
+  "design_doc": "0015-pr48-agy-hybrid-subagent.md",
+  "title": "PR #48 \u2014 Hybrid `agy` Headless Subagent Backend (`hybrid_agy_v1`)",
   "tier": "brief",
   "summary": {
     "total_slices": 4,
-    "total_est_loc": 970,
-    "max_slice_loc": 320,
-    "rubric_count": 5
+    "total_est_loc": 730,
+    "max_slice_loc": 360,
+    "rubric_count": 0
   },
   "slices": [
     {
       "id": "S1",
       "name": "Slice 1",
-      "layer": "Remotion Kit",
-      "files_scope": "`lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/MediaLayer.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `lucidia_remotion_kit/src/kit/MockupFrame.tsx`, `lucidia_remotion_kit/src/kit/index.ts`, `src/studio/test_remotion_linter.py`",
-      "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py",
-      "est_loc": 290,
+      "layer": "Studio Core",
+      "files_scope": "`src/studio/model_routing.py`, `src/studio/test_studio_core.py`",
+      "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py",
+      "est_loc": 150,
       "status": "passed",
-      "evidence": "exit=0 duration=5425ms sha256=0b9813dc4bdc | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ......................                                                   [100%]",
+      "evidence": "exit=0 duration=939ms sha256=3a63df1394fa | .......................                                                  [100%]",
       "exit_code": 0,
-      "duration_ms": 5425,
-      "output_digest": "sha256:0b9813dc4bdc1a19dfa31e90c41cabd044b3449c7c64344f7107de34915df89e"
+      "duration_ms": 939,
+      "output_digest": "sha256:3a63df1394fa1788d9e16825c07054cc2b5cf27fa02eb06f0bf79b58841bcbbf"
     },
     {
       "id": "S2",
       "name": "Slice 2",
-      "layer": "Audio SFX",
-      "files_scope": "`src/adapters/_micro_sfx.py`, `src/adapters/ffmpeg_postprod.py`, `src/adapters/ffmpeg_episode_assembler.py`, `src/adapters/test_ffmpeg_postprod.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py src/adapters/test_episode_assembler.py",
-      "est_loc": 150,
+      "layer": "Agent Runtime",
+      "files_scope": "`src/adapters/agent_runtime/_agy_cli_chat.py`, `src/adapters/agent_runtime/transport.py`, `src/adapters/agent_runtime/__init__.py`, `src/adapters/agent_runtime/test_agent_runtime.py`",
+      "verification_command": ".venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py",
+      "est_loc": 360,
       "status": "passed",
-      "evidence": "exit=0 duration=6384ms sha256=5d6f6e6a89f2 | ............                                                             [100%]",
+      "evidence": "exit=0 duration=2790ms sha256=6aae953402ee | .................                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 6384,
-      "output_digest": "sha256:5d6f6e6a89f2e22822a0bd6cda411395c127d122db55c05df9161b0d8aaa25e1"
+      "duration_ms": 2790,
+      "output_digest": "sha256:6aae953402eec450beff416fffe7c9a6acb59154b0e038afb5b5ffb78dcca3f7"
     },
     {
       "id": "S3",
       "name": "Slice 3",
-      "layer": "Bucket B & Planner",
-      "files_scope": "`src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_grammar_v2.json`, `src/studio/models.py`, `src/adapters/_motion_grammar_catalog.py`, `src/adapters/_media_enrichment_planner.py`, `src/adapters/agents/blueprint_architect/tools.py`, `src/adapters/test_studio_media_enricher.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py src/studio/test_studio_core.py",
-      "est_loc": 320,
+      "layer": "Adapters",
+      "files_scope": "`src/adapters/studio_cli_runner.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/test_studio_adapters.py`",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_adapters.py src/adapters/test_episode_assembler.py",
+      "est_loc": 80,
       "status": "passed",
-      "evidence": "exit=0 duration=3601ms sha256=e14662aaa2e6 | ............................................                             [100%]",
+      "evidence": "exit=0 duration=7797ms sha256=b253ec0ca800 | ...............................                                          [100%]",
       "exit_code": 0,
-      "duration_ms": 3601,
-      "output_digest": "sha256:e14662aaa2e62da1e60ee6239110a1cf48ac3c9e7d36029e5da1447989a4d166"
+      "duration_ms": 7797,
+      "output_digest": "sha256:b253ec0ca8001a93b7266e0951bbb2f9cd86b131a49e134836c98a8bc0d2eaa6"
     },
     {
       "id": "S4",
       "name": "Slice 4",
-      "layer": "Playbooks & Schema Gate",
-      "files_scope": "`src/adapters/agents/blueprint_architect/skills/blueprint-architect/references/motion_catalog.md`, `src/adapters/agents/blueprint_architect/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/kit_components.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_studio_agents.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/agents/test_studio_agents.py",
-      "est_loc": 210,
+      "layer": "Remotion Kit",
+      "files_scope": "`lucidia_remotion_kit/src/kit/CodeAndMetrics.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `src/studio/test_remotion_linter.py`",
+      "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py",
+      "est_loc": 140,
       "status": "passed",
-      "evidence": "exit=0 duration=3806ms sha256=67d8a88efc74 | ..........................                                               [100%]",
+      "evidence": "exit=0 duration=5754ms sha256=047d7b8add41 | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | .......................                                                  [100%]",
       "exit_code": 0,
-      "duration_ms": 3806,
-      "output_digest": "sha256:67d8a88efc7490a69753356779a2b86363cf37055352a312b25d87bb57b01355"
+      "duration_ms": 5754,
+      "output_digest": "sha256:047d7b8add41b299ef79f62e5ecd126471ed65cb8662b32055ede401c50ebf72"
     }
   ],
   "rubric": [
     {
       "id": "R1",
-      "criterion": "Calibrated physics tiers (60/14/1, 170/26/1, 300/30/1; 150/22/1 75ms cascade) and all 5 QA safety guardrails verified with zero Math.sin and 16 locked runtime exports.",
-      "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py -k test_pr47_motion_grammar_v2_physics_and_safety_guardrails",
+      "criterion": "hybrid_agy_v1 and hybrid_agy_full_v1 routing profiles resolve agy_cli primary + Ollama fallback, list_profile_ollama_models includes fallbacks, nested fallbacks rejected, studio.__all__ == 43",
+      "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py -k test_pr48_hybrid_agy_routing_profiles_and_fallback_constraints",
       "status": "passed",
-      "evidence": "exit=0 duration=616ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=582ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 616,
+      "duration_ms": 582,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
       "id": "R2",
-      "criterion": "chapter_riser_subbass (30->80Hz + 120Hz harmonic, 1.8s, clamped <= -15 dBFS) and v2 SFX aliases synthesize deterministically and reject path escapes / invalid kinds.",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_ffmpeg_postprod.py -k test_pr47_chapter_riser_subbass_and_sfx_aliases",
+      "criterion": "agy_cli argv enforces shell=False, verified flag ordering before -p, <N>s timeout unit, --disable-slash-commands, structured_output priority, and zero credential reads",
+      "verification_command": ".venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py -k test_pr48_agy_cli_argv_structured_output_and_tool_roundtrip",
       "status": "passed",
-      "evidence": "exit=0 duration=1152ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=767ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 1152,
+      "duration_ms": 767,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
       "id": "R3",
-      "criterion": "Bucket B broll_preset_id lookup interpolates safely without format-string injection and sanitizes UI chrome/text before FLUX.",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_media_enricher.py -k test_pr47_broll_preset_lookup_sanitization_and_negative_controls",
+      "criterion": "Ephemeral cwd PNG staging cleans up on success & error, timeout kills/reaps subprocess, and AgyCliUnavailableError transparently falls back to local Ollama",
+      "verification_command": ".venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py -k test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback",
       "status": "passed",
-      "evidence": "exit=0 duration=2299ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=778ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 2299,
+      "duration_ms": 778,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
       "id": "R4",
-      "criterion": "Cross-language schema validation: motion_grammar_v2.json loads 3 tiers, 13 Bucket B templates, 5 playbooks; all Bucket A IDs exist in motionPresets.ts and all paired_sfx_ids exist in ffmpeg_postprod.py.",
-      "verification_command": ".venv/bin/pytest -q src/adapters/agents/test_studio_agents.py -k test_pr47_motion_grammar_v2_cross_language_schema_contract",
+      "criterion": "CLI preflight logs agy version & bindings once without secrets/emails; lucidia_tool.py <= 350 non-empty lines",
+      "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_adapters.py src/application/test_pipelines.py -k 'test_pr48_agy_preflight or test_cli_module_meets_loc'",
       "status": "passed",
-      "evidence": "exit=0 duration=2192ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=838ms sha256=fd146e65dc29 | ..                                                                       [100%]",
       "exit_code": 0,
-      "duration_ms": 2192,
-      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
+      "duration_ms": 838,
+      "output_digest": "sha256:fd146e65dc2942a4e4560e73131ccb1b826148245e345d4dcee5ce7a2b7b2b07"
     },
     {
       "id": "R5",
-      "criterion": "Protected invariants: REMOTION_KIT_EXPORTS locked at 16 and hb arch-check --strict passes (< 1000 LOC kill-switch).",
-      "verification_command": "hb arch-check --strict .",
+      "criterion": "Remotion kit FlowDiagram chevron symmetry + CodeAndMetrics extraction keep REMOTION_KIT_EXPORTS == 16 and components.tsx < 750 logical LOC under hb arch-check --strict",
+      "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py -k test_pr48_remotion_flow_arrow_and_components_loc_headroom && hb arch-check --strict .",
       "status": "passed",
-      "evidence": "exit=0 duration=2727ms sha256=810a13035220 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2300 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
+      "evidence": "exit=0 duration=3423ms sha256=ab8b69d2645e | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2362 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
       "exit_code": 0,
-      "duration_ms": 2727,
-      "output_digest": "sha256:810a130352204502b9d9c14409b7c95713192197aab96cf7ce7ada1d81baaa82"
+      "duration_ms": 3423,
+      "output_digest": "sha256:ab8b69d2645e2b899b77f7338b4bfddedcfcbb790d1fae56fdccbff3b2f276a8"
     }
   ],
-  "last_verified_at": "2026-12-29T12:29:07Z",
+  "last_verified_at": "2026-12-29T14:39:20Z",
   "verification_summary": {
     "passed": true,
     "executed": 9,
     "passed_count": 9,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-29T12:29:07Z"
+    "verified_at": "2026-12-29T14:39:20Z"
   }
 }

@@ -7,6 +7,9 @@ multi-turn provider transport, and pluggable backend registry with zero
 
 from __future__ import annotations
 
+# Headless `agy` CLI subagent transport & preflight helpers.
+from src.adapters.agent_runtime._agy_cli_chat import AgyCliUnavailableError
+
 # Framework-agnostic runtime contracts and bundle loader.
 from src.adapters.agent_runtime.backend import (
     AgentFrameworkBackend,
@@ -58,6 +61,7 @@ __all__ = [
     "AgentExecutionResult",
     "AgentFrameworkBackend",
     "AgentRequest",
+    "AgyCliUnavailableError",
     "BackendFactory",
     "ChatMessage",
     "ChatResponse",

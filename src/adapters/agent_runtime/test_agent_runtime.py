@@ -1715,3 +1715,320 @@ def test_openai_compat_transport_tools_vision_auth_and_adk_ledger(
     assert len(rows) == 2
     assert rows[0].provider == "openai_compat" and rows[0].estimated_usd == 0.0
     assert rows[1].provider == "openai_compat" and rows[1].estimated_usd > 0.0
+
+
+# PR #48 R2: Verify agy_cli argv flag order, structured_output priority, and ADK tool roundtrip.
+def test_pr48_agy_cli_argv_structured_output_and_tool_roundtrip(tmp_path: Path) -> None:
+    """Verify `shell=False`, flag ordering before `-p`, `structured_output`, and tool loops."""
+    from src.adapters.agent_runtime._agy_cli_chat import (
+        build_agy_cli_argv,
+        call_agy_cli_chat,
+    )
+    from src.studio.model_routing import ModelTier
+
+    ep = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name="claude-sonnet-5-5-medium",
+        tier=ModelTier.HEAVY_REASONING_VISION,
+        zero_cost_local=True,
+        timeout_seconds=150.0,
+    )
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # 1. Exact verified flag order: all options + <N>s timeout precede `-p <prompt>`.
+    argv = build_agy_cli_argv(
+        agy_bin=str(fake_bin),
+        endpoint=ep,
+        prompt_text="[LUCIDIA SUBAGENT REQUEST]",
+        schema_path=tmp_path / "schema.json",
+        allow_fs_read=True,
+    )
+    assert argv[0] == str(fake_bin)
+    assert argv[-2] == "-p" and argv[-1] == "[LUCIDIA SUBAGENT REQUEST]"
+    p_idx = argv.index("-p")
+    for flag in (
+        "--model",
+        "--disable-slash-commands",
+        "--output-format",
+        "--print-timeout",
+        "--json-schema",
+        "--mode",
+    ):
+        assert flag in argv and argv.index(flag) < p_idx
+    assert argv[argv.index("--print-timeout") + 1] == "150s"
+    assert argv[argv.index("--output-format") + 1] == "json"
+    assert argv[argv.index("--mode") + 1] == "plan"
+
+    # 2. structured_output beats prepended prose in `response` and preserves token counts.
+    captured_calls: list[dict[str, Any]] = []
+
+    class _FakeProc:
+        def __init__(self, stdout_obj: dict[str, Any], rc: int = 0) -> None:
+            self.returncode = rc
+            self._stdout = json.dumps(stdout_obj).encode("utf-8")
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._stdout, b""
+
+        def kill(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    async def _fake_exec_structured(*args: Any, **kwargs: Any) -> _FakeProc:
+        captured_calls.append({"argv": list(args), "cwd": kwargs.get("cwd")})
+        return _FakeProc(
+            {
+                "status": "SUCCESS",
+                "response": 'Sure! Here is your JSON:\n{"status":"wrong"}\n',
+                "structured_output": {"status": "ok", "beat_count": 4},
+                "usage": {"input_tokens": 14000, "output_tokens": 42},
+            }
+        )
+
+    res = asyncio.run(
+        call_agy_cli_chat(
+            endpoint=ep,
+            messages=(ChatMessage(role="user", content="check"),),
+            json_schema={"type": "object", "properties": {"status": {"type": "string"}}},
+            agy_bin=str(fake_bin),
+            subprocess_exec=_fake_exec_structured,
+        )
+    )
+    assert res.stop_reason is StopReason.END_TURN
+    assert json.loads(res.text) == {"status": "ok", "beat_count": 4}
+    assert res.input_tokens == 14000 and res.output_tokens == 42
+    # Non-image turn must NOT pass `--mode plan` and temp cwd must already be deleted.
+    assert "--mode" not in captured_calls[0]["argv"]
+    assert not Path(captured_calls[0]["cwd"]).exists()
+
+    # 3. Multi-turn ADK tool roundtrip: tool_calls -> StopReason.TOOL_USE -> final -> END_TURN.
+    turn_payloads = iter(
+        [
+            {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "kind": "tool_calls",
+                    "tool_calls": [{"name": "submit_demo", "arguments": {"x": 7}}],
+                },
+                "usage": {"input_tokens": 1200, "output_tokens": 30},
+            },
+            {
+                "status": "SUCCESS",
+                "structured_output": {"kind": "final", "text": "DONE_ALL"},
+                "usage": {"input_tokens": 1500, "output_tokens": 20},
+            },
+        ]
+    )
+
+    async def _fake_exec_tools(*args: Any, **kwargs: Any) -> _FakeProc:
+        del args, kwargs
+        return _FakeProc(next(turn_payloads))
+
+    tool_decl = ToolDeclaration(
+        name="submit_demo",
+        description="Submit demo result.",
+        parameters={"type": "object", "properties": {"x": {"type": "integer"}}},
+    )
+    t1 = asyncio.run(
+        call_agy_cli_chat(
+            endpoint=ep,
+            messages=(ChatMessage(role="user", content="call tool"),),
+            tools=(tool_decl,),
+            agy_bin=str(fake_bin),
+            subprocess_exec=_fake_exec_tools,
+        )
+    )
+    assert t1.stop_reason is StopReason.TOOL_USE
+    assert len(t1.tool_calls) == 1
+    assert t1.tool_calls[0].name == "submit_demo" and t1.tool_calls[0].arguments == {"x": 7}
+
+    t2 = asyncio.run(
+        call_agy_cli_chat(
+            endpoint=ep,
+            messages=(
+                ChatMessage(role="user", content="call tool"),
+                ChatMessage(role="assistant", tool_calls=t1.tool_calls),
+                ChatMessage(role="tool", tool_name="submit_demo", content='{"ok": true}'),
+            ),
+            tools=(tool_decl,),
+            agy_bin=str(fake_bin),
+            subprocess_exec=_fake_exec_tools,
+        )
+    )
+    assert t2.stop_reason is StopReason.END_TURN and t2.text == "DONE_ALL"
+
+    # 4. Security check: `_agy_cli_chat.py` never references credential/OAuth paths or shell=True.
+    mod_src = (Path(__file__).resolve().parent / "_agy_cli_chat.py").read_text(encoding="utf-8")
+    for banned in (".gemini", "oauth", "create_subprocess_shell", "shell=True"):
+        assert banned not in mod_src.lower()
+
+
+# PR #48 R3: Verify ephemeral PNG staging/cleanup, timeout kill/reap, and Ollama fallback.
+def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify staged PNG cleanup on error, timeout kill/reap, and Ollama fallback routing."""
+    from src.adapters.agent_runtime._agy_cli_chat import (
+        AgyCliUnavailableError,
+        call_agy_cli_chat,
+    )
+    from src.studio.model_routing import ModelTier
+
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fb_ollama = ModelEndpointSpec(
+        provider="ollama",
+        model_name="gemma4:26b",
+        tier=ModelTier.FRONTIER_FLASH,
+        zero_cost_local=True,
+        num_ctx=24576,
+    )
+    ep = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name="gemini-4-carbon-medium",
+        tier=ModelTier.HEAVY_REASONING_VISION,
+        zero_cost_local=True,
+        timeout_seconds=1.0,
+        fallback=fb_ollama,
+    )
+
+    # 1. Staged PNG exists inside isolated temp cwd during call and is cleaned up even on error.
+    observed_cwd: list[Path] = []
+    observed_png_bytes: list[bytes] = []
+    observed_prompt: list[str] = []
+    png_sample = b"\x89PNG\r\n\x1a\nFAKEPNG"
+
+    class _ErrProc:
+        returncode = 1
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b"quota exceeded: five hour limit reached"
+
+        def kill(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return 1
+
+    async def _fake_exec_img_err(*args: Any, **kwargs: Any) -> _ErrProc:
+        cwd_p = Path(str(kwargs["cwd"]))
+        observed_cwd.append(cwd_p)
+        staged = cwd_p / "input_image_0.png"
+        assert staged.is_file()
+        observed_png_bytes.append(staged.read_bytes())
+        assert "--mode" in args and args[args.index("--mode") + 1] == "plan"
+        observed_prompt.append(str(args[-1]))
+        return _ErrProc()
+
+    with pytest.raises(AgyCliUnavailableError, match="quota exceeded"):
+        asyncio.run(
+            call_agy_cli_chat(
+                endpoint=ep,
+                messages=(ChatMessage(role="user", content="audit sheet", images=(png_sample,)),),
+                json_mode=True,
+                agy_bin=str(fake_bin),
+                subprocess_exec=_fake_exec_img_err,
+            )
+        )
+    assert observed_png_bytes == [png_sample]
+    assert "input_image_0.png" in observed_prompt[0]
+    assert not observed_cwd[0].exists()
+
+    # 2. Timeout kills and reaps the subprocess cleanly and removes the temp cwd.
+    killed = {"kill": 0, "wait": 0}
+    timeout_cwd: list[Path] = []
+
+    class _HangProc:
+        returncode = -9
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(30.0)
+            return b"", b""
+
+        def kill(self) -> None:
+            killed["kill"] += 1
+
+        async def wait(self) -> int:
+            killed["wait"] += 1
+            return -9
+
+    async def _fake_exec_hang(*args: Any, **kwargs: Any) -> _HangProc:
+        del args
+        timeout_cwd.append(Path(str(kwargs["cwd"])))
+        return _HangProc()
+
+    ep_fast = ep.model_copy(update={"timeout_seconds": 0.05})
+
+    async def _immediate_timeout(coro: Any, timeout: float) -> Any:
+        del timeout
+        coro.close()
+        raise TimeoutError()
+
+    monkeypatch.setattr(asyncio, "wait_for", _immediate_timeout)
+    with pytest.raises(AgyCliUnavailableError, match="timed out"):
+        asyncio.run(
+            call_agy_cli_chat(
+                endpoint=ep_fast,
+                messages=(ChatMessage(role="user", content="hi"),),
+                agy_bin=str(fake_bin),
+                subprocess_exec=_fake_exec_hang,
+            )
+        )
+    monkeypatch.undo()
+    assert killed == {"kill": 1, "wait": 1}
+    assert not timeout_cwd[0].exists()
+
+    # 3. DefaultStudioChatTransport transparently falls back to local Ollama on quota/auth outage.
+    ollama_hits: list[dict[str, Any]] = []
+
+    def _ollama_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content.decode("utf-8"))
+            ollama_hits.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "message": {"role": "assistant", "content": '{"verdict": "APPROVE"}'},
+                    "done_reason": "stop",
+                    "prompt_eval_count": 50,
+                    "eval_count": 12,
+                },
+            )
+        return httpx.Response(200, json={"done": True})
+
+    transport = DefaultStudioChatTransport(
+        ollama_http_transport=httpx.MockTransport(_ollama_handler),
+        agy_bin=str(fake_bin),
+        agy_subprocess_exec=_fake_exec_img_err,
+    )
+    fb_res = asyncio.run(
+        transport.chat(
+            endpoint=ep,
+            messages=(ChatMessage(role="user", content="critique", images=(png_sample,)),),
+            json_mode=True,
+        )
+    )
+    assert fb_res.stop_reason is StopReason.END_TURN
+    assert json.loads(fb_res.text) == {"verdict": "APPROVE"}
+    assert len(ollama_hits) == 1 and ollama_hits[0]["model"] == "gemma4:26b"
+    # 4. Malformed usage fields coerce safely to 0 and exit-0 error payloads raise unavailable.
+    from src.adapters.agent_runtime._agy_cli_chat import _decode_agy_response
+
+    safe_r = _decode_agy_response(
+        {
+            "status": "SUCCESS",
+            "response": "ok",
+            "usage": {"input_tokens": "bad", "output_tokens": None},
+        },
+        has_tools=False,
+        json_mode=False,
+        has_schema=False,
+    )
+    assert safe_r.input_tokens == 0 and safe_r.output_tokens == 0
+    with pytest.raises(AgyCliUnavailableError, match="quota"):
+        _decode_agy_response(
+            {"error": "quota exhausted"}, has_tools=False, json_mode=False, has_schema=False
+        )

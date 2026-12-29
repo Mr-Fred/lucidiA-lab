@@ -2629,3 +2629,80 @@ def test_pr46_contract_lint_rejects_mobject_vars_in_feature_cards() -> None:
     )
     assert not rep.passed
     assert any("not mobject variables" in iss for iss in rep.issues)
+
+
+# PR #48: Verify hybrid_agy_v1 / hybrid_agy_full_v1 profiles, fallbacks, and Ollama preflight list.
+def test_pr48_hybrid_agy_routing_profiles_and_fallback_constraints() -> None:
+    """Verify `agy_cli` routing profiles, Ollama fallback enumeration, and single-hop cap."""
+    import src.studio as studio_pkg
+    from src.studio.model_routing import (
+        ModelEndpointSpec,
+        ModelTier,
+        NodeRole,
+        context_length_for_profile,
+        get_model_routing_profile,
+        list_profile_ollama_models,
+    )
+
+    # 1. hybrid_agy_v1 splits Gemini + Claude pools with local L4 Vision & Ollama fallbacks.
+    p1 = get_model_routing_profile("hybrid_agy_v1")
+    bp = p1.resolve(NodeRole.BLUEPRINT_ARCHITECT)
+    assert bp.provider == "agy_cli" and bp.model_name == "gemini-4-carbon-medium"
+    assert bp.zero_cost_local is True
+    assert bp.fallback is not None and bp.fallback.provider == "ollama"
+    assert bp.fallback.model_name == "gemma4:26b" and bp.fallback.num_ctx == 24576
+
+    tr = p1.resolve(NodeRole.LOCALE_TRANSLATOR)
+    assert tr.provider == "agy_cli" and tr.model_name == "gemini-4-hydrogen-low"
+    assert tr.fallback is not None and tr.fallback.model_name == "gemma4:26b"
+
+    c1 = p1.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=1)
+    assert c1.provider == "agy_cli" and c1.model_name == "claude-sonnet-5-5-medium"
+    assert c1.fallback is not None and c1.fallback.model_name == "qwen3-coder:30b"
+
+    c3 = p1.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3)
+    assert c3.provider == "agy_cli" and c3.model_name == "claude-opus-5-5-low"
+    assert c3.fallback is not None and c3.fallback.model_name == "qwen3-coder:30b"
+
+    v1 = p1.resolve(NodeRole.VISION_CRITIC_GATE_B)
+    assert v1.provider == "ollama" and v1.model_name == "qwen3-vl:8b-instruct"
+
+    # 2. hybrid_agy_full_v1 routes Gate B Vision to agy_cli with local qwen3-vl fallback.
+    p2 = get_model_routing_profile("hybrid_agy_full_v1")
+    v2 = p2.resolve(NodeRole.VISION_CRITIC_GATE_B)
+    assert v2.provider == "agy_cli" and v2.model_name == "gemini-4-carbon-medium"
+    assert v2.fallback is not None and v2.fallback.provider == "ollama"
+    assert v2.fallback.model_name == "qwen3-vl:8b-instruct"
+
+    # 3. Ollama preflight helpers enumerate all fallback tags and L4 context window cleanly.
+    expected_ollama = ("gemma4:26b", "qwen3-coder:30b", "qwen3-vl:8b-instruct")
+    assert list_profile_ollama_models("hybrid_agy_v1") == expected_ollama
+    assert list_profile_ollama_models("hybrid_agy_full_v1") == expected_ollama
+    assert context_length_for_profile("hybrid_agy_v1") == 24576
+    assert context_length_for_profile("hybrid_agy_full_v1") == 24576
+
+    # 4. Existing profiles remain unchanged and nested fallback chains are rejected fail-closed.
+    l4 = get_model_routing_profile("local_l4_v2")
+    assert l4.resolve(NodeRole.BLUEPRINT_ARCHITECT).fallback is None
+    assert len(studio_pkg.__all__) == 43
+    leaf = ModelEndpointSpec(
+        provider="ollama",
+        model_name="gemma4:26b",
+        tier=ModelTier.FRONTIER_FLASH,
+        zero_cost_local=True,
+    )
+    mid = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name="gemini-4-carbon-medium",
+        tier=ModelTier.FRONTIER_FLASH,
+        zero_cost_local=True,
+        fallback=leaf,
+    )
+    with pytest.raises(ValidationError, match="Nested endpoint fallback"):
+        ModelEndpointSpec(
+            provider="agy_cli",
+            model_name="claude-sonnet-5-5-medium",
+            tier=ModelTier.HEAVY_REASONING_VISION,
+            zero_cost_local=True,
+            fallback=mid,
+        )

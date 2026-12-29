@@ -3008,3 +3008,47 @@ def test_pr44_finalize_skip_final_master_omits_loudnorm_and_bgm(tmp_path: Path) 
     assert "sidechaincompress" not in joined_cmds
     assert "mov_text" in joined_cmds
     assert (res.artifact.contact_sheet_path or "").endswith("_sheet.png")
+
+
+# PR #48 R4: Verify agy CLI preflight banner logging, non-agy no-op, and missing-binary safety.
+def test_pr48_agy_preflight_banner_and_non_agy_noop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify `check_agy_cli_preflight` logs clean bindings without PII and skips non-agy."""
+    import logging
+    import subprocess
+
+    from src.adapters.studio_cli_runner import check_agy_cli_preflight
+    from src.studio.model_routing import get_model_routing_profile
+
+    # 1. Non-agy profile (`local_l4_v2`) performs zero subprocess calls and returns None.
+    invoked: list[list[str]] = []
+
+    def _trap_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        invoked.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="1.5.31\n", stderr="")
+
+    assert (
+        check_agy_cli_preflight(get_model_routing_profile("local_l4_v2"), run_cmd=_trap_run) is None
+    )
+    assert invoked == []
+
+    # 2. hybrid_agy_v1 probes `--version` with shell=False and logs clean model bindings.
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    with caplog.at_level(logging.INFO):
+        info = check_agy_cli_preflight(
+            get_model_routing_profile("hybrid_agy_v1"), agy_bin=str(fake_bin), run_cmd=_trap_run
+        )
+    assert info is not None and info["available"] is True and info["version"] == "1.5.31"
+    assert info["bindings"]["BLUEPRINT_ARCHITECT"] == "gemini-4-carbon-medium"
+    assert info["bindings"]["SCENE_CODER_INITIAL"] == "claude-sonnet-5-5-medium"
+    assert invoked == [[str(fake_bin), "--version"]]
+    assert "agy_cli v1.5.31 ready" in caplog.text
+    assert "@" not in caplog.text and "token" not in caplog.text.lower()
+
+    # 3. Missing binary degrades gracefully (returns available=False, never crashes CLI).
+    miss = check_agy_cli_preflight(
+        get_model_routing_profile("hybrid_agy_v1"), agy_bin=str(tmp_path / "missing_agy")
+    )
+    assert miss is not None and miss["available"] is False and miss["version"] == ""

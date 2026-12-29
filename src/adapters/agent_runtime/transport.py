@@ -11,7 +11,7 @@ import base64
 import json
 import logging
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from enum import StrEnum
@@ -19,6 +19,10 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 
+from src.adapters.agent_runtime._agy_cli_chat import (
+    AgyCliUnavailableError,
+    call_agy_cli_chat,
+)
 from src.adapters.agent_runtime._gemini_chat import call_gemini_chat
 from src.adapters.agent_runtime._openai_compat_chat import call_openai_compat_chat
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
@@ -229,6 +233,8 @@ class DefaultStudioChatTransport:
         openai_base_url: str | None = None,
         openai_http_transport: httpx.AsyncBaseTransport | None = None,
         openai_allowed_hosts: AbstractSet[str] | None = None,
+        agy_bin: str | None = None,
+        agy_subprocess_exec: Callable[..., Any] | None = None,
     ) -> None:
         """Configure optional Gemini, Ollama, and OpenAI-compatible transport overrides.
 
@@ -246,6 +252,8 @@ class DefaultStudioChatTransport:
         self._openai_base_url = openai_base_url
         self._openai_http_transport = openai_http_transport
         self._openai_allowed_hosts = openai_allowed_hosts
+        self._agy_bin = agy_bin
+        self._agy_subprocess_exec = agy_subprocess_exec
         # Track active (normalized_base_url, model_name) to flush VRAM on switches only.
         self._last_ollama_target: tuple[str, str] | None = None
 
@@ -358,6 +366,34 @@ class DefaultStudioChatTransport:
                 http_transport=self._openai_http_transport,
                 allowed_remote_hosts=self._openai_allowed_hosts,
             )
+        if endpoint.provider == "agy_cli":
+            try:
+                return await call_agy_cli_chat(
+                    endpoint=endpoint,
+                    messages=messages,
+                    tools=tools,
+                    json_mode=json_mode,
+                    agy_bin=self._agy_bin,
+                    subprocess_exec=self._agy_subprocess_exec,
+                )
+            except AgyCliUnavailableError as err:
+                # Transparently degrade to single-hop fallback (e.g. local Ollama) when configured.
+                if endpoint.fallback is None:
+                    raise
+                _logger.warning(
+                    "agy_cli unavailable (%s); falling back to %s/%s",
+                    err,
+                    endpoint.fallback.provider,
+                    endpoint.fallback.model_name,
+                )
+                return await self.chat(
+                    endpoint=endpoint.fallback,
+                    messages=messages,
+                    tools=tools,
+                    json_mode=json_mode,
+                    think=think,
+                    thinking_token_budget=thinking_token_budget,
+                )
         raise ModelRoutingError(f"Unsupported Studio chat provider: {endpoint.provider!r}.")
 
     async def _call_ollama(

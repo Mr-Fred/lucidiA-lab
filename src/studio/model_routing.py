@@ -73,7 +73,9 @@ class ModelEndpointSpec(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    provider: Literal["none", "gemini", "ollama", "openai_compat", "piper", "kokoro", "agy_sdk"]
+    provider: Literal[
+        "none", "gemini", "ollama", "openai_compat", "piper", "kokoro", "agy_sdk", "agy_cli"
+    ]
     model_name: str
     tier: ModelTier
     zero_cost_local: StrictBool
@@ -81,6 +83,7 @@ class ModelEndpointSpec(BaseModel):
     timeout_seconds: StrictFloat = Field(default=120.0, gt=0.0)
     base_url: str | None = None
     num_ctx: StrictInt | None = Field(default=None, ge=1024)
+    fallback: ModelEndpointSpec | None = None
 
     @field_validator("model_name")
     @classmethod
@@ -122,6 +125,18 @@ class ModelEndpointSpec(BaseModel):
         if not cleaned:
             raise ValueError("base_url must not be blank when provided.")
         return cleaned
+
+    @field_validator("fallback")
+    @classmethod
+    def _validate_fallback(cls, value: ModelEndpointSpec | None) -> ModelEndpointSpec | None:
+        """Disallow nested fallback chains so provider degradation stays single-hop."""
+        if value is not None and value.fallback is not None:
+            raise ValueError("Nested endpoint fallback chains are not permitted.")
+        return value
+
+
+# Resolve forward self-reference on `ModelEndpointSpec.fallback` cleanly under Pydantic v2.
+ModelEndpointSpec.model_rebuild()
 
 
 # Immutable profile mapping each `NodeRole` to an endpoint with attempt escalation.
@@ -337,6 +352,70 @@ _V2_QWEN3_VL_8B_CRITIC = _ollama_ep(
     "qwen3-vl:8b-instruct", ModelTier.HEAVY_REASONING_VISION, temperature=0.0
 )
 
+
+# Helper building zero-marginal-cost headless `agy` CLI endpoint specifications.
+def _agy_ep(
+    model_name: str,
+    tier: ModelTier,
+    *,
+    timeout_seconds: float = 120.0,
+    fallback: ModelEndpointSpec | None = None,
+) -> ModelEndpointSpec:
+    """Create a headless `agy_cli` endpoint backed by an optional local Ollama fallback."""
+    return ModelEndpointSpec(
+        provider="agy_cli",
+        model_name=model_name,
+        tier=tier,
+        zero_cost_local=True,
+        temperature=0.1,
+        timeout_seconds=timeout_seconds,
+        fallback=fallback,
+    )
+
+
+# Pre-bound L4 Ollama fallbacks (`num_ctx=24576`) shared by `hybrid_agy_*` profiles.
+_L4_FB_GEMMA_DET = _V2_GEMMA4_26B_DET.model_copy(update={"num_ctx": 24576})
+_L4_FB_GEMMA_GEN = _V2_GEMMA4_26B_GEN.model_copy(update={"num_ctx": 24576})
+_L4_FB_QWEN_CODER = _V2_QWEN3_CODER_30B.model_copy(update={"num_ctx": 24576})
+_L4_FB_QWEN_VL = _V2_QWEN3_VL_8B_CRITIC.model_copy(update={"num_ctx": 24576})
+_HYBRID_AGY_BASE_ROUTES: dict[NodeRole, ModelEndpointSpec] = {
+    NodeRole.DETERMINISTIC_GATES: _NONE_GATE,
+    NodeRole.STAGE1_BATCH_TRIAGE: _agy_ep(
+        "gemini-4-hydrogen-low", ModelTier.LITE_FAST, fallback=_L4_FB_GEMMA_DET
+    ),
+    NodeRole.METADATA_PACKAGING: _agy_ep(
+        "gemini-4-hydrogen-low", ModelTier.LITE_FAST, fallback=_L4_FB_GEMMA_DET
+    ),
+    NodeRole.BLUEPRINT_ARCHITECT: _agy_ep(
+        "gemini-4-carbon-medium",
+        ModelTier.FRONTIER_FLASH,
+        timeout_seconds=120.0,
+        fallback=_L4_FB_GEMMA_GEN,
+    ),
+    NodeRole.LOCALE_TRANSLATOR: _agy_ep(
+        "gemini-4-hydrogen-low",
+        ModelTier.LITE_FAST,
+        timeout_seconds=120.0,
+        fallback=_L4_FB_GEMMA_GEN,
+    ),
+    NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
+    NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+    NodeRole.SCENE_CODER_INITIAL: _agy_ep(
+        "claude-sonnet-5-5-medium",
+        ModelTier.HEAVY_REASONING_VISION,
+        timeout_seconds=150.0,
+        fallback=_L4_FB_QWEN_CODER,
+    ),
+    NodeRole.SCENE_CODER_ESCALATION: _agy_ep(
+        "claude-opus-5-5-low",
+        ModelTier.HEAVY_REASONING_VISION,
+        timeout_seconds=180.0,
+        fallback=_L4_FB_QWEN_CODER,
+    ),
+    NodeRole.VISION_CRITIC_GATE_B: _L4_FB_QWEN_VL,
+}
+
+
 # Built-in 10-role routing profiles covering v1 presets and v2 Colab GPU tiers.
 _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
     # All-cloud Gemini profile with dedicated lite/frontier/heavy/TTS assignments.
@@ -547,6 +626,18 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
             timeout_seconds=120.0,
         ),
     },
+    # Hybrid headless `agy` CLI (Gemini 4 + Claude 5.5) with local L4 Ollama Vision & fallbacks.
+    "hybrid_agy_v1": dict(_HYBRID_AGY_BASE_ROUTES),
+    # Full frontier headless `agy` CLI including ephemeral PNG Gate B vision critique + fallback.
+    "hybrid_agy_full_v1": {
+        **_HYBRID_AGY_BASE_ROUTES,
+        NodeRole.VISION_CRITIC_GATE_B: _agy_ep(
+            "gemini-4-carbon-medium",
+            ModelTier.HEAVY_REASONING_VISION,
+            timeout_seconds=120.0,
+            fallback=_L4_FB_QWEN_VL,
+        ),
+    },
 }
 
 
@@ -602,8 +693,11 @@ def list_profile_ollama_models(profile_id: str) -> tuple[str, ...]:
     # Iterate NodeRole declaration order because `profile.routes` is sorted alphabetically.
     for role in NodeRole:
         ep = profile.routes.get(role)
-        if ep is not None and ep.provider == "ollama" and ep.model_name not in seen:
-            seen.append(ep.model_name)
+        if ep is None:
+            continue
+        for cand in (ep, ep.fallback):
+            if cand is not None and cand.provider == "ollama" and cand.model_name not in seen:
+                seen.append(cand.model_name)
     return tuple(seen)
 
 
@@ -623,8 +717,11 @@ def context_length_for_profile(profile_id: str) -> int:
     profile = get_model_routing_profile(profile_id)
     for role in NodeRole:
         ep = profile.routes.get(role)
-        if ep is not None and ep.provider == "ollama" and ep.num_ctx is not None:
-            return int(ep.num_ctx)
+        if ep is None:
+            continue
+        for cand in (ep, ep.fallback):
+            if cand is not None and cand.provider == "ollama" and cand.num_ctx is not None:
+                return int(cand.num_ctx)
     return _DEFAULT_CONTEXT_LENGTH
 
 
