@@ -27,11 +27,12 @@ const cue2 = Math.max(cue1 + 12, Math.round(b2.durationInFrames * 0.6));
 
 Avoid global `clock.wordFrame(...)` inside `<Sequence>` `cueFrames` because late beats would wait past the end of the sequence or appear already finished. Keep `ComparisonSplit` second-column cues tightly staggered (`<= Math.round(props.fps * 0.6)`), never write `Math.sin` / `Math.cos` ambient wobble, and use `clock.progressAtFrame(frame)` computed **outside** `<Sequence>` for the monotonic `<StageFrame progress={progress}>` bar.
 
-## 2.5 Motion Grammar v1 Presets (Optional Props & Smart Defaults)
+## 2.5 Motion Grammar v2 Presets & Calibrated Energy Tiers (Optional Props & Smart Defaults)
 
-- **`StageFrame` `cameraMove`:** `"depth_zoom_push"` (default Beat 1), `"spatial_pan_left"` (default Beats `2..N`), `"spatial_pan_right"`, `"isometric_tilt_3d"` (architecture/hardware/metrics), `"parallax_drift"` (calm takeaways).
-- **`StageFrame` `atmosphere`:** `"glass_bokeh_particles"` (default `STUDIO_DARK`), `"editorial_paper_grain"` (default `EDITORIAL_LIGHT`), `"circuit_grid_parallax"` (systems/hardware).
-- **Component `spotlightStyle` & `choreography`:** `"bracket_lock_on"` (default on `STUDIO_DARK` for `FlowDiagram`/`ComparisonSplit`/`FeatureGrid`), `"glow"` (default `EDITORIAL_LIGHT`), `"spring_cascade"`, `"clip_mask_wipe"` (`CodeWindow`/`MockupFrame`), and `MetricBars` `animateNumbers={true}` (`metric_roll_up`). Runtime kit exports remain strictly locked at 16.
+- **`StageFrame` `energyTier`:** `"calm_editorial"` (`60/14/1`), `"cinematic_dramatic"` (`170/26/1`, default `16:9`), `"punchy_explainer"` (`300/30/1`, default `9:16`).
+- **`StageFrame` `cameraMove`:** `"depth_zoom_push"` (default Beat 1, capped `0.92..1.08`), `"spatial_pan_left"` (default Beats `2..N`), `"spatial_pan_right"`, `"isometric_hud_tilt"` / `"isometric_tilt_3d"` (capped `rotateX 6->2`, `rotateY -8->-2`), `"parallax_drift"`, `"whip_slide_transition"` (`250ms` viewport-relative slide), `"directional_curtain_wipe"` (`600ms` inset wipe).
+- **`StageFrame` `atmosphere`:** `"glass_bokeh_particles"` / `"drifting_bokeh_particles"` (default `STUDIO_DARK`), `"editorial_paper_grain"` (default `EDITORIAL_LIGHT`), `"circuit_grid_parallax"` / `"architectural_parallax_grid"`, `"radial_spotlight_sweep"` (`1200ms` soft radial sweep).
+- **Component `spotlightStyle` & `choreography`:** `"bracket_lock_on"` / `"luminous_bracket_lock_on"` (default `STUDIO_DARK`), `"glow"` (default `EDITORIAL_LIGHT`), `"staggered_spring_cascade"` / `"spring_cascade"` (`150/22/1`, `75ms`), `"focus_dimming_spotlight"` (`0.72` inactive opacity + `saturate(0.7)`, zero blur), `"clip_path_mask_reveal"` / `"clip_mask_wipe"`, `"packet_pulse_flow"`, and `MetricBars` `animateNumbers={true}` (`numeric_counter_rollup` / `metric_roll_up`). Runtime kit exports remain strictly locked at 16.
 
 ## 3. Dual-Aspect (`16:9` / `9:16`) & RTL Rules
 
