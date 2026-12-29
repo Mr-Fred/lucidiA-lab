@@ -41,7 +41,8 @@ _KIT_CALLS = {
 }
 _KIT_SYMBOLS_V28 = _ws(
     "CameraStage EDITORIAL_LIGHT LucidiaPalette STUDIO_DARK callout_pointer "
-    "lucide_icon markup_highlight resolve_palette"
+    "SceneWorkspace framed_media_card load_workspace_media_assets lucide_icon "
+    "markup_highlight media_backdrop_layer resolve_palette"
 )
 _ALLOWED_SCENE_BASES = frozenset({"Scene", "MovingCameraScene"})
 _FORBIDDEN_MOTION_SYMBOLS = frozenset({"ThreeDScene", "MultiCamera", "always_redraw"})
@@ -51,7 +52,8 @@ _FORBIDDEN_MOTION_MSG = (
 )
 _GROUP_BUILDERS = _ws(
     "Group code_card architecture_dag dim_and_reveal_tex feature_cards "
-    "attribution_footer callout_pointer barrier_split mini_bar_chart"
+    "attribution_footer callout_pointer barrier_split mini_bar_chart "
+    "framed_media_card media_backdrop_layer"
 )
 _LAYOUT_ATTRS = _ws(
     "aspect_profile pixel_width pixel_height frame_width frame_height safe_margin "

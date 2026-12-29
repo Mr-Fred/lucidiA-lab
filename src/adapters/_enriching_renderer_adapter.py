@@ -14,7 +14,7 @@ import logging
 import re
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -200,6 +200,52 @@ def _prepare_remotion_context(
 
 
 # Copy verified Track B visual cues into `<work_dir>/remotion_public/media/` without symlinks.
+# Detect whether a Manim scene consumes Track B workspace media natively via ImageMobject.
+_NATIVE_MANIM_MEDIA_RE = re.compile(
+    r"\b(?:present_with_media|framed_media_card|media_backdrop_layer|"
+    r"load_workspace_media_assets|ImageMobject)\b|\.media_assets\b"
+)
+
+
+def _scene_uses_native_manim_media(source_code: str) -> bool:
+    """Return True when Manim `source_code` renders Track B images natively."""
+    return bool(_NATIVE_MANIM_MEDIA_RE.search(source_code or ""))
+
+
+# Copy verified Track B images into `work_dir/track_b_media` for sandboxed Manim loading.
+def _stage_manim_workspace_media(
+    work_dir: Path,
+    overlay_cues: Sequence[Any],
+) -> dict[str, dict[str, Any]]:
+    """Stage Track B keyframe images inside `work_dir/track_b_media` without symlinks."""
+    media_root = (work_dir / "track_b_media").resolve()
+    work_resolved = work_dir.resolve()
+    if not media_root.is_relative_to(work_resolved):
+        raise RenderError(f"Manim media staging path escapes workspace: {media_root}")
+    staged: dict[str, dict[str, Any]] = {}
+    for cue in overlay_cues:
+        src_p = Path(str(cue.asset_path)).resolve()
+        if not src_p.is_file() or src_p.is_symlink():
+            continue
+        # Only image keyframes mount natively via ImageMobject; skip video b-roll here.
+        ext = src_p.suffix.lower()
+        if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
+            continue
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(cue.beat_id)).strip("_") or "beat"
+        media_root.mkdir(parents=True, exist_ok=True)
+        dest_p = (media_root / f"{safe_id}{ext}").resolve()
+        if not dest_p.is_relative_to(media_root):
+            continue
+        shutil.copy2(src_p, dest_p)
+        rel_src = dest_p.relative_to(work_resolved).as_posix()
+        staged[str(cue.beat_id)] = {
+            "kind": "keyframe",
+            "src": rel_src,
+            "mode": str(cue.mode),
+        }
+    return staged
+
+
 def _stage_remotion_public_media(
     work_dir: Path, overlay_cues: tuple[MediaOverlayCue, ...]
 ) -> tuple[Path | None, dict[str, dict[str, Any]]]:
@@ -440,6 +486,67 @@ class EnrichingRendererAdapter:
             if tmp_ctx is not None:
                 tmp_ctx.cleanup()
 
+    async def _render_manim_enriched(
+        self,
+        source_code: str,
+        blueprint: SceneBlueprint,
+        script_pack: LocalizedScriptPack,
+        alignment: AlignmentTrack,
+        audio_path: str,
+        *,
+        output_dir: str | None = None,
+        preview_quality: bool | None = None,
+    ) -> RenderResult:
+        """Prepare Track B assets, write Manim `scene_workspace.json`, and bypass FFmpeg PiP."""
+        manim_target: Any = getattr(self._inner, "manim", self._inner)
+        root_dir = Path(
+            (
+                output_dir or getattr(manim_target, "_default_output_dir", "data/studio/renders")
+            ).strip()
+        ).resolve()
+        work_dir = (root_dir / blueprint.scene_id / script_pack.locale).resolve()
+        work_dir.mkdir(parents=True, exist_ok=True)
+        base_cfg = self._base_postprod_config or getattr(manim_target, "_postprod_config", None)
+        if self._pre_enrichment_hook is not None:
+            await self._pre_enrichment_hook()
+        prep = await self._enricher.prepare_assets(
+            blueprint,
+            alignment,
+            output_dir=str((work_dir / "track_b_raw").resolve()),
+            base_postprod_config=base_cfg,
+        )
+        media_assets = _stage_manim_workspace_media(work_dir, prep.overlay_cues)
+        postprod_override = (
+            prep.postprod_config if (prep.sfx_results or base_cfg is not None) else None
+        )
+        supports_native = "media_assets" in inspect.signature(manim_target.render_scene).parameters
+        if supports_native:
+            rendered: RenderResult = await manim_target.render_scene(
+                source_code,
+                blueprint,
+                script_pack,
+                alignment,
+                audio_path,
+                output_dir=output_dir,
+                preview_quality=preview_quality,
+                media_assets=media_assets or None,
+                postprod_config_override=postprod_override,
+            )
+        else:
+            rendered = await self._inner.render_scene(
+                source_code,
+                blueprint,
+                script_pack,
+                alignment,
+                audio_path,
+                output_dir=output_dir,
+                preview_quality=preview_quality,
+            )
+        self.last_enrichment = replace(
+            prep, composited_video_path=rendered.artifact.final_mp4_path or ""
+        )
+        return rendered
+
     async def render_scene(
         self,
         source_code: str,
@@ -471,6 +578,21 @@ class EnrichingRendererAdapter:
             and self._enricher.config.has_active_modalities
         ):
             return await self._render_remotion_enriched(
+                source_code,
+                blueprint,
+                script_pack,
+                alignment,
+                audio_path,
+                output_dir=output_dir,
+                preview_quality=preview_quality,
+            )
+        # Bypass legacy FFmpeg top-right PiP when a Manim scene renders ImageMobject natively.
+        if (
+            blueprint.visual_style == VisualStyle.MANIM_TECHNICAL
+            and self._enricher.config.has_active_modalities
+            and _scene_uses_native_manim_media(source_code)
+        ):
+            return await self._render_manim_enriched(
                 source_code,
                 blueprint,
                 script_pack,

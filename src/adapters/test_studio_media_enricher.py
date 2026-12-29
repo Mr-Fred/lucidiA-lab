@@ -2122,3 +2122,106 @@ def test_pr43_flux_sanitizer_strips_browser_chrome_and_appends_anti_chrome_cues(
 
     clean_hw = "isometric TPU silicon wafer with cobalt optical fibers"
     assert _sanitize_diffusion_prompt(clean_hw) == clean_hw
+
+
+# PR #46 Slice S2: Native Manim media bypasses FFmpeg PiP while legacy scenes keep fallback.
+def test_pr46_native_manim_bypasses_ffmpeg_pip_and_writes_workspace_json(tmp_path: Path) -> None:
+    """Native Manim scenes receive staged scene_workspace.json and skip FFmpeg PiP overlays."""
+    import json
+
+    from src.adapters._enriching_renderer_adapter import (
+        EnrichingRendererAdapter,
+        _scene_uses_native_manim_media,
+    )
+    from src.adapters.manim_renderer_adapter import ManimRendererAdapter, SubprocessResult
+    from src.adapters.studio_media_enricher import MediaEnrichmentConfig, StudioMediaEnricher
+
+    assert _scene_uses_native_manim_media("stage.present_with_media(eq, 'b2', mode='split_right')")
+    assert _scene_uses_native_manim_media("card = framed_media_card(p, layout)")
+    assert not _scene_uses_native_manim_media("stage.present(card, header=s.get('h'))")
+
+    class _FakeManimSubprocess:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            cmd = [str(a) for a in argv]
+            self.calls.append(cmd)
+            if "manim" in cmd[0]:
+                mp4_out = cwd / "media" / "videos" / "scene" / "480p15" / "NativeScene.mp4"
+                mp4_out.parent.mkdir(parents=True, exist_ok=True)
+                mp4_out.write_bytes(b"FAKE_MP4")
+            elif "ffmpeg" in cmd[0] and cmd[-1].endswith((".mp4", ".png", ".wav")):
+                out_p = Path(cmd[-1])
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(b"FAKE_OUT")
+            return SubprocessResult(returncode=0, stdout="6.00", stderr="")
+
+    bp = _make_blueprint(style=VisualStyle.MANIM_TECHNICAL)
+    pack = _make_pack("en-US")
+    track = _make_alignment("en-US")
+    wav = tmp_path / "voice.wav"
+    wav.write_bytes(b"RIFF")
+
+    runner = _FakeManimSubprocess()
+    inner = ManimRendererAdapter(
+        runner=runner,
+        episode_progress_range=(0.5, 0.75),
+    )
+    comp_calls: list[list[str]] = []
+
+    class _TrapCompositorRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            comp_calls.append([str(a) for a in argv])
+            return SubprocessResult(returncode=0, stdout="", stderr="")
+
+    enricher = StudioMediaEnricher(
+        config=MediaEnrichmentConfig(enabled=True, enable_keyframes=True),
+        visual_port=FakeVisualAssetPort(),
+        compositor_runner=_TrapCompositorRunner(),
+    )
+    wrapped = EnrichingRendererAdapter(inner=inner, enricher=enricher)
+
+    native_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import CameraStage, load_scene_workspace, safe_text\n"
+        "class NativeScene(MovingCameraScene):\n"
+        "    def construct(self):\n"
+        "        ly, clk, s, fp = load_scene_workspace()\n"
+        "        st = CameraStage(self, layout=ly, font_profile=fp)\n"
+        "        hero = safe_text(s.get('hook.title'), layout=ly, font_profile=fp)\n"
+        "        st.present_with_media(hero, 'b1_intro', mode='backdrop')\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    res = asyncio.run(
+        wrapped.render_scene(
+            native_src, bp, pack, track, str(wav), output_dir=str(tmp_path / "renders")
+        )
+    )
+    assert res.artifact.final_mp4_path
+    # Zero legacy FFmpeg PiP compositor calls when native ImageMobject framing is used.
+    assert comp_calls == []
+    ws_json = tmp_path / "renders" / bp.scene_id / "en-US" / "scene_workspace.json"
+    assert ws_json.is_file()
+    ws_data = json.loads(ws_json.read_text(encoding="utf-8"))
+    assert ws_data["episode_progress_range"] == [0.5, 0.75]
+    assert ws_data["media_assets"]
+    first_asset = next(iter(ws_data["media_assets"].values()))
+    assert first_asset["src"].startswith("track_b_media/")
+    assert (ws_json.parent / first_asset["src"]).is_file()

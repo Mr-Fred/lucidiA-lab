@@ -36,7 +36,7 @@ Methods: `beat_start(beat_id: str) -> float`, `beat_end(beat_id: str) -> float`,
 Manages persistent footer/progress chrome, automatic beat clearing, and continuous beat motion.
 
 ```python
-BeatStage(scene: 'Any', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', attribution_text: 'str' = '', total_duration: 'float | None' = None, accent_color: 'str' = '#38BDF8', palette: 'LucidiaPalette | str | None' = None) -> 'None'
+BeatStage(scene: 'Any', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', attribution_text: 'str' = '', total_duration: 'float | None' = None, accent_color: 'str' = '#38BDF8', palette: 'LucidiaPalette | str | None' = None, episode_progress_range: 'tuple[float, float] | None' = None) -> 'None'
 ```
 
 Methods: `present(content, *, header=None, enter_time=0.4)`, `hold(duration, *, total_duration=None)`, `hold_until(target_time)`, `spotlight(target, *, duration=0.8, scale_factor=1.04)`, `clear_beat(*, fade_time=0.22)`, `capture_snapshot()`.
@@ -152,7 +152,7 @@ highlight_code_lines(stage: 'Any', code_mob: 'Any', line_ranges: 'Sequence[tuple
 Loads `(layout, clock, strings, font_profile)` from the active render workspace directory.
 
 ```python
-load_scene_workspace(locale: 'str | None' = None, aspect: 'str' = 'LANDSCAPE_16X9', *, work_dir: 'Path | str | None' = None) -> 'tuple[CanvasLayout, BeatClock, LocaleStringTable, LocaleFontProfile]'
+load_scene_workspace(locale: 'str | None' = None, aspect: 'str' = 'LANDSCAPE_16X9', *, work_dir: 'Path | str | None' = None) -> 'SceneWorkspace'
 ```
 
 ### `lucide_icon`
@@ -233,4 +233,36 @@ Wraps LTR or RTL prose cleanly to `max_chars` without splitting Arabic/Latin wor
 
 ```python
 wrap_localized_text(text: 'str', max_chars: 'int', *, direction: "Literal['LTR', 'RTL']" = 'LTR') -> 'str'
+```
+
+### `SceneWorkspace`
+
+Four-tuple `(layout, clock, strings, font_profile)` exposing Track B `.media_assets` and `.episode_progress_range`.
+
+```python
+SceneWorkspace(layout: 'CanvasLayout', clock: 'BeatClock', strings: 'LocaleStringTable', font_profile: 'LocaleFontProfile', *, media_assets: 'dict[str, dict[str, Any]] | None' = None, episode_progress_range: 'tuple[float, float] | None' = None) -> 'SceneWorkspace'
+```
+
+### `framed_media_card`
+
+Builds an aspect-preserving `ImageMobject` card wrapped in a border and soft drop-shadow plate inside the safe zone.
+
+```python
+framed_media_card(image_path: 'str | Path', layout: 'CanvasLayout', palette: 'LucidiaPalette | str | None' = None, *, width_ratio: 'float' = 0.4, corner_radius: 'float' = 0.14) -> 'Any'
+```
+
+### `load_workspace_media_assets`
+
+Reads optional sandbox-contained Track B beat media metadata from `scene_workspace.json` (defaults cleanly to `{}`).
+
+```python
+load_workspace_media_assets(work_dir: 'Path | str | None' = None) -> 'dict[str, dict[str, Any]]'
+```
+
+### `media_backdrop_layer`
+
+Builds a full-frame aspect-fill `ImageMobject` behind Beat 1 with a palette-matched WCAG >= 4.5:1 scrim.
+
+```python
+media_backdrop_layer(image_path: 'str | Path', layout: 'CanvasLayout', palette: 'LucidiaPalette | str | None' = None, *, opacity: 'float' = 0.28) -> 'Any'
 ```

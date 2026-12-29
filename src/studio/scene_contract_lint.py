@@ -35,6 +35,7 @@ _STAGE_ACTION_METHODS = frozenset(
         "hold_until",
         "morph_beat",
         "present",
+        "present_with_media",
         "reveal_vdict_part",
         "spotlight",
         "spotlight_sequence",
@@ -62,6 +63,7 @@ _MOBJECT_BUILDERS = frozenset(
     {
         "Circle",
         "Group",
+        "ImageMobject",
         "MarkupText",
         "MathTex",
         "Rectangle",
@@ -76,8 +78,10 @@ _MOBJECT_BUILDERS = frozenset(
         "code_card",
         "dim_and_reveal_tex",
         "feature_cards",
+        "framed_media_card",
         "lucide_icon",
         "markup_highlight",
+        "media_backdrop_layer",
         "mini_bar_chart",
         "safe_text",
     }

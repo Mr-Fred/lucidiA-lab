@@ -2522,3 +2522,48 @@ def test_openai_compat_routing_profiles_local_and_hf() -> None:
     assert hf.resolve(NodeRole.SCENE_CODER_INITIAL, attempt=3).model_name == (
         "google/gemma-4-26B-A4B-it"
     )
+
+
+# PR #46 Slice S2: Verify Manim linters accept present_with_media and guard Create(Group).
+def test_pr46_scene_linter_accepts_native_media_framing_and_guards_create() -> None:
+    """Allow native ImageMobject framing in lint_scene_candidate while guarding Group animations."""
+    from src.studio.scene_linter import lint_scene_candidate
+
+    good_native = (
+        "from manim import Create, MathTex, MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    EDITORIAL_LIGHT, CameraStage, framed_media_card, load_scene_workspace, safe_text\n"
+        ")\n"
+        "class NativeMediaScene(MovingCameraScene):\n"
+        "    def construct(self):\n"
+        "        ly, clk, s, fp = load_scene_workspace(aspect='16:9')\n"
+        "        st = CameraStage(self, layout=ly, font_profile=fp, palette=EDITORIAL_LIGHT)\n"
+        "        hero = safe_text(s.get('h_title'), layout=ly, font_profile=fp)\n"
+        "        st.present_with_media(hero, 'b1_intro_hook', mode='backdrop')\n"
+        "        st.hold_until(clk.beat_end('b1_intro_hook'))\n"
+        "        eq = MathTex(r'a \\cdot b')\n"
+        "        st.present_with_media(\n"
+        "            eq, 'b2_math', mode='split_right', header=s.get('b2_hdr'), duration=1.0\n"
+        "        )\n"
+        "        st.hold_until(clk.total_duration)\n"
+    )
+    good_rpt = lint_scene_candidate(
+        good_native,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("h_title", "b2_hdr"),
+    )
+    assert good_rpt.passed, f"Unexpected lint issues: {good_rpt.issues}"
+
+    bad_create = good_native.replace(
+        "        st.hold_until(clk.total_duration)",
+        "        card = framed_media_card('b2_math', ly, EDITORIAL_LIGHT)\n"
+        "        self.play(Create(card))\n"
+        "        st.hold_until(clk.total_duration)",
+    )
+    bad_rpt = lint_scene_candidate(
+        bad_create,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("h_title", "b2_hdr"),
+    )
+    assert not bad_rpt.passed
+    assert any("Create" in issue and "FadeIn" in issue for issue in bad_rpt.issues)
