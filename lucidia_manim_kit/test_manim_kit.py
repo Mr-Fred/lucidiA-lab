@@ -2817,6 +2817,9 @@ def test_pr46_framed_media_card_atomic_gate_a_and_dag_step_reveal(
 ) -> None:
     """Confirm framed_media_card passes Gate A without self-overlap and step_reveal unwraps DAG."""
     from lucidia_manim_kit import framed_media_card
+    from lucidia_manim_kit.media import set_active_workspace_context
+
+    set_active_workspace_context(media_assets={}, episode_progress_range=None, work_dir=None)
 
     mod = _install_living_manim(monkeypatch)
     base_mob: Any = type(mod.Text("x")).__bases__[0]
@@ -2867,3 +2870,60 @@ def test_pr46_framed_media_card_atomic_gate_a_and_dag_step_reveal(
     assert clk_b.at("b1_hook") == pytest.approx(0.0)
     with pytest.raises(AudioQaError):
         clk_b.at("nonexistent_token")
+
+
+# PR #46 security: verify workspace containment, symlink rejection, and null-byte guards.
+def test_pr46_media_path_containment_symlink_and_null_byte_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject traversal, symlinks, outside dict entries, and null bytes in media loading."""
+    from lucidia_manim_kit.media import (
+        _resolve_image_path,
+        load_workspace_media_assets,
+        set_active_workspace_context,
+    )
+
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(b"SECRET_PNG")
+    ws = tmp_path / "workspace"
+    (ws / "media").mkdir(parents=True)
+    ok_img = ws / "media" / "ok.png"
+    ok_img.write_bytes(b"OK_PNG")
+    evil_link = ws / "evil_link.png"
+    evil_link.symlink_to(secret)
+    ws_json = ws / "scene_workspace.json"
+    ws_json.write_text(
+        json.dumps(
+            {
+                "media_assets": {
+                    "ok": {"src": "media/ok.png", "mode": "pip_card"},
+                    "escape": {"src": "../secret.png", "mode": "pip_card"},
+                    "sym": {"src": "evil_link.png", "mode": "pip_card"},
+                    "nul": {"src": "a\x00b.png", "mode": "pip_card"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # load_workspace_media_assets skips traversal, symlinks, and null bytes without crashing.
+    loaded = load_workspace_media_assets(ws)
+    assert list(loaded.keys()) == ["ok"]
+    assert loaded["ok"]["src"] == str(ok_img.resolve())
+
+    # _resolve_image_path enforces workspace containment even when CWD is workspace.
+    monkeypatch.chdir(ws)
+    try:
+        set_active_workspace_context(media_assets={}, episode_progress_range=None, work_dir=None)
+        assert _resolve_image_path(str(secret), media_assets={}, work_dir=ws) is None
+        assert _resolve_image_path("../secret.png", media_assets={}, work_dir=ws) is None
+        assert _resolve_image_path("evil_link.png", media_assets={}, work_dir=ws) is None
+        assert (
+            _resolve_image_path("b1", media_assets={"b1": {"src": str(secret)}}, work_dir=ws)
+            is None
+        )
+        assert _resolve_image_path("a\x00b.png", media_assets={}, work_dir=ws) is None
+        # Valid non-symlink image inside workspace resolves cleanly.
+        assert _resolve_image_path("media/ok.png", media_assets={}, work_dir=ws) == ok_img.resolve()
+        assert _resolve_image_path("ok", media_assets=loaded, work_dir=ws) == ok_img.resolve()
+    finally:
+        set_active_workspace_context(media_assets={}, episode_progress_range=None, work_dir=None)

@@ -13,7 +13,7 @@ owner: opatesttest100976-lang
 
 Manim scenes (`VisualStyle.MANIM_TECHNICAL`) currently rely on a post-render FFmpeg top-right PiP rectangle stamped over generated animations, which can collide with equations and breaks editorial framing. Meanwhile, multi-chapter episodes (`EpisodeOrchestrator`) need verified mixed-engine assembly combining `REMOTION_MOTION` chapters (`60fps`) and `MANIM_TECHNICAL` math/architecture chapters (`30fps`) with continuous progress bars and bit-consistent `bt709` crossfades.
 
-- **Goal:** Render Track B FLUX visuals natively inside `lucidia_manim_kit` via lazy-imported `ImageMobject`, inject workspace `media_assets` & `episode_progress_range` into `scene_workspace.json` (bypassing legacy FFmpeg PiP for native scenes), normalize mixed `30fps`/`60fps` chapters to `60fps bt709` before `xfade`, and verify a live 3–4 minute mixed-engine episode (3 Remotion + 1 Manim) on Colab L4.
+- **Goal:** Render Track B FLUX visuals natively inside `lucidia_manim_kit` via lazy-imported `ImageMobject`, inject workspace `media_assets` & `episode_progress_range` into `scene_workspace.json` (bypassing legacy FFmpeg PiP for native scenes), normalize mixed `30fps`/`60fps` chapters to `60fps bt709` before `xfade`, and verify a live 3–4 minute mixed-engine episode (3+ Remotion + 1 Manim; verified live with 4 Remotion + 1 Manim) on Colab L4.
 - **Non-Goal:** Zero edits to `src/studio/static_guard.py`, `src/studio/model_routing.py`, or `src/studio/graph.py`; keep `REMOTION_KIT_EXPORTS` locked at `16`.
 
 ## Architecture & Interfaces
@@ -76,4 +76,4 @@ def load_workspace_media_assets(work_dir: Path | str | None = None) -> dict[str,
 
 - Run `hb check --strict .`, `hb arch-check --strict .`, `hb wiki --check .`, `ruff check .`, `ruff format --check .`, `mypy src lucidia_manim_kit lucidia_tool.py`, `npm --prefix lucidia_remotion_kit run typecheck`, and `pytest -q`.
 - Run `hb verify docs/plans/scorecard.json` and `hb drift --mode strict docs/designs/0013-pr46-manim-native-media-and-mixed-episodes.md lucidia_manim_kit` before shipping.
-- Execute live Colab L4 E2E verification of 1 mixed-engine 3–4 minute episode (3 Remotion + 1 Manim chapter) with independent FFmpeg audit (`1920x1080 @ 60/1 fps`, `bt709`, `0 blackdetect`, `0 silencedetect`, `-14.0 ± 0.5 LUFS`, peak `<= -1.5 dBFS`, monotonic `mov_text`, Gate A + 2-frame `vision_critic` APPROVE).
+- Execute live Colab L4 E2E verification of 1 mixed-engine 3–4 minute episode (3+ Remotion + 1 Manim chapter; verified live with 4 Remotion + 1 Manim) with independent FFmpeg audit (`1920x1080 @ 60/1 fps`, `bt709`, `0 blackdetect`, `0 silencedetect`, `-14.0 ± 0.5 LUFS`, peak `<= -1.5 dBFS`, monotonic `mov_text`, Gate A + 2-frame `vision_critic` APPROVE).

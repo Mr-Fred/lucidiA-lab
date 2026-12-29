@@ -107,10 +107,16 @@ def load_workspace_media_assets(work_dir: Path | str | None = None) -> dict[str,
         if not isinstance(beat_id, str) or not isinstance(entry, dict):
             continue
         raw_src = str(entry.get("src", "")).strip()
-        if not raw_src:
+        if not raw_src or "\x00" in raw_src:
             continue
-        # Reject path traversal outside workspace root fail-closed.
-        candidate = (base / raw_src).resolve()
+        # Reject symlinks and path traversal outside workspace root fail-closed.
+        try:
+            raw_cand = base / raw_src
+            if raw_cand.is_symlink():
+                continue
+            candidate = raw_cand.resolve()
+        except (OSError, ValueError):
+            continue
         if not candidate.is_relative_to(base):
             continue
         norm_entry = dict(entry)
@@ -156,6 +162,20 @@ def _fit_preserve_aspect(mob: Any, max_w: float, max_h: float) -> tuple[float, f
     return (cur_w * factor, cur_h * factor)
 
 
+# Validate a candidate image path against symlinks, null bytes, and optional workspace root.
+def _validated_image_file(candidate: Path, *, bound_base: Path | None) -> Path | None:
+    """Return resolved existing file `Path` when non-symlink and within `bound_base`."""
+    try:
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        return None
+    if bound_base is not None and not resolved.is_relative_to(bound_base):
+        return None
+    return resolved if resolved.is_file() else None
+
+
 # Resolve image path string from direct path or active workspace beat_id lookup.
 def _resolve_image_path(
     image_path: str | Path | None,
@@ -166,23 +186,25 @@ def _resolve_image_path(
     if image_path is None:
         return None
     raw = str(image_path).strip()
-    if not raw:
+    if not raw or "\x00" in raw:
         return None
+    bound_raw = work_dir if work_dir is not None else _ACTIVE_WORK_DIR
+    bound_base = bound_raw.resolve() if bound_raw is not None else None
     # Allow callers to pass a beat_id key (e.g. "b2_core") directly from workspace media_assets.
     assets = media_assets if media_assets is not None else _ACTIVE_MEDIA_ASSETS
     if raw in assets and isinstance(assets[raw], dict):
         src_val = str(assets[raw].get("src", "")).strip()
-        if src_val:
-            p_asset = Path(src_val)
-            return p_asset if p_asset.is_file() else None
-    p = Path(raw)
-    if p.is_file():
-        return p.resolve()
-    base = work_dir or _ACTIVE_WORK_DIR or Path.cwd()
-    rel = (base / raw).resolve()
-    if rel.is_relative_to(base.resolve()) and rel.is_file():
-        return rel
-    return None
+        if not src_val or "\x00" in src_val:
+            return None
+        p_src = Path(src_val)
+        cand = p_src if (p_src.is_absolute() or bound_base is None) else (bound_base / p_src)
+        return _validated_image_file(cand, bound_base=bound_base)
+    p_raw = Path(raw)
+    if bound_base is not None:
+        # Enforce strict workspace containment when a workspace root is bound.
+        cand = p_raw if p_raw.is_absolute() else (bound_base / p_raw)
+        return _validated_image_file(cand, bound_base=bound_base)
+    return _validated_image_file(p_raw, bound_base=None)
 
 
 # Build a clean aspect-preserving framed ImageMobject card with border and drop-shadow plate.
@@ -260,7 +282,6 @@ def framed_media_card(
     card._lucidia_atomic_box = True
     card._lucidia_label = f"media_card:{resolved.stem[:24]}"
     card._lucidia_media_card = True
-    card._lucidia_ken_burns_target = img
     return card
 
 

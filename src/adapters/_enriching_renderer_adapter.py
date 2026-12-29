@@ -9,6 +9,8 @@ luma telemetry refresh so Gate A/B inspect the actual enriched frames) and
 from __future__ import annotations
 
 import argparse
+import ast
+import hashlib
 import inspect
 import logging
 import re
@@ -199,46 +201,92 @@ def _prepare_remotion_context(
     return work_dir, tmp_ctx
 
 
-# Copy verified Track B visual cues into `<work_dir>/remotion_public/media/` without symlinks.
-# Detect whether a Manim scene consumes Track B workspace media natively via ImageMobject.
-_NATIVE_MANIM_MEDIA_RE = re.compile(
-    r"\b(?:present_with_media|framed_media_card|media_backdrop_layer|"
-    r"load_workspace_media_assets|ImageMobject)\b|\.media_assets\b"
+# Detect whether a Manim scene consumes Track B workspace media natively via AST inspection.
+_NATIVE_MANIM_MEDIA_CALLS = frozenset(
+    {
+        "ImageMobject",
+        "framed_media_card",
+        "load_workspace_media_assets",
+        "media_backdrop_layer",
+        "present_with_media",
+    }
+)
+_NATIVE_MANIM_MEDIA_IMPORTS = frozenset(
+    {"framed_media_card", "load_workspace_media_assets", "media_backdrop_layer"}
 )
 
 
 def _scene_uses_native_manim_media(source_code: str) -> bool:
-    """Return True when Manim `source_code` renders Track B images natively."""
-    return bool(_NATIVE_MANIM_MEDIA_RE.search(source_code or ""))
+    """Return True when Manim `source_code` invokes/imports native Track B media APIs."""
+    if not source_code or not source_code.strip():
+        return False
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError:
+        return False
+    # Inspect executable AST nodes only so comments and docstrings never bypass FFmpeg PiP.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in _NATIVE_MANIM_MEDIA_CALLS:
+                return True
+            if isinstance(fn, ast.Attribute) and fn.attr in _NATIVE_MANIM_MEDIA_CALLS:
+                return True
+        elif (isinstance(node, ast.Attribute) and node.attr == "media_assets") or (
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name in _NATIVE_MANIM_MEDIA_IMPORTS for alias in node.names)
+        ):
+            return True
+    return False
 
 
-# Copy verified Track B images into `work_dir/track_b_media` for sandboxed Manim loading.
+# Copy verified Track B images into `work_dir/track_b_media` without following symlinks.
 def _stage_manim_workspace_media(
     work_dir: Path,
     overlay_cues: Sequence[Any],
 ) -> dict[str, dict[str, Any]]:
     """Stage Track B keyframe images inside `work_dir/track_b_media` without symlinks."""
-    media_root = (work_dir / "track_b_media").resolve()
     work_resolved = work_dir.resolve()
+    raw_media_root = work_resolved / "track_b_media"
+    if raw_media_root.is_symlink():
+        raise RenderError(f"Manim media staging directory must not be a symlink: {raw_media_root}")
+    media_root = raw_media_root.resolve()
     if not media_root.is_relative_to(work_resolved):
         raise RenderError(f"Manim media staging path escapes workspace: {media_root}")
     staged: dict[str, dict[str, Any]] = {}
     for cue in overlay_cues:
-        src_p = Path(str(cue.asset_path)).resolve()
-        if not src_p.is_file() or src_p.is_symlink():
+        raw_asset = str(cue.asset_path)
+        if "\x00" in raw_asset:
+            continue
+        raw_src = Path(raw_asset)
+        # Check symlink BEFORE `.resolve()` so dereferencing never hides symlink attacks.
+        if raw_src.is_symlink():
+            continue
+        try:
+            src_p = raw_src.resolve()
+        except (OSError, ValueError):
+            continue
+        if not src_p.is_file():
             continue
         # Only image keyframes mount natively via ImageMobject; skip video b-roll here.
         ext = src_p.suffix.lower()
         if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
             continue
-        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(cue.beat_id)).strip("_") or "beat"
+        raw_beat = str(cue.beat_id)
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_beat).strip("_") or "beat"
+        if safe_id != raw_beat:
+            digest = hashlib.sha256(raw_beat.encode("utf-8")).hexdigest()[:6]
+            safe_id = f"{safe_id}_{digest}"
         media_root.mkdir(parents=True, exist_ok=True)
-        dest_p = (media_root / f"{safe_id}{ext}").resolve()
+        raw_dest = media_root / f"{safe_id}{ext}"
+        if raw_dest.is_symlink():
+            continue
+        dest_p = raw_dest.resolve()
         if not dest_p.is_relative_to(media_root):
             continue
         shutil.copy2(src_p, dest_p)
         rel_src = dest_p.relative_to(work_resolved).as_posix()
-        staged[str(cue.beat_id)] = {
+        staged[raw_beat] = {
             "kind": "keyframe",
             "src": rel_src,
             "mode": str(cue.mode),
@@ -499,12 +547,20 @@ class EnrichingRendererAdapter:
     ) -> RenderResult:
         """Prepare Track B assets, write Manim `scene_workspace.json`, and bypass FFmpeg PiP."""
         manim_target: Any = getattr(self._inner, "manim", self._inner)
-        root_dir = Path(
-            (
-                output_dir or getattr(manim_target, "_default_output_dir", "data/studio/renders")
-            ).strip()
-        ).resolve()
-        work_dir = (root_dir / blueprint.scene_id / script_pack.locale).resolve()
+        if _SAFE_SLUG_RE.fullmatch(blueprint.scene_id) is None or ".." in blueprint.scene_id:
+            raise RenderError(f"Unsafe scene_id for Manim workspace: {blueprint.scene_id!r}")
+        locale = validate_bcp47_locale(script_pack.locale)
+        raw_root = (
+            output_dir
+            if output_dir is not None
+            else str(getattr(manim_target, "_default_output_dir", "data/studio/renders"))
+        ).strip()
+        if not raw_root:
+            raise RenderError("output_dir must not be blank.")
+        root_dir = Path(raw_root).resolve()
+        work_dir = (root_dir / blueprint.scene_id / locale).resolve()
+        if not work_dir.is_relative_to(root_dir):
+            raise RenderError(f"Manim render workspace {work_dir} escapes root {root_dir}.")
         work_dir.mkdir(parents=True, exist_ok=True)
         base_cfg = self._base_postprod_config or getattr(manim_target, "_postprod_config", None)
         if self._pre_enrichment_hook is not None:
