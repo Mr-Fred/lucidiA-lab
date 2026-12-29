@@ -31,16 +31,26 @@ description: Clean-room Manim CE v0.20+ kit conventions, CameraStage living-beat
 ```python
 from manim import DOWN, Group, MovingCameraScene
 from lucidia_manim_kit import (
-    CameraStage, EDITORIAL_LIGHT, architecture_dag, barrier_split,
-    dim_and_reveal_tex, load_scene_workspace, markup_highlight,
+    CameraStage,
+    EDITORIAL_LIGHT,
+    architecture_dag,
+    barrier_split,
+    dim_and_reveal_tex,
+    load_scene_workspace,
+    markup_highlight,
 )
+
 
 class TopicExplainer(MovingCameraScene):
     def construct(self) -> None:
         layout, clock, strings, font = load_scene_workspace(aspect="LANDSCAPE_16X9")
         stage = CameraStage(
-            self, layout=layout, font_profile=font, palette=EDITORIAL_LIGHT,
-            attribution_text="Source: Example", total_duration=clock.total_duration,
+            self,
+            layout=layout,
+            font_profile=font,
+            palette=EDITORIAL_LIGHT,
+            attribution_text="Source: Example",
+            total_duration=clock.total_duration,
         )
         hero = Group(
             markup_highlight(strings.get("k1"), layout=layout, font_profile=font),
@@ -49,7 +59,9 @@ class TopicExplainer(MovingCameraScene):
         stage.present_with_media(hero, "b1_intro_hook", mode="backdrop")
         stage.focus_zoom(hero, scale_factor=0.92, duration=1.2, restore=True)
         stage.hold_until(clock.beat_end("b1_intro_hook"))
-        dag = architecture_dag([strings.get("k4"), strings.get("k5")], layout=layout, font_profile=font)
+        dag = architecture_dag(
+            [strings.get("k4"), strings.get("k5")], layout=layout, font_profile=font
+        )
         stage.present_with_media(dag, "b2_core", mode="split_right", header=strings.get("k3"))
         stage.animate_flow(dag, end_time=clock.beat_end("b2_core"))
         stage.hold_until(clock.total_duration)
