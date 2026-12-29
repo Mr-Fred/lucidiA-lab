@@ -168,7 +168,7 @@ lucide_icon(name: 'str', *, color: 'str' = '#38BDF8', size: 'float' = 0.36) -> '
 Renders palette-aware `MarkupText` with inline `<span foreground="...">` highlights bounded inside `CanvasLayout`.
 
 ```python
-markup_highlight(markup_text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', font_size: 'float' = 30.0, max_width_ratio: 'float' = 0.92, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
+markup_highlight(markup_text: 'str', *, layout: 'CanvasLayout', font_profile: 'LocaleFontProfile', font_size: 'float' = 30.0, max_width_ratio: 'float' = 0.92, color: 'str | None' = None, palette: 'LucidiaPalette | str | None' = None) -> 'Any'
 ```
 
 ### `mini_bar_chart`

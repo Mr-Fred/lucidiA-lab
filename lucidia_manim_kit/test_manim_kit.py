@@ -2773,3 +2773,11 @@ def test_pr46_native_image_mobject_framing_workspace_and_progress_range(
     mob_hdr = mod.Text("Header Mobject")
     stage.present_with_media(mod.Text("Body"), "b2_core", mode="split_right", header=mob_hdr)
     assert mob_hdr in stage._active_beat
+    # Confirm BeatStage.palette property, string/int architecture_dag, and markup_highlight color.
+    assert stage.palette == EDITORIAL_LIGHT
+    idx_dag = architecture_dag(
+        ["Prefill", "Decode"], [(0, 1)], layout=ly16, font_profile=ws.font_profile
+    )
+    assert idx_dag._lucidia_dag_edge_pairs == ((0, 1),)
+    mh_col = markup_highlight("Hi", layout=ly16, font_profile=ws.font_profile, color="#2563EB")
+    assert mh_col.kwargs["color"] == "#2563EB"

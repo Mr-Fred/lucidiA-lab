@@ -100,6 +100,7 @@ def markup_highlight(
     font_profile: LocaleFontProfile,
     font_size: float = 30.0,
     max_width_ratio: float = 0.92,
+    color: str | None = None,
     palette: LucidiaPalette | str | None = None,
 ) -> Any:
     """Render XML-safe `MarkupText` with palette-mapped inline `<span>` highlights.

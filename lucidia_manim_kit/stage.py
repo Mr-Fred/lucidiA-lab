@@ -264,6 +264,11 @@ class BeatStage:
         record_scene_snapshot(self._scene, self._layout)
         return content
 
+    @property
+    def palette(self) -> LucidiaPalette:
+        """Return the active resolved `LucidiaPalette` for this stage."""
+        return self._palette
+
     def _bar_coords(self) -> tuple[float, float, float]:
         """Return `(bar_left, bar_y, bar_width)` for the timeline progress bar."""
         return (self._bar_left, self._bar_y, self._bar_width)

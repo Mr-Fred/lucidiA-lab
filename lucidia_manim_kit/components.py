@@ -504,8 +504,14 @@ def architecture_dag(
     sizes: dict[str, tuple[float, float]] = {}
     ordered_nodes: list[Any] = []
     ordered_sizes: list[tuple[float, float]] = []
+    # Normalize plain string node labels into `(id, label)` pairs and keep ordered IDs.
+    norm_nodes: list[tuple[str, str]] = [
+        (f"n{i}", item) if isinstance(item, str) else (str(item[0]), str(item[1]))
+        for i, item in enumerate(nodes)
+    ]
+    ordered_ids = [nid for nid, _ in norm_nodes]
     # Build bounded node cards first so sequential spacing prevents collisions.
-    for idx, (node_id, label) in enumerate(nodes):
+    for idx, (node_id, label) in enumerate(norm_nodes):
         lbl = _lbl(label, layout, font_profile, 24.0, lbl_ratio, wrap_chars, pal.text_primary)
         req_w, req_h = (
             max(2.4 if vertical else 1.6, _dim(lbl, "width", 1.2) + 0.50),
@@ -526,10 +532,16 @@ def architecture_dag(
         h_gap=0.65,
         v_gap=0.55,
     )
+
+    def _norm_ref(ref: str | int) -> str:
+        if isinstance(ref, int) and not isinstance(ref, bool) and 0 <= ref < len(ordered_ids):
+            return ordered_ids[ref]
+        return str(ref)
+
     resolved_edges = (
-        tuple((nodes[i][0], nodes[i + 1][0]) for i in range(len(nodes) - 1))
+        tuple((ordered_ids[i], ordered_ids[i + 1]) for i in range(len(ordered_ids) - 1))
         if edges is None
-        else edges
+        else tuple((_norm_ref(s), _norm_ref(d)) for s, d in edges)
     )
     arrows: list[Any] = []
     for src_id, dst_id in resolved_edges:
