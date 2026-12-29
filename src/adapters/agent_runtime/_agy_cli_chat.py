@@ -10,6 +10,7 @@ local Ollama fallback. Delegates authentication exclusively to `agy login`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -32,6 +33,8 @@ _logger = logging.getLogger(__name__)
 _DEFAULT_AGY_BIN_PATH = "/usr/local/bin/agy"
 # Match fenced JSON code blocks when `--json-schema` is omitted.
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
+# Scrub accidental token-like substrings before surfacing CLI stderr diagnostics.
+_STDERR_TOKEN_RE = re.compile(r"(?:Bearer\s+\S+|(?:AIza|ghp_|sk-|ya29\.)[A-Za-z0-9._-]+)")
 # Strict JSON Schema envelope bridging ADK multi-turn tool loops over `agy -p`.
 _TOOL_ENVELOPE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -284,11 +287,20 @@ def _decode_agy_response(
     from src.adapters.agent_runtime.transport import ChatResponse, StopReason
 
     status = str(payload.get("status") or "").strip().upper()
-    if status and status != "SUCCESS":
-        raise AgyCliUnavailableError(f"agy CLI returned non-SUCCESS status: {status!r}")
+    if (status and status != "SUCCESS") or (not status and payload.get("error")):
+        raise AgyCliUnavailableError(
+            f"agy CLI returned error/non-SUCCESS status: {status or payload.get('error')!r}"
+        )
     usage = payload.get("usage")
-    in_tok = int(usage.get("input_tokens") or 0) if isinstance(usage, Mapping) else 0
-    out_tok = int(usage.get("output_tokens") or 0) if isinstance(usage, Mapping) else 0
+
+    def _safe_tok(val: Any) -> int:
+        try:
+            return max(0, int(val or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    in_tok = _safe_tok(usage.get("input_tokens")) if isinstance(usage, Mapping) else 0
+    out_tok = _safe_tok(usage.get("output_tokens")) if isinstance(usage, Mapping) else 0
     structured = payload.get("structured_output")
     raw_resp = str(payload.get("response") or "")
     if has_tools:
@@ -380,15 +392,24 @@ async def call_agy_cli_chat(
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=wall_timeout)
         except TimeoutError as err:
             # Always kill and reap timed-out subprocesses so Colab never leaks orphans.
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
             await proc.wait()
             raise AgyCliUnavailableError(
                 f"agy CLI timed out after {wall_timeout:.0f}s for model {endpoint.model_name!r}."
             ) from err
+        except BaseException:
+            # Reap child cleanly on asyncio task cancellation too.
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                await proc.wait()
+            raise
         stdout_s = stdout_b.decode("utf-8", errors="replace")
         stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:
-            detail = (stderr_s or stdout_s.strip())[:240]
+            raw_detail = (stderr_s or stdout_s.strip())[:240]
+            detail = _STDERR_TOKEN_RE.sub("[REDACTED]", raw_detail)
             raise AgyCliUnavailableError(
                 f"agy CLI exited rc={proc.returncode} for {endpoint.model_name!r}: {detail}"
             )

@@ -18,9 +18,9 @@
       "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py",
       "est_loc": 150,
       "status": "passed",
-      "evidence": "exit=0 duration=909ms sha256=3a63df1394fa | .......................                                                  [100%]",
+      "evidence": "exit=0 duration=939ms sha256=3a63df1394fa | .......................                                                  [100%]",
       "exit_code": 0,
-      "duration_ms": 909,
+      "duration_ms": 939,
       "output_digest": "sha256:3a63df1394fa1788d9e16825c07054cc2b5cf27fa02eb06f0bf79b58841bcbbf"
     },
     {
@@ -31,9 +31,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py",
       "est_loc": 360,
       "status": "passed",
-      "evidence": "exit=0 duration=2632ms sha256=6aae953402ee | .................                                                        [100%]",
+      "evidence": "exit=0 duration=2790ms sha256=6aae953402ee | .................                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 2632,
+      "duration_ms": 2790,
       "output_digest": "sha256:6aae953402eec450beff416fffe7c9a6acb59154b0e038afb5b5ffb78dcca3f7"
     },
     {
@@ -44,9 +44,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_adapters.py src/adapters/test_episode_assembler.py",
       "est_loc": 80,
       "status": "passed",
-      "evidence": "exit=0 duration=7634ms sha256=b253ec0ca800 | ...............................                                          [100%]",
+      "evidence": "exit=0 duration=7797ms sha256=b253ec0ca800 | ...............................                                          [100%]",
       "exit_code": 0,
-      "duration_ms": 7634,
+      "duration_ms": 7797,
       "output_digest": "sha256:b253ec0ca8001a93b7266e0951bbb2f9cd86b131a49e134836c98a8bc0d2eaa6"
     },
     {
@@ -57,9 +57,9 @@
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py",
       "est_loc": 140,
       "status": "passed",
-      "evidence": "exit=0 duration=5563ms sha256=047d7b8add41 | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | .......................                                                  [100%]",
+      "evidence": "exit=0 duration=5754ms sha256=047d7b8add41 | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | .......................                                                  [100%]",
       "exit_code": 0,
-      "duration_ms": 5563,
+      "duration_ms": 5754,
       "output_digest": "sha256:047d7b8add41b299ef79f62e5ecd126471ed65cb8662b32055ede401c50ebf72"
     }
   ],
@@ -69,9 +69,9 @@
       "criterion": "hybrid_agy_v1 and hybrid_agy_full_v1 routing profiles resolve agy_cli primary + Ollama fallback, list_profile_ollama_models includes fallbacks, nested fallbacks rejected, studio.__all__ == 43",
       "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py -k test_pr48_hybrid_agy_routing_profiles_and_fallback_constraints",
       "status": "passed",
-      "evidence": "exit=0 duration=599ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=582ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 599,
+      "duration_ms": 582,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
@@ -79,9 +79,9 @@
       "criterion": "agy_cli argv enforces shell=False, verified flag ordering before -p, <N>s timeout unit, --disable-slash-commands, structured_output priority, and zero credential reads",
       "verification_command": ".venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py -k test_pr48_agy_cli_argv_structured_output_and_tool_roundtrip",
       "status": "passed",
-      "evidence": "exit=0 duration=745ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=767ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 745,
+      "duration_ms": 767,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
@@ -89,9 +89,9 @@
       "criterion": "Ephemeral cwd PNG staging cleans up on success & error, timeout kills/reaps subprocess, and AgyCliUnavailableError transparently falls back to local Ollama",
       "verification_command": ".venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py -k test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback",
       "status": "passed",
-      "evidence": "exit=0 duration=731ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=778ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 731,
+      "duration_ms": 778,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
@@ -99,9 +99,9 @@
       "criterion": "CLI preflight logs agy version & bindings once without secrets/emails; lucidia_tool.py <= 350 non-empty lines",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_studio_adapters.py src/application/test_pipelines.py -k 'test_pr48_agy_preflight or test_cli_module_meets_loc'",
       "status": "passed",
-      "evidence": "exit=0 duration=831ms sha256=fd146e65dc29 | ..                                                                       [100%]",
+      "evidence": "exit=0 duration=838ms sha256=fd146e65dc29 | ..                                                                       [100%]",
       "exit_code": 0,
-      "duration_ms": 831,
+      "duration_ms": 838,
       "output_digest": "sha256:fd146e65dc2942a4e4560e73131ccb1b826148245e345d4dcee5ce7a2b7b2b07"
     },
     {
@@ -109,19 +109,19 @@
       "criterion": "Remotion kit FlowDiagram chevron symmetry + CodeAndMetrics extraction keep REMOTION_KIT_EXPORTS == 16 and components.tsx < 750 logical LOC under hb arch-check --strict",
       "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py -k test_pr48_remotion_flow_arrow_and_components_loc_headroom && hb arch-check --strict .",
       "status": "passed",
-      "evidence": "exit=0 duration=3400ms sha256=9949387b41e0 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2362 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
+      "evidence": "exit=0 duration=3423ms sha256=ab8b69d2645e | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2362 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
       "exit_code": 0,
-      "duration_ms": 3400,
-      "output_digest": "sha256:9949387b41e0a6240d8eac2ef7e19ead9868dd965192206e352a511c12526903"
+      "duration_ms": 3423,
+      "output_digest": "sha256:ab8b69d2645e2b899b77f7338b4bfddedcfcbb790d1fae56fdccbff3b2f276a8"
     }
   ],
-  "last_verified_at": "2026-12-29T14:34:38Z",
+  "last_verified_at": "2026-12-29T14:39:20Z",
   "verification_summary": {
     "passed": true,
     "executed": 9,
     "passed_count": 9,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-29T14:34:38Z"
+    "verified_at": "2026-12-29T14:39:20Z"
   }
 }

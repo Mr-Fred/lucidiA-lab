@@ -1867,7 +1867,9 @@ def test_pr48_agy_cli_argv_structured_output_and_tool_roundtrip(tmp_path: Path) 
 
 
 # PR #48 R3: Verify ephemeral PNG staging/cleanup, timeout kill/reap, and Ollama fallback.
-def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(tmp_path: Path) -> None:
+def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify staged PNG cleanup on error, timeout kill/reap, and Ollama fallback routing."""
     from src.adapters.agent_runtime._agy_cli_chat import (
         AgyCliUnavailableError,
@@ -1959,26 +1961,23 @@ def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(tmp_path
         return _HangProc()
 
     ep_fast = ep.model_copy(update={"timeout_seconds": 0.05})
-    orig_wait_for = asyncio.wait_for
 
     async def _immediate_timeout(coro: Any, timeout: float) -> Any:
         del timeout
         coro.close()
         raise TimeoutError()
 
-    try:
-        asyncio.wait_for = _immediate_timeout  # type: ignore[assignment]
-        with pytest.raises(AgyCliUnavailableError, match="timed out"):
-            asyncio.run(
-                call_agy_cli_chat(
-                    endpoint=ep_fast,
-                    messages=(ChatMessage(role="user", content="hi"),),
-                    agy_bin=str(fake_bin),
-                    subprocess_exec=_fake_exec_hang,
-                )
+    monkeypatch.setattr(asyncio, "wait_for", _immediate_timeout)
+    with pytest.raises(AgyCliUnavailableError, match="timed out"):
+        asyncio.run(
+            call_agy_cli_chat(
+                endpoint=ep_fast,
+                messages=(ChatMessage(role="user", content="hi"),),
+                agy_bin=str(fake_bin),
+                subprocess_exec=_fake_exec_hang,
             )
-    finally:
-        asyncio.wait_for = orig_wait_for
+        )
+    monkeypatch.undo()
     assert killed == {"kill": 1, "wait": 1}
     assert not timeout_cwd[0].exists()
 
@@ -2015,3 +2014,21 @@ def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(tmp_path
     assert fb_res.stop_reason is StopReason.END_TURN
     assert json.loads(fb_res.text) == {"verdict": "APPROVE"}
     assert len(ollama_hits) == 1 and ollama_hits[0]["model"] == "gemma4:26b"
+    # 4. Malformed usage fields coerce safely to 0 and exit-0 error payloads raise unavailable.
+    from src.adapters.agent_runtime._agy_cli_chat import _decode_agy_response
+
+    safe_r = _decode_agy_response(
+        {
+            "status": "SUCCESS",
+            "response": "ok",
+            "usage": {"input_tokens": "bad", "output_tokens": None},
+        },
+        has_tools=False,
+        json_mode=False,
+        has_schema=False,
+    )
+    assert safe_r.input_tokens == 0 and safe_r.output_tokens == 0
+    with pytest.raises(AgyCliUnavailableError, match="quota"):
+        _decode_agy_response(
+            {"error": "quota exhausted"}, has_tools=False, json_mode=False, has_schema=False
+        )
