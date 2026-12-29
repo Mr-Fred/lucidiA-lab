@@ -1774,9 +1774,12 @@ def test_safe_text_inherits_active_stage_palette_and_resets(
     )
     light_txt = safe_text("Editorial Ink", layout=ly, font_profile=en)
     assert light_txt.kwargs["color"] == EDITORIAL_LIGHT.text_primary
-    # markup_highlight also inherits active EDITORIAL_LIGHT ink when palette is omitted.
+    # markup_highlight and architecture_dag inherit active EDITORIAL_LIGHT ink & card surfaces.
     light_mk = markup_highlight("Editorial Headline", layout=ly, font_profile=en)
     assert light_mk.kwargs["color"] == EDITORIAL_LIGHT.text_primary
+    light_dag = architecture_dag(["Stage A", "Stage B"], layout=ly, font_profile=en)
+    node_bg = light_dag._lucidia_dag_nodes[0].children[0]
+    assert node_bg.kwargs["fill_color"] == EDITORIAL_LIGHT.surface_alt
     # present_with_media gracefully accepts optional media_cue hints without raising TypeError.
     stage.present_with_media(light_mk, None, mode="backdrop", media_cue={"mode": "backdrop"})
 

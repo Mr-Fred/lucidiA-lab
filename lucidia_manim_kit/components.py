@@ -491,13 +491,14 @@ def architecture_dag(
     """
     if not nodes:
         raise RenderError("architecture_dag requires at least one node.")
-    pal = resolve_palette(palette if palette is not None else get_active_palette())
+    eff_pal = palette if palette is not None else get_active_palette()
+    pal = resolve_palette(eff_pal)
     manim = _load_manim()
     vertical = layout.aspect_profile == AspectProfile.PORTRAIT_9X16 and len(nodes) >= 2
     lbl_ratio = 0.78 if vertical else min(0.28, round(0.76 / max(1, len(nodes)), 4))
     wrap_chars = 24 if vertical else max(14, 32 // max(1, len(nodes)))
-    node_fill = pal.surface_alt if palette is not None else "#1E293B"
-    edge_color = pal.text_secondary if palette is not None else "#94A3B8"
+    node_fill = pal.surface_alt if eff_pal is not None else "#1E293B"
+    edge_color = pal.text_secondary if eff_pal is not None else "#94A3B8"
 
     node_groups: dict[str, Any] = {}
     idx_by_id: dict[str, int] = {}
@@ -593,9 +594,10 @@ def feature_cards(
         raise RenderError("feature_cards requires at least one card.")
     if cols is not None and (isinstance(cols, bool) or not isinstance(cols, int) or cols < 1):
         raise ValueError(f"cols must be an integer >= 1, got {cols!r}.")
-    pal = resolve_palette(palette if palette is not None else get_active_palette())
+    eff_pal = palette if palette is not None else get_active_palette()
+    pal = resolve_palette(eff_pal)
     stroke = (
-        pal.accent_primary if (palette is not None and accent_color == "#38BDF8") else accent_color
+        pal.accent_primary if (eff_pal is not None and accent_color == "#38BDF8") else accent_color
     )
     manim = _load_manim()
     # Map multi-card layouts onto 1 column (portrait) or 2+ columns (landscape 2D grid).
