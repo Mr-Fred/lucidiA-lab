@@ -436,7 +436,7 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
           flex: 1,
           minWidth: 0,
           minHeight: isPortrait ? 240 : 320,
-          backgroundColor: palette.surface,
+          backgroundColor: isSpot && !dark ? "#EFF6FF" : palette.surface,
           border: `3px solid ${isSpot ? accent : palette.border}`,
           borderTop: `8px solid ${accent}`,
           borderRadius: 22,

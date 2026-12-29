@@ -639,3 +639,7 @@ def test_pr49_kinetic_motion_primitives_and_light_atmosphere() -> None:
     assert "resolveSpotlightProgress" in comp_only and "resolveIconPopScale" in comp_only
     assert len(REMOTION_KIT_EXPORTS) == 16
     assert "palette?.name" in mp_ts and "palette?.name" in hero_ts
+    # 4. ZTV ratchets: clipped bead track, header bottom wipe & ComparisonSplit light tint.
+    assert 'transform: "translateX(-50%)"' in ab_ts and "height: 4," in ab_ts
+    assert "scaleX(" in sf_ts
+    assert comp_only.count('&& !dark ? "#EFF6FF" : palette.surface') == 3

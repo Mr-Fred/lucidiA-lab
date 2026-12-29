@@ -116,7 +116,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
   }
 
   if (canonPreset === "radial_spotlight_sweep") {
-    // Lightweight CSS radial gradient sweeping -35% -> +35% over 1200ms (RTL mirrors X; zero SVG filter noise).
+    // Lightweight CSS radial gradient sweeping -35% -> +35% on a 3.6s loop (RTL mirrors X; zero SVG filter noise).
     const dirSign = direction === "RTL" ? -1 : 1;
     const cycleFrames = Math.max(36, Math.round(Math.max(1, fps) * 3.6));
     const cyclePos = ((frame % cycleFrames) + cycleFrames) % cycleFrames;
@@ -205,7 +205,7 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
   const orb1Y = wrapSafePercent(26 + elapsedSec * 1.1);
   const orb2X = wrapSafePercent(78 - elapsedSec * 2.1);
   const orb2Y = wrapSafePercent(72 - elapsedSec * 1.3);
-  const beadPct = 6 + (((elapsedSec * 14) % 88) + 88) % 88;
+  const beadPct = (((elapsedSec * 16) % 100) + 100) % 100;
   const dotInk = dark ? "rgba(56, 189, 248, 0.11)" : "rgba(37, 99, 235, 0.10)";
   return (
     <AbsoluteFill
@@ -259,35 +259,46 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
             marginLeft: -150,
             marginTop: -150,
             borderRadius: 999,
-            background: `radial-gradient(circle, ${palette.accent_warning}${dark ? "14" : "14"} 0%, transparent 68%)`,
+            background: `radial-gradient(circle, ${palette.accent_warning}14 0%, transparent 68%)`,
           }}
         />
       </div>
-      {/* Crisp editorial registration rules with a gliding accent bead inside safe bounds */}
+      {/* Clipped [6%, 94%] top editorial rule track so gliding bead never breaches Gate A 4% border */}
       <div
         style={{
           position: "absolute",
           top: "6%",
           left: "6%",
           right: "6%",
-          height: 1.5,
-          backgroundColor: palette.border,
-          opacity: 0.42,
+          height: 4,
+          overflow: "hidden",
         }}
-      />
-      <div
-        style={{
-          position: "absolute",
-          top: "6%",
-          left: `${beadPct.toFixed(2)}%`,
-          width: 44,
-          height: 3,
-          marginTop: -1,
-          borderRadius: 999,
-          background: `linear-gradient(90deg, transparent, ${palette.accent_primary}, transparent)`,
-          opacity: dark ? 0.85 : 0.72,
-        }}
-      />
+      >
+        <div
+          style={{
+            position: "absolute",
+            top: 1,
+            left: 0,
+            right: 0,
+            height: 1.5,
+            backgroundColor: palette.border,
+            opacity: 0.42,
+          }}
+        />
+        <div
+          style={{
+            position: "absolute",
+            top: 0,
+            left: `${beadPct.toFixed(2)}%`,
+            width: 44,
+            height: 3,
+            borderRadius: 999,
+            transform: "translateX(-50%)",
+            background: `linear-gradient(90deg, transparent, ${palette.accent_primary}, transparent)`,
+            opacity: dark ? 0.85 : 0.72,
+          }}
+        />
+      </div>
       <div
         style={{
           position: "absolute",

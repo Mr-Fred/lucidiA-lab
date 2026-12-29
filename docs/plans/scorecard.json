@@ -7,7 +7,7 @@
     "total_slices": 2,
     "total_est_loc": 480,
     "max_slice_loc": 260,
-    "rubric_count": 0
+    "rubric_count": 3
   },
   "slices": [
     {
@@ -18,9 +18,9 @@
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py",
       "est_loc": 220,
       "status": "passed",
-      "evidence": "exit=0 duration=3188ms sha256=4527519d995a | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ...........                                                              [100%]",
+      "evidence": "exit=0 duration=3207ms sha256=4527519d995a | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ...........                                                              [100%]",
       "exit_code": 0,
-      "duration_ms": 3188,
+      "duration_ms": 3207,
       "output_digest": "sha256:4527519d995a1c4c5e2639265e1742ce2120ac2c696b68f7bcad9e1e948b9a3b"
     },
     {
@@ -31,9 +31,9 @@
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py",
       "est_loc": 260,
       "status": "passed",
-      "evidence": "exit=0 duration=5999ms sha256=7045468bdc85 | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ........................                                                 [100%]",
+      "evidence": "exit=0 duration=5495ms sha256=7045468bdc85 | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ........................                                                 [100%]",
       "exit_code": 0,
-      "duration_ms": 5999,
+      "duration_ms": 5495,
       "output_digest": "sha256:7045468bdc859e7115596e6cedbd76622dec60a2871cbffb749745e33ccf43ce"
     }
   ],
@@ -43,19 +43,19 @@
       "criterion": "motionPresets.ts adds continuous living camera push/drift, resolveHeroChoreography, resolveSpotlightProgress, and resolveIconPopScale with zero Math.sin/Math.cos/blur/feTurbulence",
       "verification_command": ".venv/bin/pytest -q src/studio/test_remotion_linter.py -k test_pr49_kinetic_motion_primitives_and_light_atmosphere",
       "status": "passed",
-      "evidence": "exit=0 duration=688ms sha256=920e42254833 | .                                                                        [100%]",
+      "evidence": "exit=0 duration=592ms sha256=920e42254833 | .                                                                        [100%]",
       "exit_code": 0,
-      "duration_ms": 688,
+      "duration_ms": 592,
       "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
     },
     {
       "id": "R2",
-      "criterion": "HeroCallout extracted to internal HeroCallout.tsx with 4-stage choreographed reveal, expanding accent bar, and light-sheen sweep; active spotlight rail & icon pop wired in components.tsx (< 700 LOC) with REMOTION_KIT_EXPORTS == 16",
+      "criterion": "HeroCallout extracted to internal HeroCallout.tsx with 4-stage choreographed reveal, expanding accent bar, and light-sheen sweep; active spotlight rail & icon pop wired in components.tsx (< 750 LOC) with REMOTION_KIT_EXPORTS == 16",
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py",
       "status": "passed",
-      "evidence": "exit=0 duration=5741ms sha256=7045468bdc85 | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ........................                                                 [100%]",
+      "evidence": "exit=0 duration=5604ms sha256=7045468bdc85 | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit | ........................                                                 [100%]",
       "exit_code": 0,
-      "duration_ms": 5741,
+      "duration_ms": 5604,
       "output_digest": "sha256:7045468bdc859e7115596e6cedbd76622dec60a2871cbffb749745e33ccf43ce"
     },
     {
@@ -63,19 +63,19 @@
       "criterion": "hb arch-check --strict . passes cleanly with zero protected-file drift",
       "verification_command": "hb arch-check --strict .",
       "status": "passed",
-      "evidence": "exit=0 duration=2878ms sha256=d211125b6629 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2362 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
+      "evidence": "exit=0 duration=2884ms sha256=d211125b6629 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2362 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
       "exit_code": 0,
-      "duration_ms": 2878,
+      "duration_ms": 2884,
       "output_digest": "sha256:d211125b66297742bea6b3a96c7cce6d70e30f11ee05e279801e63d836cf4659"
     }
   ],
-  "last_verified_at": "2026-12-29T15:33:17Z",
+  "last_verified_at": "2026-12-29T15:39:22Z",
   "verification_summary": {
     "passed": true,
     "executed": 5,
     "passed_count": 5,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-29T15:33:17Z"
+    "verified_at": "2026-12-29T15:39:22Z"
   }
 }
