@@ -426,6 +426,17 @@ def _build_scene_lint_hints(
             "Remove hardcoded UI prose literals and fetch all visible text via "
             "strings.get('<key>')."
         )
+        if "markup_highlight" in joined_all:
+            hints.append(
+                "Render LaTeX equations with dim_and_reveal_tex([r'...'], layout=layout, "
+                "palette=...) or MathTex(r'...') instead of markup_highlight(...)."
+            )
+    if "barrier_split" in joined_all and "plain str" in joined_all:
+        hints.append(
+            "Pass plain strings.get('<key>') strings directly to barrier_split("
+            "left_title, [strings.get(...)], right_title, [strings.get(...)]) — "
+            "never wrap titles or items in markup_highlight or safe_text."
+        )
     if "Missing stage.hold_until" in joined_all:
         hints.append(
             "Synchronize Beats 1..N-1 with stage.hold_until(clock.beat_end('<beat_id>')) "

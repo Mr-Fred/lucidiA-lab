@@ -287,7 +287,7 @@ def test_components_lazy_manim_builders_and_safe_zone_fitting(
     fake_manim.Code = lambda **kw: _FakeMob(_width=8.0, _height=3.0, **kw)  # type: ignore[attr-defined]
     fake_manim.RoundedRectangle = lambda **kw: _FakeMob(_width=2.0, _height=1.0, **kw)  # type: ignore[attr-defined]
     fake_manim.Arrow = lambda *a, **kw: _FakeMob(_width=1.0, _height=0.2, **kw)  # type: ignore[attr-defined]
-    fake_manim.MathTex = lambda expr: _FakeMob(expr=expr, _width=4.0, _height=0.8)  # type: ignore[attr-defined]
+    fake_manim.MathTex = lambda expr, **kw: _FakeMob(expr=expr, _width=4.0, _height=0.8, **kw)  # type: ignore[attr-defined]
     fake_manim.Group = _FakeGroup  # type: ignore[attr-defined]
 
     # Missing manim package fails closed with RenderError only when builder runs.
@@ -320,6 +320,16 @@ def test_components_lazy_manim_builders_and_safe_zone_fitting(
     tex_grp = dim_and_reveal_tex(["a^2", "b^2"], active_index=1, layout=layout, dim_opacity=0.25)
     assert tex_grp.children[0].opacity == 0.25
     assert tex_grp.children[1].opacity == 1.0
+    # Positional active_index + palette/font_profile parity sets ink color on light backdrops.
+    light_tex = dim_and_reveal_tex(
+        ["x + y", "z"],
+        0,
+        layout=layout,
+        palette=EDITORIAL_LIGHT,
+        font_profile=fr_profile,
+    )
+    assert light_tex.children[0].opacity == 1.0
+    assert light_tex.children[0].kwargs["color"] == EDITORIAL_LIGHT.text_primary
 
     footer = attribution_footer("Source (CC-BY-4.0)", layout=layout, font_profile=fr_profile)
     assert footer.pos[1] - footer.height / 2.0 >= layout.y_min_safe - 1e-6

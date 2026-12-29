@@ -3010,3 +3010,41 @@ def test_pr45_assemble_pack_drops_placeholder_glossary_entries() -> None:
     )
     assert [e.term for e in pack.phonetic_glossary] == ["TP8"]
     assert pack.phonetic_glossary[0].tts_hint == "T-P-8"
+
+
+# PR #46: Confirm check_scene_source emits barrier_split plain-str and LaTeX markup hints.
+def test_pr46_manim_coder_repair_hints_for_barrier_mobjects_and_latex_markup() -> None:
+    """Emit targeted repair hints for mobject barrier_split args and hardcoded LaTeX markup."""
+    bad_src = (
+        "from manim import MovingCameraScene\n"
+        "from lucidia_manim_kit import (\n"
+        "    CameraStage, EDITORIAL_LIGHT, barrier_split, load_scene_workspace, markup_highlight,\n"
+        ")\n\n"
+        "class Demo(MovingCameraScene):\n"
+        "    def construct(self) -> None:\n"
+        "        layout, clock, strings, font = load_scene_workspace(aspect='16:9')\n"
+        "        stage = CameraStage(\n"
+        "            self, layout=layout, font_profile=font, palette=EDITORIAL_LIGHT,\n"
+        "            attribution_text='Source: Demo', total_duration=clock.total_duration,\n"
+        "        )\n"
+        "        item = markup_highlight(strings.get('b1'), layout=layout, font_profile=font)\n"
+        "        split = barrier_split(\n"
+        "            strings.get('l'), [item], strings.get('r'), [strings.get('r1')],\n"
+        "            layout=layout, font_profile=font, palette=EDITORIAL_LIGHT,\n"
+        "        )\n"
+        "        eq = r'y = x^2'\n"
+        "        bad_eq = markup_highlight(markup_text=eq, layout=layout, font_profile=font)\n"
+        "        stage.present(split)\n"
+        "        stage.present(bad_eq)\n"
+        "        stage.hold_until(clock.total_duration)\n"
+    )
+    res = check_scene_source(
+        bad_src,
+        VisualStyle.MANIM_TECHNICAL,
+        allowed_string_keys=("b1", "l", "r", "r1"),
+        expected_aspect=AspectProfile.LANDSCAPE_16X9,
+    )
+    assert res["ok"] is False
+    hints_joined = " ".join(res["fix_hints"])
+    assert "never wrap titles or items in markup_highlight or safe_text" in hints_joined
+    assert "dim_and_reveal_tex" in hints_joined

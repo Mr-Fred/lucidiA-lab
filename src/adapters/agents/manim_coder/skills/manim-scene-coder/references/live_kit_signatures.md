@@ -128,7 +128,7 @@ code_card(code: 'str', *, layout: 'CanvasLayout', language: 'str' = 'python', fo
 Highlights `active_index` in a formula sequence while dimming surrounding equations.
 
 ```python
-dim_and_reveal_tex(tex_lines: 'Sequence[str]', *, active_index: 'int' = 0, layout: 'CanvasLayout', dim_opacity: 'float' = 0.3) -> 'Any'
+dim_and_reveal_tex(tex_lines: 'Sequence[str]', active_index: 'int' = 0, *, layout: 'CanvasLayout', dim_opacity: 'float' = 0.3, palette: 'LucidiaPalette | str | None' = None, font_profile: 'LocaleFontProfile | None' = None) -> 'Any'
 ```
 
 ### `feature_cards`

@@ -656,10 +656,12 @@ def feature_cards(
 # Vertical MathTex equation stack highlighting active step and dimming others.
 def dim_and_reveal_tex(
     tex_lines: Sequence[str],
-    *,
     active_index: int = 0,
+    *,
     layout: CanvasLayout,
     dim_opacity: float = 0.30,
+    palette: LucidiaPalette | str | None = None,
+    font_profile: LocaleFontProfile | None = None,
 ) -> Any:
     """Build a vertical `MathTex` stack highlighting `active_index` and dimming siblings.
 
@@ -668,6 +670,8 @@ def dim_and_reveal_tex(
         active_index: Zero-based index of the highlighted expression.
         layout: Active `CanvasLayout` bounding the rendered `MathTex` group.
         dim_opacity: Opacity applied to non-active lines in `[0.0, 1.0]`.
+        palette: Optional `LucidiaPalette` or preset name tinting equation ink color.
+        font_profile: Optional `LocaleFontProfile` accepted for uniform kit call parity.
 
     Returns:
         Manim `Group` of vertically arranged `MathTex` mobjects.
@@ -677,17 +681,21 @@ def dim_and_reveal_tex(
             `active_index` is out of range.
         ValueError: If `dim_opacity` is outside `[0.0, 1.0]`.
     """
+    del font_profile
     if not tex_lines:
         raise RenderError("dim_and_reveal_tex requires at least one TeX expression.")
     if not (0 <= active_index < len(tex_lines)):
         raise RenderError(f"active_index {active_index} out of range for {len(tex_lines)} lines.")
     if not (0.0 <= dim_opacity <= 1.0):
         raise ValueError(f"dim_opacity must be in [0.0, 1.0], got {dim_opacity!r}.")
+    pal = resolve_palette(palette) if palette is not None else None
     manim = _load_manim()
     items: list[Any] = []
-    # Stack MathTex equations vertically and spotlight only the active step.
+    # Stack MathTex equations vertically and tint ink when palette is supplied.
     for idx, expr in enumerate(tex_lines):
-        tex = manim.MathTex(expr)
+        tex = (
+            manim.MathTex(expr, color=pal.text_primary) if pal is not None else manim.MathTex(expr)
+        )
         tex.set_opacity(1.0 if idx == active_index else dim_opacity)
         items.append(tex)
     group = manim.Group(*items)
