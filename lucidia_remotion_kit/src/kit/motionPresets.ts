@@ -423,7 +423,7 @@ export function resolveCameraTransform(params: {
     const rotY = interpolate(tiltT, [0, 1], [-8 * dirSign, -2 * dirSign]);
     return {
       opacity,
-      transform: `perspective(1200px) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`,
+      transform: `perspective(1200px) scale(0.95) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`,
       backdropOffsetX: 0,
       foregroundOffsetX: 0,
       depthShadow: true,

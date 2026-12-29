@@ -556,3 +556,10 @@ def test_pr47_motion_grammar_v2_physics_and_safety_guardrails() -> None:
     # 4. Runtime kit exports remain strictly locked at 16 (EnergyTier is type-only).
     assert len(REMOTION_KIT_EXPORTS) == 16
     assert "EnergyTierContext" not in index_ts and "EnergyTierProvider" not in index_ts
+    # 5. Live E2E ratchets: null-safe FeatureGrid body/icon trim + 4% safe-zone motion headroom.
+    icons_ts = (_REMOTION_KIT_DIR / "icons.tsx").read_text(encoding="utf-8")
+    assert 'typeof card.body === "string"' in comps_ts
+    assert 'typeof name === "string"' in icons_ts
+    assert "safe.paddingX + (isPortrait ? 12 : 28)" in stage_ts
+    assert "scale(0.95)" in motion_ts
+    assert 'overflow: "hidden"' in ambient_ts

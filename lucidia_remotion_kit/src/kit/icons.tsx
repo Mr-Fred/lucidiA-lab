@@ -41,7 +41,7 @@ export const LucideGlyph: React.FC<LucideGlyphProps> = ({
     );
   }
   // Normalize kebab-case inputs to canonical snake_case glyph keys.
-  const normalized = name.trim().toLowerCase().replace(/-/g, "_");
+  const normalized = (typeof name === "string" ? name : "layers").trim().toLowerCase().replace(/-/g, "_");
   // Share uniform crisp round-cap stroke properties across all glyphs.
   const common = {
     stroke: color,

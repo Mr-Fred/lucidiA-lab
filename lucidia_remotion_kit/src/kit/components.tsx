@@ -613,7 +613,7 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
 /** Single card entry rendered by `FeatureGrid`. */
 export interface FeatureCardItem {
   readonly title: string;
-  readonly body: string;
+  readonly body?: string;
   readonly icon?: LucideIconName;
 }
 
@@ -684,9 +684,9 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
         // Static crisp spotlight scale elevation without sine-wave wobble.
         const spotScale = isSpot ? 1.018 : 1;
         // Omit redundant body line when a generated scene mirrors title verbatim.
-        const hasBody =
-          card.body.trim().length > 0 &&
-          card.body.trim().toLowerCase() !== card.title.trim().toLowerCase();
+        const cardTitle = typeof card.title === "string" ? card.title.trim() : "";
+        const cardBody = typeof card.body === "string" ? card.body.trim() : "";
+        const hasBody = cardBody.length > 0 && cardBody.toLowerCase() !== cardTitle.toLowerCase();
         return (
           <div
             key={`${card.title}-${idx}`}

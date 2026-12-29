@@ -137,11 +137,19 @@ export const AmbientBackdrop: React.FC<AmbientBackdropProps> = ({
           style={{
             position: "absolute",
             inset: "4.5% 4.5%",
+            overflow: "hidden",
             borderRadius: 24,
-            background: `radial-gradient(ellipse 52% 60% at 50% 42%, ${palette.accent_primary}${glowAlpha} 0%, transparent 72%)`,
-            transform: `translate3d(${sweepPct.toFixed(2)}%, 0, 0)`,
           }}
-        />
+        >
+          <div
+            style={{
+              position: "absolute",
+              inset: 0,
+              background: `radial-gradient(ellipse 52% 60% at 50% 42%, ${palette.accent_primary}${glowAlpha} 0%, transparent 72%)`,
+              transform: `translate3d(${sweepPct.toFixed(2)}%, 0, 0)`,
+            }}
+          />
+        </div>
       </AbsoluteFill>
     );
   }
