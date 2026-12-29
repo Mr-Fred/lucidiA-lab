@@ -2857,3 +2857,13 @@ def test_pr46_framed_media_card_atomic_gate_a_and_dag_step_reveal(
     # Passing a composite DAG Group to step_reveal unwraps its 2 logical nodes (ignoring arrow).
     stage.step_reveal(dag, cue_times=[2.0, 3.0])
     assert stage._elapsed >= 3.0
+    # BeatClock.at resolves exact beat_id fallback while still failing closed on missing words.
+    from src.studio.models import BeatSpan
+
+    al_b = _make_alignment("en-US").model_copy(
+        update={"beat_spans": (BeatSpan(beat_id="b1_hook", start_seconds=0.0, end_seconds=2.5),)}
+    )
+    clk_b = BeatClock(al_b)
+    assert clk_b.at("b1_hook") == pytest.approx(0.0)
+    with pytest.raises(AudioQaError):
+        clk_b.at("nonexistent_token")

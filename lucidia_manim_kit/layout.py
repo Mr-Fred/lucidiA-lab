@@ -284,7 +284,13 @@ class BeatClock:
         Raises:
             AudioQaError: If `occurrence < 1` or the word occurrence is absent.
         """
-        return self._alignment.at_word(word, occurrence=occurrence)
+        try:
+            return self._alignment.at_word(word, occurrence=occurrence)
+        except AudioQaError:
+            # Resolve exact beat_id tokens gracefully if caller confused clock.at with beat_start.
+            if occurrence == 1 and any(sp.beat_id == word for sp in self._alignment.beat_spans):
+                return self.beat_start(word)
+            raise
 
     def spend(self, target_time: float) -> float:
         """Advance the monotonic cursor toward `target_time` clamped to `total_duration`.

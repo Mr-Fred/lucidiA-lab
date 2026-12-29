@@ -654,6 +654,17 @@ class _SceneAstChecker:
                     self._err(call.lineno, "BeatClock.spend(t) needs float; use clock.at('word').")
                 elif fn_node.attr == "at" and not isinstance(a0.value, str):
                     self._err(call.lineno, "BeatClock.at(word) requires a spoken word string.")
+                elif (
+                    fn_node.attr == "at"
+                    and isinstance(a0.value, str)
+                    and re.fullmatch(r"b\d+_[a-z0-9_]+", a0.value)
+                ):
+                    self._err(
+                        call.lineno,
+                        f"BeatClock.at({a0.value!r}) expects a spoken word, not a beat_id; "
+                        "use clock.beat_start('<beat_id>') or "
+                        "end_time=clock.beat_end('<beat_id>').",
+                    )
         elif val_key in self.table_vars and fn_node.attr == "get":
             # Require single literal/variable key lookup matching manifest keys.
             if len(call.args) != 1 or call.keywords:
