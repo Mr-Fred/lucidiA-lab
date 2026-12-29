@@ -1,38 +1,26 @@
-# Execution Plan: PR #48 — Hybrid `agy` Headless Subagent Backend (`hybrid_agy_v1`)
+# Execution Plan: PR #49 — Living Kinetic Motion & Editorial Light Polish
 
-- **Design Document:** `0015-pr48-agy-hybrid-subagent.md`
+- **Design Document:** `0016-pr49-kinetic-motion-upgrade.md`
 - **Tier:** `brief`
-- **Total Slices:** 4
-- **Total Est. LOC:** 730
-- **Max Slice LOC:** 360
+- **Total Slices:** 2
+- **Total Est. LOC:** 480
+- **Max Slice LOC:** 260
 
 ## Slice Summary
 
 | ID | Slice | Layer | Files / Scope | Verification Command | Est. LOC |
 | --- | --- | --- | --- | --- | --- |
-| S1 | Slice 1 | Studio Core | `src/studio/model_routing.py`, `src/studio/test_studio_core.py` | `.venv/bin/pytest -q src/studio/test_studio_core.py` | 150 |
-| S2 | Slice 2 | Agent Runtime | `src/adapters/agent_runtime/_agy_cli_chat.py`, `src/adapters/agent_runtime/transport.py`, `src/adapters/agent_runtime/__init__.py`, `src/adapters/agent_runtime/test_agent_runtime.py` | `.venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py` | 360 |
-| S3 | Slice 3 | Adapters | `src/adapters/studio_cli_runner.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/test_studio_adapters.py` | `.venv/bin/pytest -q src/adapters/test_studio_adapters.py src/adapters/test_episode_assembler.py` | 80 |
-| S4 | Slice 4 | Remotion Kit | `lucidia_remotion_kit/src/kit/CodeAndMetrics.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `src/studio/test_remotion_linter.py` | `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py` | 140 |
+| S1 | Slice 1 | Motion Core | `lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `src/studio/test_remotion_linter.py` | `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py` | 220 |
+| S2 | Slice 2 | Kit Components & Prompt | `lucidia_remotion_kit/src/kit/HeroCallout.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `src/adapters/agents/remotion_coder/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_remotion_coder.py` | `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py` | 260 |
 
 ## Execution Checklist
 
-### S1: Slice 1 (Studio Core, ~150 LOC)
-- [x] Implement scoped files: `src/studio/model_routing.py`, `src/studio/test_studio_core.py`
-- [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/studio/test_studio_core.py`
+### S1: Slice 1 (Motion Core, ~220 LOC)
+- [ ] Implement scoped files: `lucidia_remotion_kit/src/kit/motionPresets.ts`, `lucidia_remotion_kit/src/kit/AmbientBackdrop.tsx`, `lucidia_remotion_kit/src/kit/StageFrame.tsx`, `src/studio/test_remotion_linter.py`
+- [ ] Add paired hermetic tests and keep diff within slice LOC budget
+- [ ] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py`
 
-### S2: Slice 2 (Agent Runtime, ~360 LOC)
-- [x] Implement scoped files: `src/adapters/agent_runtime/_agy_cli_chat.py`, `src/adapters/agent_runtime/transport.py`, `src/adapters/agent_runtime/__init__.py`, `src/adapters/agent_runtime/test_agent_runtime.py`
-- [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/agent_runtime/test_agent_runtime.py`
-
-### S3: Slice 3 (Adapters, ~80 LOC)
-- [x] Implement scoped files: `src/adapters/studio_cli_runner.py`, `src/adapters/episode_orchestrator.py`, `src/adapters/test_studio_adapters.py`
-- [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_studio_adapters.py src/adapters/test_episode_assembler.py`
-
-### S4: Slice 4 (Remotion Kit, ~140 LOC)
-- [x] Implement scoped files: `lucidia_remotion_kit/src/kit/CodeAndMetrics.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `src/studio/test_remotion_linter.py`
-- [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py`
+### S2: Slice 2 (Kit Components & Prompt, ~260 LOC)
+- [ ] Implement scoped files: `lucidia_remotion_kit/src/kit/HeroCallout.tsx`, `lucidia_remotion_kit/src/kit/components.tsx`, `src/adapters/agents/remotion_coder/prompt.md`, `src/adapters/agents/remotion_coder/skills/remotion-scene-coder/references/motion_patterns.md`, `src/adapters/agents/test_remotion_coder.py`
+- [ ] Add paired hermetic tests and keep diff within slice LOC budget
+- [ ] Verify command passes: `npm --prefix lucidia_remotion_kit run typecheck && .venv/bin/pytest -q src/studio/test_remotion_linter.py src/adapters/agents/test_remotion_coder.py`
