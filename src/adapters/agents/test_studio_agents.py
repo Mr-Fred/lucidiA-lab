@@ -3241,3 +3241,66 @@ def test_pr52_blueprint_architect_media_mode_tool_and_prompt() -> None:
     for token in ('media_mode="none"', 'media_mode="keyframe"', 'media_mode="broll_hero"'):
         assert token in prompt_txt
     assert re.findall(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", prompt_txt) == []
+
+
+# PR #52 Ratchet B: locale_translator enforces chapter total spoken-word ceiling vs target duration.
+def test_pr52_locale_translator_total_spoken_word_budget() -> None:
+    """Confirm verify_submission rejects oversized narration and accepts on-target scripts."""
+    from src.adapters.agents.locale_translator.schemas import (
+        TranslationSubmission,
+        build_translator_prompt,
+        verify_submission,
+    )
+
+    brief = _make_brief()
+    bp = SceneBlueprint(
+        brief_id=brief.brief_id,
+        scene_id="ch_budget",
+        visual_style=VisualStyle.REMOTION_MOTION,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("intro_title",),
+                visual_intent="Hook",
+                visual_archetype="callout",
+            ),
+            SceneBeatSpec(
+                beat_id="b2_core",
+                string_keys=("core_hdr",),
+                visual_intent="Core mechanism",
+                visual_archetype="diagram",
+            ),
+        ),
+        target_duration_seconds=40.0,
+    )
+    fp = resolve_locale_font_profile("en-US")
+    prompt, _tok_map = build_translator_prompt(brief, bp, fp)
+    assert "spoken_word_budget=" in prompt and "<= 96" in prompt
+
+    # 130-word narration exceeds 96-word ceiling for a 40s chapter and triggers repair hint.
+    bloated = TranslationSubmission(
+        strings={"intro_title": "Disaggregated TPU", "core_hdr": "Pipeline"},
+        narration_beats={
+            "b1_intro_hook": "Fast serving starts with clean topology splits.",
+            "b2_core": " ".join(["word"] * 125),
+        },
+        title="TPU Serving",
+        description="Technical overview.",
+    )
+    issues, hints = verify_submission(bloated, bp, {})
+    assert any("word count" in i.lower() and "96" in i for i in issues)
+    assert any("96" in h for h in hints)
+
+    # Concise 70-word narration passes cleanly.
+    crisp = TranslationSubmission(
+        strings={"intro_title": "Disaggregated TPU", "core_hdr": "Pipeline"},
+        narration_beats={
+            "b1_intro_hook": "Fast serving starts with clean topology splits.",
+            "b2_core": " ".join(["word"] * 60),
+        },
+        title="TPU Serving",
+        description="Technical overview.",
+    )
+    ok_issues, _ = verify_submission(crisp, bp, {})
+    assert ok_issues == []

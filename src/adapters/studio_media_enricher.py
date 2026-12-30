@@ -269,6 +269,7 @@ class StudioMediaEnricher:
         self._persisted_refs: dict[tuple[str, str], ArtifactRef] = {}
         # Bind Track C Media RAG store whenever an ArtifactStorePort is provided.
         self._rag_store = MediaRagStore(artifact_store) if artifact_store is not None else None
+        self._scene_rag_audits: dict[tuple[str, str], MediaRagAuditReceipt] = {}
 
     @property
     def config(self) -> MediaEnrichmentConfig:
@@ -595,6 +596,12 @@ class StudioMediaEnricher:
             cross_palette_filtered=cross_pal,
             beats=tuple(beat_audits),
         )
+        # Preserve initial scene RAG counters across retries and -qh promotion renders.
+        scene_key = (plan.brief_id, plan.scene_id)
+        if receipt.queries_total > 0 or scene_key not in self._scene_rag_audits:
+            self._scene_rag_audits[scene_key] = receipt
+        else:
+            receipt = self._scene_rag_audits[scene_key]
         if audit_work_dir is not None:
             write_media_rag_audit(audit_work_dir, receipt)
         if hits or misses or cross_pal:

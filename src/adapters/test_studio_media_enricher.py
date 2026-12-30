@@ -2977,3 +2977,65 @@ def test_pr52_enricher_media_rag_cross_run_isolation_and_audit_paths(tmp_path: P
     a_req = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on", "--media-rag", "on"])
     with pytest.raises(StudioError, match="media-rag=on"):
         build_enriching_renderer_from_cli(a_req, inner, dry_run=True, artifact_store=None)
+
+
+# 22. Ratchet A: Retries and -qh promotion renders preserve initial MediaRagAuditReceipt.
+def test_pr52_media_rag_audit_preserved_across_retries_and_qh_promotion(tmp_path: Path) -> None:
+    """Confirm in-memory cache hits on compile retry / -qh promotion do not zero RAG receipts."""
+    from src.adapters.media_rag_store import MediaRagAuditReceipt
+
+    async def _run() -> None:
+        store = FakeArtifactStorePort()
+        al = _make_alignment(
+            spans=(BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=5.0),),
+            total_duration=5.0,
+        )
+        beats = (
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("k1",),
+                visual_intent="Ironwood TPU optical interconnect mesh",
+                visual_archetype="callout",
+            ),
+        )
+        cfg = MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, palette_mood="editorial_light"
+        )
+        # Seed catalog with Ch 1.
+        w1 = tmp_path / "ch1"
+        w1.mkdir()
+        bp1 = _make_blueprint(
+            brief_id="ep-ch1", scene_id="s1", style=VisualStyle.REMOTION_MOTION, beats=beats
+        )
+        enr1 = StudioMediaEnricher(cfg, visual_port=FakeVisualAssetPort(), artifact_store=store)
+        await enr1.prepare_assets(bp1, al, output_dir=str(w1 / "media"), audit_work_dir=w1)
+        # Simulate compile retry + -qh promotion on the same enricher instance.
+        r1_promo = await enr1.prepare_assets(
+            bp1, al, output_dir=str(w1 / "media"), audit_work_dir=w1
+        )
+        assert r1_promo.media_rag_misses == 1 and r1_promo.media_rag_hits == 0
+        rec1 = MediaRagAuditReceipt.model_validate_json(
+            (w1 / "media_rag_audit.json").read_text(encoding="utf-8")
+        )
+        assert rec1.misses == 1 and rec1.indexed_new == 1 and rec1.beats[0].status == "miss"
+
+        # Ch 2 hits RAG on attempt 1, then retries / promotes to -qh in-memory -> hits stay 1!
+        w2 = tmp_path / "ch2"
+        w2.mkdir()
+        bp2 = _make_blueprint(
+            brief_id="ep-ch2", scene_id="s2", style=VisualStyle.REMOTION_MOTION, beats=beats
+        )
+        vis2 = FakeVisualAssetPort()
+        enr2 = StudioMediaEnricher(cfg, visual_port=vis2, artifact_store=store)
+        await enr2.prepare_assets(bp2, al, output_dir=str(w2 / "media"), audit_work_dir=w2)
+        r2_promo = await enr2.prepare_assets(
+            bp2, al, output_dir=str(w2 / "media"), audit_work_dir=w2
+        )
+        assert len(vis2.calls) == 0
+        assert r2_promo.media_rag_hits == 1 and r2_promo.media_rag_misses == 0
+        rec2 = MediaRagAuditReceipt.model_validate_json(
+            (w2 / "media_rag_audit.json").read_text(encoding="utf-8")
+        )
+        assert rec2.hits == 1 and rec2.beats[0].status == "hit"
+
+    asyncio.run(_run())
