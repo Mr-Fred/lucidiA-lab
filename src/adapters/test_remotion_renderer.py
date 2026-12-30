@@ -414,7 +414,16 @@ def test_style_dispatch_cli_fake_tsx_and_colab_notebook() -> None:
     # CLI wires StyleDispatchRendererAdapter for live runs cleanly.
     parser = lucidia_tool.build_parser()
     parsed = parser.parse_args(
-        ["studio-draft", "brief.json", "--profile", "local_l4_v2", "--style", "REMOTION_MOTION"]
+        [
+            "studio-draft",
+            "brief.json",
+            "--profile",
+            "local_l4_v2",
+            "--style",
+            "REMOTION_MOTION",
+            "--keyframes",
+            "off",
+        ]
     )
     orch = _build_studio_orchestrator(parsed, FakeStorage())  # type: ignore[arg-type]
     assert isinstance(orch._steps._renderer_port, StyleDispatchRendererAdapter)
@@ -745,6 +754,8 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
             "studio_dark",
             "--remotion-gl",
             "angle-egl",
+            "--keyframes",
+            "off",
         ]
     )
     orch_off = _build_studio_orchestrator(

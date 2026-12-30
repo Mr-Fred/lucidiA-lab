@@ -8,7 +8,6 @@ luma telemetry refresh so Gate A/B inspect the actual enriched frames) and
 
 from __future__ import annotations
 
-import argparse
 import ast
 import hashlib
 import inspect
@@ -19,9 +18,8 @@ import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from src.adapters._media_enrichment_planner import MediaEnrichmentConfig
 from src.adapters.ffmpeg_frame_telemetry import (
     append_blackdetect_telemetry,
     collect_gate_a_telemetry,
@@ -30,14 +28,13 @@ from src.adapters.ffmpeg_frame_telemetry import (
 from src.adapters.ffmpeg_media_finalizer import build_contact_sheet_cmd
 from src.adapters.ffmpeg_postprod import AudioPostProdConfig, PostProdRunner
 from src.adapters.manim_renderer_adapter import DefaultSubprocessRunner, build_scrubbed_env
+from src.adapters.media_worker_http_adapter import probe_media_worker_health
 from src.adapters.remotion_renderer_adapter import RemotionRendererAdapter
 from src.curation.locale_policy import validate_bcp47_locale
 from src.ports.media_worker_port import MediaOverlayCue
 from src.ports.studio_port import (
-    ArtifactStorePort,
     RendererPort,
     RenderResult,
-    StudioBudgetGuardPort,
 )
 from src.studio import static_guard
 from src.studio.exceptions import RenderError
@@ -722,113 +719,8 @@ class EnrichingRendererAdapter:
         )
 
 
-# Wrap CLI-constructed RendererPort only when at least one Track B flag is enabled.
-def build_enriching_renderer_from_cli(
-    args: argparse.Namespace,
-    inner: RendererPort,
-    *,
-    dry_run: bool,
-    artifact_store: ArtifactStorePort | None = None,
-    base_postprod_config: AudioPostProdConfig | None = None,
-    storage: Any | None = None,
-    budget_guard: StudioBudgetGuardPort | None = None,
-    billing_month_fn: Callable[[], str] | None = None,
-    allow_soft_override: bool = False,
-    palette_mood: Literal["editorial_light", "studio_dark"] = "editorial_light",
-    pre_enrichment_hook: Callable[[], Awaitable[None]] | None = None,
-) -> RendererPort:
-    """Optionally decorate `inner` with `EnrichingRendererAdapter` from CLI flags.
-
-    Args:
-        args: Parsed CLI namespace carrying Track B flags.
-        inner: Base `RendererPort` returned unchanged when all flags are off.
-        dry_run: When True, binds hermetic fakes and skips FFmpeg compositing.
-        artifact_store: Optional `ArtifactStorePort` persisting `media/*` blobs.
-        base_postprod_config: Optional existing audio post-production config.
-        storage: Optional `StoragePort` for HTTP adapter budget ledger logging.
-        budget_guard: Optional `StudioBudgetGuardPort` enforcing monthly caps.
-        billing_month_fn: Optional callable returning active `YYYY-MM` period.
-        allow_soft_override: Whether paid requests may exceed the soft USD stop.
-        palette_mood: Active visual palette forwarded to the media planner.
-        pre_enrichment_hook: Optional async hook unloading LLM VRAM before diffusion.
-
-    Returns:
-        Original `inner` when disabled, else wrapped `EnrichingRendererAdapter`.
-    """
-    # Lazy import avoids circular dependency with studio_media_enricher re-exports.
-    from src.adapters.studio_media_enricher import StudioMediaEnricher
-
-    # Return inner untouched when no Track B flags are enabled (zero overhead).
-    enable_kf = bool(getattr(args, "enable_keyframes", False))
-    enable_br = bool(getattr(args, "enable_broll", False))
-    enable_sfx = bool(getattr(args, "enable_sfx", False))
-    if not (enable_kf or enable_br or enable_sfx):
-        return inner
-    profile_id = str(getattr(args, "media_worker_profile", "local_l4_v2") or "local_l4_v2")
-    raw_url = getattr(args, "media_worker_url", None)
-    cfg = MediaEnrichmentConfig(
-        enabled=True,
-        worker_profile_id=profile_id,
-        enable_keyframes=enable_kf,
-        enable_broll=enable_br,
-        enable_sfx=enable_sfx,
-        palette_mood=palette_mood,
-        worker_base_url_override=str(raw_url).strip() if raw_url else None,
-    )
-    if dry_run:
-        # Use hermetic fakes with zero sockets or FFmpeg during dry-run smoke checks.
-        from src.adapters.fakes.fake_media_worker_ports import (
-            FakeSfxGeneratorPort,
-            FakeVideoGeneratorPort,
-            FakeVisualAssetPort,
-        )
-
-        enricher = StudioMediaEnricher(
-            cfg,
-            visual_port=FakeVisualAssetPort(),
-            video_port=FakeVideoGeneratorPort(),
-            sfx_port=FakeSfxGeneratorPort(),
-            artifact_store=artifact_store,
-        )
-        return EnrichingRendererAdapter(
-            inner=inner,
-            enricher=enricher,
-            base_postprod_config=base_postprod_config,
-            skip_compositing_on_dry_run=True,
-            pre_enrichment_hook=pre_enrichment_hook,
-        )
-    # Bind one pooled SSRF/budget-guarded HTTP client closed via `aclose()`.
-    from src.adapters.media_worker_http_adapter import (
-        HttpSfxGeneratorAdapter,
-        HttpVideoGeneratorAdapter,
-        HttpVisualAssetAdapter,
-        MediaWorkerHttpClient,
-    )
-
-    client = MediaWorkerHttpClient(
-        storage=storage,
-        budget_guard=budget_guard,
-        billing_month_fn=billing_month_fn,
-        allow_soft_override=allow_soft_override,
-    )
-    enricher = StudioMediaEnricher(
-        cfg,
-        visual_port=HttpVisualAssetAdapter(client),
-        video_port=HttpVideoGeneratorAdapter(client),
-        sfx_port=HttpSfxGeneratorAdapter(client),
-        artifact_store=artifact_store,
-        http_client=client,
-    )
-    return EnrichingRendererAdapter(
-        inner=inner,
-        enricher=enricher,
-        base_postprod_config=base_postprod_config,
-        pre_enrichment_hook=pre_enrichment_hook,
-    )
-
-
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "EnrichingRendererAdapter",
-    "build_enriching_renderer_from_cli",
+    "probe_media_worker_health",
 ]

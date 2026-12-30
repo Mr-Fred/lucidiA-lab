@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import os
 import re
 import tempfile
@@ -31,6 +32,7 @@ from src.adapters.agent_runtime._openai_compat_chat import (
     _scrub_auth,
     validate_openai_compat_base_url,
 )
+from src.adapters.ollama_transport import validate_loopback_base_url
 from src.curation.content_models import BudgetUsageEntry
 from src.curation.exceptions import UrlPolicyError
 from src.curation.url_policy import _check_single_ip, _is_ip_literal
@@ -719,11 +721,54 @@ class HttpSfxGeneratorAdapter:
         )
 
 
+# Probe a local loopback media worker `/health` endpoint without raising on offline hosts.
+def probe_media_worker_health(
+    base_url: str,
+    *,
+    timeout_seconds: float = 1.5,
+    transport: httpx.BaseTransport | None = None,
+) -> bool:
+    """Return True iff loopback media worker responds HTTP 200 to `GET /health`.
+
+    Args:
+        base_url: Loopback HTTP origin for the local media worker sidecar.
+        timeout_seconds: Positive finite request timeout in seconds (default `1.5`).
+        transport: Optional `httpx.BaseTransport` override for hermetic testing.
+
+    Returns:
+        True on HTTP 200 from `/health`, else False on non-200 or connection/timeout errors.
+
+    Raises:
+        UrlPolicyError: Fail-closed when `base_url` is non-loopback or malformed.
+        ValueError: If `timeout_seconds` is boolean, non-finite, or `<= 0.0`.
+    """
+    # Enforce loopback SSRF boundary fail-closed; never swallow UrlPolicyError as False.
+    origin = validate_loopback_base_url(base_url, label="Media worker")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0.0
+    ):
+        raise ValueError("timeout_seconds must be finite and > 0.0.")
+    try:
+        # Disable redirects so loopback probes cannot bounce to remote hosts.
+        with httpx.Client(
+            transport=transport,
+            timeout=timeout_seconds,
+            follow_redirects=False,
+        ) as client:
+            resp = client.get(f"{origin}/health")
+            return resp.status_code == 200
+    except (httpx.HTTPError, OSError, TimeoutError):
+        return False
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "HttpSfxGeneratorAdapter",
     "HttpVideoGeneratorAdapter",
     "HttpVisualAssetAdapter",
     "MediaWorkerHttpClient",
+    "probe_media_worker_health",
     "validate_media_magic_bytes",
 ]

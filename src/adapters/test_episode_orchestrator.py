@@ -329,6 +329,8 @@ def test_pr46_mixed_engine_episode_routes_styles_and_manim_progress_range(tmp_pa
             "local_l4_v2",
             "--db",
             str(tmp_path / "l.db"),
+            "--keyframes",
+            "off",
         ]
     )
     repo_db = SqliteRepository(str(tmp_path / "l.db"))

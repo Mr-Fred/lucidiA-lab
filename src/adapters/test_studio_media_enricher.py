@@ -16,6 +16,7 @@ import socket
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1300,7 +1301,6 @@ class _FakeRemotionPipelineRunner:
 # 11b. Verify explicit Flux2KleinPipeline resolution, negative_prompt guard, and distilled defaults.
 def test_colab_worker_flux2klein_and_negative_prompt_filter() -> None:
     """Confirm `Flux2KleinPipeline` selection, kwarg filtering, and distilled step/CFG defaults."""
-    from types import SimpleNamespace
 
     from src.adapters.colab_media_worker_server import (
         _filter_pipe_call_kwargs,
@@ -2431,3 +2431,146 @@ def test_pr49_light_first_broll_mapping_and_palette_defaults() -> None:
     assert p_def.palette == "editorial_light"
     assert p_auto.palette == "auto"
     assert p_dark.palette == "studio_dark"
+
+
+# 17. Verify PR #51 loopback worker health probe, --keyframes auto|on|off, and fallback rules.
+def test_pr51_probe_media_worker_health_and_keyframes_auto_resolution(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify `/health` probe SSRF/status bounds and `--keyframes auto|on|off` CLI wiring."""
+    import argparse
+    import logging
+
+    import httpx
+
+    from src.adapters._enriching_renderer_adapter import (
+        probe_media_worker_health as reexported_probe,
+    )
+    from src.adapters.studio_media_enricher import (
+        build_enriching_renderer_from_cli,
+        probe_media_worker_health,
+        resolve_keyframes_flag,
+    )
+    from src.curation.exceptions import UrlPolicyError
+    from src.studio.exceptions import StudioError
+
+    # Confirm spec-referenced re-export from _enriching_renderer_adapter resolves identically.
+    assert reexported_probe is probe_media_worker_health
+
+    # 1. Health probe returns True on 200, False on 302/500/ConnectError, raises on SSRF.
+    ok_t = httpx.MockTransport(lambda req: httpx.Response(200, json={"status": "ok"}))
+    assert probe_media_worker_health("http://127.0.0.1:8090", transport=ok_t) is True
+    for code in (302, 404, 500):
+        bad_t = httpx.MockTransport(lambda req, st=code: httpx.Response(st))
+        assert probe_media_worker_health("http://localhost:8090/", transport=bad_t) is False
+
+    def _boom(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    assert (
+        probe_media_worker_health("http://127.0.0.1:8090", transport=httpx.MockTransport(_boom))
+        is False
+    )
+    for unsafe in ("https://evil.example.com", "http://169.254.169.254", "http://10.0.0.5:8090"):
+        with pytest.raises(UrlPolicyError):
+            probe_media_worker_health(unsafe, transport=ok_t)
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        probe_media_worker_health("http://127.0.0.1:8090", timeout_seconds=0.0)
+
+    # 2. Pure resolve_keyframes_flag handles auto/on/off, legacy alias, and conflict errors.
+    parser = lucidia_tool.build_parser()
+    assert parser.parse_args(["studio-draft", "b.json"]).keyframes == "auto"
+    assert resolve_keyframes_flag(parser.parse_args(["studio-draft", "b.json"])) == "auto"
+    assert (
+        resolve_keyframes_flag(parser.parse_args(["studio-draft", "b.json", "--keyframes", "on"]))
+        == "on"
+    )
+    assert (
+        resolve_keyframes_flag(parser.parse_args(["studio-draft", "b.json", "--keyframes", "off"]))
+        == "off"
+    )
+    assert (
+        resolve_keyframes_flag(parser.parse_args(["studio-draft", "b.json", "--enable-keyframes"]))
+        == "on"
+    )
+    assert resolve_keyframes_flag(argparse.Namespace(enable_keyframes=True)) == "on"
+    assert resolve_keyframes_flag(argparse.Namespace(enable_keyframes=False)) == "off"
+    with pytest.raises(StudioError, match="Cannot combine"):
+        resolve_keyframes_flag(
+            parser.parse_args(
+                ["studio-draft", "b.json", "--enable-keyframes", "--keyframes", "off"]
+            )
+        )
+    with pytest.raises(StudioError, match="Unsupported --keyframes"):
+        resolve_keyframes_flag(argparse.Namespace(keyframes="maybe", enable_keyframes=False))
+
+    inner = FakeRendererPort()
+    # 3. --keyframes auto skips probing in dry_run=True and returns inner untouched.
+    probed: list[str] = []
+
+    def _record_probe(url: str) -> bool:
+        probed.append(url)
+        return True
+
+    args_auto = parser.parse_args(["studio-draft", "b.json"])
+    assert (
+        build_enriching_renderer_from_cli(
+            args_auto, inner, dry_run=True, health_probe=_record_probe
+        )
+        is inner
+    )
+    assert probed == []
+
+    # 4. --keyframes auto in live mode enables keyframes when loopback worker answers 200.
+    wrapped = build_enriching_renderer_from_cli(
+        args_auto, inner, dry_run=False, health_probe=_record_probe
+    )
+    assert isinstance(wrapped, EnrichingRendererAdapter)
+    assert wrapped._enricher._config.enable_keyframes is True
+    assert probed == ["http://127.0.0.1:8090"]
+
+    # 5. Unreachable --keyframes auto logs 1 INFO line and preserves --enable-sfx.
+    with caplog.at_level(logging.INFO, logger="src.adapters.studio_media_enricher"):
+        res_off = build_enriching_renderer_from_cli(
+            args_auto, inner, dry_run=False, health_probe=lambda _u: False
+        )
+    assert res_off is inner
+    info_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "falling back to procedural visuals" in r.getMessage()
+    ]
+    assert len(info_msgs) == 1
+
+    args_auto_sfx = parser.parse_args(["studio-draft", "b.json", "--enable-sfx"])
+    wrapped_sfx = build_enriching_renderer_from_cli(
+        args_auto_sfx, inner, dry_run=False, health_probe=lambda _u: False
+    )
+    assert isinstance(wrapped_sfx, EnrichingRendererAdapter)
+    assert wrapped_sfx._enricher._config.enable_keyframes is False
+    assert wrapped_sfx._enricher._config.enable_sfx is True
+
+    # 6. Paid remote hf_inference_v1 is never probed or auto-enabled under --keyframes auto.
+    probed.clear()
+    args_hf = parser.parse_args(
+        ["studio-draft", "b.json", "--media-worker-profile", "hf_inference_v1"]
+    )
+    assert (
+        build_enriching_renderer_from_cli(args_hf, inner, dry_run=False, health_probe=_record_probe)
+        is inner
+    )
+    assert probed == []
+
+    # 7. Non-loopback --media-worker-url propagates UrlPolicyError fail-closed (never fallback).
+    args_ssrf = parser.parse_args(
+        ["studio-draft", "b.json", "--media-worker-url", "http://169.254.169.254"]
+    )
+    with pytest.raises(UrlPolicyError):
+        build_enriching_renderer_from_cli(args_ssrf, inner, dry_run=False)
+
+    # 8. --keyframes on fails closed with StudioError when local worker is unreachable.
+    args_on = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on"])
+    with pytest.raises(StudioError, match="unreachable"):
+        build_enriching_renderer_from_cli(
+            args_on, inner, dry_run=False, health_probe=lambda _u: False
+        )

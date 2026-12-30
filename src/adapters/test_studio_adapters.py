@@ -205,6 +205,10 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_ORIG_SOCKET, "connect", _guarded_connect)
     monkeypatch.setattr(socket, "getaddrinfo", _forbid_net)
     monkeypatch.setattr(socket, "create_connection", _forbid_net)
+    # Keep --keyframes=auto offline/hermetic across Studio CLI wiring tests.
+    from src.adapters import studio_media_enricher as _sme
+
+    monkeypatch.setattr(_sme, "probe_media_worker_health", lambda *_a, **_kw: False)
 
 
 # Build checksum-verified SynthesisBrief test fixture targeting fr-FR and en-US.
