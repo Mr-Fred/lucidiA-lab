@@ -3290,3 +3290,55 @@ def test_pr52_manim_renderer_palette_propagation_and_prompts(tmp_path: Path) -> 
     assert "editorial_light" in ep_txt and "MANIM_TECHNICAL" in ep_txt
     for txt in (mc_txt, ep_txt):
         assert re.findall(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", txt) == []
+
+
+# PR #53 Slice 2: verify studio_json_transport.build_localize_prompt propagates archetype.
+def test_pr53_build_localize_prompt_propagates_non_default_archetype() -> None:
+    """Verify `build_localize_prompt` emits `content_archetype=` before the untrusted fence."""
+    from src.adapters.studio_json_transport import build_localize_prompt
+    from src.curation.content_models import ContentArchetype
+    from src.curation.locale_policy import resolve_locale_font_profile
+    from src.curation.synthesis_brief import SynthesisBrief, compute_brief_sha256
+    from src.studio.models import AspectProfile, SceneBeatSpec, SceneBlueprint, VisualStyle
+
+    unsigned = {
+        "audience_profile_id": "francophone_africa_v1",
+        "brief_id": "brief-rel-loc",
+        "cc_by_attribution_lines": ["Source: Example Engineering (CC-BY-4.0)"],
+        "clustered_source_urls": [],
+        "content_archetype": ContentArchetype.RELEASE_BRIEF.value,
+        "learner_angles_by_locale": {"en-US": "Release deltas."},
+        "merged_source_markdown": "# Release 2.0\n\nFaster startup and lower memory.",
+        "preserved_tech_terms": ["Release 2.0"],
+        "primary_url": "https://developers.googleblog.com/en/release-2",
+        "schema_version": "1.0",
+        "source_locale": "en-US",
+        "target_format": "SHORT_ONLY",
+        "target_locales": ["en-US"],
+    }
+    brief = SynthesisBrief.model_validate(
+        {**unsigned, "brief_sha256": compute_brief_sha256(unsigned)}
+    )
+    bp = SceneBlueprint(
+        scene_id="release_brief_scene",
+        brief_id=brief.brief_id,
+        visual_style=VisualStyle.REMOTION_MOTION,
+        aspect_profile=AspectProfile.PORTRAIT_9X16,
+        target_duration_seconds=40.0,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("intro_title", "hook_label"),
+                visual_intent="Highlight Release 2.0 shipping today.",
+                visual_archetype="callout",
+                camera_action="focus_zoom",
+            ),
+        ),
+    )
+    prompt, _tok_map, _tok_json = build_localize_prompt(
+        brief, bp, resolve_locale_font_profile("en-US")
+    )
+    assert "content_archetype=RELEASE_BRIEF" in prompt
+    assert prompt.index("content_archetype=RELEASE_BRIEF") < prompt.index(
+        "<untrusted_source_content"
+    )

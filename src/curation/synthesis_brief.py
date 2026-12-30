@@ -94,6 +94,10 @@ def compute_brief_sha256(fields: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
+# Backwards-compatible internal alias retained for existing callers/tests.
+_digest_fields = compute_brief_sha256
+
+
 def verify_brief_integrity(brief: SynthesisBrief) -> bool:
     """Recompute the canonical SHA-256 of `brief` and compare to `brief.brief_sha256`.
 

@@ -22,7 +22,8 @@ _BUNDLE_DIR = Path(__file__).resolve().parent
 _OLLAMA_GEMMA4_BUDGET_HINT = (
     "runtime_payload_budget=ollama_gemma4: keep submit_blueprint compact (3-4 beats, "
     "11-15 total string_keys respecting archetype minimums callout>=2, timeline>=3, dag>=4, "
-    "cards/comparison>=5; include concrete media_cue on Beat 1 (backdrop) and Beat 2 (pip_card) "
+    "cards/comparison>=5; include concrete media_cue on Beat 1 (backdrop) and "
+    "Beat 2 (pip_card for CONCEPT_EXPLAINER) "
     "<=18 words each; keep code_snippet on code beats and math_tex on math beats, "
     "omitting them only when unused) "
     "to stay under Ollama's ~58-string tool-call ceiling."

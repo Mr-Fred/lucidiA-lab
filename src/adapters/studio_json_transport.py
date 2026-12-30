@@ -401,7 +401,8 @@ def build_localize_prompt(
     tokens_json = json.dumps(toks)
     # Place `tokens=` on its own line and append a post-fence recency checklist after `{fenced}`.
     prompt = (
-        f"locale={fp.locale} direction={fp.direction}\ntokens={tokens_json}\n"
+        f"locale={fp.locale} direction={fp.direction} "
+        f"content_archetype={brief.content_archetype.value}\ntokens={tokens_json}\n"
         f"string_keys={keys_json} beat_ids={beats_id_json}\nbeats={beats_summary}\n{fenced}\n"
         f"CHECKLIST: Call `verify_localized_pack` then `submit_localized_pack` for "
         f"locale={fp.locale} (do NOT print raw JSON text). Pass `title` (non-empty string), "
