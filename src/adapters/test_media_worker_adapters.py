@@ -9,7 +9,7 @@ import socket
 import struct
 import sys
 import zlib
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -825,7 +825,7 @@ def test_pr54_worker_gpu_lock_single_acquisition_health_responsive_and_client_lo
         release_gen.wait(timeout=3.0)
         return fake_png
 
-    gens = {"image": _slow_image}
+    gens: dict[str, Callable[[dict[str, Any]], bytes]] = {"image": _slow_image}
 
     # Bridge MediaWorkerHttpClient directly to dispatch_worker_request (zero real sockets).
     def _mock_handler(req: httpx.Request) -> httpx.Response:
@@ -853,7 +853,7 @@ def test_pr54_worker_gpu_lock_single_acquisition_health_responsive_and_client_lo
                     beat_id="b1",
                     seed=7,
                     payload={"prompt": "test ceramic block", "width": 512, "height": 512},
-                    output_dir=tmp_path / "out",
+                    output_dir=str(tmp_path / "out"),
                 )
             )
             result_box.append(Path(res[0]))

@@ -1749,8 +1749,14 @@ def test_pr54_stage_a_concurrent_locales_order_and_budget_precedence(tmp_path: P
 
     class _OverlappingScriptPort(FakeScriptSynthesisPort):
         async def localize_script(
-            self, brief, blueprint, font_profile, endpoint, *, human_notes=()
-        ):
+            self,
+            brief: Any,
+            blueprint: Any,
+            font_profile: Any,
+            endpoint: Any,
+            *,
+            human_notes: Any = (),
+        ) -> Any:
             nonlocal active, peak
             active += 1
             peak = max(peak, active)
@@ -1791,8 +1797,14 @@ def test_pr54_stage_a_concurrent_locales_order_and_budget_precedence(tmp_path: P
     # Concurrent BudgetExceededError beats ClarificationRequestedError (bare, no group).
     class _BudgetAndClarifyScriptPort(FakeScriptSynthesisPort):
         async def localize_script(
-            self, brief, blueprint, font_profile, endpoint, *, human_notes=()
-        ):
+            self,
+            brief: Any,
+            blueprint: Any,
+            font_profile: Any,
+            endpoint: Any,
+            *,
+            human_notes: Any = (),
+        ) -> Any:
             del brief, blueprint, endpoint, human_notes
             if font_profile.locale == "fr-FR":
                 raise ClarificationRequestedError(["Unclear term?"])

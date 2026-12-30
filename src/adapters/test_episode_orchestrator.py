@@ -537,13 +537,13 @@ def test_pr54_episode_orchestrator_concurrency_quota_and_cross_process_audit(
     assert q_live.reserve() == 1
 
     # 2. Invalid chapter_concurrency fails closed.
-    async def _noop_plan(b, c):
+    async def _noop_plan(b: Any, c: Any) -> Any:
         return _make_plan()
 
-    async def _noop_render(b, p, ch, d):
+    async def _noop_render(b: Any, p: Any, ch: Any, d: Any) -> Any:
         raise RuntimeError("unused")
 
-    async def _noop_assemble(p, arts, o):
+    async def _noop_assemble(p: Any, arts: Any, o: Any) -> Any:
         raise RuntimeError("unused")
 
     for bad_c in (0, 3, True):

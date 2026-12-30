@@ -973,7 +973,7 @@ def test_pr54_remotion_gpu_lock_gl_policy_and_cancel_killpg(tmp_path: Path) -> N
     """Verify GPU GL acquires `remotion_gl`, CPU `swangle` skips lock, and cancel reaps child."""
     import sys
 
-    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+    from src.adapters.gpu_resource_lock import GpuLockEvent, GpuLockRecorder, GpuResourceLock
     from src.adapters.manim_renderer_adapter import DefaultSubprocessRunner, SubprocessResult
     from src.adapters.remotion_renderer_adapter import RemotionRendererAdapter
     from src.studio.models import (
@@ -1059,7 +1059,7 @@ def test_pr54_remotion_gpu_lock_gl_policy_and_cancel_killpg(tmp_path: Path) -> N
                 audio_path=str(audio),
             )
         )
-    assert rec.events == ()
+    assert len(rec.events) == 0
 
     # GPU angle & egl MUST acquire and release `remotion_gl` cleanly even on error.
     for gl_mode in ("angle", "egl"):
@@ -1079,7 +1079,9 @@ def test_pr54_remotion_gpu_lock_gl_policy_and_cancel_killpg(tmp_path: Path) -> N
                     audio_path=str(audio),
                 )
             )
-    assert [ev.holder for ev in rec.events] == ["remotion_gl", "remotion_gl"]
+    recorded: tuple[GpuLockEvent, ...] = rec.events
+    holders = [item.holder for item in recorded]
+    assert holders == ["remotion_gl", "remotion_gl"]
 
     # Cancel safety: cancelling DefaultSubprocessRunner reaps child before exiting.
     async def _test_cancel() -> None:
