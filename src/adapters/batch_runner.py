@@ -437,7 +437,6 @@ async def run_studio_batch(args: argparse.Namespace, repo: Any) -> int:
             reviews_dir=str(reviews_dir),
             session_db=str(session_db),
             aspect=aspect_str,
-            _active_concurrency=max_workers,
         )
         svc = _open_session_service(session_db)
         draft_orch = _build_studio_orchestrator(
