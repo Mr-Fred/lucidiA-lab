@@ -3040,6 +3040,7 @@ def test_pr48_agy_preflight_banner_and_non_agy_noop(
     # 2. hybrid_agy_v1 probes `--version` with shell=False and logs clean model bindings.
     fake_bin = tmp_path / "agy"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
     with caplog.at_level(logging.INFO):
         info = check_agy_cli_preflight(
             get_model_routing_profile("hybrid_agy_v1"), agy_bin=str(fake_bin), run_cmd=_trap_run

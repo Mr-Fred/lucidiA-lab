@@ -70,9 +70,15 @@ def resolve_agy_bin(explicit_bin: str | None = None) -> str:
     """Resolve the unmodified `agy` CLI path or raise `AgyCliUnavailableError`."""
     if explicit_bin is not None:
         cleaned = explicit_bin.strip()
-        if cleaned and (Path(cleaned).is_file() or shutil.which(cleaned)):
+        exp_path = Path(cleaned) if cleaned else None
+        if cleaned and (
+            (exp_path is not None and exp_path.is_file() and os.access(exp_path, os.X_OK))
+            or shutil.which(cleaned)
+        ):
             return cleaned
-        raise AgyCliUnavailableError(f"Configured agy binary not found: {explicit_bin!r}.")
+        raise AgyCliUnavailableError(
+            f"Configured agy binary not found or not executable: {explicit_bin!r}."
+        )
     # Honor explicit AGY_BIN override fail-closed when set in environment.
     env_bin = os.environ.get("AGY_BIN", "").strip()
     if env_bin:

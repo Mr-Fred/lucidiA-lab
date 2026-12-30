@@ -290,6 +290,9 @@ def test_agy_triage_transport_timeout_reaps_and_agy_bin_env(
     monkeypatch.setenv("AGY_BIN", str(non_exec))
     with pytest.raises(AgyCliUnavailableError, match="AGY_BIN"):
         resolve_agy_bin()
+    # Explicit non-executable binary path must also fail closed with X_OK enforcement.
+    with pytest.raises(AgyCliUnavailableError, match="not executable"):
+        resolve_agy_bin(str(non_exec))
 
     # Missing AGY_BIN path must also fail closed rather than silently falling back.
     monkeypatch.setenv("AGY_BIN", str(tmp_path / "does_not_exist"))
@@ -489,3 +492,49 @@ def test_agy_triage_sqlite_zero_cost_and_dry_run_skips_probes(
     dry_db = tmp_path / "dry.db"
     rc = asyncio.run(lucidia_tool.run_async_cli(["triage", "--dry-run-llm", "--db", str(dry_db)]))
     assert rc == 0
+
+
+# 7. Verify build_triage_adapter_from_cli auto fallback paths (ollama, GOOGLE_API_KEY) & SSRF.
+def test_build_triage_adapter_auto_fallbacks_and_whitespace_gemini_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm `auto` falls back to ollama/gemini (even with whitespace GEMINI_API_KEY) & SSRF."""
+    import lucidia_tool
+    from src.adapters import agy_triage_transport as att
+
+    parser = lucidia_tool.build_parser()
+    db_path = tmp_path / "fb.db"
+    monkeypatch.setattr(att, "is_agy_available", lambda **_kw: False)
+
+    # 1. Auto falls back to local Ollama when agy is absent and /api/tags is healthy.
+    async def _ollama_up(*_a: Any, **_kw: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(att, "probe_ollama_health", _ollama_up)
+    with SqliteRepository(db_path) as db:
+        llm_o, guard_o, model_o, rec_o = asyncio.run(
+            build_triage_adapter_from_cli(parser.parse_args(["triage"]), db)
+        )
+    assert isinstance(llm_o, GeminiBatchTriageAdapter)
+    assert guard_o is None and model_o == "gemma4" and rec_o is False
+
+    # 2. Auto falls back to Gemini when GEMINI_API_KEY is whitespace but GOOGLE_API_KEY is valid.
+    async def _ollama_down(*_a: Any, **_kw: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(att, "probe_ollama_health", _ollama_down)
+    monkeypatch.setenv("GEMINI_API_KEY", "   ")
+    monkeypatch.setenv("GOOGLE_API_KEY", "valid-google-key")
+    with SqliteRepository(db_path) as db:
+        llm_g, guard_g, model_g, rec_g = asyncio.run(
+            build_triage_adapter_from_cli(parser.parse_args(["triage"]), db)
+        )
+    assert isinstance(llm_g, GeminiBatchTriageAdapter)
+    assert guard_g is None and model_g == "gemini-3.8-flash" and rec_g is True
+
+    # 3. Explicit --llm-backend ollama with non-loopback URL raises UrlPolicyError fail-closed.
+    bad_args = parser.parse_args(
+        ["triage", "--llm-backend", "ollama", "--ollama-url", "https://evil.example"]
+    )
+    with SqliteRepository(db_path) as db, pytest.raises(UrlPolicyError):
+        asyncio.run(build_triage_adapter_from_cli(bad_args, db))

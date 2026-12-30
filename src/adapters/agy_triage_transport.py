@@ -280,7 +280,9 @@ async def build_triage_adapter_from_cli(
         # Probe lazily so agy hits zero sockets and Ollama is probed only when agy is absent.
         agy_ok = is_agy_available(agy_bin=agy_bin)
         ollama_ok = False if agy_ok else await probe_ollama_health(str(args.ollama_url))
-        env_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        env_key = (os.environ.get("GEMINI_API_KEY") or "").strip() or (
+            os.environ.get("GOOGLE_API_KEY") or ""
+        ).strip()
         gemini_ok = False if (agy_ok or ollama_ok) else bool(env_key.strip())
         backend = resolve_triage_backend(
             "auto",

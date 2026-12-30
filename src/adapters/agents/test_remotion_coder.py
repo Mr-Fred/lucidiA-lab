@@ -1456,6 +1456,11 @@ def test_pr51_choreography_lint_spoof_guard_and_shorts_hook_budget() -> None:
     assert extract_motion_audit(spoof_cmt).distinct_choreographies == 0
     assert any("0 named choreography presets" in i for i in lint_remotion_motion(spoof_cmt).issues)
 
+    # Bare JSX text inside lowercase tags must also never spoof distinct_choreographies.
+    spoof_txt = _scene_with_child('<span>choreography="packet_pulse_flow"</span>')
+    assert extract_motion_audit(spoof_txt).distinct_choreographies == 0
+    assert any("0 named choreography presets" in i for i in lint_remotion_motion(spoof_txt).issues)
+
     # 3. Real choreography prop passes cleanly, and <=2-beat scenes stay exempt.
     ok_scene = _scene_with_child(
         "<FeatureGrid palette={palette} aspectProfile={props.aspectProfile} "
@@ -1479,6 +1484,12 @@ def test_pr51_choreography_lint_spoof_guard_and_shorts_hook_budget() -> None:
     assert "4.5-6.5s" in bp_prompt and "<= 18" in bp_prompt
     assert "<= 18" in lt_prompt and "b1_intro_hook" in lt_prompt
     assert "choreography" in rc_prompt and "packet_pulse_flow" in rc_prompt
-    # Fixture check: a punchy 9:16 opening hook narration respects <= 18 spoken words.
-    sample_shorts_hook = "Why do web view transitions suddenly feel native with one CSS rule?"
-    assert len(sample_shorts_hook.split()) <= 18
+    # Exercise real 9:16 SceneBlueprint + LocalizedScriptPack fixture for hook budget.
+    bp_916, pack_916, _ = _make_scene_fixtures(
+        aspect=AspectProfile.PORTRAIT_9X16,
+        visual_style=VisualStyle.REMOTION_MOTION,
+    )
+    first_beat = bp_916.beats[0]
+    hook_narration = pack_916.narration_beats[first_beat.beat_id]
+    assert bp_916.aspect_profile is AspectProfile.PORTRAIT_9X16
+    assert 1 <= len(hook_narration.split()) <= 18

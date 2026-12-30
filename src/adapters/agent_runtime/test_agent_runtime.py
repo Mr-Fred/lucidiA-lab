@@ -1735,6 +1735,7 @@ def test_pr48_agy_cli_argv_structured_output_and_tool_roundtrip(tmp_path: Path) 
     )
     fake_bin = tmp_path / "agy"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
 
     # 1. Exact verified flag order: all options + <N>s timeout precede `-p <prompt>`.
     argv = build_agy_cli_argv(
@@ -1879,6 +1880,7 @@ def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(
 
     fake_bin = tmp_path / "agy"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
     fb_ollama = ModelEndpointSpec(
         provider="ollama",
         model_name="gemma4:26b",
