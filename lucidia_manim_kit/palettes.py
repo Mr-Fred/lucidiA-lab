@@ -131,13 +131,13 @@ def resolve_palette(palette: LucidiaPalette | str | None = None) -> LucidiaPalet
         palette: `LucidiaPalette`, preset (`"editorial_light"`, `"studio_dark"`), or `None`.
 
     Returns:
-        Resolved frozen `LucidiaPalette` (defaults to `STUDIO_DARK`).
+        Resolved frozen `LucidiaPalette` (defaults to `EDITORIAL_LIGHT`).
 
     Raises:
         RenderError: If `palette` is an unknown string identifier.
     """
     if palette is None:
-        return STUDIO_DARK
+        return EDITORIAL_LIGHT
     if isinstance(palette, LucidiaPalette):
         return palette
     key = str(palette).strip().lower().replace("-", "_")
@@ -217,13 +217,13 @@ def _build_icon_parts(manim: Any, key: str, color: str) -> list[Any]:
     return parts
 
 
-def lucide_icon(name: str, *, color: str = "#38BDF8", size: float = 0.36) -> Any:
+def lucide_icon(name: str, *, color: str | None = None, size: float = 0.36) -> Any:
     """Build a clean-room MIT-style Lucide vector icon scaled to `size` Manim units.
 
     Args:
         name: Icon name (`"cpu"`, `"database"`, `"arrow_right"`, `"check"`, `"alert"`,
             `"clock"`, `"layers"`, `"code"`).
-        color: Hex stroke/fill color for icon primitives.
+        color: Optional hex stroke/fill color (defaults to active/editorial accent_primary).
         size: Target bounding width/height in Manim units (`> 0.0`).
 
     Returns:
@@ -245,7 +245,10 @@ def lucide_icon(name: str, *, color: str = "#38BDF8", size: float = 0.36) -> Any
     except ImportError as err:
         raise RenderError("Manim is not installed; install `.[media]` to build scenes.") from err
     # Scale normalized unit glyph uniformly to target `size` and tag as atomic icon.
-    icon = getattr(manim, "VGroup", manim.Group)(*_build_icon_parts(manim, key, color))
+    resolved_color = (
+        color if color is not None else (get_active_palette() or EDITORIAL_LIGHT).accent_primary
+    )
+    icon = getattr(manim, "VGroup", manim.Group)(*_build_icon_parts(manim, key, resolved_color))
     cur_span = max(
         float(getattr(icon, "width", 1.0) or 1.0), float(getattr(icon, "height", 1.0) or 1.0), 0.1
     )

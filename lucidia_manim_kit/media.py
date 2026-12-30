@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from lucidia_manim_kit.components import _fit_to_safe_zone, _load_manim, safe_text
 from lucidia_manim_kit.layout import CanvasLayout
-from lucidia_manim_kit.palettes import LucidiaPalette, resolve_palette
+from lucidia_manim_kit.palettes import LucidiaPalette, get_active_palette, resolve_palette
 from lucidia_manim_kit.telemetry import record_scene_snapshot
 from src.studio.exceptions import RenderError
 from src.studio.models import AspectProfile
@@ -73,6 +73,30 @@ def _parse_progress_range(raw: Any) -> tuple[float, float] | None:
     return (round(start, 6), round(end, 6))
 
 
+# Load and containment-check scene_workspace.json once for all workspace readers.
+def _read_workspace_payload(
+    work_dir: Path | str | None = None,
+    *,
+    strict: bool = True,
+) -> tuple[Path, dict[str, Any] | None]:
+    """Return `(resolved_base, payload_dict_or_none)` from bounded `scene_workspace.json`."""
+    base = Path(work_dir).resolve() if work_dir is not None else Path.cwd().resolve()
+    ws_path = (base / "scene_workspace.json").resolve()
+    if not ws_path.is_relative_to(base):
+        if strict:
+            raise RenderError(f"scene_workspace.json escapes workspace: {ws_path}")
+        return base, None
+    if not ws_path.is_file():
+        return base, None
+    try:
+        payload = json.loads(ws_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        if strict:
+            raise RenderError(f"Failed parsing scene_workspace.json: {err}") from err
+        return base, None
+    return (base, payload if isinstance(payload, dict) else None)
+
+
 # Read optional Track B beat media manifest from scene_workspace.json inside work_dir.
 def load_workspace_media_assets(work_dir: Path | str | None = None) -> dict[str, dict[str, Any]]:
     """Load sandbox-contained Track B beat media assets from `scene_workspace.json`.
@@ -87,17 +111,8 @@ def load_workspace_media_assets(work_dir: Path | str | None = None) -> dict[str,
     Raises:
         RenderError: If `scene_workspace.json` escapes `work_dir` or is malformed JSON.
     """
-    base = Path(work_dir).resolve() if work_dir is not None else Path.cwd().resolve()
-    ws_path = (base / "scene_workspace.json").resolve()
-    if not ws_path.is_relative_to(base):
-        raise RenderError(f"scene_workspace.json escapes workspace: {ws_path}")
-    if not ws_path.is_file():
-        return {}
-    try:
-        payload = json.loads(ws_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as err:
-        raise RenderError(f"Failed parsing scene_workspace.json: {err}") from err
-    if not isinstance(payload, dict):
+    base, payload = _read_workspace_payload(work_dir, strict=True)
+    if payload is None:
         return {}
     raw_assets = payload.get("media_assets")
     if not isinstance(raw_assets, dict):
@@ -129,17 +144,28 @@ def load_workspace_media_assets(work_dir: Path | str | None = None) -> dict[str,
 # Read optional episode_progress_range from scene_workspace.json inside work_dir.
 def load_workspace_progress_range(work_dir: Path | str | None = None) -> tuple[float, float] | None:
     """Return optional `(start, end)` episode progress range from `scene_workspace.json`."""
-    base = Path(work_dir).resolve() if work_dir is not None else Path.cwd().resolve()
-    ws_path = (base / "scene_workspace.json").resolve()
-    if not ws_path.is_relative_to(base) or not ws_path.is_file():
-        return None
-    try:
-        payload = json.loads(ws_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict):
+    _base, payload = _read_workspace_payload(work_dir, strict=False)
+    if payload is None:
         return None
     return _parse_progress_range(payload.get("episode_progress_range"))
+
+
+# Read and fail-closed validate optional palette preset from scene_workspace.json.
+def load_workspace_palette(work_dir: Path | str | None = None) -> str | None:
+    """Return canonical palette name from `scene_workspace.json`, or `None` when absent.
+
+    Raises:
+        RenderError: If `palette` is present and non-null, yet not a valid palette name.
+    """
+    _base, payload = _read_workspace_payload(work_dir, strict=True)
+    if payload is None or "palette" not in payload or payload["palette"] is None:
+        return None
+    raw_palette = payload["palette"]
+    if not isinstance(raw_palette, str) or not raw_palette.strip():
+        raise RenderError(
+            f"scene_workspace.json palette must be a non-blank string, got {raw_palette!r}."
+        )
+    return resolve_palette(raw_palette).name
 
 
 # Read positive mobject dimensions safely across real and mocked Manim mobjects.
@@ -247,7 +273,7 @@ def framed_media_card(
     if resolved is None:
         raise RenderError(f"framed_media_card image not found: {image_path!r}")
 
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     manim = _load_manim()
     img = manim.ImageMobject(str(resolved))
     max_w = layout.safe_width * ratio
@@ -318,7 +344,7 @@ def media_backdrop_layer(
     if resolved is None:
         raise RenderError(f"media_backdrop_layer image not found: {image_path!r}")
 
-    pal = resolve_palette(palette)
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     manim = _load_manim()
     img = manim.ImageMobject(str(resolved))
     cur_w = max(1e-4, _dim(img, "width", 4.0))
@@ -488,6 +514,7 @@ __all__ = [
     "framed_media_card",
     "get_active_workspace_context",
     "load_workspace_media_assets",
+    "load_workspace_palette",
     "load_workspace_progress_range",
     "media_backdrop_layer",
     "present_with_media_on_stage",

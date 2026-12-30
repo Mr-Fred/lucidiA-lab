@@ -640,12 +640,16 @@ def load_scene_workspace(
     # Load optional Track B media assets and episode progress range from scene_workspace.json.
     from lucidia_manim_kit.media import (
         load_workspace_media_assets,
+        load_workspace_palette,
         load_workspace_progress_range,
         set_active_workspace_context,
     )
 
     media_assets = load_workspace_media_assets(base)
     ep_progress = load_workspace_progress_range(base)
+    ws_palette = load_workspace_palette(base)
+    if ws_palette is not None:
+        set_active_palette(ws_palette)
     set_active_workspace_context(
         media_assets=media_assets,
         episode_progress_range=ep_progress,

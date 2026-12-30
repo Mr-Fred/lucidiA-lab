@@ -3179,3 +3179,105 @@ def test_pr51_studio_defaults_profile_auto_and_style_resolution(
     assert resolve_visual_style("CANVAS_THEATER") is VisualStyle.CANVAS_THEATER
     with pytest.raises(StudioError, match="Unsupported --style"):
         resolve_visual_style("UNKNOWN_ENGINE")
+
+
+# PR #52 Slice 3: ManimRendererAdapter palette propagation, fail-closed guard, & prompt alignment.
+def test_pr52_manim_renderer_palette_propagation_and_prompts(tmp_path: Path) -> None:
+    """Confirm ManimRendererAdapter writes palette to scene_workspace.json without env widening."""
+    import json
+    import re
+
+    import lucidia_tool
+    from src.adapters.manim_renderer_adapter import SAFE_SUBPROCESS_ENV_KEYS, ManimRendererAdapter
+    from src.adapters.sqlite_repository import SqliteRepository
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator
+
+    # 1. Fail closed on invalid palette strings and keep SAFE_SUBPROCESS_ENV_KEYS unchanged.
+    with pytest.raises(RenderError, match="Unsupported Manim palette"):
+        ManimRendererAdapter(palette="neon")  # type: ignore[arg-type]
+    assert "LUCIDIA_PALETTE" not in SAFE_SUBPROCESS_ENV_KEYS
+
+    # 2. studio_cli_runner forwards CLI --palette into BOTH Manim and Remotion adapters.
+    parser = lucidia_tool.build_parser()
+    repo = SqliteRepository(str(tmp_path / "pal.db"))
+    for cli_pal in ("editorial_light", "studio_dark"):
+        args = parser.parse_args(
+            [
+                "studio-draft",
+                "b.json",
+                "--profile",
+                "local_l4_v2",
+                "--palette",
+                cli_pal,
+                "--keyframes",
+                "off",
+                "--db",
+                str(tmp_path / "pal.db"),
+            ]
+        )
+        orch = _build_studio_orchestrator(args, repo, audio_dir=str(tmp_path / "aud"))
+        disp = orch._steps._renderer_port
+        assert disp.manim._palette == cli_pal
+        assert disp.remotion._palette == cli_pal
+
+    # 3. ManimRendererAdapter.render_scene writes `"palette"` into scene_workspace.json.
+    ws_seen: dict[str, str] = {}
+
+    class _CaptureWsRunner:
+        async def run(self, argv: list[str], *, cwd: Path, **_kw: object) -> SubprocessResult:
+            ws_file = cwd / "scene_workspace.json"
+            if ws_file.is_file():
+                ws_seen["palette"] = str(json.loads(ws_file.read_text(encoding="utf-8"))["palette"])
+            return SubprocessResult(
+                returncode=1, stdout="", stderr="intentional stop after ws write"
+            )
+
+    bp = SceneBlueprint(
+        brief_id="b-pal",
+        scene_id="pal_scene",
+        visual_style=VisualStyle.MANIM_TECHNICAL,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("k1",),
+                visual_intent="Hook",
+                visual_archetype="callout",
+            ),
+        ),
+        target_duration_seconds=4.0,
+    )
+    pack = _make_pack("en-US")
+    al = AlignmentTrack(
+        locale="en-US",
+        words=(WordTiming(word="Hello", start=0.0, end=1.0),),
+        total_duration_seconds=2.0,
+    )
+    manim_src = "from manim import Scene\nclass S(Scene):\n    def construct(self):\n        pass\n"
+    for pal_val in ("editorial_light", "studio_dark"):
+        ws_seen.clear()
+        adapter = ManimRendererAdapter(
+            runner=_CaptureWsRunner(),
+            palette=pal_val,  # type: ignore[arg-type]
+        )
+        with pytest.raises(RenderError, match="intentional stop"):
+            asyncio.run(
+                adapter.render_scene(
+                    manim_src,
+                    bp,
+                    pack,
+                    al,
+                    str(tmp_path / "a.wav"),
+                    output_dir=str(tmp_path / pal_val),
+                )
+            )
+        assert ws_seen["palette"] == pal_val
+
+    # 4. manim_coder & episode_planner prompts align on editorial_light with zero bare `{id}` bugs.
+    ag_root = Path(__file__).resolve().parent / "agents"
+    mc_txt = (ag_root / "manim_coder" / "prompt.md").read_text(encoding="utf-8")
+    ep_txt = (ag_root / "episode_planner" / "prompt.md").read_text(encoding="utf-8")
+    assert "EDITORIAL_LIGHT" in mc_txt and "default" in mc_txt.lower()
+    assert "editorial_light" in ep_txt and "MANIM_TECHNICAL" in ep_txt
+    for txt in (mc_txt, ep_txt):
+        assert re.findall(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", txt) == []

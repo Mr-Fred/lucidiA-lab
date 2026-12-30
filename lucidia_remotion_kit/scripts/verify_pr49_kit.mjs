@@ -464,4 +464,13 @@ const gridNoPal = ReactDOMServer.renderToStaticMarkup(
 assert(flowNoPal.includes('data-slot-state="ghost"') && !flowNoPal.includes("NaN"));
 assert(gridNoPal.includes('data-slot-state="ghost"') && !gridNoPal.includes("NaN"));
 
-console.log("PR49_KIT_SSR_VERIFY_PASS | exports=16 | ts_files=16 | checks=14/14");
+// 15. PR #52 editorial_light ghost-slot contrast bump & studio_dark separation.
+const ghostLight = mp.resolveGhostSlotStyle(kit.EDITORIAL_LIGHT, false);
+assert.equal(ghostLight.opacity, 0.3, `Expected editorial_light ghost opacity 0.3, got ${ghostLight.opacity}`);
+assert.equal(ghostLight.border, "1.5px dashed #94A3B8");
+assert.equal(ghostLight.backgroundColor, "rgba(15, 23, 42, 0.045)");
+const ghostDark = mp.resolveGhostSlotStyle(kit.STUDIO_DARK, true);
+assert.equal(ghostDark.opacity, 0.24, `Expected studio_dark ghost opacity 0.24, got ${ghostDark.opacity}`);
+assert(gridF0.includes("opacity:0.82") && gridF0.includes("opacity:0.58"), "Expected GhostCardSkeleton bars 0.82/0.58");
+
+console.log("PR49_KIT_SSR_VERIFY_PASS | exports=16 | ts_files=16 | checks=15/15");

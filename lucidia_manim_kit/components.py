@@ -17,7 +17,6 @@ from urllib.parse import urlsplit
 
 from lucidia_manim_kit.layout import CanvasLayout, wrap_localized_text
 from lucidia_manim_kit.palettes import (
-    STUDIO_DARK,
     LucidiaPalette,
     get_active_palette,
     resolve_palette,
@@ -134,7 +133,7 @@ def safe_text(
     elif (active_pal := get_active_palette()) is not None:
         resolved_color = active_pal.text_primary
     else:
-        resolved_color = STUDIO_DARK.text_primary
+        resolved_color = resolve_palette(None).text_primary
     # Apply optional line wrapping preserving French diacritics and RTL word order.
     if wrap_chars is not None:
         cleaned = wrap_localized_text(cleaned, wrap_chars, direction=font_profile.direction)
@@ -497,8 +496,8 @@ def architecture_dag(
     vertical = layout.aspect_profile == AspectProfile.PORTRAIT_9X16 and len(nodes) >= 2
     lbl_ratio = 0.78 if vertical else min(0.28, round(0.76 / max(1, len(nodes)), 4))
     wrap_chars = 24 if vertical else max(14, 32 // max(1, len(nodes)))
-    node_fill = pal.surface_alt if eff_pal is not None else "#1E293B"
-    edge_color = pal.text_secondary if eff_pal is not None else "#94A3B8"
+    node_fill = pal.surface_alt
+    edge_color = pal.text_secondary
 
     node_groups: dict[str, Any] = {}
     idx_by_id: dict[str, int] = {}
@@ -596,9 +595,7 @@ def feature_cards(
         raise ValueError(f"cols must be an integer >= 1, got {cols!r}.")
     eff_pal = palette if palette is not None else get_active_palette()
     pal = resolve_palette(eff_pal)
-    stroke = (
-        pal.accent_primary if (eff_pal is not None and accent_color == "#38BDF8") else accent_color
-    )
+    stroke = pal.accent_primary if accent_color == "#38BDF8" else accent_color
     manim = _load_manim()
     # Map multi-card layouts onto 1 column (portrait) or 2+ columns (landscape 2D grid).
     if cols is not None:
@@ -740,16 +737,13 @@ def dim_and_reveal_tex(
         raise RenderError(f"active_index {active_index} out of range for {len(tex_lines)} lines.")
     if not (0.0 <= dim_opacity <= 1.0):
         raise ValueError(f"dim_opacity must be in [0.0, 1.0], got {dim_opacity!r}.")
-    eff_pal = palette if palette is not None else get_active_palette()
-    pal = resolve_palette(eff_pal) if eff_pal is not None else None
+    pal = resolve_palette(palette if palette is not None else get_active_palette())
     manim = _load_manim()
     items: list[Any] = []
-    # Stack MathTex equations vertically after scrubbing escaped underscores in \text{...}.
+    # Stack MathTex equations vertically with active/editorial ink color (never invisible white).
     for idx, raw_expr in enumerate(tex_lines):
         expr = _sanitize_tex_text_underscores(raw_expr)
-        tex = (
-            manim.MathTex(expr, color=pal.text_primary) if pal is not None else manim.MathTex(expr)
-        )
+        tex = manim.MathTex(expr, color=pal.text_primary)
         tex.set_opacity(1.0 if idx == active_index else dim_opacity)
         items.append(tex)
     group = manim.Group(*items)

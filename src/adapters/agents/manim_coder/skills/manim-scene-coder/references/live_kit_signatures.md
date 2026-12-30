@@ -160,7 +160,7 @@ load_scene_workspace(locale: 'str | None' = None, aspect: 'str' = 'LANDSCAPE_16X
 Builds a clean-room MIT-style Lucide vector icon mobject (`cpu`, `database`, `arrow_right`, `check`, `alert`, `clock`, `layers`, `code`).
 
 ```python
-lucide_icon(name: 'str', *, color: 'str' = '#38BDF8', size: 'float' = 0.36) -> 'Any'
+lucide_icon(name: 'str', *, color: 'str | None' = None, size: 'float' = 0.36) -> 'Any'
 ```
 
 ### `markup_highlight`

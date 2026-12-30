@@ -748,11 +748,11 @@ export function resolveGhostSlotStyle(
   readonly backgroundColor: string;
   readonly boxShadow: string;
 } {
-  const borderColor = palette?.border ?? "#D6CFC2";
+  const borderColor = isDark ? (palette?.border ?? "#334155") : "#94A3B8";
   return {
-    opacity: 0.22,
+    opacity: isDark ? 0.24 : 0.3,
     border: `1.5px dashed ${borderColor}`,
-    backgroundColor: isDark ? "rgba(148, 163, 184, 0.06)" : "rgba(15, 23, 42, 0.03)",
+    backgroundColor: isDark ? "rgba(148, 163, 184, 0.06)" : "rgba(15, 23, 42, 0.045)",
     boxShadow: "none",
   };
 }
