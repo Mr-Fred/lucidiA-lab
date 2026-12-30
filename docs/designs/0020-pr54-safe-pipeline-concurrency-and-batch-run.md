@@ -50,7 +50,8 @@ flowchart LR
   - **`studio_audio_adapter.py` (`LocalFasterWhisperAdapter`, `holder="whisper_asr"`):** Forwards `gpu_lock` in `StudioTtsAdapter`; adds optional `device="cpu"`, `compute_type="int8"`, `gpu_lock=None`, `force_gpu_lock=False` to `LocalFasterWhisperAdapter`, acquiring `gpu_lock.acquire_sync("whisper_asr")` **inside** `_run_whisper()` worker thread only when `device != "cpu"` or `force_gpu_lock=True` (no-op on default CPU).
   - **`ollama_transport.py` & `agent_runtime/transport.py` (`holder="ollama_llm"`):** Wraps `OllamaJsonTransport.generate_json` under `gpu_lock.acquire_async("ollama_llm")`. In `DefaultStudioChatTransport`, extracts `_unload_ollama_model_unlocked()` and acquires `gpu_lock.acquire_async("ollama_llm")` **only** at the 3 outer entrypoints (`_call_ollama`, `unload_ollama_model`, `flush_active_ollama_model`) with `_last_ollama_target` guarded inside the lock (zero self-deadlock on model switches).
   - **`remotion_renderer_adapter.py` (`holder="remotion_gl"`):** Acquires `gpu_lock.acquire_async("remotion_gl")` **only** around `self._runner.run(...)` (not CPU FFmpeg `finalize_rendered_media`) when resolved GL is GPU (`{"angle", "angle-egl", "egl", "vulkan"}`), terminating/reaping the child process group on `CancelledError` before releasing `gpu_lock`. CPU `swangle`/`swiftshader` runs lock-free.
-  - **`_agy_cli_chat.py`, `ManimRendererAdapter`, FFmpeg CPU mux:** Lock-free CPU/network overlap.
+  - **`_agy_cli_chat.py`:** Per-loop `_AGY_LOOP_LOCKS` serialization prevents simultaneous `agy` print-timeout collisions (`rc=3` retries once) while overlapping freely with CPU/GPU stages.
+  - **`ManimRendererAdapter`, FFmpeg CPU mux:** Lock-free CPU overlap (`DEFAULT_GPU_LOCK_TIMEOUT_S=660s`, local worker HTTP timeout `600s`).
 
 ### 3. Safe Overlapped Execution & Shared-State Locks (Zero `graph.py` / `studio_media_enricher.py` Edits)
 

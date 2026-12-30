@@ -18,10 +18,10 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py",
       "est_loc": 330,
       "status": "passed",
-      "evidence": "exit=0 duration=1597ms sha256=2b5792df8d14 | .....                                                                    [100%]",
+      "evidence": "exit=0 duration=3276ms sha256=f9db84a4a815 | ......                                                                   [100%]",
       "exit_code": 0,
-      "duration_ms": 1597,
-      "output_digest": "sha256:2b5792df8d14f4dd32aaa16e44af403fab1825f28016468adb13bf22ddbb700f"
+      "duration_ms": 3276,
+      "output_digest": "sha256:f9db84a4a815d1a406354c327d8ffe64a83ac4ac9912965927dc4c0df9abfc9e"
     },
     {
       "id": "S2",
@@ -31,10 +31,10 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py src/adapters/test_media_worker_adapters.py src/adapters/test_remotion_renderer.py src/adapters/test_studio_adapters.py src/adapters/agent_runtime/test_agent_runtime.py",
       "est_loc": 280,
       "status": "passed",
-      "evidence": "exit=0 duration=8391ms sha256=b09925689d51 | ........................................................................ [ 98%] | .                                                                        [100%]",
+      "evidence": "exit=0 duration=10222ms sha256=3da52b09c55c | ........................................................................ [ 96%] | ...                                                                      [100%]",
       "exit_code": 0,
-      "duration_ms": 8391,
-      "output_digest": "sha256:b09925689d51172ac5ad018599c60dba88424de0f26b9658fbf98176c7674438"
+      "duration_ms": 10222,
+      "output_digest": "sha256:3da52b09c55c5ce957a86b000fec278012c02db7323da862c86c39b8a37a8e4d"
     },
     {
       "id": "S3",
@@ -44,10 +44,10 @@
       "verification_command": ".venv/bin/pytest -q src/studio/test_studio_graph.py src/adapters/test_media_rag_store.py src/adapters/test_episode_orchestrator.py src/adapters/test_adapters.py",
       "est_loc": 300,
       "status": "passed",
-      "evidence": "exit=0 duration=10593ms sha256=191671fd7396 | ...rn( | src/adapters/test_adapters.py::test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity | <repo>/src/adapters/test_adapters.py:2000: UserWarning: <repo>/src/studio/scene_stage_lint.py has 688 physical code lines (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=10547ms sha256=4acb16861f30 | ...rn( | src/adapters/test_adapters.py::test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity | <repo>/src/adapters/test_adapters.py:2000: UserWarning: <repo>/src/studio/scene_stage_lint.py has 688 physical code lines (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "exit_code": 0,
-      "duration_ms": 10593,
-      "output_digest": "sha256:191671fd7396b6de7f88d29f959952850b371f49f6e935803173ddd1abe3d55d"
+      "duration_ms": 10547,
+      "output_digest": "sha256:4acb16861f30a316f48e47dfa9d8fd804c11ffec7f4c5859bc058ef268bf9ad3"
     },
     {
       "id": "S4",
@@ -57,10 +57,10 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_batch_runner.py",
       "est_loc": 340,
       "status": "passed",
-      "evidence": "exit=0 duration=901ms sha256=0f676cc4634a | ........                                                                 [100%]",
+      "evidence": "exit=0 duration=1116ms sha256=bdcde2cf6803 | .........                                                                [100%]",
       "exit_code": 0,
-      "duration_ms": 901,
-      "output_digest": "sha256:0f676cc4634aeadc2b7f9dd901fb9845822e30a3b431d58a0c2c9f7316c41de5"
+      "duration_ms": 1116,
+      "output_digest": "sha256:bdcde2cf680398c4d41b23b4622196d1aeffdff3a11958a818e3ec25ecd33921"
     },
     {
       "id": "S5",
@@ -70,10 +70,10 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_batch_runner.py src/adapters/test_antipatterns.py src/application/test_pipelines.py",
       "est_loc": 110,
       "status": "passed",
-      "evidence": "exit=0 duration=5223ms sha256=625217eeaae1 | .....................................                                    [100%]",
+      "evidence": "exit=0 duration=5069ms sha256=65f327c02c02 | ......................................                                   [100%]",
       "exit_code": 0,
-      "duration_ms": 5223,
-      "output_digest": "sha256:625217eeaae1b2e787843fb3ef29601cd15ac4b309cba581e39452e44095dd5f"
+      "duration_ms": 5069,
+      "output_digest": "sha256:65f327c02c02602028a2ac652be445b9775d09bbf3837c9165f1082654ebd580"
     },
     {
       "id": "S6",
@@ -83,10 +83,10 @@
       "verification_command": ".venv/bin/pytest -q",
       "est_loc": 90,
       "status": "passed",
-      "evidence": "exit=0 duration=29101ms sha256=107d2da5c42f | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=30815ms sha256=fc11c31c9008 | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "exit_code": 0,
-      "duration_ms": 29101,
-      "output_digest": "sha256:107d2da5c42f2a521f47d9274aadcf9d0bc5aa43267ca32dbb5b476f1ab8bcb6"
+      "duration_ms": 30815,
+      "output_digest": "sha256:fc11c31c9008e6011460556ab1391aa7a6042bbaa6fbb5578a7bbf9cf223347a"
     }
   ],
   "rubric": [
@@ -94,140 +94,140 @@
       "id": "R1",
       "criterion": "R1 \u2014 `GpuResourceLock` enforces `0` overlapping monotonic intervals across multi-thread, multi-coroutine (same event loop, no deadlock), and real multi-process contention; honors `timeout_s` over combined wait; raises `GpuLockTimeoutError` with active holder/PID without truncating owner JSON (corrupt JSON degrades cleanly); releases on exception; rejects `/content/drive` & symlinks (`O_NOFOLLOW` / FIFO) while allowing `/content/drive_other`; writes cross-process `.events.jsonl` and checks half-open intervals \u2014 `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=1479ms sha256=2b5792df8d14 | .....                                                                    [100%]",
+      "evidence": "exit=0 duration=3217ms sha256=f9db84a4a815 | ......                                                                   [100%]",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py",
       "exit_code": 0,
-      "duration_ms": 1479,
-      "output_digest": "sha256:2b5792df8d14f4dd32aaa16e44af403fab1825f28016468adb13bf22ddbb700f"
+      "duration_ms": 3217,
+      "output_digest": "sha256:f9db84a4a815d1a406354c327d8ffe64a83ac4ac9912965927dc4c0df9abfc9e"
     },
     {
       "id": "R2",
       "criterion": "R2 \u2014 `colab_media_worker_server.py` acquires `flux_worker` around dispatch while `GET /health` stays responsive and `media_worker_http_adapter.py` never imports/acquires `GpuResourceLock` (verified via loopback + AST); `DefaultStudioChatTransport` model switch + `flush_active_ollama_model()` have zero self-deadlock; `RemotionRendererAdapter` locks GPU GL (`angle`/`egl`/`vulkan`) with cancel-safe killpg and skips `swangle`/`swiftshader`; Kokoro, Whisper (CUDA), and `OllamaJsonTransport` acquire/release cleanly (cancel-safe in threads) \u2014 `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py src/adapters/test_media_worker_adapters.py src/adapters/test_remotion_renderer.py src/adapters/test_studio_adapters.py src/adapters/agent_runtime/test_agent_runtime.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=8146ms sha256=b09925689d51 | ........................................................................ [ 98%] | .                                                                        [100%]",
+      "evidence": "exit=0 duration=10019ms sha256=3da52b09c55c | ........................................................................ [ 96%] | ...                                                                      [100%]",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py src/adapters/test_media_worker_adapters.py src/adapters/test_remotion_renderer.py src/adapters/test_studio_adapters.py src/adapters/agent_runtime/test_agent_runtime.py",
       "exit_code": 0,
-      "duration_ms": 8146,
-      "output_digest": "sha256:b09925689d51172ac5ad018599c60dba88424de0f26b9658fbf98176c7674438"
+      "duration_ms": 10019,
+      "output_digest": "sha256:3da52b09c55c5ce957a86b000fec278012c02db7323da862c86c39b8a37a8e4d"
     },
     {
       "id": "R3",
       "criterion": "R3 \u2014 `graph_steps.stage_a` overlaps 2+ locales in French-first order, rejects invalid `max_llm_concurrency`, and propagates bare `BudgetExceededError` over `ClarificationRequestedError` (no `ExceptionGroup`); two distinct `MediaRagStore(shared_store)` instances preserve exact `reuse_count` (`5+2+1==8`) and 6-tuple entries with 0 edits to `studio_media_enricher.py`; `EpisodeOrchestrator.run(chapter_concurrency=2)` overlaps chapters, handles resume quota (`ch_01`+`ch_03` -> `ch_02` gets `0`), preserves sibling checkpoints, assembles `1..N`, writes atomic `concurrency_audit.json` (`gpu_overlap_violations == 0`, cross-process `flux_worker` merged), and `SqliteRepository` enforces `busy_timeout=5000` \u2014 `.venv/bin/pytest -q src/studio/test_studio_graph.py src/adapters/test_media_rag_store.py src/adapters/test_episode_orchestrator.py src/adapters/test_adapters.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=10166ms sha256=191671fd7396 | ...rn( | src/adapters/test_adapters.py::test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity | <repo>/src/adapters/test_adapters.py:2000: UserWarning: <repo>/src/studio/scene_stage_lint.py has 688 physical code lines (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=10222ms sha256=4acb16861f30 | ...rn( | src/adapters/test_adapters.py::test_pr2_review_budget_guard_split_physical_loc_and_sqlite_atomicity | <repo>/src/adapters/test_adapters.py:2000: UserWarning: <repo>/src/studio/scene_stage_lint.py has 688 physical code lines (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "verification_command": ".venv/bin/pytest -q src/studio/test_studio_graph.py src/adapters/test_media_rag_store.py src/adapters/test_episode_orchestrator.py src/adapters/test_adapters.py",
       "exit_code": 0,
-      "duration_ms": 10166,
-      "output_digest": "sha256:191671fd7396b6de7f88d29f959952850b371f49f6e935803173ddd1abe3d55d"
+      "duration_ms": 10222,
+      "output_digest": "sha256:4acb16861f30a316f48e47dfa9d8fd804c11ffec7f4c5859bc058ef268bf9ad3"
     },
     {
       "id": "R4",
       "criterion": "R4 \u2014 `studio-batch` routes `--format auto` (`SHORT_ONLY`/`DUAL_FUNNEL`/`--also-short`), honors `--auto-approve-gate2` default `False` (exit `0`, records `session_id`/`interrupt_id`), sanitizes traversal `brief_id`, rejects symlinks/`>2 MiB`/mismatched-SHA dupes/poisoned Drive manifests/Drive FUSE lock paths (exit `1`), halts on `BudgetExceededError`, isolates failures (exit `2`) vs `--stop-on-error` (exit `1`), enforces `--max-briefs` and global `peak_active_workers <= 2`, crash-resumes episode vs short independently, writes atomic `batch_manifest.json` + `concurrency_audit.json`, and keeps `lucidia_tool.py <= 350` non-empty lines \u2014 `.venv/bin/pytest -q src/adapters/test_batch_runner.py src/adapters/test_antipatterns.py src/application/test_pipelines.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=4935ms sha256=625217eeaae1 | .....................................                                    [100%]",
+      "evidence": "exit=0 duration=5064ms sha256=65f327c02c02 | ......................................                                   [100%]",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_batch_runner.py src/adapters/test_antipatterns.py src/application/test_pipelines.py",
       "exit_code": 0,
-      "duration_ms": 4935,
-      "output_digest": "sha256:625217eeaae1b2e787843fb3ef29601cd15ac4b309cba581e39452e44095dd5f"
+      "duration_ms": 5064,
+      "output_digest": "sha256:65f327c02c02602028a2ac652be445b9775d09bbf3837c9165f1082654ebd580"
     },
     {
       "id": "R5",
       "criterion": "R5 \u2014 Full offline hermetic test suite passes with zero regressions (`studio_media_enricher.py <= 700` LOC, `>= 5.0%` comment density, `suppressions <= 6`) \u2014 `.venv/bin/pytest -q`",
       "status": "passed",
-      "evidence": "exit=0 duration=28469ms sha256=107d2da5c42f | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=30427ms sha256=fc11c31c9008 | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "verification_command": ".venv/bin/pytest -q",
       "exit_code": 0,
-      "duration_ms": 28469,
-      "output_digest": "sha256:107d2da5c42f2a521f47d9274aadcf9d0bc5aa43267ca32dbb5b476f1ab8bcb6"
+      "duration_ms": 30427,
+      "output_digest": "sha256:fc11c31c9008e6011460556ab1391aa7a6042bbaa6fbb5578a7bbf9cf223347a"
     },
     {
       "id": "R6",
       "criterion": "R6a \u2014 Ruff lint passes cleanly across the entire repository \u2014 `.venv/bin/ruff check .`",
       "status": "passed",
-      "evidence": "exit=0 duration=11ms sha256=c4de69366b8c | All checks passed!",
+      "evidence": "exit=0 duration=12ms sha256=c4de69366b8c | All checks passed!",
       "verification_command": ".venv/bin/ruff check .",
       "exit_code": 0,
-      "duration_ms": 11,
+      "duration_ms": 12,
       "output_digest": "sha256:c4de69366b8cf02cb80189450d76bba42168fa63213ee37f8276c32c2d4f789f"
     },
     {
       "id": "R7",
       "criterion": "R6b \u2014 Ruff formatting check passes cleanly across the entire repository \u2014 `.venv/bin/ruff format --check .`",
       "status": "passed",
-      "evidence": "exit=0 duration=14ms sha256=284d3d03c360 | 198 files already formatted",
+      "evidence": "exit=0 duration=11ms sha256=284d3d03c360 | 198 files already formatted",
       "verification_command": ".venv/bin/ruff format --check .",
       "exit_code": 0,
-      "duration_ms": 14,
+      "duration_ms": 11,
       "output_digest": "sha256:284d3d03c3609a0c63fd76d1a9ef986d938f4219cfd1f14ad496860ca880135b"
     },
     {
       "id": "R8",
       "criterion": "R7 \u2014 Strict mypy type-checking passes across `src`, `lucidia_manim_kit`, and `lucidia_tool.py` \u2014 `.venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=2528ms sha256=5fd37850d0b9 | Success: no issues found in 165 source files",
+      "evidence": "exit=0 duration=627ms sha256=5fd37850d0b9 | Success: no issues found in 165 source files",
       "verification_command": ".venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py",
       "exit_code": 0,
-      "duration_ms": 2528,
+      "duration_ms": 627,
       "output_digest": "sha256:5fd37850d0b9fb8f5ce84c819519349276189a45ce3a1e5e4a28a8db011a5f40"
     },
     {
       "id": "R9",
       "criterion": "R8 \u2014 Remotion kit TypeScript typecheck passes cleanly (zero diff) \u2014 `npm --prefix lucidia_remotion_kit run typecheck`",
       "status": "passed",
-      "evidence": "exit=0 duration=2581ms sha256=e3b16cc533bf | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit",
+      "evidence": "exit=0 duration=2576ms sha256=e3b16cc533bf | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit",
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck",
       "exit_code": 0,
-      "duration_ms": 2581,
+      "duration_ms": 2576,
       "output_digest": "sha256:e3b16cc533bff87318feac7026217602db3668f5b6675a5ac57bba1ea52cc0f4"
     },
     {
       "id": "R10",
       "criterion": "R9a \u2014 Harness architecture checks pass cleanly in strict mode \u2014 `hb arch-check --strict .`",
       "status": "passed",
-      "evidence": "exit=0 duration=3242ms sha256=c7b9f89364cc | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2407 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1611 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
+      "evidence": "exit=0 duration=3188ms sha256=a575350a7731 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2407 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1629 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
       "verification_command": "hb arch-check --strict .",
       "exit_code": 0,
-      "duration_ms": 3242,
-      "output_digest": "sha256:c7b9f89364ccabefdab09e63d422ed30c51dbbc65c7aa202a11b73545e348bc1"
+      "duration_ms": 3188,
+      "output_digest": "sha256:a575350a7731194bd11b1f1f29eee21d6dd308906fb0ec64d9afeb425fee33dc"
     },
     {
       "id": "R11",
       "criterion": "R9b \u2014 Code wiki verification passes cleanly \u2014 `hb wiki --check .`",
       "status": "passed",
-      "evidence": "exit=0 duration=1942ms sha256=5ff49defe7d7 | Wiki Check (docs/CODE_WIKI.md): PASS | up to date | displayed=924, indexed=2203",
+      "evidence": "exit=0 duration=1943ms sha256=8950dcee97ee | Wiki Check (docs/CODE_WIKI.md): PASS | up to date | displayed=924, indexed=2209",
       "verification_command": "hb wiki --check .",
       "exit_code": 0,
-      "duration_ms": 1942,
-      "output_digest": "sha256:5ff49defe7d79a045f3617355e5e658ef6fbc9277d3b6b289952f47cedc2e885"
+      "duration_ms": 1943,
+      "output_digest": "sha256:8950dcee97ee76db626303e8d457d338f3e83a4eae2e6df27af50c404aeeaabe"
     },
     {
       "id": "R12",
       "criterion": "R10a \u2014 Zero diff against `origin/main` on all 7 protected paths (`static_guard.py`, `graph.py`, `model_routing.py`, `remotion_linter.py`, `src/curation`, `lucidia_remotion_kit`, `lucidia_manim_kit`) \u2014 `git diff --exit-code origin/main -- src/studio/static_guard.py src/studio/graph.py src/studio/model_routing.py src/studio/remotion_linter.py src/curation lucidia_remotion_kit lucidia_manim_kit`",
       "status": "passed",
-      "evidence": "exit=0 duration=6ms sha256=6ec8c2b32e04",
+      "evidence": "exit=0 duration=3ms sha256=6ec8c2b32e04",
       "verification_command": "git diff --exit-code origin/main -- src/studio/static_guard.py src/studio/graph.py src/studio/model_routing.py src/studio/remotion_linter.py src/curation lucidia_remotion_kit lucidia_manim_kit",
       "exit_code": 0,
-      "duration_ms": 6,
+      "duration_ms": 3,
       "output_digest": "sha256:6ec8c2b32e040388a7af59ab51b8004b88e0b5fd7963a52c373ce3476afa949b"
     },
     {
       "id": "R13",
       "criterion": "R10b \u2014 Zero untracked or modified entries under all 7 protected paths \u2014 `python3 -c \"import subprocess, sys; out = subprocess.check_output(['git', 'status', '--porcelain', '--', 'src/studio/static_guard.py', 'src/studio/graph.py', 'src/studio/model_routing.py', 'src/studio/remotion_linter.py', 'src/curation', 'lucidia_remotion_kit', 'lucidia_manim_kit'], text=True); sys.exit(1 if out.strip() else 0)\"`",
       "status": "passed",
-      "evidence": "exit=0 duration=43ms sha256=6ec8c2b32e04",
+      "evidence": "exit=0 duration=42ms sha256=6ec8c2b32e04",
       "verification_command": "python3 -c \"import subprocess, sys; out = subprocess.check_output(['git', 'status', '--porcelain', '--', 'src/studio/static_guard.py', 'src/studio/graph.py', 'src/studio/model_routing.py', 'src/studio/remotion_linter.py', 'src/curation', 'lucidia_remotion_kit', 'lucidia_manim_kit'], text=True); sys.exit(1 if out.strip() else 0)\"",
       "exit_code": 0,
-      "duration_ms": 43,
+      "duration_ms": 42,
       "output_digest": "sha256:6ec8c2b32e040388a7af59ab51b8004b88e0b5fd7963a52c373ce3476afa949b"
     }
   ],
-  "last_verified_at": "2026-12-30T20:38:28Z",
+  "last_verified_at": "2026-12-30T20:46:01Z",
   "verification_summary": {
     "passed": true,
     "executed": 19,
     "passed_count": 19,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-30T20:38:28Z"
+    "verified_at": "2026-12-30T20:46:01Z"
   }
 }
