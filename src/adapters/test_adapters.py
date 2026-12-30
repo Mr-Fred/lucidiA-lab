@@ -3389,6 +3389,46 @@ def test_pr53_sqlite_idempotent_archetype_migration_and_hydration(
             hydrated = repo2.get_latest_evaluations_by_item_ids(["item-new"])["item-new"]
         assert hydrated.recommended_archetype is ContentArchetype.CONCEPT_EXPLAINER
         assert any("Unexpected recommended_archetype" in r.message for r in caplog.records)
+        # Also exercise a nullable legacy column containing NULL via a dedicated DB.
+        null_db = tmp_path / "nullable_arch.db"
+        with SqliteRepository(null_db) as null_repo:
+            with null_repo._conn:
+                null_repo._conn.executescript(
+                    "DROP TABLE TRIAGE_EVALUATIONS;"
+                    "CREATE TABLE TRIAGE_EVALUATIONS (eval_id TEXT PRIMARY KEY,"
+                    "revision_id TEXT NOT NULL,audience_profile_id TEXT NOT NULL,"
+                    "weighted_score REAL NOT NULL,depth_score INTEGER NOT NULL,"
+                    "visual_score INTEGER NOT NULL,learner_relevance_score INTEGER NOT NULL,"
+                    "language_gap_score INTEGER NOT NULL,hook_score INTEGER NOT NULL,"
+                    "recommended_format TEXT,learner_angles_json TEXT NOT NULL,"
+                    "rationale_json TEXT NOT NULL,model_name TEXT NOT NULL,"
+                    "evaluated_at TEXT NOT NULL,recommended_archetype TEXT);"
+                )
+                null_repo._conn.execute(
+                    "INSERT INTO SOURCES VALUES ('s0','https://example.com','en-US',"
+                    "'TIER1_FEED','[\"example.com\"]','[\"/\"]',NULL,NULL,'CC-BY-4.0',NULL)"
+                )
+                null_repo._conn.execute(
+                    "INSERT INTO CONTENT_ITEMS VALUES ('i0','s0','https://example.com/0',"
+                    "'en-US','T','TRIAGED_CANDIDATE','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','0000000000000000',NULL,0,'a',"
+                    "'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+                )
+                null_repo._conn.execute(
+                    "INSERT INTO CONTENT_REVISIONS VALUES ('r0','i0',1,"
+                    "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',"
+                    "1.0,400,'# T','2026-01-01T00:00:00Z')"
+                )
+                null_repo._conn.execute(
+                    "INSERT INTO TRIAGE_EVALUATIONS VALUES ('e0','r0','francophone_africa_v1',"
+                    "80.0,80,80,80,80,80,'SHORT_ONLY','{\"en-US\":\"A\"}','\"ok\"',"
+                    "'gemini','2026-01-01T00:00:00Z',NULL)"
+                )
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="src.adapters.sqlite_repository"):
+                null_ev = null_repo.get_latest_evaluations_by_item_ids(["i0"])["i0"]
+            assert null_ev.recommended_archetype is ContentArchetype.CONCEPT_EXPLAINER
+            assert any("Unexpected recommended_archetype None" in r.message for r in caplog.records)
 
     # Verify FakeStorage preserves non-default recommended_archetype in memory.
     fake = FakeStorage()
