@@ -22,9 +22,11 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.ports.media_worker_profiles import MediaWorkerProfile, get_media_worker_profile
 
 _logger = logging.getLogger(__name__)
@@ -130,6 +132,7 @@ def dispatch_worker_request(
     *,
     profile: MediaWorkerProfile,
     generators: dict[str, WorkerGeneratorFn],
+    gpu_lock: GpuResourceLock | None = None,
 ) -> tuple[int, str, bytes]:
     """Dispatch one HTTP worker request without touching real network sockets.
 
@@ -178,8 +181,11 @@ def dispatch_worker_request(
     gen_fn = generators.get(modality)
     if gen_fn is None:
         return _json_resp(501, {"error": f"Modality {modality!r} generator not loaded."})
+    # Serialize GPU diffusion across processes at the single worker dispatch boundary.
+    lock_ctx = gpu_lock.acquire_sync("flux_worker") if gpu_lock is not None else nullcontext()
     try:
-        out_bytes = gen_fn(valid_payload)
+        with lock_ctx:
+            out_bytes = gen_fn(valid_payload)
     except Exception as err:
         _logger.warning("Local worker generation failed for %s: %s", modality, err)
         return _json_resp(500, {"error": f"Generation failed: {err}"})
@@ -333,7 +339,9 @@ def _build_image_generation_kwargs(
 
 
 # Lazy-load diffusers image/video generators only when running live on a GPU host.
-def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerGeneratorFn]:
+def _load_diffusers_generators(
+    profile: MediaWorkerProfile, *, use_local_lock: bool = True
+) -> dict[str, WorkerGeneratorFn]:
     """Lazily bind `diffusers`/`torch` image generator for `profile`."""
     try:
         diffusers: Any = importlib.import_module("diffusers")
@@ -345,7 +353,7 @@ def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerG
 
     # Cache only one active GPU pipeline at a time and serialize CUDA access across threads.
     active_state: dict[str, Any] = {"name": None, "pipe": None}
-    gpu_lock = threading.Lock()
+    local_lock: Any = threading.Lock() if use_local_lock else nullcontext()
 
     def _gen_image(payload: dict[str, Any]) -> bytes:
         """Synthesize a PNG keyframe safely with serialized CUDA/CPU pipeline loading."""
@@ -361,7 +369,7 @@ def _load_diffusers_generators(profile: MediaWorkerProfile) -> dict[str, WorkerG
             dtype = torch.float32
         # Resolve explicit pipeline class (Flux2Klein / ZImage) to avoid kolors/torch.jit bugs.
         pipe_cls = _resolve_diffusers_pipeline_cls(diffusers, model_id)
-        with gpu_lock:
+        with local_lock:
             # Always free lingering Ollama VRAM even when the diffusers pipeline is cached.
             if use_cuda:
                 _unload_local_ollama_models()
@@ -397,6 +405,7 @@ def build_worker_server(
     host: str = "127.0.0.1",
     port: int = 8090,
     generators: dict[str, WorkerGeneratorFn] | None = None,
+    gpu_lock: GpuResourceLock | None = None,
 ) -> ThreadingHTTPServer:
     """Create a loopback-only `ThreadingHTTPServer` for local Track B workers.
 
@@ -414,7 +423,11 @@ def build_worker_server(
     if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
         raise ValueError(f"port must be an integer in [0, 65535], got {port!r}.")
     profile = get_media_worker_profile(profile_id)
-    active_gens = generators if generators is not None else _load_diffusers_generators(profile)
+    active_gens = (
+        generators
+        if generators is not None
+        else _load_diffusers_generators(profile, use_local_lock=gpu_lock is None)
+    )
 
     class _Handler(BaseHTTPRequestHandler):
         """HTTP handler delegating requests strictly to `dispatch_worker_request`."""
@@ -437,7 +450,12 @@ def build_worker_server(
                 else:
                     body = self.rfile.read(content_len) if content_len > 0 else b""
                     status, ctype, data = dispatch_worker_request(
-                        method, self.path, body, profile=profile, generators=active_gens
+                        method,
+                        self.path,
+                        body,
+                        profile=profile,
+                        generators=active_gens,
+                        gpu_lock=gpu_lock,
                     )
             self.send_response(status)
             self.send_header("Content-Type", ctype)
@@ -473,8 +491,16 @@ def main() -> None:
     parser.add_argument("--profile", default="local_l4_v2")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
+    parser.add_argument("--gpu-lock-path", default=None)
     args = parser.parse_args()
-    srv = build_worker_server(profile_id=args.profile, host=args.host, port=args.port)
+    # Share cross-process GPU VRAM mutex with main-process Kokoro/Ollama/Remotion workers.
+    worker_gpu_lock = GpuResourceLock.from_env(lock_path=args.gpu_lock_path)
+    srv = build_worker_server(
+        profile_id=args.profile,
+        host=args.host,
+        port=args.port,
+        gpu_lock=worker_gpu_lock,
+    )
     _logger.info("Serving %s on http://%s:%d", args.profile, args.host, args.port)
     try:
         srv.serve_forever()

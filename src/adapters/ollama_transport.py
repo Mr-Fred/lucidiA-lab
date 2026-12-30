@@ -8,11 +8,13 @@ Restricts outbound requests strictly to unauthenticated `http://` loopback URLs
 from __future__ import annotations
 
 import math
+from contextlib import AsyncExitStack
 from urllib.parse import urlparse
 
 import httpx
 
 from src.adapters.gemini_triage_adapter import RawLlmResponse
+from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.curation.exceptions import LlmError, UrlPolicyError
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -123,6 +125,7 @@ class OllamaJsonTransport:
         base_url: str = DEFAULT_OLLAMA_BASE_URL,
         timeout_seconds: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        gpu_lock: GpuResourceLock | None = None,
     ) -> None:
         """Validate loopback policy and store transport configuration without opening sockets.
 
@@ -144,6 +147,7 @@ class OllamaJsonTransport:
         self._timeout_seconds = timeout_seconds
         # Keep only the transport config here; open/close AsyncClient per generate_json call.
         self._transport = transport
+        self._gpu_lock = gpu_lock
 
     async def generate_json(
         self, *, model_name: str, system_instruction: str, user_prompt: str
@@ -173,12 +177,18 @@ class OllamaJsonTransport:
             "options": {"temperature": 0.1},
         }
         try:
-            # Open a fresh per-call client with redirects disabled to keep loopback boundary closed.
-            async with httpx.AsyncClient(
-                transport=self._transport,
-                timeout=self._timeout_seconds,
-                follow_redirects=False,
-            ) as client:
+            # Serialize local Ollama GPU inference against FLUX/Kokoro when gpu_lock is wired.
+            async with AsyncExitStack() as stack:
+                if self._gpu_lock is not None:
+                    await stack.enter_async_context(self._gpu_lock.acquire_async("ollama_llm"))
+                # Open a fresh per-call client with redirects disabled to keep loopback closed.
+                client = await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        transport=self._transport,
+                        timeout=self._timeout_seconds,
+                        follow_redirects=False,
+                    )
+                )
                 resp = await client.post(f"{self._base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 data = resp.json()

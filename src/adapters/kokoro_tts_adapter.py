@@ -14,11 +14,14 @@ import inspect
 import io
 import logging
 import struct
+import threading
 import wave
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.adapters.wav_stitcher import (
     DEFAULT_INTER_BEAT_PAUSE_SECONDS,
     DEFAULT_TAIL_SILENCE_SECONDS,
@@ -143,6 +146,16 @@ def _beat_cache_path(cache_root: Path, locale: str, voice: str, beat_spoken: str
 
 
 # Local Kokoro-82M TtsPort adapter with per-beat cadence and Piper fallback.
+# Lazily detect PyTorch CUDA availability without importing torch on CPU/test hosts.
+def _is_cuda_available() -> bool:
+    """Return True when `torch.cuda.is_available()` succeeds, else False."""
+    try:
+        torch_mod: Any = importlib.import_module("torch")
+        return bool(torch_mod.cuda.is_available())
+    except (ImportError, RuntimeError):
+        return False
+
+
 class KokoroTtsAdapter:
     """Local zero-cost Kokoro-82M `TtsPort` adapter with transparent Piper fallback."""
 
@@ -156,6 +169,8 @@ class KokoroTtsAdapter:
         inter_beat_pause_seconds: float = DEFAULT_INTER_BEAT_PAUSE_SECONDS,
         tail_silence_seconds: float = DEFAULT_TAIL_SILENCE_SECONDS,
         cache_dir: str | Path | None = None,
+        gpu_lock: GpuResourceLock | None = None,
+        force_gpu_lock: bool = False,
     ) -> None:
         """Initialize the local Kokoro-82M TTS adapter.
 
@@ -187,6 +202,9 @@ class KokoroTtsAdapter:
         )
         self._cache_dir: Path | None = Path(cache_dir).resolve() if cache_dir is not None else None
         self._pipelines: dict[str, Any] = {}
+        self._pipeline_lock = threading.Lock()
+        self._gpu_lock = gpu_lock
+        self._force_gpu_lock = bool(force_gpu_lock)
 
     def _get_piper_fallback(self) -> TtsPort:
         """Resolve `PiperTtsAdapter` lazily without top-level circular imports.
@@ -243,22 +261,33 @@ class KokoroTtsAdapter:
             Returns:
                 RIFF WAV bytes for the synthesized beat.
             """
-            # Cache KPipeline instances per language code across beats in one run.
-            kokoro_mod = importlib.import_module("kokoro")
-            lang_code = _resolve_kokoro_lang_code(locale)
-            pipeline = self._pipelines.get(lang_code)
-            if pipeline is None:
-                pipeline = kokoro_mod.KPipeline(lang_code=lang_code)
-                self._pipelines[lang_code] = pipeline
-            pcm_chunks: list[bytes] = []
-            for _, _, audio_chunk in pipeline(spoken_text, voice=voice):
-                chunk_bytes = _float_audio_to_pcm16(audio_chunk)
-                if chunk_bytes:
-                    pcm_chunks.append(chunk_bytes)
-            combined_pcm = b"".join(pcm_chunks)
-            if not combined_pcm:
-                raise RuntimeError(f"Kokoro KPipeline produced no audio samples for {locale!r}.")
-            return pcm16_to_wav_bytes(combined_pcm, sample_rate=_KOKORO_SAMPLE_RATE)
+            # Acquire GPU lock inside the worker thread so CancelledError never leaks VRAM.
+            use_lock = self._gpu_lock is not None and (self._force_gpu_lock or _is_cuda_available())
+            lock_ctx = (
+                self._gpu_lock.acquire_sync("kokoro_tts")
+                if use_lock and self._gpu_lock is not None
+                else nullcontext()
+            )
+            with lock_ctx:
+                # Cache KPipeline instances per language code safely across threads.
+                kokoro_mod = importlib.import_module("kokoro")
+                lang_code = _resolve_kokoro_lang_code(locale)
+                with self._pipeline_lock:
+                    pipeline = self._pipelines.get(lang_code)
+                    if pipeline is None:
+                        pipeline = kokoro_mod.KPipeline(lang_code=lang_code)
+                        self._pipelines[lang_code] = pipeline
+                pcm_chunks: list[bytes] = []
+                for _, _, audio_chunk in pipeline(spoken_text, voice=voice):
+                    chunk_bytes = _float_audio_to_pcm16(audio_chunk)
+                    if chunk_bytes:
+                        pcm_chunks.append(chunk_bytes)
+                combined_pcm = b"".join(pcm_chunks)
+                if not combined_pcm:
+                    raise RuntimeError(
+                        f"Kokoro KPipeline produced no audio samples for {locale!r}."
+                    )
+                return pcm16_to_wav_bytes(combined_pcm, sample_rate=_KOKORO_SAMPLE_RATE)
 
         return await asyncio.to_thread(_run_kokoro)
 
@@ -323,9 +352,32 @@ class KokoroTtsAdapter:
                             cache_path,
                         )
                 if self._synth_fn is not None:
-                    raw = self._synth_fn(beat_spoken, voice, locale, endpoint)
-                    if inspect.isawaitable(raw):
-                        raw = await raw
+                    # Honor force_gpu_lock on injectable synth_fn seams for hermetic lock tests.
+                    if self._gpu_lock is not None and self._force_gpu_lock:
+                        if inspect.iscoroutinefunction(self._synth_fn):
+                            async with self._gpu_lock.acquire_async("kokoro_tts"):
+                                raw = await self._synth_fn(beat_spoken, voice, locale, endpoint)
+                        else:
+                            synth_cb = self._synth_fn
+                            gpu_lck = self._gpu_lock
+
+                            def _call_locked(
+                                lock: GpuResourceLock,
+                                fn: KokoroBeatSynthFn,
+                                text_arg: str,
+                            ) -> bytes | Awaitable[bytes]:
+                                with lock.acquire_sync("kokoro_tts"):
+                                    return fn(text_arg, voice, locale, endpoint)
+
+                            raw = await asyncio.to_thread(
+                                _call_locked, gpu_lck, synth_cb, beat_spoken
+                            )
+                            if inspect.isawaitable(raw):
+                                raw = await raw
+                    else:
+                        raw = self._synth_fn(beat_spoken, voice, locale, endpoint)
+                        if inspect.isawaitable(raw):
+                            raw = await raw
                     if not isinstance(raw, (bytes, bytearray)) or not raw:
                         raise AudioQaError(f"Kokoro synth_fn returned empty audio for {beat_id!r}.")
                     beat_wav = pcm16_to_wav_bytes(bytes(raw), sample_rate=_KOKORO_SAMPLE_RATE)

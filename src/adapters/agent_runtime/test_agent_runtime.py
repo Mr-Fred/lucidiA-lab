@@ -2034,3 +2034,55 @@ def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(
         _decode_agy_response(
             {"error": "quota exhausted"}, has_tools=False, json_mode=False, has_schema=False
         )
+
+
+# PR #54 Slice 2: DefaultStudioChatTransport model switch + flush zero self-deadlock under gpu_lock.
+def test_pr54_default_chat_transport_ollama_gpu_lock_switch_and_flush(tmp_path: Path) -> None:
+    """Verify Ollama model switch and `flush_active_ollama_model()` never self-deadlock."""
+    import httpx
+
+    from src.adapters.agent_runtime.transport import ChatMessage, DefaultStudioChatTransport
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    calls: list[tuple[str, str]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append((req.url.path, str(body.get("model", ""))))
+        if req.url.path.endswith("/api/generate"):
+            return httpx.Response(200, json={"done": True})
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "ok"}, "done": True},
+        )
+
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "ollama_rt.lock", poll_interval_s=0.005, recorder=rec)
+    transport = DefaultStudioChatTransport(
+        ollama_http_transport=httpx.MockTransport(_handler),
+        gpu_lock=lock,
+    )
+    ep_a = ModelEndpointSpec(
+        provider="ollama",
+        model_name="gemma4:26b",
+        tier=ModelTier.LITE_FAST,
+        zero_cost_local=True,
+        base_url="http://127.0.0.1:11434",
+    )
+    ep_b = ep_a.model_copy(update={"model_name": "qwen3-vl:8b-instruct"})
+
+    async def _run() -> None:
+        await transport.chat(endpoint=ep_a, messages=(ChatMessage(role="user", content="hi"),))
+        # Model switch calls internal _unload_ollama_model_unlocked while holding gpu_lock.
+        await transport.chat(endpoint=ep_b, messages=(ChatMessage(role="user", content="check"),))
+        await transport.flush_active_ollama_model()
+
+    asyncio.run(_run())
+    assert calls == [
+        ("/api/chat", "gemma4:26b"),
+        ("/api/generate", "gemma4:26b"),
+        ("/api/chat", "qwen3-vl:8b-instruct"),
+        ("/api/generate", "qwen3-vl:8b-instruct"),
+    ]
+    assert [ev.holder for ev in rec.events] == ["ollama_llm", "ollama_llm", "ollama_llm"]

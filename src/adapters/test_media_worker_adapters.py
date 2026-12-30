@@ -789,3 +789,92 @@ def test_ffmpeg_broll_compositor_and_sfx_merge(
                 runner=runner,
             )
         )
+
+
+# PR #54 Slice 2: worker acquires flux_worker lock, /health stays lock-free, HTTP client lock-free.
+def test_pr54_worker_gpu_lock_single_acquisition_health_responsive_and_client_lock_free(
+    tmp_path: Path,
+) -> None:
+    """Verify worker dispatch acquires `flux_worker` once, `/health` never blocks, zero deadlock."""
+    import ast
+    import threading
+    import time
+
+    from src.adapters.colab_media_worker_server import dispatch_worker_request
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+    from src.adapters.media_worker_http_adapter import MediaWorkerHttpClient
+    from src.ports.media_worker_profiles import get_media_worker_profile
+
+    # AST invariant: media_worker_http_adapter.py MUST NEVER import or acquire GpuResourceLock.
+    client_src = Path("src/adapters/media_worker_http_adapter.py").read_text(encoding="utf-8")
+    tree = ast.parse(client_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and "gpu_resource_lock" in node.module:
+            raise AssertionError("media_worker_http_adapter must not import gpu_resource_lock")
+    assert "GpuResourceLock" not in client_src
+
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "worker.lock", poll_interval_s=0.005, recorder=rec)
+    profile = get_media_worker_profile("local_l4_v2")
+    in_gen = threading.Event()
+    release_gen = threading.Event()
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    def _slow_image(_payload: dict[str, Any]) -> bytes:
+        in_gen.set()
+        release_gen.wait(timeout=3.0)
+        return fake_png
+
+    gens = {"image": _slow_image}
+
+    # Bridge MediaWorkerHttpClient directly to dispatch_worker_request (zero real sockets).
+    def _mock_handler(req: httpx.Request) -> httpx.Response:
+        status, ctype, data = dispatch_worker_request(
+            req.method,
+            req.url.path,
+            req.content,
+            profile=profile,
+            generators=gens,
+            gpu_lock=lock,
+        )
+        return httpx.Response(status, headers={"Content-Type": ctype}, content=data)
+
+    ep = profile.image_endpoint
+    client = MediaWorkerHttpClient(http_transport=httpx.MockTransport(_mock_handler))
+    result_box: list[Path] = []
+    err_box: list[Exception] = []
+
+    def _invoke_client() -> None:
+        try:
+            res = asyncio.run(
+                client.invoke(
+                    endpoint=ep,
+                    expected_modality="image",
+                    beat_id="b1",
+                    seed=7,
+                    payload={"prompt": "test ceramic block", "width": 512, "height": 512},
+                    output_dir=tmp_path / "out",
+                )
+            )
+            result_box.append(Path(res[0]))
+        except Exception as err:
+            err_box.append(err)
+        finally:
+            asyncio.run(client.aclose())
+
+    t_req = threading.Thread(target=_invoke_client)
+    t_req.start()
+    assert in_gen.wait(timeout=2.0)
+    # While flux_worker holds GPU lock, GET /health must respond immediately without blocking.
+    t0 = time.monotonic()
+    h_status, _ctype, _body = dispatch_worker_request(
+        "GET", "/health", b"", profile=profile, generators=gens, gpu_lock=lock
+    )
+    assert h_status == 200
+    assert (time.monotonic() - t0) < 0.5
+    release_gen.set()
+    t_req.join(timeout=5.0)
+    assert not err_box
+    assert len(result_box) == 1 and result_box[0].is_file()
+    # Exactly 1 flux_worker acquisition recorded across the full client -> worker round-trip.
+    assert [ev.holder for ev in rec.events] == ["flux_worker"]

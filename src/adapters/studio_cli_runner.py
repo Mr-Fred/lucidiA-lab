@@ -38,6 +38,7 @@ from src.adapters.ffmpeg_postprod import (
     synthesize_ambient_bgm_wav,
     synthesize_micro_sfx_wav,
 )
+from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
 from src.adapters.manim_renderer_adapter import ManimRendererAdapter
 from src.adapters.remotion_renderer_adapter import (
     RemotionRendererAdapter,
@@ -331,6 +332,7 @@ def _build_studio_orchestrator(
     enable_default_soundscape: bool = False,
     skip_final_master: bool = False,
     episode_progress_range: tuple[float, float] | None = None,
+    gpu_lock: GpuResourceLock | None = None,
 ) -> Any:
     """Lazily import `StudioGraphOrchestrator` and wire dry-run or concrete Studio ports.
 
@@ -452,6 +454,7 @@ def _build_studio_orchestrator(
             delivery_config=delivery_cfg,
             skip_final_master=skip_final_master,
             episode_progress_range=episode_progress_range,
+            gpu_lock=gpu_lock,
         ),
     )
     # Decorate renderer only when Track B CLI flags are explicitly enabled.
@@ -473,9 +476,12 @@ def _build_studio_orchestrator(
         routing=routing,
         script_port=llm_adapter,
         tts_port=StudioTtsAdapter(
-            storage=repo, billing_month_fn=month_fn, default_output_dir=audio_dir
+            storage=repo,
+            billing_month_fn=month_fn,
+            default_output_dir=audio_dir,
+            gpu_lock=gpu_lock,
         ),
-        transcription_port=LocalFasterWhisperAdapter(),
+        transcription_port=LocalFasterWhisperAdapter(gpu_lock=gpu_lock),
         coder_port=llm_adapter,
         renderer_port=renderer,
         vision_port=llm_adapter,
@@ -541,12 +547,30 @@ def check_agy_cli_preflight(
     return {"available": True, "version": ver, "bindings": bindings}
 
 
+# Resolve shared cross-process GPU VRAM mutex for live Studio runs (None in dry-run).
+def resolve_studio_gpu_lock(
+    args: argparse.Namespace, *, recorder: GpuLockRecorder | None = None
+) -> GpuResourceLock | None:
+    """Return `GpuResourceLock` for live runs, or `None` in `--dry-run-studio` mode."""
+    if getattr(args, "dry_run_studio", False):
+        return None
+    return GpuResourceLock.from_env(
+        lock_path=getattr(args, "gpu_lock_path", None),
+        recorder=recorder,
+    )
+
+
 # Construct shared Studio chat transport honoring optional --openai-base-url override.
-def _make_chat_transport(args: argparse.Namespace) -> DefaultStudioChatTransport | None:
+def _make_chat_transport(
+    args: argparse.Namespace, *, gpu_lock: GpuResourceLock | None = None
+) -> DefaultStudioChatTransport | None:
     """Return `DefaultStudioChatTransport` for live runs, or `None` in dry-run mode."""
     if args.dry_run_studio:
         return None
-    return DefaultStudioChatTransport(openai_base_url=getattr(args, "openai_base_url", None))
+    return DefaultStudioChatTransport(
+        openai_base_url=getattr(args, "openai_base_url", None),
+        gpu_lock=gpu_lock,
+    )
 
 
 # Execute Stage A blueprint, localization, Gate 2 export, and SqliteSessionService pause.
@@ -569,7 +593,8 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
     brief = _load_verified_brief(Path(args.brief_json))
     style = resolve_visual_style(args.style)
     svc = _open_session_service(args.session_db)
-    chat_transport = _make_chat_transport(args)
+    gpu_lock = resolve_studio_gpu_lock(args)
+    chat_transport = _make_chat_transport(args, gpu_lock=gpu_lock)
     audio_root = str(Path(args.output_dir).resolve().parent / "audio")
     orch = _build_studio_orchestrator(
         args,
@@ -643,7 +668,8 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
 
     if not args.dry_run_studio:
         check_agy_cli_preflight(get_model_routing_profile(resolve_studio_profile(args.profile)))
-    chat_transport = _make_chat_transport(args)
+    gpu_lock = resolve_studio_gpu_lock(args)
+    chat_transport = _make_chat_transport(args, gpu_lock=gpu_lock)
     audio_root = str(Path(args.session_db).resolve().parent / "audio")
     orch = _build_studio_orchestrator(
         args,
@@ -752,7 +778,8 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
         # Share one transport across draft & resume orchestrators so model transitions flush VRAM.
         if not args.dry_run_studio:
             check_agy_cli_preflight(get_model_routing_profile(resolve_studio_profile(args.profile)))
-        chat_transport = _make_chat_transport(args)
+        gpu_lock = resolve_studio_gpu_lock(args)
+        chat_transport = _make_chat_transport(args, gpu_lock=gpu_lock)
         draft_orch: Any = None
         resume_orch: Any = None
         try:

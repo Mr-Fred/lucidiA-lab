@@ -205,13 +205,18 @@ class DefaultSubprocessRunner:
         """
         cmd, clean_env, timeout = _validate_subprocess_args(argv, env, timeout_seconds)
 
+        proc_holder: list[subprocess.Popen[str]] = []
+        cancelled = False
+
         # Spawn child process off the event loop with explicit shell=False and timeout.
         def _exec() -> SubprocessResult:
-            """Execute the blocking `subprocess.run` call inside a worker thread.
+            """Execute the blocking `subprocess.Popen` call inside a worker thread.
 
             Returns:
                 Captured `SubprocessResult` from the completed process.
             """
+            if cancelled:
+                return SubprocessResult(-9, "", "cancelled before spawn")
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd),
@@ -223,6 +228,10 @@ class DefaultSubprocessRunner:
                 text=True,
                 start_new_session=True,
             )
+            proc_holder.append(proc)
+            if cancelled:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
             try:
                 stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -234,8 +243,18 @@ class DefaultSubprocessRunner:
                 raise
             return SubprocessResult(proc.returncode, stdout, stderr)
 
+        task = asyncio.create_task(asyncio.to_thread(_exec))
         try:
-            return await asyncio.to_thread(_exec)
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Reap child process group before returning so GPU locks never release early.
+            cancelled = True
+            if proc_holder:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc_holder[0].pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(task, timeout=2.0)
+            raise
         except (subprocess.TimeoutExpired, OSError) as err:
             _logger.warning("Subprocess %s failed: %s", cmd[0], err)
             raise RenderError(f"Subprocess {cmd[0]!r} failed: {err}") from err
