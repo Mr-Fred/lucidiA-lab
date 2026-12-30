@@ -281,28 +281,30 @@ class BeatMediaCue(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    kind: Literal["keyframe", "broll", "sfx"]
-    prompt: str
+    kind: Literal["keyframe", "broll", "sfx"] = "keyframe"
+    prompt: str = ""
     mode: Literal["pip_card", "cutaway", "backdrop"] = "pip_card"
     ken_burns: StrictBool = False
     opacity: StrictFloat = Field(default=1.0, gt=0.0, le=1.0)
     broll_preset_id: str | None = None
+    # Optional PR #52 bounded per-beat policy; None preserves legacy cue semantics.
+    media_mode: Literal["none", "keyframe", "broll_hero"] | None = None
 
     @field_validator("prompt")
     @classmethod
     def _validate_prompt(cls, value: str) -> str:
-        """Strip and reject blank or oversized art-direction prompts.
+        """Strip whitespace and enforce the 400-character art-direction prompt ceiling.
 
         Args:
             value: Raw prompt string for the media worker.
 
         Returns:
-            Stripped prompt string (`<= 400` chars).
+            Stripped prompt string (`<= 400` chars; empty allowed only for `media_mode='none'`).
 
         Raises:
-            ValueError: If `value` is blank or exceeds 400 characters.
+            ValueError: If `value` exceeds 400 characters.
         """
-        cleaned = _require_non_blank(value, "prompt")
+        cleaned = value.strip()
         if len(cleaned) > 400:
             raise ValueError("BeatMediaCue.prompt must be <= 400 characters.")
         return cleaned
@@ -327,14 +329,23 @@ class BeatMediaCue(BaseModel):
 
     @model_validator(mode="after")
     def _validate_cue_constraints(self) -> BeatMediaCue:
-        """Enforce backdrop opacity ceiling and disallow Ken Burns on SFX cues.
+        """Enforce prompt presence, media_mode compatibility, backdrop opacity, and SFX rules.
 
         Returns:
             Validated `BeatMediaCue` instance.
 
         Raises:
-            ValueError: If backdrop opacity exceeds 0.5 or SFX enables `ken_burns`.
+            ValueError: If prompt is blank when required, SFX sets a visual `media_mode`
+                or `ken_burns`, or backdrop opacity exceeds 0.5.
         """
+        # Audio SFX cues cannot declare visual media_mode overrides.
+        if self.kind == "sfx" and self.media_mode in ("keyframe", "broll_hero"):
+            raise ValueError(
+                "BeatMediaCue kind='sfx' cannot set visual media_mode ('keyframe' or 'broll_hero')."
+            )
+        # Non-suppressed cues (and all SFX cues) require a non-blank prompt string.
+        if (self.kind == "sfx" or self.media_mode != "none") and not self.prompt:
+            raise ValueError("BeatMediaCue.prompt must not be blank unless media_mode='none'.")
         # Guard against opaque backdrops obscuring base rendered scenes.
         if self.mode == "backdrop" and self.opacity > 0.5:
             raise ValueError("BeatMediaCue backdrop opacity must be <= 0.5.")

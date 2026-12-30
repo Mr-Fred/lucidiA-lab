@@ -17,7 +17,12 @@ from lucidia_manim_kit.components import (
     safe_text,
 )
 from lucidia_manim_kit.layout import CanvasLayout
-from lucidia_manim_kit.palettes import LucidiaPalette, resolve_palette, set_active_palette
+from lucidia_manim_kit.palettes import (
+    LucidiaPalette,
+    get_active_palette,
+    resolve_palette,
+    set_active_palette,
+)
 from lucidia_manim_kit.telemetry import _scene_timestamp, record_scene_snapshot, set_active_scene
 from src.curation.locale_policy import LocaleFontProfile
 from src.studio.models import AspectProfile
@@ -72,17 +77,16 @@ class BeatStage:
         self._scene = scene
         self._layout = layout
         self._font_profile = font_profile
-        self._palette = resolve_palette(palette)
+        self._palette = resolve_palette(palette if palette is not None else get_active_palette())
         set_active_palette(self._palette)
         # Register active scene weakly so callout_pointer avoids overlapping live mobjects.
         set_active_scene(scene)
         self._total_duration = (
             float(total_duration) if total_duration is not None and total_duration > 0 else None
         )
+        # Map default cyan placeholder accent onto the active palette's primary accent.
         self._accent_color = (
-            self._palette.accent_primary
-            if (palette is not None and accent_color == "#38BDF8")
-            else accent_color
+            self._palette.accent_primary if accent_color == "#38BDF8" else accent_color
         )
         # Pick up optional workspace media assets and episode progress slice cleanly.
         from lucidia_manim_kit.media import get_active_workspace_context

@@ -296,6 +296,7 @@ class ManimRendererAdapter:
         delivery_config: VideoDeliveryConfig | None = None,
         skip_final_master: bool = False,
         episode_progress_range: tuple[float, float] | None = None,
+        palette: Literal["editorial_light", "studio_dark"] = "editorial_light",
     ) -> None:
         """Initialize the sandboxed Manim + FFmpeg renderer adapter.
 
@@ -318,7 +319,12 @@ class ManimRendererAdapter:
             RenderError: If `preview_flag` is invalid, `timeout_seconds` is outside `(0.0, 60.0]`,
                 or `promotion_timeout_seconds` is outside `(0.0, 300.0]`.
         """
-        # Reject unsupported preview flags or invalid timeout ranges fail-closed.
+        # Reject unsupported palettes, preview flags, or invalid timeout ranges fail-closed.
+        if palette not in {"editorial_light", "studio_dark"}:
+            raise RenderError(
+                f"Unsupported Manim palette {palette!r}; "
+                "expected 'editorial_light' or 'studio_dark'."
+            )
         if preview_flag not in {"-ql", "-qm"}:
             raise RenderError(f"preview_flag must be '-ql' or '-qm', got {preview_flag!r}.")
         if (
@@ -348,6 +354,7 @@ class ManimRendererAdapter:
         self._postprod_config = postprod_config or AudioPostProdConfig()
         self._delivery_config = delivery_config or VideoDeliveryConfig()
         self._skip_final_master = bool(skip_final_master)
+        self._palette: Literal["editorial_light", "studio_dark"] = palette
         self._episode_progress_range: tuple[float, float] | None = None
         if episode_progress_range is not None:
             a, b = episode_progress_range
@@ -422,9 +429,9 @@ class ManimRendererAdapter:
             json.dumps({"locale": locale, "strings": script_pack.strings}, ensure_ascii=False),
         )
         _atomic_write_text(work_dir / "alignment.json", work_dir, alignment.model_dump_json())
-        # Persist optional Track B media_assets & progress range into scene_workspace.json.
+        # Persist active palette plus optional Track B media_assets & episode progress range.
         ws_json_path = work_dir / "scene_workspace.json"
-        ws_payload: dict[str, Any] = {}
+        ws_payload: dict[str, Any] = {"palette": self._palette}
         if media_assets:
             ws_payload["media_assets"] = {
                 str(k): dict(v) for k, v in media_assets.items() if isinstance(v, Mapping)
@@ -434,12 +441,9 @@ class ManimRendererAdapter:
                 self._episode_progress_range[0],
                 self._episode_progress_range[1],
             ]
-        if ws_payload:
-            _atomic_write_text(
-                ws_json_path, work_dir, json.dumps(ws_payload, ensure_ascii=False, indent=2)
-            )
-        else:
-            ws_json_path.unlink(missing_ok=True)
+        _atomic_write_text(
+            ws_json_path, work_dir, json.dumps(ws_payload, ensure_ascii=False, indent=2)
+        )
         # Use tighter Shorts caption cues on 9:16 portrait renders.
         is_portrait = blueprint.aspect_profile == AspectProfile.PORTRAIT_9X16
         srt_text = (

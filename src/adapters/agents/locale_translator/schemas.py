@@ -34,6 +34,9 @@ _INTRO_HOOK_BEAT_ID = "b1_intro_hook"
 _INTRO_HOOK_MAX_CHARS = 300
 _INTRO_HOOK_MAX_SENTENCES = 2
 _SHORTS_INTRO_HOOK_MAX_SPOKEN_WORDS = 15
+_TOTAL_WORD_BUDGET_MIN_TARGET_SECONDS = 25.0
+_TECHNICAL_TARGET_WPS = 2.0
+_TECHNICAL_MAX_WPS = 2.4
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _SPOKEN_WORD_SPLIT_RE = re.compile(r"[\s\-/]+")
 _URL_RE = re.compile(r"https?://\S+")
@@ -165,6 +168,16 @@ def build_translator_prompt(
         Tuple of `(user_prompt, token_map)` where `token_map` maps `X1000X` to terms.
     """
     prompt, token_map, _ = sjt.build_localize_prompt(brief, blueprint, font_profile)
+    # Give explicit spoken-word budget so TTS tracks blueprint.target_duration_seconds.
+    target_s = float(blueprint.target_duration_seconds)
+    if target_s >= _TOTAL_WORD_BUDGET_MIN_TARGET_SECONDS:
+        target_words = max(45, round(target_s * _TECHNICAL_TARGET_WPS))
+        max_words = max(60, round(target_s * _TECHNICAL_MAX_WPS))
+        prompt = (
+            f"{prompt}\nspoken_word_budget=target ~{target_words} words "
+            f"(hard cap <= {max_words} hyphen-split spoken words across all narration_beats "
+            f"so voiceover lands near {target_s:.0f}s)"
+        )
     cleaned_notes = [n.strip() for n in human_notes if n.strip()]
     if cleaned_notes:
         notes_json = json.dumps(cleaned_notes, ensure_ascii=False)
@@ -377,6 +390,26 @@ def verify_submission(
             fix_hints.append(
                 f"Rewrite strings[{key!r}] as a short visual label (<= 4 words) instead of "
                 f"copying narration_beats {matched_beats} verbatim."
+            )
+
+    # Enforce spoken-word ceiling on >=25s scenes so chapters never balloon 2x over target.
+    target_s = float(blueprint.target_duration_seconds)
+    if target_s >= _TOTAL_WORD_BUDGET_MIN_TARGET_SECONDS and restored_beats:
+        max_total_words = max(60, round(target_s * _TECHNICAL_MAX_WPS))
+        target_total_words = max(45, round(target_s * _TECHNICAL_TARGET_WPS))
+        total_spoken = sum(
+            len([tok for tok in _SPOKEN_WORD_SPLIT_RE.split(txt.strip()) if tok.strip()])
+            for txt in restored_beats.values()
+        )
+        if total_spoken > max_total_words:
+            issues.append(
+                f"Total narration_beats word count ({total_spoken} spoken words) exceeds "
+                f"{max_total_words}-word ceiling for target_duration_seconds={target_s:.0f}s."
+            )
+            fix_hints.append(
+                f"Tighten narration across all beats to ~{target_total_words} spoken words "
+                f"(<= {max_total_words} hyphen-split words total) so TTS finishes near "
+                f"{target_s:.0f}s without overshooting chapter duration."
             )
 
     return issues, fix_hints

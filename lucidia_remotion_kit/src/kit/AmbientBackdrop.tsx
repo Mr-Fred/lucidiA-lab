@@ -431,7 +431,7 @@ export const GhostCardSkeleton: React.FC<{
           height: barHeight,
           borderRadius: 999,
           backgroundColor: barColor,
-          opacity: 0.72,
+          opacity: 0.82,
         }}
       />
       <div
@@ -440,7 +440,7 @@ export const GhostCardSkeleton: React.FC<{
           height: Math.max(8, barHeight - 4),
           borderRadius: 999,
           backgroundColor: barColor,
-          opacity: 0.45,
+          opacity: 0.58,
         }}
       />
     </div>

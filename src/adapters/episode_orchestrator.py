@@ -439,6 +439,14 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
     raw_drive = getattr(args, "drive_checkpoint_dir", None)
     drive_dir = Path(raw_drive).resolve() if raw_drive else None
     chat_transport: DefaultStudioChatTransport | None = _make_chat_transport(args)
+    # Share ONE ArtifactStorePort across all chapters so Track C Media RAG reuses assets.
+    if args.dry_run_studio:
+        from src.adapters.fakes.fake_studio_ports import FakeArtifactStorePort
+
+        shared_art_store: Any = FakeArtifactStorePort()
+    else:
+        raw_art_dir = getattr(args, "artifacts_dir", None) or str(out_dir / "artifacts")
+        shared_art_store = _open_artifact_store(Path(str(raw_art_dir)).resolve())
 
     # Planner hook delegates to episode_planner and flushes Ollama VRAM afterward.
     async def _plan_fn(src_brief: SynthesisBrief, ep_cfg: EpisodeConfig) -> EpisodePlan:
@@ -471,19 +479,29 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         ep_progress_range = compute_episode_progress_range(plan, chapter)
         ch_work = ch_dir / "work"
         ch_work.mkdir(parents=True, exist_ok=True)
+        # Compute remaining episode broll_hero budget (<= 2 total) across checkpoints & restarts.
+        prior_broll = 0
+        for prev_idx in range(1, chapter.chapter_index):
+            prev_ckpt = _load_approved_chapter_checkpoint(
+                ckpt_dir / "chapters" / f"ch_{prev_idx:02d}"
+            )
+            if prev_ckpt is not None:
+                prior_broll += int(prev_ckpt.broll_hero_count)
+        chapter_args = argparse.Namespace(
+            **vars(args), _remaining_broll_hero=max(0, 2 - prior_broll)
+        )
         # Keep ADK SQLite session DB strictly on local disk inside chapter work dir.
         svc = _open_session_service(ch_work / "adk_sessions.db")
-        art_store = None if args.dry_run_studio else _open_artifact_store(ch_work / "artifacts")
         draft_orch: Any = None
         resume_orch: Any = None
         try:
             draft_orch = _build_studio_orchestrator(
-                args,
+                chapter_args,
                 repo,
                 audio_dir=str(ch_work / "audio"),
                 session_service=svc,
                 chat_transport=chat_transport,
-                artifact_store=art_store,
+                artifact_store=shared_art_store,
                 enable_default_soundscape=False,
                 skip_final_master=True,
                 episode_progress_range=ep_progress_range,
@@ -502,13 +520,13 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 )
             state = await load_session_state(svc, draft.session_id) if args.dry_run_studio else None
             resume_orch = _build_studio_orchestrator(
-                args,
+                chapter_args,
                 repo,
                 state=state,
                 audio_dir=str(ch_work / "audio"),
                 session_service=svc,
                 chat_transport=chat_transport,
-                artifact_store=art_store,
+                artifact_store=shared_art_store,
                 enable_default_soundscape=False,
                 skip_final_master=True,
                 episode_progress_range=ep_progress_range,
@@ -531,6 +549,11 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 f"Chapter {chapter.chapter_index} ({chapter.chapter_id}) failed render: "
                 f"status={render.status.value}"
             )
+        # Extract chapter Media RAG and broll_hero counters from the enriching renderer.
+        last_enr = getattr(getattr(resume_orch, "_renderer_port", None), "last_enrichment", None)
+        ch_rag_hits = int(getattr(last_enr, "media_rag_hits", 0)) if last_enr is not None else 0
+        ch_rag_misses = int(getattr(last_enr, "media_rag_misses", 0)) if last_enr is not None else 0
+        ch_broll_used = len(getattr(last_enr, "video_results", ())) if last_enr is not None else 0
         if args.dry_run_studio:
             # Materialize placeholder non-empty dry-run files for hermetic CLI testing.
             v_p = atomic_write_text(ch_work / "dry.mp4", ch_work, "dry-mp4")
@@ -550,6 +573,9 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 gate_a_passed=True,
                 gate_b_verdict="APPROVE",
                 cost_usd=0.0,
+                media_rag_hits=ch_rag_hits,
+                media_rag_misses=ch_rag_misses,
+                broll_hero_count=ch_broll_used,
             )
 
         art = loc_res.artifact
@@ -576,6 +602,9 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
             gate_a_passed=True,
             gate_b_verdict="APPROVE",
             cost_usd=0.0,
+            media_rag_hits=ch_rag_hits,
+            media_rag_misses=ch_rag_misses,
+            broll_hero_count=ch_broll_used,
         )
 
     # Assembly hook stitches approved chapters via single-pass FFmpeg mastering.
@@ -598,6 +627,8 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 blackdetect_count=0,
                 silencedetect_count=0,
                 total_cost_usd=0.0,
+                media_rag_hits=sum(int(a.media_rag_hits) for a in artifacts),
+                media_rag_misses=sum(int(a.media_rag_misses) for a in artifacts),
             )
         delivery_cfg = VideoDeliveryConfig(
             burn_captions=bool(getattr(args, "burn_captions", False)),
@@ -625,6 +656,12 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         output_dir=out_dir,
         checkpoint_dir=ckpt_dir,
         drive_checkpoint_dir=drive_dir,
+    )
+    _logger.info(
+        "Episode %s complete: media_rag_hits=%d media_rag_misses=%d",
+        manifest.episode_id,
+        manifest.media_rag_hits,
+        manifest.media_rag_misses,
     )
     print(json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False))
     return manifest

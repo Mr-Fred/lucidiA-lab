@@ -435,6 +435,7 @@ def _build_studio_orchestrator(
     base_renderer = StyleDispatchRendererAdapter(
         manim=ManimRendererAdapter(
             preview_flag=preview_flag,
+            palette=palette_mood,
             postprod_config=postprod_cfg,
             delivery_config=delivery_cfg,
             skip_final_master=skip_final_master,

@@ -552,6 +552,8 @@ class FfmpegEpisodeAssembler:
             blackdetect_count=black_hits,
             silencedetect_count=silence_hits,
             total_cost_usd=round(sum(float(c.cost_usd) for c in ordered), 6),
+            media_rag_hits=sum(int(c.media_rag_hits) for c in ordered),
+            media_rag_misses=sum(int(c.media_rag_misses) for c in ordered),
         )
 
 

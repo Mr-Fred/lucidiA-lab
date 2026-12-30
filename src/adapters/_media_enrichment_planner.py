@@ -8,6 +8,7 @@ optional `beat.media_cue` art-direction hints. Zero network or disk I/O.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Sequence
@@ -35,10 +36,14 @@ from src.studio.models import (
     VisualStyle,
 )
 
+logger = logging.getLogger(__name__)
+
 # Visual archetypes eligible for automatic B-roll or keyframe enrichment.
 _ELIGIBLE_ARCHETYPES: frozenset[str | None] = frozenset(
     {"diagram", "timeline", "comparison", "cards", None}
 )
+# Strict allowlist of visual archetypes permitted for `broll_hero` / B-roll video clips.
+_BROLL_HERO_ALLOWLIST_ARCHETYPES: frozenset[str] = frozenset({"callout", "diagram"})
 # Palette mood guidance matching editorial light and dark studio presets.
 _MOOD_SUFFIX: dict[str, str] = {
     "editorial_light": (
@@ -140,13 +145,18 @@ class MediaEnrichmentConfig:
     default_sfx_duration_seconds: float = 1.5
     default_broll_duration_seconds: float = 4.0
     worker_base_url_override: str | None = None
+    # Track C Media RAG reuse toggle and similarity cutoff `(0.0, 1.0]`.
+    enable_media_rag: bool = True
+    media_rag_min_similarity: float = 0.55
+    # Per-run cap on `broll_hero` / B-roll clips (1 single-scene, up to 2 per episode).
+    max_broll_hero: int = 1
 
     def __post_init__(self) -> None:
-        """Validate profile ID, overlay count bounds, durations, and palette mood.
+        """Validate profile ID, overlay count bounds, durations, RAG, and broll_hero cap.
 
         Raises:
             ModelRoutingError: If `worker_profile_id` is unknown.
-            ValueError: If numeric bounds or mood literal are invalid.
+            ValueError: If numeric bounds, booleans, or mood literal are invalid.
         """
         # Fail closed on unknown worker profile IDs before any planning executes.
         get_media_worker_profile(self.worker_profile_id)
@@ -157,6 +167,26 @@ class MediaEnrichmentConfig:
         ):
             raise ValueError(
                 f"max_visual_overlays must be an int in [1, 4], got {self.max_visual_overlays!r}."
+            )
+        if (
+            isinstance(self.max_broll_hero, bool)
+            or not isinstance(self.max_broll_hero, int)
+            or not (0 <= self.max_broll_hero <= 4)
+        ):
+            raise ValueError(
+                f"max_broll_hero must be an int in [0, 4], got {self.max_broll_hero!r}."
+            )
+        if not isinstance(self.enable_media_rag, bool):
+            raise ValueError(f"enable_media_rag must be a bool, got {self.enable_media_rag!r}.")
+        if (
+            isinstance(self.media_rag_min_similarity, bool)
+            or not isinstance(self.media_rag_min_similarity, (int, float))
+            or not math.isfinite(self.media_rag_min_similarity)
+            or not (0.0 < float(self.media_rag_min_similarity) <= 1.0)
+        ):
+            raise ValueError(
+                "media_rag_min_similarity must be a finite float in (0.0, 1.0], "
+                f"got {self.media_rag_min_similarity!r}."
             )
         if self.palette_mood not in ("editorial_light", "studio_dark"):
             raise ValueError(f"Unsupported palette_mood: {self.palette_mood!r}.")
@@ -185,6 +215,9 @@ class PlannedVisualJob:
     end_seconds: float
     visual_request: VisualAssetRequest | None = None
     video_request: VideoClipRequest | None = None
+    # Propagated metadata for Track C Media RAG concept matching and preset bonus scoring.
+    broll_preset_id: str | None = None
+    concept_text: str = ""
 
 
 # Immutable enrichment plan produced before any network or disk I/O occurs.
@@ -268,6 +301,54 @@ def _resolve_beat_spans(
     }
 
 
+# Determine whether a beat is eligible for `broll_hero` / B-roll video generation.
+def _is_broll_hero_allowed(beat: SceneBeatSpec) -> bool:
+    """Allow B-roll only on non-code/non-math callout, diagram, or `b1_intro_hook` beats."""
+    if beat.code_snippet or beat.math_tex:
+        return False
+    return (
+        beat.beat_id == "b1_intro_hook" or beat.visual_archetype in _BROLL_HERO_ALLOWLIST_ARCHETYPES
+    )
+
+
+# Resolve whether an explicit visual cue requests B-roll, downgrade safely if disallowed/capped.
+def _resolve_broll_gate(
+    beat: SceneBeatSpec,
+    config: MediaEnrichmentConfig,
+    broll_remaining: int,
+    ken_burns: bool,
+) -> tuple[Literal["keyframe", "broll"] | None, bool, bool]:
+    """Enforce allowlist, `--enable-broll` precedence, and per-run `max_broll_hero` cap.
+
+    Returns:
+        Tuple `(resolved_kind, resolved_ken_burns, consumed_broll_slot)`.
+    """
+    # Guardrail 1: archetype + no code/math allowlist downgrades to Ken Burns keyframe.
+    if not _is_broll_hero_allowed(beat):
+        logger.warning(
+            "Downgrading broll_hero on beat %s (archetype=%s) to keyframe: outside allowlist.",
+            beat.beat_id,
+            beat.visual_archetype,
+        )
+        return ("keyframe", True, False) if config.enable_keyframes else (None, ken_burns, False)
+    # Guardrail 2: flag precedence — keep B-roll OFF unless explicitly opted in.
+    if not config.enable_broll:
+        logger.info(
+            "Downgrading broll_hero on beat %s to keyframe because enable_broll is False.",
+            beat.beat_id,
+        )
+        return ("keyframe", True, False) if config.enable_keyframes else (None, ken_burns, False)
+    # Guardrail 3: per-run `max_broll_hero` cap (<= 1 single-scene, <= 2 episode).
+    if broll_remaining <= 0:
+        logger.warning(
+            "Downgrading broll_hero on beat %s to keyframe: max_broll_hero=%d cap reached.",
+            beat.beat_id,
+            config.max_broll_hero,
+        )
+        return ("keyframe", True, False) if config.enable_keyframes else (None, ken_burns, False)
+    return ("broll", ken_burns, True)
+
+
 # Select visual modality, overlay mode, and prompt source for one storyboard beat.
 def _select_visual_job(
     idx: int,
@@ -278,31 +359,42 @@ def _select_visual_job(
     kf_size: tuple[int, int],
     br_size: tuple[int, int],
     output_dir: str | None,
-) -> PlannedVisualJob | None:
-    """Build a `PlannedVisualJob` for one beat when eligible and enabled."""
+    *,
+    broll_remaining: int = 1,
+) -> tuple[PlannedVisualJob | None, bool]:
+    """Build `(PlannedVisualJob | None, consumed_broll_slot)` for one beat."""
     start_s, end_s = span
     cue = beat.media_cue
+    # Explicit suppression (`media_mode="none"`) skips visual enrichment unconditionally.
+    if cue is not None and cue.kind != "sfx" and cue.media_mode == "none":
+        return None, False
+
     kind: Literal["keyframe", "broll"] | None = None
     mode: OverlayMode = "pip_card"
     ken_burns = False
     opacity = 1.0
     prompt_src = beat.visual_intent
+    consumed_broll = False
 
-    # Explicit Stage A `media_cue` overrides automatic archetype selection.
+    # Explicit Stage A visual `media_cue` overrides automatic archetype selection.
     if cue is not None and cue.kind in ("keyframe", "broll"):
-        allowed = (cue.kind == "keyframe" and config.enable_keyframes) or (
-            cue.kind == "broll" and config.enable_broll
-        )
-        if allowed:
-            kind, mode, ken_burns, opacity = cue.kind, cue.mode, cue.ken_burns, cue.opacity
-            prompt_src = cue.prompt
-            # Promote Remotion backdrop cues capped at 0.5 by BeatMediaCue validation to 0.92.
-            if (
-                blueprint.visual_style == VisualStyle.REMOTION_MOTION
-                and mode == "backdrop"
-                and opacity >= 0.45
-            ):
-                opacity = _REMOTION_BACKDROP_OPACITY
+        mode, ken_burns, opacity, prompt_src = cue.mode, cue.ken_burns, cue.opacity, cue.prompt
+        # Promote Remotion backdrop cues capped at 0.5 by BeatMediaCue validation to 0.92.
+        if (
+            blueprint.visual_style == VisualStyle.REMOTION_MOTION
+            and mode == "backdrop"
+            and opacity >= 0.45
+        ):
+            opacity = _REMOTION_BACKDROP_OPACITY
+        # Precedence: explicit `media_mode` wins over `kind`; legacy `kind="broll"` enters gate.
+        if cue.media_mode == "keyframe":
+            kind = "keyframe" if config.enable_keyframes else None
+        elif cue.media_mode == "broll_hero" or (cue.media_mode is None and cue.kind == "broll"):
+            kind, ken_burns, consumed_broll = _resolve_broll_gate(
+                beat, config, broll_remaining, ken_burns
+            )
+        elif config.enable_keyframes:
+            kind = "keyframe"
     elif idx == 0 or beat.visual_archetype == "callout":
         # Hook/callout beats prefer backdrop keyframes for Remotion, PiP cards for Manim.
         if config.enable_keyframes:
@@ -312,29 +404,32 @@ def _select_visual_job(
         elif (
             config.enable_broll
             and blueprint.visual_style == VisualStyle.REMOTION_MOTION
-            and not beat.code_snippet
-            and not beat.math_tex
+            and _is_broll_hero_allowed(beat)
+            and broll_remaining > 0
         ):
             # Remotion BackdropMediaLayer supports muted B-roll when keyframes are off.
-            kind = "broll"
+            kind, consumed_broll = "broll", True
             mode, ken_burns, opacity = "backdrop", True, _REMOTION_BACKDROP_OPACITY
     elif (
         not beat.code_snippet
         and not beat.math_tex
         and beat.visual_archetype in _ELIGIBLE_ARCHETYPES
     ):
-        # Narrative non-code beats prefer animated B-roll when enabled, else keyframe.
-        if config.enable_broll:
-            kind = "broll"
+        # Narrative non-code beats prefer allowlisted B-roll within cap, else keyframe.
+        if config.enable_broll and _is_broll_hero_allowed(beat) and broll_remaining > 0:
+            kind, consumed_broll = "broll", True
         elif config.enable_keyframes:
             kind = "keyframe"
         if kind is not None and blueprint.visual_style == VisualStyle.REMOTION_MOTION:
             mode, ken_burns, opacity = "pip_card", True, 1.0
 
     if kind is None:
-        return None
+        return None, False
     seed = derive_media_seed(blueprint.brief_id, blueprint.scene_id, beat.beat_id)
     broll_preset = cue.broll_preset_id if cue is not None else None
+    # Derive raw concept text from visual_intent + cue prompt before diffusion style suffixes.
+    raw_cue_prompt = cue.prompt if (cue is not None and cue.kind != "sfx" and cue.prompt) else ""
+    concept_text = f"{beat.visual_intent} {raw_cue_prompt}".strip()
     prompt = _compose_prompt(
         prompt_src, config, blueprint.aspect_profile, mode, broll_preset_id=broll_preset
     )
@@ -353,8 +448,21 @@ def _select_visual_job(
             negative_prompt=DEFAULT_NEGATIVE_PROMPT,
             output_dir=output_dir,
         )
-        return PlannedVisualJob(
-            beat.beat_id, "keyframe", mode, ken_burns, opacity, start_s, end_s, req_v, None
+        return (
+            PlannedVisualJob(
+                beat.beat_id,
+                "keyframe",
+                mode,
+                ken_burns,
+                opacity,
+                start_s,
+                end_s,
+                req_v,
+                None,
+                broll_preset,
+                concept_text,
+            ),
+            False,
         )
     # Clamp B-roll duration inside VideoClipRequest's valid `[1.0, 12.0]` interval.
     dur = round(min(config.default_broll_duration_seconds, max(1.0, end_s - start_s)), 2)
@@ -371,8 +479,21 @@ def _select_visual_job(
         negative_prompt=DEFAULT_NEGATIVE_PROMPT,
         output_dir=output_dir,
     )
-    return PlannedVisualJob(
-        beat.beat_id, "broll", mode, ken_burns, opacity, start_s, end_s, None, req_b
+    return (
+        PlannedVisualJob(
+            beat.beat_id,
+            "broll",
+            mode,
+            ken_burns,
+            opacity,
+            start_s,
+            end_s,
+            None,
+            req_b,
+            broll_preset,
+            concept_text,
+        ),
+        consumed_broll,
     )
 
 
@@ -409,23 +530,52 @@ def plan_media_enrichment(
 
     # Two-pass visual selection: reserve explicit Stage A cues before heuristic backfill.
     selected_visual: dict[int, PlannedVisualJob] = {}
+    handled_visual: set[int] = set()
+    broll_remaining = config.max_broll_hero
     for idx, beat, span in eligible_beats:
-        if len(selected_visual) >= config.max_visual_overlays:
-            break
         if beat.media_cue is not None and beat.media_cue.kind in ("keyframe", "broll"):
-            job = _select_visual_job(
-                idx, beat, blueprint, config, span, kf_size, br_size, output_dir
+            # Explicit suppression (`media_mode="none"`) blocks both Pass 1 and Pass 2 backfill.
+            if beat.media_cue.media_mode == "none":
+                handled_visual.add(idx)
+                continue
+            if len(selected_visual) >= config.max_visual_overlays:
+                continue
+            handled_visual.add(idx)
+            job, used_broll = _select_visual_job(
+                idx,
+                beat,
+                blueprint,
+                config,
+                span,
+                kf_size,
+                br_size,
+                output_dir,
+                broll_remaining=broll_remaining,
             )
             if job is not None:
                 selected_visual[idx] = job
+                if used_broll:
+                    broll_remaining = max(0, broll_remaining - 1)
     for idx, beat, span in eligible_beats:
         if len(selected_visual) >= config.max_visual_overlays:
             break
-        if idx in selected_visual:
+        if idx in handled_visual:
             continue
-        job = _select_visual_job(idx, beat, blueprint, config, span, kf_size, br_size, output_dir)
+        job, used_broll = _select_visual_job(
+            idx,
+            beat,
+            blueprint,
+            config,
+            span,
+            kf_size,
+            br_size,
+            output_dir,
+            broll_remaining=broll_remaining,
+        )
         if job is not None:
             selected_visual[idx] = job
+            if used_broll:
+                broll_remaining = max(0, broll_remaining - 1)
     visual_jobs = [selected_visual[i] for i in sorted(selected_visual)]
 
     # Two-pass SFX selection: reserve explicit Stage A SFX cues before transition defaults.

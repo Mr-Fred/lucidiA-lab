@@ -665,7 +665,7 @@ def test_beat_stage_auto_clear_motion_and_telemetry_hook(
         attribution_text="CC-BY-4.0 Example",
         total_duration=ck.total_duration,
     )
-    assert scene.camera.background_color == "#0B1120"
+    assert scene.camera.background_color == "#FAF7F2"
 
     # Present Beat 1 alongside a stray mobject and verify spotlight keeps scale exact 1.0x.
     stray = mod.Text("ghost overlay")
@@ -897,7 +897,7 @@ def test_beat_clock_spans_and_code_card_centering(monkeypatch: pytest.MonkeyPatc
     assert seen_moves == [[0.0, 0.0, 0.0]]
     assert seen_code_kwargs["formatter_style"] == "monokai"
     assert seen_code_kwargs["background"] == "rectangle"
-    assert seen_code_kwargs["background_config"]["stroke_color"] == "#38BDF8"
+    assert seen_code_kwargs["background_config"]["stroke_color"] == "#2563EB"
     assert len(card.children) == 1
     assert getattr(card, "_lucidia_atomic_box", False) is True
     assert getattr(card, "_lucidia_label", "") == "code_card"
@@ -1326,7 +1326,7 @@ def test_m28_1_palettes_lucide_icons_and_lazy_imports(monkeypatch: pytest.Monkey
     assert EDITORIAL_LIGHT.accent_primary == "#2563EB"
     assert EDITORIAL_LIGHT.code_formatter_style == "monokai"
     assert STUDIO_DARK.background == "#0B1120"
-    assert resolve_palette(None) is STUDIO_DARK
+    assert resolve_palette(None) is EDITORIAL_LIGHT
     assert resolve_palette("light") is EDITORIAL_LIGHT
     assert resolve_palette("editorial_light") is EDITORIAL_LIGHT
     assert resolve_palette("dark") is STUDIO_DARK
@@ -1759,16 +1759,16 @@ def test_safe_text_inherits_active_stage_palette_and_resets(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Ensure safe_text defaults to EDITORIAL_LIGHT ink after CameraStage and resets cleanly."""
-    from lucidia_manim_kit.palettes import EDITORIAL_LIGHT, STUDIO_DARK, set_active_palette
+    from lucidia_manim_kit.palettes import EDITORIAL_LIGHT, set_active_palette
 
     mod = _install_camera_manim(monkeypatch)
     ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
     en = resolve_locale_font_profile("en-US")
 
     set_active_palette(None)
-    # Without an active stage palette, standalone safe_text defaults to STUDIO_DARK.text_primary.
-    dark_txt = safe_text("Dark Default", layout=ly, font_profile=en)
-    assert dark_txt.kwargs["color"] == STUDIO_DARK.text_primary
+    # Without an active stage palette, safe_text defaults to EDITORIAL_LIGHT.text_primary.
+    light_def_txt = safe_text("Light Default", layout=ly, font_profile=en)
+    assert light_def_txt.kwargs["color"] == EDITORIAL_LIGHT.text_primary
 
     # Initializing CameraStage(palette=EDITORIAL_LIGHT) sets light-mode ink automatically.
     scene = mod.MovingCameraScene(ly)
@@ -1809,7 +1809,7 @@ def test_safe_text_inherits_active_stage_palette_and_resets(
     (tmp_path / "locales" / "en-US.json").write_text(json.dumps({"k1": "Hi"}), encoding="utf-8")
     load_scene_workspace(aspect="LANDSCAPE_16X9", work_dir=tmp_path)
     reset_txt = safe_text("Reset", layout=ly, font_profile=en)
-    assert reset_txt.kwargs["color"] == STUDIO_DARK.text_primary
+    assert reset_txt.kwargs["color"] == EDITORIAL_LIGHT.text_primary
 
 
 # Install Living Beat Manim stubs supporting Dot, DashedLine, GrowFromEdge, ReplacementTransform.
@@ -3006,3 +3006,111 @@ def test_pr49_manim_two_column_footer_and_tex_underscore_scrub(
     rtl_texts = [ch for ch in rtl_footer.children if type(ch).__name__ == "Text"]
     assert rtl_texts[0].pos[0] > rtl_texts[1].pos[0]
     assert mod is not None
+
+
+# PR #52 Slice 3: EDITORIAL_LIGHT default parity, workspace palette propagation & dark override.
+def test_pr52_editorial_light_default_workspace_palette_and_components(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify EDITORIAL_LIGHT defaults, workspace palette inheritance, & fail-closed validation."""
+    from lucidia_manim_kit.media import (
+        framed_media_card,
+        load_workspace_palette,
+        media_backdrop_layer,
+    )
+    from lucidia_manim_kit.palettes import (
+        EDITORIAL_LIGHT,
+        STUDIO_DARK,
+        get_active_palette,
+        lucide_icon,
+        resolve_palette,
+        set_active_palette,
+    )
+
+    mod: Any = _install_camera_manim(monkeypatch)
+    mod.MathTex = mod.Text
+    mod.ImageMobject = lambda path: mod.Rectangle(width=4.0, height=2.25)
+    mod.DOWN = [0.0, -1.0, 0.0]
+    mod.Group.arrange = lambda self, *_a, **_kw: self
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+
+    # 1. resolve_palette(None) defaults to EDITORIAL_LIGHT while studio_dark override stays exact.
+    assert resolve_palette(None) is EDITORIAL_LIGHT
+    assert resolve_palette("studio_dark") is STUDIO_DARK
+    assert resolve_palette("dark") is STUDIO_DARK
+
+    # 2. Standalone components default to EDITORIAL_LIGHT ink, surfaces, borders, and accents.
+    set_active_palette(None)
+    tex_grp = dim_and_reveal_tex([r"E = mc^2", r"F = ma"], layout=ly, active_index=0)
+    assert tex_grp.children[0].kwargs["color"] == EDITORIAL_LIGHT.text_primary
+    dag = architecture_dag(["In", "Out"], [("n0", "n1")], layout=ly, font_profile=en)
+    assert dag._lucidia_dag_nodes[0].children[0].kwargs["fill_color"] == EDITORIAL_LIGHT.surface_alt
+    assert dag._lucidia_dag_edges[0].kwargs["color"] == EDITORIAL_LIGHT.text_secondary
+    cards = feature_cards([("Title", "Body")], layout=ly, font_profile=en)
+    assert cards.children[0].children[0].kwargs["stroke_color"] == EDITORIAL_LIGHT.accent_primary
+    icon = lucide_icon("cpu", size=0.4)
+    assert icon.children[0].kwargs["color"] == EDITORIAL_LIGHT.accent_primary
+
+    # 3. scene_workspace.json palette propagates into load_scene_workspace, BeatStage, and media.
+    (tmp_path / "locales").mkdir()
+    (tmp_path / "alignment.json").write_text(
+        json.dumps(
+            {
+                "locale": "en-US",
+                "total_duration_seconds": 4.0,
+                "words": [{"word": "hello", "start": 0.0, "end": 0.5}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "locales" / "en-US.json").write_text(json.dumps({"k": "hi"}), encoding="utf-8")
+    img_p = tmp_path / "hero.png"
+    img_p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    (tmp_path / "scene_workspace.json").write_text(
+        json.dumps({"palette": "studio_dark"}), encoding="utf-8"
+    )
+    assert load_workspace_palette(tmp_path) == "studio_dark"
+    load_scene_workspace(aspect="16:9", work_dir=tmp_path)
+    assert get_active_palette() is STUDIO_DARK
+    scene_d = mod.MovingCameraScene(ly)
+    stage_d = CameraStage(scene_d, layout=ly, font_profile=en, total_duration=4.0)
+    assert scene_d.camera.background_color == STUDIO_DARK.background
+    assert stage_d._accent_color == STUDIO_DARK.accent_primary
+    tex_d = dim_and_reveal_tex([r"a^2 + b^2 = c^2"], layout=ly, active_index=0)
+    assert tex_d.children[0].kwargs["color"] == STUDIO_DARK.text_primary
+    card_d = framed_media_card(img_p, layout=ly)
+    assert card_d.children[2].kwargs["stroke_color"] == STUDIO_DARK.border
+    bg_d = media_backdrop_layer(img_p, layout=ly)
+    assert bg_d.children[1].kwargs["fill_color"] == STUDIO_DARK.background
+
+    # 4. Invalid or non-string scene_workspace.json palette fails closed with RenderError.
+    for bad_pal in ("neon_void", "", 42):
+        (tmp_path / "scene_workspace.json").write_text(
+            json.dumps({"palette": bad_pal}), encoding="utf-8"
+        )
+        with pytest.raises(RenderError):
+            load_workspace_palette(tmp_path)
+    # Absent or null palette returns None cleanly.
+    (tmp_path / "scene_workspace.json").write_text(json.dumps({"palette": None}), encoding="utf-8")
+    assert load_workspace_palette(tmp_path) is None
+    set_active_palette(None)
+
+
+# PR #52 Ratchet C: CameraStage.focus_zoom clamps zoom width so wide MathTex never clips 4% margins.
+def test_pr52_focus_zoom_clamps_wide_target_inside_safe_margin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirm zooming onto a wide equation clamps camera width to avoid 4% safe-border clipping."""
+    mod = _install_camera_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(scene, layout=ly, font_profile=en, total_duration=4.0)
+    wide_eq = mod.Rectangle(width=11.4, height=1.2).move_to([0.0, 0.0, 0.0])
+    stage.present(wide_eq, enter_time=0.2)
+    stage.focus_zoom(wide_eq, scale_factor=0.65, duration=0.4, restore=False)
+    # Clamped zoom width guarantees >= 6% side margin around wide_eq (never clips 4% Gate A border).
+    assert scene.camera.frame.width >= wide_eq.width / 0.88 - 1e-4
+    boxes = extract_scene_bounding_boxes(scene, ly)
+    assert all(not b.clips_margin(ly.safe_margin) for b in boxes)

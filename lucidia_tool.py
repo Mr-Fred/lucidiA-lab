@@ -73,6 +73,7 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
         },
     ),
     ("--keyframes", {"choices": ("auto", "on", "off"), "default": "auto"}),
+    ("--media-rag", {"choices": ("auto", "on", "off"), "default": "auto"}),
     ("--enable-keyframes", {"action": "store_true"}),
     ("--enable-broll", {"action": "store_true"}),
     ("--enable-sfx", {"action": "store_true"}),

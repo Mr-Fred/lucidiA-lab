@@ -1409,9 +1409,14 @@ def test_plan_media_enrichment_remotion_vs_manim_defaults() -> None:
     # Subsequent eligible narrative beats keep full-opacity pip_card with Ken Burns enabled.
     assert (b2_narr.mode, b2_narr.opacity, b2_narr.ken_burns) == ("pip_card", 1.0, True)
 
-    # With keyframes off and broll on, Remotion Beat 0/callouts fall back to broll backdrop.
+    # With keyframes off and broll on (cap raised explicitly above PR #52 default 1),
+    # Remotion Beat 0/callouts fall back to broll backdrop.
     broll_only_cfg = MediaEnrichmentConfig(
-        enabled=True, enable_keyframes=False, enable_broll=True, max_visual_overlays=3
+        enabled=True,
+        enable_keyframes=False,
+        enable_broll=True,
+        max_visual_overlays=3,
+        max_broll_hero=3,
     )
     broll_only_plan = plan_media_enrichment(
         _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats), al, broll_only_cfg
@@ -2574,3 +2579,463 @@ def test_pr51_probe_media_worker_health_and_keyframes_auto_resolution(
         build_enriching_renderer_from_cli(
             args_on, inner, dry_run=False, health_probe=lambda _u: False
         )
+
+
+# 20. Verify PR #52 bounded media_mode guardrails, allowlist downgrades, and broll_hero caps.
+def test_pr52_planner_media_mode_guardrails_and_broll_hero_caps(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Confirm suppression, precedence, allowlist, cap, flag downgrade, and config validation."""
+    import logging
+
+    # 1. Config rejects bool / out-of-range max_broll_hero & media_rag_min_similarity; 0 is valid.
+    assert MediaEnrichmentConfig(max_broll_hero=0).max_broll_hero == 0
+    for bad_cap in (True, -1, 5):
+        with pytest.raises(ValueError, match="max_broll_hero"):
+            MediaEnrichmentConfig(max_broll_hero=bad_cap)
+    for bad_sim in (True, 0.0, -0.1, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="media_rag_min_similarity"):
+            MediaEnrichmentConfig(media_rag_min_similarity=bad_sim)
+
+    # 2. media_mode="none" suppresses visual enrichment unconditionally while leaving SFX intact.
+    beats_none = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="Hook visual suppressed",
+            visual_archetype="callout",
+            media_cue=BeatMediaCue(media_mode="none"),
+        ),
+        SceneBeatSpec(
+            beat_id="b2_flow",
+            string_keys=("k2",),
+            visual_intent="TPU mesh pipeline diagram",
+            visual_archetype="diagram",
+        ),
+    )
+    al_two = _make_alignment(
+        spans=(
+            BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=4.0),
+            BeatSpan(beat_id="b2_flow", start_seconds=4.0, end_seconds=8.0),
+        ),
+        total_duration=8.0,
+    )
+    plan_none = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats_none),
+        al_two,
+        MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, enable_sfx=True
+        ),
+    )
+    assert [j.beat_id for j in plan_none.visual_jobs] == ["b2_flow"]
+    assert [s.beat_id for s in plan_none.sfx_requests] == ["b1_intro_hook", "b2_flow"]
+    assert "TPU mesh pipeline" in plan_none.visual_jobs[0].concept_text
+
+    # 3. (kind, media_mode) precedence: media_mode="keyframe" wins over kind="broll".
+    beats_prec = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="TPU routing",
+            visual_archetype="callout",
+            media_cue=BeatMediaCue(
+                kind="broll",
+                prompt="TPU tensor core grid",
+                media_mode="keyframe",
+                broll_preset_id="isometric_architecture_orbit",
+            ),
+        ),
+    )
+    plan_prec = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats_prec),
+        al_two,
+        MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=True),
+    )
+    assert len(plan_prec.visual_jobs) == 1
+    assert plan_prec.visual_jobs[0].kind == "keyframe"
+    assert plan_prec.visual_jobs[0].broll_preset_id == "isometric_architecture_orbit"
+    assert "TPU tensor core grid" in plan_prec.visual_jobs[0].concept_text
+
+    # 4. Archetype allowlist: broll_hero on code/dag/comparison/equation/cards or code_snippet
+    #    downgrades to keyframe with ken_burns=True and emits a WARNING.
+    for bad_arch in ("code", "dag", "comparison", "equation", "cards"):
+        caplog.clear()
+        bad_beat = (
+            SceneBeatSpec(
+                beat_id="b2_bad",
+                string_keys=("k2",),
+                visual_intent="Dense beat",
+                visual_archetype=bad_arch,
+                media_cue=BeatMediaCue(
+                    kind="keyframe",
+                    prompt="Atmospheric rack corridor",
+                    media_mode="broll_hero",
+                    ken_burns=False,
+                ),
+            ),
+        )
+        with caplog.at_level(logging.WARNING, logger="src.adapters._media_enrichment_planner"):
+            plan_bad = plan_media_enrichment(
+                _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=bad_beat),
+                _make_alignment(
+                    spans=(BeatSpan(beat_id="b2_bad", start_seconds=0.0, end_seconds=4.0),),
+                    total_duration=4.0,
+                ),
+                MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=True),
+            )
+        assert len(plan_bad.visual_jobs) == 1
+        assert plan_bad.visual_jobs[0].kind == "keyframe"
+        assert plan_bad.visual_jobs[0].ken_burns is True
+        assert any("outside allowlist" in r.getMessage() for r in caplog.records)
+
+    # b1_intro_hook with code_snippet also fails allowlist and downgrades to keyframe.
+    code_hook = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="Code hook",
+            visual_archetype="callout",
+            code_snippet="print(1)",
+            media_cue=BeatMediaCue(
+                kind="keyframe", prompt="Glass prism", media_mode="broll_hero", ken_burns=False
+            ),
+        ),
+    )
+    plan_code_hook = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=code_hook),
+        al_two,
+        MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=True),
+    )
+    assert plan_code_hook.visual_jobs[0].kind == "keyframe"
+    assert plan_code_hook.visual_jobs[0].ken_burns is True
+
+    # 5. Per-run max_broll_hero cap (default 1, plus 0 when episode budget is exhausted).
+    two_heroes = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="Data center hall",
+            visual_archetype="callout",
+            media_cue=BeatMediaCue(
+                kind="keyframe",
+                prompt="Sunlit data center optics",
+                mode="backdrop",
+                opacity=0.5,
+                media_mode="broll_hero",
+            ),
+        ),
+        SceneBeatSpec(
+            beat_id="b2_flow",
+            string_keys=("k2",),
+            visual_intent="Fluid stream diagram",
+            visual_archetype="diagram",
+            media_cue=BeatMediaCue(
+                kind="keyframe",
+                prompt="Laminar fluid glass tubes",
+                mode="pip_card",
+                media_mode="broll_hero",
+            ),
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.adapters._media_enrichment_planner"):
+        plan_cap1 = plan_media_enrichment(
+            _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=two_heroes),
+            al_two,
+            MediaEnrichmentConfig(
+                enabled=True, enable_keyframes=True, enable_broll=True, max_visual_overlays=2
+            ),
+        )
+    assert [j.kind for j in plan_cap1.visual_jobs] == ["broll", "keyframe"]
+    assert plan_cap1.visual_jobs[1].ken_burns is True
+    assert any("max_broll_hero=1 cap reached" in r.getMessage() for r in caplog.records)
+
+    # max_broll_hero=0 downgrades even Beat 1 broll_hero cleanly to Ken Burns keyframe.
+    plan_cap0 = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=two_heroes),
+        al_two,
+        MediaEnrichmentConfig(
+            enabled=True,
+            enable_keyframes=True,
+            enable_broll=True,
+            max_visual_overlays=2,
+            max_broll_hero=0,
+        ),
+    )
+    assert [j.kind for j in plan_cap0.visual_jobs] == ["keyframe", "keyframe"]
+    assert all(j.ken_burns is True for j in plan_cap0.visual_jobs)
+
+    # 6. Flag precedence: enable_broll=False downgrades broll_hero to keyframe with ken_burns=True.
+    plan_flag_off = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=two_heroes),
+        al_two,
+        MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, max_visual_overlays=2
+        ),
+    )
+    assert [j.kind for j in plan_flag_off.visual_jobs] == ["keyframe", "keyframe"]
+    assert all(j.ken_burns is True for j in plan_flag_off.visual_jobs)
+    assert plan_flag_off.visual_jobs[0].mode == "backdrop"
+    assert plan_flag_off.visual_jobs[0].opacity == 0.92
+
+
+# 21. Verify Track C Media RAG cross-run hits, palette isolation, single flush, & 3 paths.
+def test_pr52_enricher_media_rag_cross_run_isolation_and_audit_paths(tmp_path: Path) -> None:
+    """Confirm cross-run RAG hits, dark isolation, single flush, CLI flag, and all 3 audit paths."""
+    import json
+
+    from src.adapters.media_rag_store import (
+        MEDIA_RAG_CATALOG_FILENAME,
+        MEDIA_RAG_SESSION_ID,
+        MediaRagAuditReceipt,
+    )
+    from src.adapters.remotion_renderer_adapter import RemotionRendererAdapter
+
+    async def _run() -> None:
+        store = FakeArtifactStorePort()
+        al = _make_alignment(
+            spans=(
+                BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=5.0),
+                BeatSpan(beat_id="b2_flow", start_seconds=5.0, end_seconds=10.0),
+            ),
+            total_duration=10.0,
+        )
+        beats_light = (
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("k1",),
+                visual_intent="Ironwood TPU optical interconnect mesh",
+                visual_archetype="callout",
+            ),
+            SceneBeatSpec(
+                beat_id="b2_flow",
+                string_keys=("k2",),
+                visual_intent="SGLang TorchTPU disaggregated prefill decode",
+                visual_archetype="diagram",
+            ),
+        )
+        bp1 = _make_blueprint(
+            brief_id="brief-ep1",
+            scene_id="ch01_scene",
+            style=VisualStyle.REMOTION_MOTION,
+            beats=beats_light,
+        )
+        cfg_light = MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, palette_mood="editorial_light"
+        )
+
+        # Run 1 (cold editorial_light): 2 misses, 2 worker calls, 1 SINGLE catalog flush!
+        w1 = tmp_path / "run1"
+        w1.mkdir()
+        vis1 = FakeVisualAssetPort()
+        enr1 = StudioMediaEnricher(cfg_light, visual_port=vis1, artifact_store=store)
+        r1 = await enr1.prepare_assets(bp1, al, output_dir=str(w1 / "media"), audit_work_dir=w1)
+        assert len(vis1.calls) == 2
+        assert r1.media_rag_hits == 0 and r1.media_rag_misses == 2
+        assert r1.media_rag_audit is not None and r1.media_rag_audit.indexed_new == 2
+        audit1 = MediaRagAuditReceipt.model_validate_json(
+            (w1 / "media_rag_audit.json").read_text(encoding="utf-8")
+        )
+        assert audit1.enabled is True and audit1.hits == 0 and audit1.misses == 2
+        # Verify single batched catalog write (version 1) despite 2 newly indexed beats.
+        cat_versions = store._blobs[(MEDIA_RAG_SESSION_ID, MEDIA_RAG_CATALOG_FILENAME)]
+        assert len(cat_versions) == 1
+
+        # Run 2 (warm editorial_light on fresh enricher sharing store): 2 RAG hits, 0 worker calls!
+        w2 = tmp_path / "run2"
+        w2.mkdir()
+        vis2 = FakeVisualAssetPort()
+        bp2 = _make_blueprint(
+            brief_id="brief-short2",
+            scene_id="short_scene",
+            style=VisualStyle.REMOTION_MOTION,
+            beats=beats_light,
+        )
+        enr2 = StudioMediaEnricher(cfg_light, visual_port=vis2, artifact_store=store)
+        r2 = await enr2.prepare_assets(bp2, al, output_dir=str(w2 / "media"), audit_work_dir=w2)
+        assert len(vis2.calls) == 0
+        assert r2.media_rag_hits == 2 and r2.media_rag_misses == 0
+        assert (w2 / "rag_hit_b1_intro_hook.png").is_file()
+        assert (w2 / "rag_hit_b2_flow.png").is_file()
+        # Single batched catalog flush increments reuse_count once per prepare_assets (version 2).
+        assert len(store._blobs[(MEDIA_RAG_SESSION_ID, MEDIA_RAG_CATALOG_FILENAME)]) == 2
+        cat_doc = json.loads(
+            store._blobs[(MEDIA_RAG_SESSION_ID, MEDIA_RAG_CATALOG_FILENAME)][-1][0].decode("utf-8")
+        )
+        assert all(ent["reuse_count"] == 1 for ent in cat_doc["entries"])
+
+        # Run 3 (studio_dark on same store): hard palette isolation -> 0 hits, >=2 filtered.
+        w3 = tmp_path / "run3_dark"
+        w3.mkdir()
+        vis3 = FakeVisualAssetPort()
+        cfg_dark = MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, palette_mood="studio_dark"
+        )
+        enr3 = StudioMediaEnricher(cfg_dark, visual_port=vis3, artifact_store=store)
+        r3 = await enr3.prepare_assets(bp2, al, output_dir=str(w3 / "media"), audit_work_dir=w3)
+        assert len(vis3.calls) == 2
+        assert r3.media_rag_hits == 0 and r3.media_rag_misses == 2
+        assert r3.media_rag_audit is not None and r3.media_rag_audit.cross_palette_filtered >= 2
+
+        # Run 4 (--media-rag off): bypasses RAG reads/writes and emits enabled=False receipt.
+        w4 = tmp_path / "run4_off"
+        w4.mkdir()
+        vis4 = FakeVisualAssetPort()
+        cfg_off = MediaEnrichmentConfig(
+            enabled=True,
+            enable_keyframes=True,
+            enable_broll=False,
+            palette_mood="editorial_light",
+            enable_media_rag=False,
+        )
+        enr4 = StudioMediaEnricher(cfg_off, visual_port=vis4, artifact_store=store)
+        r4 = await enr4.prepare_assets(bp2, al, output_dir=str(w4 / "media"), audit_work_dir=w4)
+        assert len(vis4.calls) == 2
+        assert r4.media_rag_audit is not None and r4.media_rag_audit.enabled is False
+        assert all(b.status == "skipped" for b in r4.media_rag_audit.beats)
+
+        # Verify all 3 render paths write work_dir/media_rag_audit.json:
+        # (a) enrich_rendered_video with compose_video=False
+        w_ff = tmp_path / "path_ffmpeg"
+        w_ff.mkdir()
+        enr_ff = StudioMediaEnricher(
+            cfg_light, visual_port=FakeVisualAssetPort(), artifact_store=store
+        )
+        await enr_ff.enrich_rendered_video(
+            str(w_ff / "base.mp4"), bp2, al, work_dir=w_ff, compose_video=False
+        )
+        assert (w_ff / "media_rag_audit.json").is_file()
+
+        # (b) native Remotion path (_render_remotion_enriched)
+        narr = tmp_path / "narr.wav"
+        narr.write_bytes(_fake_wav_bytes(3, 0.5))
+        rem_out = tmp_path / "path_remotion"
+        rem_inner = RemotionRendererAdapter(
+            runner=_FakeRemotionPipelineRunner(), kit_dir=_REPO_ROOT / "lucidia_remotion_kit"
+        )
+        rem_wrap = EnrichingRendererAdapter(
+            inner=rem_inner,
+            enricher=StudioMediaEnricher(
+                cfg_light, visual_port=FakeVisualAssetPort(), artifact_store=store
+            ),
+        )
+        await rem_wrap.render_scene(
+            _VALID_REMOTION_TSX, bp2, _make_pack(), al, str(narr), output_dir=str(rem_out)
+        )
+        assert (rem_out / bp2.scene_id / "fr-FR" / "media_rag_audit.json").is_file()
+
+        # (c) native Manim path (_render_manim_enriched)
+        man_out = tmp_path / "path_manim"
+        bp_man = _make_blueprint(
+            brief_id="brief-man",
+            scene_id="man_scene",
+            style=VisualStyle.MANIM_TECHNICAL,
+            beats=beats_light,
+        )
+        man_src = (
+            "from lucidia_manim_kit import BeatStage, framed_media_card\n"
+            "class Demo(BeatStage):\n"
+            "    def construct(self):\n"
+            "        framed_media_card('x.png')\n"
+        )
+        man_wrap = EnrichingRendererAdapter(
+            inner=FakeRendererPort(),
+            enricher=StudioMediaEnricher(
+                cfg_light, visual_port=FakeVisualAssetPort(), artifact_store=store
+            ),
+        )
+        await man_wrap.render_scene(
+            man_src, bp_man, _make_pack(), al, str(narr), output_dir=str(man_out)
+        )
+        assert (man_out / bp_man.scene_id / "fr-FR" / "media_rag_audit.json").is_file()
+
+    asyncio.run(_run())
+
+    # CLI flag wiring: auto default, --media-rag=on requires store, --media-rag=off skips.
+    import lucidia_tool
+    from src.adapters.studio_media_enricher import build_enriching_renderer_from_cli
+    from src.studio.exceptions import StudioError
+
+    parser = lucidia_tool.build_parser()
+    inner = FakeRendererPort()
+    a_def = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on"])
+    assert a_def.media_rag == "auto"
+    w_on = build_enriching_renderer_from_cli(
+        a_def, inner, dry_run=True, artifact_store=FakeArtifactStorePort()
+    )
+    assert isinstance(w_on, EnrichingRendererAdapter)
+    assert w_on._enricher._config.enable_media_rag is True
+    assert w_on._enricher._config.max_broll_hero == 1
+
+    a_off = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on", "--media-rag", "off"])
+    w_off = build_enriching_renderer_from_cli(
+        a_off, inner, dry_run=True, artifact_store=FakeArtifactStorePort()
+    )
+    assert isinstance(w_off, EnrichingRendererAdapter)
+    assert w_off._enricher._config.enable_media_rag is False
+
+    a_req = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on", "--media-rag", "on"])
+    with pytest.raises(StudioError, match="media-rag=on"):
+        build_enriching_renderer_from_cli(a_req, inner, dry_run=True, artifact_store=None)
+
+
+# 22. Ratchet A: Retries and -qh promotion renders preserve initial MediaRagAuditReceipt.
+def test_pr52_media_rag_audit_preserved_across_retries_and_qh_promotion(tmp_path: Path) -> None:
+    """Confirm in-memory cache hits on compile retry / -qh promotion do not zero RAG receipts."""
+    from src.adapters.media_rag_store import MediaRagAuditReceipt
+
+    async def _run() -> None:
+        store = FakeArtifactStorePort()
+        al = _make_alignment(
+            spans=(BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=5.0),),
+            total_duration=5.0,
+        )
+        beats = (
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("k1",),
+                visual_intent="Ironwood TPU optical interconnect mesh",
+                visual_archetype="callout",
+            ),
+        )
+        cfg = MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, palette_mood="editorial_light"
+        )
+        # Seed catalog with Ch 1.
+        w1 = tmp_path / "ch1"
+        w1.mkdir()
+        bp1 = _make_blueprint(
+            brief_id="ep-ch1", scene_id="s1", style=VisualStyle.REMOTION_MOTION, beats=beats
+        )
+        enr1 = StudioMediaEnricher(cfg, visual_port=FakeVisualAssetPort(), artifact_store=store)
+        await enr1.prepare_assets(bp1, al, output_dir=str(w1 / "media"), audit_work_dir=w1)
+        # Simulate compile retry + -qh promotion on the same enricher instance.
+        r1_promo = await enr1.prepare_assets(
+            bp1, al, output_dir=str(w1 / "media"), audit_work_dir=w1
+        )
+        assert r1_promo.media_rag_misses == 1 and r1_promo.media_rag_hits == 0
+        rec1 = MediaRagAuditReceipt.model_validate_json(
+            (w1 / "media_rag_audit.json").read_text(encoding="utf-8")
+        )
+        assert rec1.misses == 1 and rec1.indexed_new == 1 and rec1.beats[0].status == "miss"
+
+        # Ch 2 hits RAG on attempt 1, then retries / promotes to -qh in-memory -> hits stay 1!
+        w2 = tmp_path / "ch2"
+        w2.mkdir()
+        bp2 = _make_blueprint(
+            brief_id="ep-ch2", scene_id="s2", style=VisualStyle.REMOTION_MOTION, beats=beats
+        )
+        vis2 = FakeVisualAssetPort()
+        enr2 = StudioMediaEnricher(cfg, visual_port=vis2, artifact_store=store)
+        await enr2.prepare_assets(bp2, al, output_dir=str(w2 / "media"), audit_work_dir=w2)
+        r2_promo = await enr2.prepare_assets(
+            bp2, al, output_dir=str(w2 / "media"), audit_work_dir=w2
+        )
+        assert len(vis2.calls) == 0
+        assert r2_promo.media_rag_hits == 1 and r2_promo.media_rag_misses == 0
+        rec2 = MediaRagAuditReceipt.model_validate_json(
+            (w2 / "media_rag_audit.json").read_text(encoding="utf-8")
+        )
+        assert rec2.hits == 1 and rec2.beats[0].status == "hit"
+
+    asyncio.run(_run())
