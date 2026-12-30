@@ -76,6 +76,7 @@ _ALIAS_CANONICAL: dict[str, dict[str, str]] = {
 _CONST_DECL_RE = re.compile(r"\b(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\b")
 _STAGE_OPEN_RE = re.compile(r"<StageFrame\b")
 _STAGE_CLOSE_RE = re.compile(r"</StageFrame\s*>")
+_CHILD_TAG_OPEN_RE = re.compile(r"<[A-Z][A-Za-z0-9_]*\b")
 _BEAT_MEDIA_KEY_RE = re.compile(r"""mediaAssets\s*\??\.\s*\[\s*['"](?P<id>[^'"]+)['"]\s*\]""")
 _IS_OPENING_RE = re.compile(r"\bisOpeningBeat\b(?:\s*=\s*\{\s*true\s*\})?")
 _CHILD_PROP_RE = re.compile(
@@ -436,13 +437,24 @@ def extract_motion_audit(
         child_choreo: str | None = resolved.get("choreography")
         if not open_tag.endswith("/>"):
             close_m = _STAGE_CLOSE_RE.search(cleaned, end_idx + 1)
-            body_slice = cleaned[end_idx + 1 : close_m.start()] if close_m is not None else ""
-            for cm in _CHILD_PROP_RE.finditer(body_slice):
-                cp, cv = cm.group("prop"), cm.group("val").strip()
-                if cp == "spotlightStyle" and child_spot is None:
-                    child_spot = cv
-                elif cp == "choreography" and child_choreo is None:
-                    child_choreo = cv
+            body_start = end_idx + 1
+            body_end = close_m.start() if close_m is not None else body_start
+            # Scan only child component JSX opening tags so bare JSX text cannot spoof props.
+            for tag_m in _CHILD_TAG_OPEN_RE.finditer(cleaned, body_start, body_end):
+                if mask[tag_m.start()]:
+                    continue
+                child_tag, _ = _scan_jsx_open_tag(cleaned, tag_m.start())
+                tag_start = tag_m.start()
+                for cm in _CHILD_PROP_RE.finditer(child_tag):
+                    if mask[tag_start + cm.start()]:
+                        continue
+                    cp, cv = cm.group("prop"), cm.group("val").strip()
+                    if cv not in _VALID_MOTION_PROPS[cp]:
+                        continue
+                    if cp == "spotlightStyle" and child_spot is None:
+                        child_spot = cv
+                    elif cp == "choreography" and child_choreo is None:
+                        child_choreo = cv
 
         # Identify beat_id from beatMedia prop or fall back to blueprint beat index.
         bm = _BEAT_MEDIA_KEY_RE.search(open_tag)

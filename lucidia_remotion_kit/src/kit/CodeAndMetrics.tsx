@@ -14,7 +14,7 @@ import {
   resolveCascadeEntry,
   resolveMetricRollUp,
 } from "./motionPresets";
-import { AspectProfile, LucidiaPalette } from "./tokens";
+import { AspectProfile, EDITORIAL_LIGHT, LucidiaPalette } from "./tokens";
 
 /** Props for `CodeWindow`. */
 export interface CodeWindowProps {
@@ -70,7 +70,7 @@ function renderHighlightedCodeLine(line: string): React.ReactNode {
 
 /** Dark Monokai code window strictly isolated in LTR with BeatDurationContext highlight auto-advance. */
 export const CodeWindow: React.FC<CodeWindowProps> = ({
-  palette,
+  palette = EDITORIAL_LIGHT,
   aspectProfile,
   codeFontFamily,
   code,
@@ -249,7 +249,7 @@ export interface MetricBarsProps {
 
 /** Animated horizontal bar chart scaled relative to the maximum bar value with metric roll-up. */
 export const MetricBars: React.FC<MetricBarsProps> = ({
-  palette,
+  palette = EDITORIAL_LIGHT,
   aspectProfile,
   bars,
   cueFrames,

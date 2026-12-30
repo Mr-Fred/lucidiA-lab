@@ -414,7 +414,16 @@ def test_style_dispatch_cli_fake_tsx_and_colab_notebook() -> None:
     # CLI wires StyleDispatchRendererAdapter for live runs cleanly.
     parser = lucidia_tool.build_parser()
     parsed = parser.parse_args(
-        ["studio-draft", "brief.json", "--profile", "local_l4_v2", "--style", "REMOTION_MOTION"]
+        [
+            "studio-draft",
+            "brief.json",
+            "--profile",
+            "local_l4_v2",
+            "--style",
+            "REMOTION_MOTION",
+            "--keyframes",
+            "off",
+        ]
     )
     orch = _build_studio_orchestrator(parsed, FakeStorage())  # type: ignore[arg-type]
     assert isinstance(orch._steps._renderer_port, StyleDispatchRendererAdapter)
@@ -745,6 +754,8 @@ def test_remotion_polish_anti_blackout_motion_wav_duration_and_blackdetect(tmp_p
             "studio_dark",
             "--remotion-gl",
             "angle-egl",
+            "--keyframes",
+            "off",
         ]
     )
     orch_off = _build_studio_orchestrator(
@@ -937,3 +948,21 @@ def test_pr49_subprocess_runner_reaps_process_group_on_timeout(tmp_path: Path) -
                 timeout_seconds=0.15,
             )
         )
+
+
+# PR #51 live-E2E ratchet: verify --remotion-gl auto resolves egl on NVIDIA GPU else swangle.
+def test_pr51_resolve_remotion_gl_auto_and_explicit() -> None:
+    """Resolve `auto` to hardware `egl` on NVIDIA Linux GPUs and `swangle` on CPU hosts."""
+    from src.adapters.remotion_renderer_adapter import resolve_remotion_gl
+
+    assert resolve_remotion_gl("auto", egl_gpu_available=True) == "egl"
+    assert resolve_remotion_gl("auto", egl_gpu_available=False) == "swangle"
+    assert resolve_remotion_gl("", egl_gpu_available=True) == "egl"
+    assert resolve_remotion_gl(None, egl_gpu_available=False) == "swangle"
+    assert resolve_remotion_gl("swangle", egl_gpu_available=True) == "swangle"
+    assert resolve_remotion_gl("angle-egl", egl_gpu_available=False) == "angle-egl"
+    with pytest.raises(RenderError, match="Unsupported --remotion-gl"):
+        resolve_remotion_gl("invalid-gl")
+    # Confirm studio-draft defaults --remotion-gl to "auto".
+    parsed = lucidia_tool.build_parser().parse_args(["studio-draft", "brief.json"])
+    assert parsed.remotion_gl == "auto"

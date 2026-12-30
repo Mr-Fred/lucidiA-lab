@@ -30,7 +30,11 @@ from src.adapters.agents.locale_translator import run_locale_translator
 from src.adapters.agents.manim_coder import run_manim_coder
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL
 from src.adapters.sqlite_repository import SqliteRepository
-from src.adapters.studio_cli_runner import _load_verified_brief, build_smoke_brief
+from src.adapters.studio_cli_runner import (
+    _load_verified_brief,
+    build_smoke_brief,
+    resolve_visual_style,
+)
 from src.curation.exceptions import BudgetExceededError, LucidiaError
 from src.curation.locale_policy import resolve_locale_font_profile
 from src.curation.synthesis_brief import SynthesisBrief
@@ -363,7 +367,7 @@ async def run_studio_bench(args: argparse.Namespace, repo: SqliteRepository) -> 
     brief_paths = sorted(Path(args.briefs_dir).glob("*.json"))[: max(1, int(args.limit))]
     # Fall back to deterministic smoke brief when no approved brief JSON files exist locally.
     briefs = [_load_verified_brief(p) for p in brief_paths] or [build_smoke_brief([args.locale])]
-    style = VisualStyle[str(args.style).strip().upper()]
+    style = resolve_visual_style(args.style)
     # Flush the final benchmarked model from VRAM when the standalone CLI exits.
     chat_transport = DefaultStudioChatTransport(
         openai_base_url=getattr(args, "openai_base_url", None)

@@ -6,7 +6,7 @@
 
 import React from "react";
 import { interpolate, useCurrentFrame, useVideoConfig } from "remotion";
-import { CornerBrackets } from "./AmbientBackdrop";
+import { CornerBrackets, GhostCardSkeleton } from "./AmbientBackdrop";
 import { LucideGlyph, LucideIconName } from "./icons";
 import { BeatDurationContext, EnergyTierContext, SplitPaneContext } from "./MediaLayer";
 import {
@@ -17,12 +17,14 @@ import {
   defaultSpotlightForPalette,
   isBracketSpotlight,
   isDarkPalette,
+  isGhostSlot,
   resolveCascadeEntry,
+  resolveGhostSlotStyle,
   resolveIconPopScale,
   resolveProgressiveCardEntry,
   resolveSpotlightProgress,
 } from "./motionPresets";
-import { AspectProfile, LucidiaPalette, ScriptDirection } from "./tokens";
+import { AspectProfile, EDITORIAL_LIGHT, LucidiaPalette, ScriptDirection } from "./tokens";
 
 /** Single node descriptor rendered by `FlowDiagram`. */
 export interface FlowNode {
@@ -45,7 +47,7 @@ export interface FlowDiagramProps {
 
 /** Horizontal (16:9) or vertical (9:16) flow diagram with progressive reveals & live SVG arrows. */
 export const FlowDiagram: React.FC<FlowDiagramProps> = ({
-  palette,
+  palette = EDITORIAL_LIGHT,
   aspectProfile,
   direction,
   nodes,
@@ -165,8 +167,18 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
             ? "scaleX(-1)"
             : undefined;
         const arrowSize = compactSplit ? 30 : 44;
-        // Keep guide connector subtle and gated so connectors never dangle into unrevealed space.
-        const guideOpacity = idx === 0 ? Math.max(0.32, nextProg.opacity) : Math.max(0.18, nextProg.opacity);
+        // Show low-contrast dashed wireframe ghost slots until each node's cue fires.
+        const isGhost = isGhostSlot(idx, activeIdx, prog.opacity);
+        // Keep connectors to unrevealed nodes on faint dashed guide strokes.
+        const nextIsGhost =
+          idx < safeNodes.length - 1 && isGhostSlot(idx + 1, activeIdx, nextProg.opacity);
+        const ghostStyle = resolveGhostSlotStyle(palette, dark);
+        // Render faint dashed guide connectors (0.2) into ghost slots until target node activates.
+        const guideOpacity = nextIsGhost
+          ? 0.2
+          : idx === 0
+            ? Math.max(0.32, nextProg.opacity)
+            : Math.max(0.18, nextProg.opacity);
         const cardOpacity =
           choreography === "focus_dimming_spotlight" && cascade
             ? prog.opacity * (isCurrent ? 1 : 0.72)
@@ -175,6 +187,8 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
         return (
           <React.Fragment key={node.id}>
             <div
+              data-slot-state={isGhost ? "ghost" : "active"}
+              aria-hidden={isGhost ? "true" : undefined}
               style={{
                 position: "relative",
                 flex: stackVertical ? undefined : 1,
@@ -183,80 +197,101 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
                 minHeight: compactSplit ? 84 : isPortrait ? 116 : 168,
                 padding: compactSplit ? "16px 24px" : isPortrait ? "24px 28px" : "28px 24px",
                 borderRadius: 20,
-                backgroundColor: isCurrent && !dark ? "#EFF6FF" : palette.surface,
-                border: `3px solid ${isCurrent ? palette.accent_primary : palette.border}`,
-                boxShadow: isCurrent
-                  ? dark
-                    ? "0 16px 36px rgba(15, 23, 42, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14)"
-                    : "0 14px 32px rgba(37, 99, 235, 0.16)"
-                  : dark
-                    ? "0 8px 22px rgba(2, 6, 23, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
-                    : "0 6px 18px rgba(15, 23, 42, 0.05)",
+                backgroundColor: isGhost
+                  ? ghostStyle.backgroundColor
+                  : isCurrent && !dark
+                    ? "#EFF6FF"
+                    : palette.surface,
+                border: isGhost
+                  ? ghostStyle.border
+                  : `3px solid ${isCurrent ? palette.accent_primary : palette.border}`,
+                boxShadow: isGhost
+                  ? ghostStyle.boxShadow
+                  : isCurrent
+                    ? dark
+                      ? "0 16px 36px rgba(15, 23, 42, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14)"
+                      : "0 14px 32px rgba(37, 99, 235, 0.16)"
+                    : dark
+                      ? "0 8px 22px rgba(2, 6, 23, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+                      : "0 6px 18px rgba(15, 23, 42, 0.05)",
                 display: "flex",
                 flexDirection: stackVertical ? "row" : "column",
                 alignItems: "center",
                 justifyContent: "center",
                 gap: compactSplit ? 14 : 16,
-                opacity: cardOpacity,
-                transform: `translateY(${prog.translateY}px) scale(${prog.scale * (isCurrent ? 1.02 : 1)})`,
-                clipPath: cascade?.clipPath,
-                filter: cascade?.filter,
+                opacity: isGhost ? ghostStyle.opacity : cardOpacity,
+                transform: isGhost
+                  ? "none"
+                  : `translateY(${prog.translateY}px) scale(${prog.scale * (isCurrent ? 1.02 : 1)})`,
+                clipPath: isGhost ? undefined : cascade?.clipPath,
+                filter: isGhost ? undefined : cascade?.filter,
               }}
             >
-              <CornerBrackets
-                active={isCurrent && isBracketSpotlight(resolvedSpotlight)}
-                accent={palette.accent_primary}
-                cueFrame={cue}
-                isDark={dark}
-              />
-              {node.icon ? (
-                <span
-                  style={{
-                    display: "inline-flex",
-                    transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: cue, isActive: isCurrent, energyTier }).toFixed(3)})`,
-                  }}
-                >
-                  <LucideGlyph
-                    name={node.icon}
-                    color={isCurrent ? palette.accent_primary : palette.text_secondary}
-                    size={compactSplit ? 32 : isPortrait ? 38 : 42}
+              {/* Ghost slots render neutral skeleton bars with zero spoiler text. */}
+              {isGhost ? (
+                <GhostCardSkeleton
+                  palette={palette}
+                  compact={compactSplit}
+                  centered={!stackVertical}
+                />
+              ) : (
+                <>
+                  <CornerBrackets
+                    active={isCurrent && isBracketSpotlight(resolvedSpotlight)}
+                    accent={palette.accent_primary}
+                    cueFrame={cue}
+                    isDark={dark}
                   />
-                </span>
-              ) : null}
-              <span
-                style={{
-                  fontSize: compactSplit ? 26 : isPortrait ? 30 : 28,
-                  fontWeight: 700,
-                  textAlign: "center",
-                  color: palette.text_primary,
-                }}
-              >
-                {node.label}
-              </span>
-              {isCurrent ? (
-                <div
-                  aria-hidden="true"
-                  style={{
-                    position: "absolute",
-                    left: 16,
-                    right: 16,
-                    bottom: 6,
-                    height: 4,
-                    borderRadius: 999,
-                    backgroundColor: `${palette.accent_primary}24`,
-                    overflow: "hidden",
-                  }}
-                >
-                  <div
+                  {node.icon ? (
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: cue, isActive: isCurrent, energyTier }).toFixed(3)})`,
+                      }}
+                    >
+                      <LucideGlyph
+                        name={node.icon}
+                        color={isCurrent ? palette.accent_primary : palette.text_secondary}
+                        size={compactSplit ? 32 : isPortrait ? 38 : 42}
+                      />
+                    </span>
+                  ) : null}
+                  <span
                     style={{
-                      width: `${(resolveSpotlightProgress({ frame, startFrame: cue, endFrame: idx < safeNodes.length - 1 ? nextCue : beatDur, isActive: isCurrent }) * 100).toFixed(1)}%`,
-                      height: "100%",
-                      borderRadius: 999,
-                      backgroundColor: palette.accent_primary,
+                      fontSize: compactSplit ? 26 : isPortrait ? 30 : 28,
+                      fontWeight: 700,
+                      textAlign: "center",
+                      color: palette.text_primary,
                     }}
-                  />
-                </div>
-              ) : null}
+                  >
+                    {node.label}
+                  </span>
+                  {isCurrent ? (
+                    <div
+                      aria-hidden="true"
+                      style={{
+                        position: "absolute",
+                        left: 16,
+                        right: 16,
+                        bottom: 6,
+                        height: 4,
+                        borderRadius: 999,
+                        backgroundColor: `${palette.accent_primary}24`,
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${(resolveSpotlightProgress({ frame, startFrame: cue, endFrame: idx < safeNodes.length - 1 ? nextCue : beatDur, isActive: isCurrent }) * 100).toFixed(1)}%`,
+                          height: "100%",
+                          borderRadius: 999,
+                          backgroundColor: palette.accent_primary,
+                        }}
+                      />
+                    </div>
+                  ) : null}
+                </>
+              )}
             </div>
             {hasNextEdge ? (
               <div
@@ -285,6 +320,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
                     stroke={palette.border}
                     strokeWidth={3.5}
                     strokeLinecap="round"
+                    strokeDasharray={nextIsGhost ? "4 4" : undefined}
                   />
                   <path
                     d="M22 10 L31 18 L22 26"

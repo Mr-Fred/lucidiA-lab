@@ -1,8 +1,8 @@
 """Thin Context A & Studio composition root wiring adapters into pipelines.
 
-This is the only module that instantiates concrete adapters; Context A orchestration
-lives in `src/application/`, and Context B (`src.studio.graph` + `studio_cli_runner`)
-is imported lazily inside Studio handlers so Context A stays free of `google-adk`.
+Desktop -> Colab handoff: keep SQLite single-writer on desktop and export immutable
+JSON briefs via `lucidia_tool approve <item_id> --briefs-dir <synced_drive_queue_dir>`.
+Context B (`src.studio.graph` + `studio_cli_runner`) stays lazily imported (`google-adk`-free).
 """
 
 from __future__ import annotations
@@ -16,14 +16,10 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from src.adapters.agy_triage_transport import build_triage_adapter_from_cli
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_ports import FakeBatchTriageLlm
 from src.adapters.ffmpeg_postprod import VALID_MICRO_SFX_KINDS
-from src.adapters.gemini_triage_adapter import (
-    DEFAULT_GEMINI_MODEL,
-    DEFAULT_OLLAMA_MODEL,
-    GeminiBatchTriageAdapter,
-)
 from src.adapters.http_batch_client import HttpBatchClient
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
 from src.adapters.robots_adapter import CachedRobotsGuard
@@ -61,8 +57,8 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     (
         "--remotion-gl",
         {
-            "choices": ("swangle", "angle-egl", "angle", "egl", "swiftshader", "vulkan"),
-            "default": "swangle",
+            "choices": ("auto", "swangle", "angle-egl", "angle", "egl", "swiftshader", "vulkan"),
+            "default": "auto",
         },
     ),
     ("--openai-base-url", {"default": None}),
@@ -76,6 +72,7 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
             "default": "local_l4_v2",
         },
     ),
+    ("--keyframes", {"choices": ("auto", "on", "off"), "default": "auto"}),
     ("--enable-keyframes", {"action": "store_true"}),
     ("--enable-broll", {"action": "store_true"}),
     ("--enable-sfx", {"action": "store_true"}),
@@ -92,7 +89,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--limit", {"type": int, "default": 100}),
         ("--allow-soft-override", {"action": "store_true"}),
         ("--dry-run-llm", {"action": "store_true"}),
-        ("--llm-backend", {"choices": ("gemini", "ollama"), "default": "gemini"}),
+        ("--llm-backend", {"choices": ("auto", "agy", "ollama", "gemini"), "default": "auto"}),
         ("--model", {"default": None}),
         ("--ollama-url", {"default": DEFAULT_OLLAMA_BASE_URL}),
     ],
@@ -108,8 +105,8 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
     ],
     "budget": [("--billing-month", {"default": None})],
     "studio-draft": [
-        ("--style", {"default": "MANIM_TECHNICAL"}),
-        ("--profile", {"default": "hybrid_ultra_v1"}),
+        ("--style", {"default": "REMOTION_MOTION"}),
+        ("--profile", {"default": "auto"}),
         ("--reviews-dir", {"default": "data/reviews"}),
         ("--output-dir", {"default": "data/studio/renders"}),
         ("--session-db", {"default": "data/studio/adk_sessions.db"}),
@@ -136,13 +133,13 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ),
         ("--notes", {"default": ""}),
         ("--skip-unclear", {"action": "store_true"}),
-        ("--profile", {"default": "hybrid_ultra_v1"}),
+        ("--profile", {"default": "auto"}),
         *_STUDIO_COMMON_FLAGS,
     ],
     "studio-smoke": [
-        ("--profile", {"default": "local_ollama_gpu_v1"}),
+        ("--profile", {"default": "auto"}),
         ("--locales", {"default": "en-US"}),
-        ("--style", {"default": "MANIM_TECHNICAL"}),
+        ("--style", {"default": "REMOTION_MOTION"}),
         _ASPECT_FLAG,
         ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         *_STUDIO_COMMON_FLAGS,
@@ -225,59 +222,37 @@ async def _discover(args: argparse.Namespace, repo: SqliteRepository) -> None:
         print(await pipe.run(source_ids=_csv(args.sources) or None))
 
 
-# Execute Stage-0/1 editorial triage across dry-run, Ollama, or Gemini.
+# Execute Stage-0/1 editorial triage across dry-run, agy, Ollama, or Gemini.
 async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
-    """Run Stage-0/1 triage across dry-run, local Ollama, or paid Gemini backends.
+    """Run Stage-0/1 triage across dry-run, agy, local Ollama, or paid Gemini backends.
 
     Args:
         args: Parsed CLI namespace containing triage flags and backend options.
         repo: Active `SqliteRepository` backing items, evaluations, and budget ledger.
     """
     llm: BatchTriageLlmPort
-    guard: MonthlyBudgetGuard | None
     # Propagate explicit --billing-month into the adapter to prevent wall-clock drift.
     billing_month_fn: Callable[[], str] | None = None
     if args.billing_month is not None:
         fixed_month = str(args.billing_month)
 
         def _fixed_billing_month() -> str:
-            """Return the CLI-supplied `YYYY-MM` billing month override.
-
-            Returns:
-                Explicit billing month string from `--billing-month`.
-            """
+            """Return the CLI-supplied `YYYY-MM` billing month override."""
             return fixed_month
 
         billing_month_fn = _fixed_billing_month
 
-    # Route triage backend by --dry-run-llm, --llm-backend=ollama, or paid Gemini.
+    # Short-circuit --dry-run-llm before probing any backend; else resolve auto/explicit.
     if args.dry_run_llm:
         llm, guard, model, rec_fb = FakeBatchTriageLlm(), None, "dry-run-fake-llm", False
-    elif args.llm_backend == "ollama":
-        model = (args.model or DEFAULT_OLLAMA_MODEL).strip()
-        llm = GeminiBatchTriageAdapter(
-            transport=OllamaJsonTransport(base_url=args.ollama_url),
-            storage=repo,
-            budget_guard=None,
-            model_name=model,
-            billing_month_fn=billing_month_fn,
-            provider_name="ollama",
-            zero_cost_local=True,
-        )
-        guard, rec_fb = None, False
     else:
-        model = (args.model or DEFAULT_GEMINI_MODEL).strip()
-        guard = MonthlyBudgetGuard(repo)
-        llm = GeminiBatchTriageAdapter(
-            storage=repo,
-            budget_guard=guard,
-            model_name=model,
+        llm, guard, model, rec_fb = await build_triage_adapter_from_cli(
+            args,
+            repo,
             billing_month_fn=billing_month_fn,
-            provider_name="gemini",
-            zero_cost_local=False,
-            allow_soft_override=bool(args.allow_soft_override),
+            budget_guard_factory=MonthlyBudgetGuard,
+            ollama_transport_cls=OllamaJsonTransport,
         )
-        rec_fb = True
     pipe = CurationPipeline(
         storage=repo, llm=llm, budget_guard=guard, model_name=model, record_fallback_cost=rec_fb
     )

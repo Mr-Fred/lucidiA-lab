@@ -1146,10 +1146,12 @@ def test_cli_parser_triage_llm_backend_defaults_and_overrides() -> None:
     """Verify `build_parser()` defaults and overrides for LLM backend flags."""
     import lucidia_tool
 
-    # Default CLI flags must keep paid Gemini Flash active and point Ollama at loopback.
+    # Default CLI flags auto-resolve backend (agy->ollama->gemini) and loopback Ollama.
     parser = lucidia_tool.build_parser()
     defaults = parser.parse_args(["triage"])
-    assert defaults.llm_backend == "gemini"
+    assert defaults.llm_backend == "auto"
+    agy_explicit = parser.parse_args(["triage", "--llm-backend", "agy"])
+    assert agy_explicit.llm_backend == "agy"
     assert defaults.model is None
     assert defaults.ollama_url == "http://127.0.0.1:11434"
 
@@ -1259,7 +1261,7 @@ def test_cli_triage_wiring_gemini_default_ollama_zero_cost_and_dry_run(
             _seed_fetched(db, src, ["item-a"], ts)
         return path
 
-    # 1. Default Gemini backend must wire gemini-3.8-flash and record paid ledger spend.
+    # 1. Explicit Gemini backend must wire gemini-3.8-flash and record paid ledger spend.
     gemini_db = _seed_db("gemini.db")
     gemini_models: list[str] = []
 
@@ -1289,7 +1291,15 @@ def test_cli_triage_wiring_gemini_default_ollama_zero_cost_and_dry_run(
     assert (
         asyncio.run(
             lucidia_tool.run_async_cli(
-                ["triage", "--db", str(gemini_db), "--billing-month", ts[:7]]
+                [
+                    "triage",
+                    "--llm-backend",
+                    "gemini",
+                    "--db",
+                    str(gemini_db),
+                    "--billing-month",
+                    ts[:7],
+                ]
             )
         )
         == 0

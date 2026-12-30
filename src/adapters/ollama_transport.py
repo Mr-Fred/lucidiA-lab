@@ -19,15 +19,21 @@ DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 # Only loopback addresses are permitted; prevents SSRF to LAN or cloud metadata hosts.
 _ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
-# Expose only the default loopback URL and transport adapter class.
-__all__ = ["DEFAULT_OLLAMA_BASE_URL", "OllamaJsonTransport"]
+# Explicit alphabetically sorted exports required by Ruff RUF022.
+__all__ = [
+    "DEFAULT_OLLAMA_BASE_URL",
+    "OllamaJsonTransport",
+    "probe_ollama_health",
+    "validate_loopback_base_url",
+]
 
 
-def _validate_loopback_base_url(base_url: str) -> str:
+def validate_loopback_base_url(base_url: str, *, label: str = "Ollama") -> str:
     """Validate that `base_url` is a clean HTTP loopback origin and strip trailing slash.
 
     Args:
-        base_url: Candidate Ollama base URL supplied by CLI or caller.
+        base_url: Candidate loopback base URL supplied by CLI or caller.
+        label: Human-readable service name included in validation errors.
 
     Returns:
         Normalized base URL string without a trailing `/`.
@@ -42,7 +48,7 @@ def _validate_loopback_base_url(base_url: str) -> str:
     try:
         _ = parsed.port
     except ValueError as err:
-        raise UrlPolicyError(f"Invalid Ollama port in URL {base_url!r}: {err}") from err
+        raise UrlPolicyError(f"Invalid {label} port in URL {base_url!r}: {err}") from err
     # Reject empty/malformed userinfo (`http://@localhost`), query (`?`), or fragment (`#`).
     has_userinfo = bool(parsed.username or parsed.password or "@" in parsed.netloc)
     has_extra_parts = bool(
@@ -57,10 +63,55 @@ def _validate_loopback_base_url(base_url: str) -> str:
         or has_extra_parts
     ):
         raise UrlPolicyError(
-            f"Ollama base_url must be a clean http:// loopback origin, got {base_url!r}."
+            f"{label} base_url must be a clean http:// loopback origin, got {base_url!r}."
         )
-    # Strip any single trailing root slash so callers can append `/api/chat` cleanly.
+    # Strip any single trailing root slash so callers can append API routes cleanly.
     return cleaned.rstrip("/")
+
+
+# Backward-compatible private alias used by existing hermetic tests.
+_validate_loopback_base_url = validate_loopback_base_url
+
+
+async def probe_ollama_health(
+    base_url: str = DEFAULT_OLLAMA_BASE_URL,
+    *,
+    timeout_seconds: float = 1.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> bool:
+    """Probe a local loopback Ollama daemon via `GET /api/tags` (`timeout=1.0s`).
+
+    Args:
+        base_url: Loopback HTTP origin for the local Ollama daemon.
+        timeout_seconds: Positive finite request timeout in seconds.
+        transport: Optional `httpx.AsyncBaseTransport` override for hermetic testing.
+
+    Returns:
+        True when `/api/tags` responds with HTTP 200, else False on network/non-200 failure.
+
+    Raises:
+        UrlPolicyError: Fail-closed when `base_url` is non-loopback or malformed.
+        ValueError: If `timeout_seconds` is boolean, non-finite, or `<= 0.0`.
+    """
+    # Validate loopback policy before opening any HTTP client; never swallow SSRF errors.
+    origin = validate_loopback_base_url(base_url, label="Ollama")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0.0
+    ):
+        raise ValueError("timeout_seconds must be finite and > 0.0.")
+    try:
+        # Disable redirects to guarantee probes never bounce off loopback.
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=timeout_seconds,
+            follow_redirects=False,
+        ) as client:
+            resp = await client.get(f"{origin}/api/tags")
+            return resp.status_code == 200
+    except (httpx.HTTPError, OSError, TimeoutError):
+        return False
 
 
 class OllamaJsonTransport:
@@ -84,7 +135,7 @@ class OllamaJsonTransport:
             UrlPolicyError: If `base_url` violates strict HTTP loopback rules.
             ValueError: If `timeout_seconds` is non-finite, boolean, or `<= 0.0`.
         """
-        self._base_url = _validate_loopback_base_url(base_url)
+        self._base_url = validate_loopback_base_url(base_url, label="Ollama")
         # Reject booleans (int subclass) and NaN/Inf/non-positive timeouts up front.
         if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds):
             raise ValueError("timeout_seconds must be finite and > 0.0.")

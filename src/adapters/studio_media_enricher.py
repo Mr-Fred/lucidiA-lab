@@ -8,16 +8,15 @@ renders via sandboxed FFmpeg.
 
 from __future__ import annotations
 
+import argparse
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
-from src.adapters._enriching_renderer_adapter import (
-    EnrichingRendererAdapter,
-    build_enriching_renderer_from_cli,
-)
+from src.adapters._enriching_renderer_adapter import EnrichingRendererAdapter
 from src.adapters._media_enrichment_planner import (
     MediaEnrichmentConfig,
     MediaEnrichmentPlan,
@@ -30,6 +29,7 @@ from src.adapters.ffmpeg_broll_compositor import (
 )
 from src.adapters.ffmpeg_postprod import AudioPostProdConfig, PostProdRunner, postprocess_audio
 from src.adapters.manim_renderer_adapter import DefaultSubprocessRunner, build_scrubbed_env
+from src.adapters.media_worker_http_adapter import probe_media_worker_health
 from src.ports.media_worker_port import (
     MediaOverlayCue,
     SfxAssetResult,
@@ -44,8 +44,13 @@ from src.ports.media_worker_profiles import (
     MediaWorkerEndpointSpec,
     get_media_worker_profile,
 )
-from src.ports.studio_port import ArtifactRef, ArtifactStorePort
-from src.studio.exceptions import RenderError
+from src.ports.studio_port import (
+    ArtifactRef,
+    ArtifactStorePort,
+    RendererPort,
+    StudioBudgetGuardPort,
+)
+from src.studio.exceptions import RenderError, StudioError
 from src.studio.models import AlignmentTrack, AspectProfile, SceneBlueprint
 
 _logger = logging.getLogger(__name__)
@@ -573,6 +578,174 @@ class StudioMediaEnricher:
         return replace(prep, composited_video_path=current_path)
 
 
+# Resolve `--keyframes auto|on|off` alongside deprecated `--enable-keyframes` alias.
+def resolve_keyframes_flag(args: argparse.Namespace) -> Literal["auto", "on", "off"]:
+    """Resolve effective keyframes mode from `--keyframes` and deprecated `--enable-keyframes`.
+
+    Args:
+        args: Parsed CLI namespace (or legacy test namespace without `keyframes`).
+
+    Returns:
+        Canonical mode token: `"auto"`, `"on"`, or `"off"`.
+
+    Raises:
+        StudioError: If `--enable-keyframes` conflicts with `--keyframes off` or value is invalid.
+    """
+    raw_kf = getattr(args, "keyframes", None)
+    legacy_on = bool(getattr(args, "enable_keyframes", False))
+    # Preserve legacy SimpleNamespace callers that only populate `enable_keyframes`.
+    if raw_kf is None:
+        return "on" if legacy_on else "off"
+    mode = str(raw_kf).strip().lower()
+    if mode not in {"auto", "on", "off"}:
+        raise StudioError(f"Unsupported --keyframes value: {raw_kf!r}; expected auto, on, or off.")
+    if legacy_on and mode == "off":
+        raise StudioError("Cannot combine deprecated --enable-keyframes with --keyframes off.")
+    if legacy_on:
+        return "on"
+    return cast(Literal["auto", "on", "off"], mode)
+
+
+# Wrap CLI-constructed RendererPort when keyframes (auto/on), B-roll, or SFX are active.
+def build_enriching_renderer_from_cli(
+    args: argparse.Namespace,
+    inner: RendererPort,
+    *,
+    dry_run: bool,
+    artifact_store: ArtifactStorePort | None = None,
+    base_postprod_config: AudioPostProdConfig | None = None,
+    storage: Any | None = None,
+    budget_guard: StudioBudgetGuardPort | None = None,
+    billing_month_fn: Callable[[], str] | None = None,
+    allow_soft_override: bool = False,
+    palette_mood: Literal["editorial_light", "studio_dark"] = "editorial_light",
+    pre_enrichment_hook: Callable[[], Awaitable[None]] | None = None,
+    health_probe: Callable[[str], bool] | None = None,
+) -> RendererPort:
+    """Optionally decorate `inner` with `EnrichingRendererAdapter` from CLI flags.
+
+    Args:
+        args: Parsed CLI namespace carrying Track B flags (`--keyframes`, `--enable-*`).
+        inner: Base `RendererPort` returned unchanged when all enrichment flags are inactive.
+        dry_run: When True, skips network probes and binds hermetic fakes when active.
+        artifact_store: Optional `ArtifactStorePort` persisting `media/*` blobs.
+        base_postprod_config: Optional existing audio post-production config.
+        storage: Optional `StoragePort` for HTTP adapter budget ledger logging.
+        budget_guard: Optional `StudioBudgetGuardPort` enforcing monthly caps.
+        billing_month_fn: Optional callable returning active `YYYY-MM` period.
+        allow_soft_override: Whether paid requests may exceed the soft USD stop.
+        palette_mood: Active visual palette forwarded to the media planner.
+        pre_enrichment_hook: Optional async hook unloading LLM VRAM before diffusion.
+        health_probe: Optional loopback health probe callback override for tests.
+
+    Returns:
+        Original `inner` when all modalities are off, else wrapped `EnrichingRendererAdapter`.
+
+    Raises:
+        StudioError: If `--keyframes=on` requires an unreachable local worker or flags conflict.
+        UrlPolicyError: Fail-closed if `--media-worker-url` violates loopback SSRF policy on probe.
+    """
+    kf_mode = resolve_keyframes_flag(args)
+    enable_br = bool(getattr(args, "enable_broll", False))
+    enable_sfx = bool(getattr(args, "enable_sfx", False))
+    profile_id = str(getattr(args, "media_worker_profile", "local_l4_v2") or "local_l4_v2")
+    raw_url = getattr(args, "media_worker_url", None)
+    url_override = str(raw_url).strip() if raw_url else None
+
+    enable_kf = False
+    if kf_mode == "on":
+        enable_kf = True
+        if not dry_run:
+            profile = get_media_worker_profile(profile_id)
+            if profile.image_endpoint.zero_cost_local:
+                target = url_override or profile.image_endpoint.base_url
+                probe = health_probe or (
+                    lambda u: probe_media_worker_health(u, timeout_seconds=1.5)
+                )
+                if not probe(target):
+                    raise StudioError(
+                        f"Media worker unreachable at {target}; --keyframes=on requires a "
+                        "running local media worker."
+                    )
+    elif kf_mode == "auto" and not dry_run:
+        # Auto-probe strictly for local zero-cost profiles; never auto-enable paid cloud APIs.
+        profile = get_media_worker_profile(profile_id)
+        if profile.image_endpoint.zero_cost_local:
+            target = url_override or profile.image_endpoint.base_url
+            probe = health_probe or (lambda u: probe_media_worker_health(u, timeout_seconds=1.5))
+            if probe(target):
+                enable_kf = True
+            else:
+                _logger.info(
+                    "Media worker unreachable at %s; --keyframes=auto falling back to "
+                    "procedural visuals.",
+                    target,
+                )
+
+    # Return inner untouched only when keyframes, B-roll, and SFX are all inactive.
+    if not (enable_kf or enable_br or enable_sfx):
+        return inner
+    cfg = MediaEnrichmentConfig(
+        enabled=True,
+        worker_profile_id=profile_id,
+        enable_keyframes=enable_kf,
+        enable_broll=enable_br,
+        enable_sfx=enable_sfx,
+        palette_mood=palette_mood,
+        worker_base_url_override=url_override,
+    )
+    if dry_run:
+        # Use hermetic fakes with zero sockets or FFmpeg during dry-run smoke checks.
+        from src.adapters.fakes.fake_media_worker_ports import (
+            FakeSfxGeneratorPort,
+            FakeVideoGeneratorPort,
+            FakeVisualAssetPort,
+        )
+
+        enricher = StudioMediaEnricher(
+            cfg,
+            visual_port=FakeVisualAssetPort(),
+            video_port=FakeVideoGeneratorPort(),
+            sfx_port=FakeSfxGeneratorPort(),
+            artifact_store=artifact_store,
+        )
+        return EnrichingRendererAdapter(
+            inner=inner,
+            enricher=enricher,
+            base_postprod_config=base_postprod_config,
+            skip_compositing_on_dry_run=True,
+            pre_enrichment_hook=pre_enrichment_hook,
+        )
+    # Bind one pooled SSRF/budget-guarded HTTP client closed via `aclose()`.
+    from src.adapters.media_worker_http_adapter import (
+        HttpSfxGeneratorAdapter,
+        HttpVideoGeneratorAdapter,
+        HttpVisualAssetAdapter,
+        MediaWorkerHttpClient,
+    )
+
+    client = MediaWorkerHttpClient(
+        storage=storage,
+        budget_guard=budget_guard,
+        billing_month_fn=billing_month_fn,
+        allow_soft_override=allow_soft_override,
+    )
+    enricher = StudioMediaEnricher(
+        cfg,
+        visual_port=HttpVisualAssetAdapter(client),
+        video_port=HttpVideoGeneratorAdapter(client),
+        sfx_port=HttpSfxGeneratorAdapter(client),
+        artifact_store=artifact_store,
+        http_client=client,
+    )
+    return EnrichingRendererAdapter(
+        inner=inner,
+        enricher=enricher,
+        base_postprod_config=base_postprod_config,
+        pre_enrichment_hook=pre_enrichment_hook,
+    )
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "EnrichingRendererAdapter",
@@ -583,4 +756,6 @@ __all__ = [
     "StudioMediaEnricher",
     "build_enriching_renderer_from_cli",
     "plan_media_enrichment",
+    "probe_media_worker_health",
+    "resolve_keyframes_flag",
 ]

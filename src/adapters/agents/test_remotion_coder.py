@@ -1386,3 +1386,158 @@ def test_pr49_motion_audit_spread_resolution_and_anti_monotony_lint() -> None:
     # (e) Negative control: 2-beat uniform scene is NOT rejected by anti-monotony.
     two_beat_src = _mk_scene(uniform_shell, ["{...shell}"] * 2)
     assert lint_remotion_motion(two_beat_src).issues == ()
+
+
+# PR #51 Pillar C: Choreography anti-monotony, spoof guard, and 9:16 hook budget.
+def test_pr51_choreography_lint_spoof_guard_and_shorts_hook_budget() -> None:
+    """Verify >=3-beat choreography anti-monotony, string/comment spoof defense, and hook budget."""
+    from pathlib import Path
+
+    from src.adapters.agents.remotion_coder.motion_audit import extract_motion_audit
+    from src.adapters.agents.remotion_coder.motion_lint import lint_remotion_motion
+
+    def _scene_with_child(child_jsx: str, beats: int = 3) -> str:
+        cams = ["depth_zoom_push", "whip_slide_transition", "spatial_pan_left"]
+        atmos = ["editorial_paper_grain", "radial_spotlight_sweep", "editorial_paper_grain"]
+        seqs = [
+            (
+                f"      <Sequence from={{b{i + 1}.from}} "
+                f"durationInFrames={{b{i + 1}.durationInFrames}}>\n"
+                f'        <StageFrame cameraMove="{cams[i % 3]}" atmosphere="{atmos[i % 3]}" '
+                f"beatDurationInFrames={{b{i + 1}.durationInFrames}}>\n"
+                f"          {child_jsx}\n"
+                f"        </StageFrame>\n"
+                f"      </Sequence>"
+            )
+            for i in range(beats)
+        ]
+        wins = "\n".join(f"  const b{i + 1} = clock.beatWindow('b{i + 1}');" for i in range(beats))
+        return (
+            "import React from 'react';\n"
+            "import { Sequence, useCurrentFrame } from 'remotion';\n"
+            "import { CodeWindow, FeatureGrid, StageFrame, createBeatClock, createStringLookup, "
+            "resolvePalette } from './kit';\n"
+            "import type { SceneInputProps } from './kit';\n"
+            "export const GeneratedScene: React.FC<SceneInputProps> = (props) => {\n"
+            "  const frame = useCurrentFrame();\n"
+            "  const palette = resolvePalette(props.palette);\n"
+            "  const clock = createBeatClock(props.alignment, props.fps);\n"
+            "  const t = createStringLookup(props.strings);\n"
+            f"{wins}\n"
+            "  return (<>\n" + "\n".join(seqs) + "\n  </>);\n"
+            "};\n"
+        )
+
+    # 1. >=3-beat scene with 0 named choreography presets must fail anti-monotony with valid hints.
+    no_choreo = _scene_with_child(
+        "<FeatureGrid palette={palette} aspectProfile={props.aspectProfile} "
+        "cards={[{ title: t('k1') }]} />"
+    )
+    res_no = lint_remotion_motion(no_choreo)
+    assert any("0 named choreography presets; require >= 1" in i for i in res_no.issues)
+    hints = " ".join(res_no.fix_hints)
+    assert "packet_pulse_flow" in hints and "focus_dimming_spotlight" in hints
+    assert "staggered_spring_cascade" in hints
+
+    # 2. String literal or comment spoofing must NOT satisfy distinct_choreographies >= 1.
+    spoof_str = _scene_with_child(
+        "<CodeWindow palette={palette} aspectProfile={props.aspectProfile} "
+        'codeFontFamily={props.codeFontFamily} title={t("k1")} '
+        """code={'choreography="packet_pulse_flow"'} />"""
+    )
+    assert extract_motion_audit(spoof_str).distinct_choreographies == 0
+    assert any("0 named choreography presets" in i for i in lint_remotion_motion(spoof_str).issues)
+
+    spoof_cmt = _scene_with_child(
+        '/* choreography="packet_pulse_flow" */\n'
+        "          <FeatureGrid palette={palette} aspectProfile={props.aspectProfile} "
+        "cards={[{ title: t('k1') }]} />"
+    )
+    assert extract_motion_audit(spoof_cmt).distinct_choreographies == 0
+    assert any("0 named choreography presets" in i for i in lint_remotion_motion(spoof_cmt).issues)
+
+    # Bare JSX text inside lowercase tags must also never spoof distinct_choreographies.
+    spoof_txt = _scene_with_child('<span>choreography="packet_pulse_flow"</span>')
+    assert extract_motion_audit(spoof_txt).distinct_choreographies == 0
+    assert any("0 named choreography presets" in i for i in lint_remotion_motion(spoof_txt).issues)
+
+    # 3. Real choreography prop passes cleanly, and <=2-beat scenes stay exempt.
+    ok_scene = _scene_with_child(
+        "<FeatureGrid palette={palette} aspectProfile={props.aspectProfile} "
+        'choreography="packet_pulse_flow" cards={[{ title: t("k1") }]} />'
+    )
+    assert extract_motion_audit(ok_scene).distinct_choreographies == 1
+    assert lint_remotion_motion(ok_scene).issues == ()
+
+    two_beat_no_choreo = _scene_with_child(
+        "<FeatureGrid palette={palette} aspectProfile={props.aspectProfile} "
+        "cards={[{ title: t('k1') }]} />",
+        beats=2,
+    )
+    assert lint_remotion_motion(two_beat_no_choreo).issues == ()
+
+    # 4. Verify C1 9:16 Shorts hook budget guidance across both planner/translator prompts.
+    agents_root = Path("src/adapters/agents")
+    bp_prompt = (agents_root / "blueprint_architect" / "prompt.md").read_text(encoding="utf-8")
+    lt_prompt = (agents_root / "locale_translator" / "prompt.md").read_text(encoding="utf-8")
+    rc_prompt = (agents_root / "remotion_coder" / "prompt.md").read_text(encoding="utf-8")
+    assert "4.5-6.5s" in bp_prompt and "<= 18" in bp_prompt
+    assert "<= 18" in lt_prompt and "b1_intro_hook" in lt_prompt
+    assert "choreography" in rc_prompt and "packet_pulse_flow" in rc_prompt
+    # Exercise real 9:16 SceneBlueprint + LocalizedScriptPack fixture for hook budget.
+    bp_916, pack_916, _ = _make_scene_fixtures(
+        aspect=AspectProfile.PORTRAIT_9X16,
+        visual_style=VisualStyle.REMOTION_MOTION,
+    )
+    first_beat = bp_916.beats[0]
+    hook_narration = pack_916.narration_beats[first_beat.beat_id]
+    assert bp_916.aspect_profile is AspectProfile.PORTRAIT_9X16
+    assert 1 <= len(hook_narration.split()) <= 18
+
+
+# PR #51 live-E2E ratchet: verify 9:16 Shorts b1_intro_hook enforces <= 15 spoken words.
+def test_pr51_shorts_intro_hook_spoken_word_cap() -> None:
+    """Reject >15 hyphen-split spoken words on 9:16 b1_intro_hook while keeping 16:9 exempt."""
+    from src.adapters.agents.locale_translator.schemas import (
+        TranslationSubmission,
+        verify_submission,
+    )
+
+    bp_916, pack_916, _ = _make_scene_fixtures(
+        aspect=AspectProfile.PORTRAIT_9X16,
+        visual_style=VisualStyle.REMOTION_MOTION,
+    )
+    bp_169, _, _ = _make_scene_fixtures(
+        aspect=AspectProfile.LANDSCAPE_16X9,
+        visual_style=VisualStyle.REMOTION_MOTION,
+    )
+    long_hook = (
+        "Meet view-transitions-mock, a spec-compliant polyfill that brings "
+        "view transitions to every browser without feature checks."
+    )
+    short_hook = (
+        "Meet view-transitions-mock: spec-compliant view transitions without feature checks."
+    )
+    base_strings = dict(pack_916.strings)
+    base_beats = dict(pack_916.narration_beats)
+    sub_long = TranslationSubmission(
+        strings=base_strings,
+        narration_beats={**base_beats, "b1_intro_hook": long_hook},
+        title=pack_916.title,
+        description=pack_916.description,
+    )
+    issues_916, hints_916 = verify_submission(sub_long, bp_916, {})
+    assert any("15 spoken words" in iss for iss in issues_916)
+    assert any("10-14" in h for h in hints_916)
+    # 16:9 explainers remain exempt from the tight 9:16 Shorts hook cap.
+    issues_169, _ = verify_submission(sub_long, bp_169, {})
+    assert not any("15 spoken words" in iss for iss in issues_169)
+    # Crisp <= 15 hyphen-split spoken-word hook passes cleanly on 9:16.
+    sub_short = TranslationSubmission(
+        strings=base_strings,
+        narration_beats={**base_beats, "b1_intro_hook": short_hook},
+        title=pack_916.title,
+        description=pack_916.description,
+    )
+    issues_ok, _ = verify_submission(sub_short, bp_916, {})
+    assert issues_ok == []

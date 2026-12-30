@@ -43,6 +43,7 @@ from src.adapters.manim_renderer_adapter import ManimRendererAdapter
 from src.adapters.remotion_renderer_adapter import (
     RemotionRendererAdapter,
     StyleDispatchRendererAdapter,
+    resolve_remotion_gl,
 )
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
@@ -66,6 +67,59 @@ from src.studio.model_routing import (
 from src.studio.models import AlignmentTrack, AspectProfile, VisualStyle, WordTiming
 
 _logger = logging.getLogger(__name__)
+
+
+# Resolve `--profile auto` to $0.00 `hybrid_agy_v1` when `agy` exists else `local_ollama_gpu_v1`.
+def resolve_studio_profile(requested: str | None, *, agy_available: bool | None = None) -> str:
+    """Resolve Studio CLI `--profile` default (`auto`) or return explicit profile verbatim.
+
+    Args:
+        requested: Raw `--profile` CLI value (`"auto"`, blank, or explicit profile ID).
+        agy_available: Optional bool override for hermetic testing (probes `resolve_agy_bin()`
+            when `None`).
+
+    Returns:
+        Concrete `ModelRoutingProfile` identifier ready for `get_model_routing_profile()`.
+    """
+    cleaned = str(requested or "").strip()
+    if not cleaned or cleaned.lower() == "auto":
+        if agy_available is None:
+            try:
+                resolve_agy_bin()
+                agy_ok = True
+            except AgyCliUnavailableError:
+                agy_ok = False
+        else:
+            agy_ok = agy_available
+        resolved = "hybrid_agy_v1" if agy_ok else "local_ollama_gpu_v1"
+        _logger.info("Studio --profile=auto resolved to %s", resolved)
+        return resolved
+    return cleaned
+
+
+# Resolve CLI `--style` string (including `REMOTION_EDITORIAL` alias) to `VisualStyle`.
+def resolve_visual_style(raw: str | None) -> VisualStyle:
+    """Normalize `--style` CLI value into a canonical `VisualStyle` enum member.
+
+    Args:
+        raw: Raw `--style` CLI token (`REMOTION_MOTION`, `REMOTION_EDITORIAL`,
+            `MANIM_TECHNICAL`, or `CANVAS_THEATER`).
+
+    Returns:
+        Matching canonical `VisualStyle` enum member.
+
+    Raises:
+        StudioError: If `raw` is blank or not a supported visual style name/alias.
+    """
+    cleaned = str(raw or "").strip().upper()
+    # Accept REMOTION_EDITORIAL as a friendly CLI alias for canonical REMOTION_MOTION.
+    if cleaned == "REMOTION_EDITORIAL":
+        return VisualStyle.REMOTION_MOTION
+    try:
+        return VisualStyle[cleaned]
+    except KeyError as err:
+        valid = ", ".join([*(m.name for m in VisualStyle), "REMOTION_EDITORIAL"])
+        raise StudioError(f"Unsupported --style value {raw!r}; expected one of: {valid}.") from err
 
 
 # Normalize optional CLI `--aspect` flag into an `AspectProfile` override or `None` (`auto`).
@@ -302,7 +356,7 @@ def _build_studio_orchestrator(
         ) from err
 
     month_fn = _fixed_month_fn(args.billing_month)
-    routing = get_model_routing_profile(args.profile)
+    routing = get_model_routing_profile(resolve_studio_profile(args.profile))
     # Return fake ports in dry-run mode so offline smoke runs touch zero APIs.
     if args.dry_run_studio:
         dry_store = artifact_store or FakeArtifactStorePort()
@@ -371,7 +425,7 @@ def _build_studio_orchestrator(
     palette_mood: Literal["editorial_light", "studio_dark"] = (
         "studio_dark" if raw_palette == "studio_dark" else "editorial_light"
     )
-    remotion_gl = str(getattr(args, "remotion_gl", None) or "swangle").strip()
+    remotion_gl = resolve_remotion_gl(getattr(args, "remotion_gl", None))
     delivery_cfg = VideoDeliveryConfig(
         burn_captions=bool(getattr(args, "burn_captions", False)),
         encoding_profile=getattr(args, "encoding_profile", "standard") or "standard",
@@ -506,9 +560,9 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
         return
     # Open ADK SQLite session storage on local disk and launch Stage A draft.
     if not args.dry_run_studio:
-        check_agy_cli_preflight(get_model_routing_profile(args.profile))
+        check_agy_cli_preflight(get_model_routing_profile(resolve_studio_profile(args.profile)))
     brief = _load_verified_brief(Path(args.brief_json))
-    style = VisualStyle[args.style.strip().upper()]
+    style = resolve_visual_style(args.style)
     svc = _open_session_service(args.session_db)
     chat_transport = _make_chat_transport(args)
     audio_root = str(Path(args.output_dir).resolve().parent / "audio")
@@ -583,7 +637,7 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
         response = {"answer": args.notes, "skip_unclear_items": bool(args.skip_unclear)}
 
     if not args.dry_run_studio:
-        check_agy_cli_preflight(get_model_routing_profile(args.profile))
+        check_agy_cli_preflight(get_model_routing_profile(resolve_studio_profile(args.profile)))
     chat_transport = _make_chat_transport(args)
     audio_root = str(Path(args.session_db).resolve().parent / "audio")
     orch = _build_studio_orchestrator(
@@ -678,7 +732,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
         StudioError: If any locale is non-approved or rendered artifacts are missing.
     """
     raw_locs = [tok.strip() for tok in str(args.locales).split(",") if tok.strip()]
-    style = VisualStyle[args.style.strip().upper()]
+    style = resolve_visual_style(args.style)
     # Keep temporary smoke session DB, WAV audio, and Manim MP4s off repo workspace.
     with tempfile.TemporaryDirectory(prefix="lucidia_studio_smoke_") as tmp_str:
         tmp = Path(tmp_str)
@@ -692,7 +746,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
         )
         # Share one transport across draft & resume orchestrators so model transitions flush VRAM.
         if not args.dry_run_studio:
-            check_agy_cli_preflight(get_model_routing_profile(args.profile))
+            check_agy_cli_preflight(get_model_routing_profile(resolve_studio_profile(args.profile)))
         chat_transport = _make_chat_transport(args)
         draft_orch: Any = None
         resume_orch: Any = None
@@ -764,6 +818,8 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
 __all__ = [
     "build_smoke_brief",
     "check_agy_cli_preflight",
+    "resolve_studio_profile",
+    "resolve_visual_style",
     "run_studio_draft",
     "run_studio_resume",
     "run_studio_smoke",

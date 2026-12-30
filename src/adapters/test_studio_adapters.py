@@ -205,6 +205,10 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_ORIG_SOCKET, "connect", _guarded_connect)
     monkeypatch.setattr(socket, "getaddrinfo", _forbid_net)
     monkeypatch.setattr(socket, "create_connection", _forbid_net)
+    # Keep --keyframes=auto offline/hermetic across Studio CLI wiring tests.
+    from src.adapters import studio_media_enricher as _sme
+
+    monkeypatch.setattr(_sme, "probe_media_worker_health", lambda *_a, **_kw: False)
 
 
 # Build checksum-verified SynthesisBrief test fixture targeting fr-FR and en-US.
@@ -3036,6 +3040,7 @@ def test_pr48_agy_preflight_banner_and_non_agy_noop(
     # 2. hybrid_agy_v1 probes `--version` with shell=False and logs clean model bindings.
     fake_bin = tmp_path / "agy"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
     with caplog.at_level(logging.INFO):
         info = check_agy_cli_preflight(
             get_model_routing_profile("hybrid_agy_v1"), agy_bin=str(fake_bin), run_cmd=_trap_run
@@ -3112,3 +3117,65 @@ def test_pr49_tts_phonetic_normalization_and_negative_controls() -> None:
     assert compose_beat_texts(pack_override)[0][1].startswith(
         "G-L-M five dot three runs on 2 times PP8"
     )
+
+
+# Verify PR #51 zero-flag $0.00 Studio defaults, profile auto-resolution, and style aliases.
+def test_pr51_studio_defaults_profile_auto_and_style_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirm CLI defaults use auto/$0.00 profiles, REMOTION_MOTION, and safe quality toggles."""
+    import lucidia_tool
+    from src.adapters.studio_cli_runner import resolve_studio_profile, resolve_visual_style
+
+    parser = lucidia_tool.build_parser()
+    # Check zero-flag studio-draft defaults across profile, style, palette, and opt-in toggles.
+    draft = parser.parse_args(["studio-draft", "brief.json"])
+    assert draft.profile == "auto"
+    assert draft.style == "REMOTION_MOTION"
+    assert draft.palette == "editorial_light"
+    assert draft.enable_broll is False
+    assert draft.enable_sfx is False
+    assert draft.burn_captions is False
+    assert draft.bgm_path is None
+
+    # Check zero-flag studio-resume and studio-smoke defaults match $0.00 auto profile rules.
+    resume = parser.parse_args(["studio-resume", "--session-id", "s1", "--interrupt-id", "i1"])
+    assert resume.profile == "auto"
+    smoke = parser.parse_args(["studio-smoke"])
+    assert smoke.profile == "auto"
+    assert smoke.style == "REMOTION_MOTION"
+    assert smoke.palette == "editorial_light"
+    # studio-bench remains on local Ollama + Manim defaults (zero paid Gemini default).
+    bench = parser.parse_args(["studio-bench", "--models", "gemma4:12b"])
+    assert bench.profile == "local_ollama_gpu_v1"
+    assert bench.style == "MANIM_TECHNICAL"
+
+    # Pure resolve_studio_profile resolves auto -> hybrid_agy_v1 or local_ollama_gpu_v1.
+    assert resolve_studio_profile("auto", agy_available=True) == "hybrid_agy_v1"
+    assert resolve_studio_profile("auto", agy_available=False) == "local_ollama_gpu_v1"
+    assert resolve_studio_profile("", agy_available=False) == "local_ollama_gpu_v1"
+    assert resolve_studio_profile("hybrid_ultra_v1", agy_available=True) == "hybrid_ultra_v1"
+    assert resolve_studio_profile("local_l4_v2", agy_available=False) == "local_l4_v2"
+
+    # Verify live auto-probe path delegates to resolve_agy_bin cleanly when agy_available is None.
+    from src.adapters import studio_cli_runner as scr
+
+    monkeypatch.setattr(scr, "resolve_agy_bin", lambda: "/usr/local/bin/agy")
+    assert resolve_studio_profile("auto") == "hybrid_agy_v1"
+
+    from src.adapters.agent_runtime._agy_cli_chat import AgyCliUnavailableError
+
+    def _no_agy() -> str:
+        raise AgyCliUnavailableError("missing")
+
+    monkeypatch.setattr(scr, "resolve_agy_bin", _no_agy)
+    assert resolve_studio_profile("auto") == "local_ollama_gpu_v1"
+
+    # Verify resolve_visual_style accepts canonical names + REMOTION_EDITORIAL alias & fails closed.
+    assert resolve_visual_style("REMOTION_MOTION") is VisualStyle.REMOTION_MOTION
+    assert resolve_visual_style("REMOTION_EDITORIAL") is VisualStyle.REMOTION_MOTION
+    assert resolve_visual_style(" remotion_editorial ") is VisualStyle.REMOTION_MOTION
+    assert resolve_visual_style("MANIM_TECHNICAL") is VisualStyle.MANIM_TECHNICAL
+    assert resolve_visual_style("CANVAS_THEATER") is VisualStyle.CANVAS_THEATER
+    with pytest.raises(StudioError, match="Unsupported --style"):
+        resolve_visual_style("UNKNOWN_ENGINE")

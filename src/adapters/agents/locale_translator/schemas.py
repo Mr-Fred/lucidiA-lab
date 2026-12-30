@@ -33,7 +33,9 @@ _CARD_LEAK_MIN_CHARS = 30
 _INTRO_HOOK_BEAT_ID = "b1_intro_hook"
 _INTRO_HOOK_MAX_CHARS = 300
 _INTRO_HOOK_MAX_SENTENCES = 2
+_SHORTS_INTRO_HOOK_MAX_SPOKEN_WORDS = 15
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_SPOKEN_WORD_SPLIT_RE = re.compile(r"[\s\-/]+")
 _URL_RE = re.compile(r"https?://\S+")
 _LEADING_SOURCE_RE = re.compile(r"^\s*sources?\s*:\s*", re.IGNORECASE)
 _PAREN_LICENSE_RE = re.compile(r"\(([^()]+)\)")
@@ -283,6 +285,22 @@ def verify_submission(
                     f"Shorten narration_beats['{_INTRO_HOOK_BEAT_ID}'] to 1 clear intro sentence "
                     f"(at most {_INTRO_HOOK_MAX_SENTENCES} sentences) before Beat 2's problem."
                 )
+            # Enforce tight 5-6s spoken window on 9:16 Shorts (counting hyphenated sub-words).
+            if blueprint.aspect_profile is sm.AspectProfile.PORTRAIT_9X16:
+                spoken_words = [
+                    tok for tok in _SPOKEN_WORD_SPLIT_RE.split(intro_text) if tok.strip()
+                ]
+                if len(spoken_words) > _SHORTS_INTRO_HOOK_MAX_SPOKEN_WORDS:
+                    issues.append(
+                        f"Beat 1 ('{_INTRO_HOOK_BEAT_ID}') on 9:16 Shorts exceeds "
+                        f"{_SHORTS_INTRO_HOOK_MAX_SPOKEN_WORDS} spoken words "
+                        f"({len(spoken_words)} > {_SHORTS_INTRO_HOOK_MAX_SPOKEN_WORDS})."
+                    )
+                    fix_hints.append(
+                        f"Tighten narration_beats['{_INTRO_HOOK_BEAT_ID}'] to 10-14 crisp spoken "
+                        f"words (<= {_SHORTS_INTRO_HOOK_MAX_SPOKEN_WORDS} hyphen-split words, "
+                        "~4.5-6.5s) on 9:16 Shorts so Beat 2 enters quickly."
+                    )
 
     if blueprint.beats:
         blank_intro_keys = [

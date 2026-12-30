@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -34,7 +35,10 @@ _DEFAULT_AGY_BIN_PATH = "/usr/local/bin/agy"
 # Match fenced JSON code blocks when `--json-schema` is omitted.
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
 # Scrub accidental token-like substrings before surfacing CLI stderr diagnostics.
-_STDERR_TOKEN_RE = re.compile(r"(?:Bearer\s+\S+|(?:AIza|ghp_|sk-|ya29\.)[A-Za-z0-9._-]+)")
+_STDERR_TOKEN_RE = re.compile(
+    r"(?:Bearer\s+\S+|(?:AIza|ghp_|sk-|ya29\.)[A-Za-z0-9._-]+|(?:api[_-]?key|key)=[^\s&\"']+)",
+    re.IGNORECASE,
+)
 # Strict JSON Schema envelope bridging ADK multi-turn tool loops over `agy -p`.
 _TOOL_ENVELOPE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -66,9 +70,24 @@ def resolve_agy_bin(explicit_bin: str | None = None) -> str:
     """Resolve the unmodified `agy` CLI path or raise `AgyCliUnavailableError`."""
     if explicit_bin is not None:
         cleaned = explicit_bin.strip()
-        if cleaned and (Path(cleaned).is_file() or shutil.which(cleaned)):
+        exp_path = Path(cleaned) if cleaned else None
+        if cleaned and (
+            (exp_path is not None and exp_path.is_file() and os.access(exp_path, os.X_OK))
+            or shutil.which(cleaned)
+        ):
             return cleaned
-        raise AgyCliUnavailableError(f"Configured agy binary not found: {explicit_bin!r}.")
+        raise AgyCliUnavailableError(
+            f"Configured agy binary not found or not executable: {explicit_bin!r}."
+        )
+    # Honor explicit AGY_BIN override fail-closed when set in environment.
+    env_bin = os.environ.get("AGY_BIN", "").strip()
+    if env_bin:
+        env_path = Path(env_bin)
+        if (env_path.is_file() and os.access(env_path, os.X_OK)) or shutil.which(env_bin):
+            return env_bin
+        raise AgyCliUnavailableError(
+            f"AGY_BIN points to a missing or non-executable binary: {env_bin!r}."
+        )
     # Prefer PATH discovery before probing the standard Colab `/usr/local/bin/agy` path.
     found = shutil.which("agy")
     if found:
@@ -76,6 +95,30 @@ def resolve_agy_bin(explicit_bin: str | None = None) -> str:
     if Path(_DEFAULT_AGY_BIN_PATH).is_file() and os.access(_DEFAULT_AGY_BIN_PATH, os.X_OK):
         return _DEFAULT_AGY_BIN_PATH
     raise AgyCliUnavailableError("Unmodified `agy` CLI binary was not found on PATH.")
+
+
+# Reap a timed-out or cancelled child process group safely across POSIX/non-POSIX hosts.
+async def _reap_process(proc: Any) -> None:
+    """Terminate child process (and POSIX process group when distinct) and reap cleanly."""
+    reaped_pg = False
+    pid = getattr(proc, "pid", None)
+    if (
+        os.name == "posix"
+        and hasattr(os, "killpg")
+        and hasattr(os, "getpgid")
+        and isinstance(pid, int)
+        and pid > 0
+    ):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+                reaped_pg = True
+    if not reaped_pg:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+    with contextlib.suppress(OSError):
+        await proc.wait()
 
 
 # Build verified `shell=False` argv ensuring all options precede `-p <prompt>`.
@@ -377,33 +420,31 @@ async def call_agy_cli_chat(
             schema_path=schema_path,
             allow_fs_read=bool(staged_images),
         )
+        exec_kwargs: dict[str, Any] = {
+            "cwd": tmp_dir,
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        # Start an isolated POSIX process group for real subprocesses to reap descendants.
+        if subprocess_exec is None and os.name == "posix":
+            exec_kwargs["start_new_session"] = True
         try:
-            proc = await exec_fn(
-                *argv,
-                cwd=tmp_dir,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            proc = await exec_fn(*argv, **exec_kwargs)
         except OSError as err:
             raise AgyCliUnavailableError(f"Failed launching agy CLI: {err}") from err
         wall_timeout = float(endpoint.timeout_seconds) + 15.0
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=wall_timeout)
         except TimeoutError as err:
-            # Always kill and reap timed-out subprocesses so Colab never leaks orphans.
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
+            # Always kill and reap timed-out process groups so Colab never leaks orphans.
+            await _reap_process(proc)
             raise AgyCliUnavailableError(
                 f"agy CLI timed out after {wall_timeout:.0f}s for model {endpoint.model_name!r}."
             ) from err
         except BaseException:
-            # Reap child cleanly on asyncio task cancellation too.
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            with contextlib.suppress(OSError):
-                await proc.wait()
+            # Reap child process group cleanly on asyncio task cancellation too.
+            await _reap_process(proc)
             raise
         stdout_s = stdout_b.decode("utf-8", errors="replace")
         stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
