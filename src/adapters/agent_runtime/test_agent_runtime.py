@@ -2137,3 +2137,64 @@ def test_pr54_agy_cli_retries_transient_rc3_print_timeout(tmp_path: Path) -> Non
     )
     assert calls == 2
     assert resp.text == '{"ok":true}'
+
+
+# Verify serialize_cli=True prevents overlapping live agy subprocesses on the same loop.
+def test_pr54_agy_cli_serialize_cli_prevents_concurrent_overlap(tmp_path: Path) -> None:
+    """Confirm two concurrent `call_agy_cli_chat(serialize_cli=True)` calls serialize."""
+    from src.adapters.agent_runtime._agy_cli_chat import call_agy_cli_chat
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    ep = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name="gemini-4-carbon-medium",
+        tier=ModelTier.FRONTIER_FLASH,
+        zero_cost_local=True,
+        timeout_seconds=120.0,
+    )
+    active, peak = 0, 0
+
+    class _SlowProc:
+        def __init__(self) -> None:
+            self.returncode = 0
+            self.pid = 99998
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.04)
+                return json.dumps({"status": "SUCCESS", "response": '{"ok":1}'}).encode(), b""
+            finally:
+                active -= 1
+
+    async def _slow_exec(*args: Any, **kwargs: Any) -> _SlowProc:
+        del args, kwargs
+        return _SlowProc()
+
+    async def _run_pair() -> None:
+        await asyncio.gather(
+            call_agy_cli_chat(
+                endpoint=ep,
+                messages=(ChatMessage(role="user", content="a"),),
+                json_mode=True,
+                agy_bin=str(fake_bin),
+                subprocess_exec=_slow_exec,
+                serialize_cli=True,
+            ),
+            call_agy_cli_chat(
+                endpoint=ep,
+                messages=(ChatMessage(role="user", content="b"),),
+                json_mode=True,
+                agy_bin=str(fake_bin),
+                subprocess_exec=_slow_exec,
+                serialize_cli=True,
+            ),
+        )
+
+    asyncio.run(_run_pair())
+    assert peak == 1

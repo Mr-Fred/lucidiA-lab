@@ -19,6 +19,7 @@ import shutil
 import signal
 import tempfile
 import uuid
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,6 +36,23 @@ _DEFAULT_AGY_BIN_PATH = "/usr/local/bin/agy"
 # Match fenced JSON code blocks when `--json-schema` is omitted.
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
 # Scrub accidental token-like substrings before surfacing CLI stderr diagnostics.
+# Per-event-loop lock serializing live `agy` subprocesses against CLI print timeouts.
+_AGY_LOOP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+# Return the active event loop's lock guarding concurrent OS `agy` invocations.
+def _get_agy_loop_lock() -> asyncio.Lock:
+    """Return one `asyncio.Lock` per running event loop for live `agy` calls."""
+    loop = asyncio.get_running_loop()
+    lock = _AGY_LOOP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _AGY_LOOP_LOCKS[loop] = lock
+    return lock
+
+
 _STDERR_TOKEN_RE = re.compile(
     r"(?:Bearer\s+\S+|(?:AIza|ghp_|sk-|ya29\.)[A-Za-z0-9._-]+|(?:api[_-]?key|key)=[^\s&\"']+)",
     re.IGNORECASE,
@@ -394,6 +412,7 @@ async def call_agy_cli_chat(
     agy_bin: str | None = None,
     subprocess_exec: Callable[..., Any] | None = None,
     max_timeout_retries: int = 1,
+    serialize_cli: bool | None = None,
 ) -> ChatResponse:
     """Invoke unmodified `agy` in headless mode inside an ephemeral scratch directory."""
     exe = resolve_agy_bin(agy_bin)
@@ -432,41 +451,45 @@ async def call_agy_cli_chat(
             exec_kwargs["start_new_session"] = True
         wall_timeout = float(endpoint.timeout_seconds) + 15.0
         attempts = max(1, 1 + max(0, int(max_timeout_retries)))
+        use_lock = (subprocess_exec is None) if serialize_cli is None else bool(serialize_cli)
         stdout_s, stderr_s = "", ""
-        for attempt_idx in range(attempts):
-            try:
-                proc = await exec_fn(*argv, **exec_kwargs)
-            except OSError as err:
-                raise AgyCliUnavailableError(f"Failed launching agy CLI: {err}") from err
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(
-                    proc.communicate(), timeout=wall_timeout
-                )
-            except TimeoutError as err:
-                # Always kill and reap timed-out process groups so Colab never leaks orphans.
-                await _reap_process(proc)
+        # Serialize live OS `agy` calls while allowing CPU/GPU stages to overlap freely.
+        cli_cm: Any = _get_agy_loop_lock() if use_lock else contextlib.nullcontext()
+        async with cli_cm:
+            for attempt_idx in range(attempts):
+                try:
+                    proc = await exec_fn(*argv, **exec_kwargs)
+                except OSError as err:
+                    raise AgyCliUnavailableError(f"Failed launching agy CLI: {err}") from err
+                try:
+                    stdout_b, stderr_b = await asyncio.wait_for(
+                        proc.communicate(), timeout=wall_timeout
+                    )
+                except TimeoutError as err:
+                    # Always kill and reap timed-out process groups so Colab never leaks orphans.
+                    await _reap_process(proc)
+                    raise AgyCliUnavailableError(
+                        f"agy CLI timed out after {wall_timeout:.0f}s "
+                        f"for model {endpoint.model_name!r}."
+                    ) from err
+                except BaseException:
+                    # Reap child process group cleanly on asyncio task cancellation too.
+                    await _reap_process(proc)
+                    raise
+                stdout_s = stdout_b.decode("utf-8", errors="replace")
+                stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
+                if proc.returncode == 0:
+                    break
+                raw_detail = (stderr_s or stdout_s.strip())[:240]
+                detail = _STDERR_TOKEN_RE.sub("[REDACTED]", raw_detail)
+                # Retry transient agy rc=3 print timeouts once before failing over.
+                if proc.returncode == 3 and attempt_idx + 1 < attempts:
+                    if subprocess_exec is None:
+                        await asyncio.sleep(2.0)
+                    continue
                 raise AgyCliUnavailableError(
-                    f"agy CLI timed out after {wall_timeout:.0f}s "
-                    f"for model {endpoint.model_name!r}."
-                ) from err
-            except BaseException:
-                # Reap child process group cleanly on asyncio task cancellation too.
-                await _reap_process(proc)
-                raise
-            stdout_s = stdout_b.decode("utf-8", errors="replace")
-            stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
-            if proc.returncode == 0:
-                break
-            raw_detail = (stderr_s or stdout_s.strip())[:240]
-            detail = _STDERR_TOKEN_RE.sub("[REDACTED]", raw_detail)
-            # Retry transient agy rc=3 print timeouts once before failing over.
-            if proc.returncode == 3 and attempt_idx + 1 < attempts:
-                if subprocess_exec is None:
-                    await asyncio.sleep(2.0)
-                continue
-            raise AgyCliUnavailableError(
-                f"agy CLI exited rc={proc.returncode} for {endpoint.model_name!r}: {detail}"
-            )
+                    f"agy CLI exited rc={proc.returncode} for {endpoint.model_name!r}: {detail}"
+                )
         return _decode_agy_response(
             _parse_agy_stdout_json(stdout_s),
             has_tools=bool(tools),
