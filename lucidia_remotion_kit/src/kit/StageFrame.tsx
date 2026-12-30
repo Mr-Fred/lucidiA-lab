@@ -138,6 +138,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
     isOpeningBeat,
     isClosingBeat,
     direction,
+    aspectProfile,
   });
   const contentOpacity = cam.opacity;
 
@@ -217,6 +218,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
           {header ? (
             <div
               style={{
+                position: "relative",
                 minHeight: safe.headerHeight,
                 display: "flex",
                 alignItems: "center",
@@ -226,7 +228,7 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                 transform: `translateY(${headerY}px)`,
               }}
             >
-              {/* Logical inline-end margin flips cleanly between LTR and RTL */}
+              {/* Animated vertical header accent bar growing crisply on beat entry */}
               <div
                 style={{
                   width: 8,
@@ -235,6 +237,8 @@ export const StageFrame: React.FC<StageFrameProps> = ({
                   backgroundColor: palette.accent_primary,
                   marginInlineEnd: 18,
                   flexShrink: 0,
+                  transform: `scaleY(${Math.min(1, Math.max(0, headerEnter)).toFixed(3)})`,
+                  transformOrigin: "top center",
                 }}
               />
               <span
@@ -247,6 +251,19 @@ export const StageFrame: React.FC<StageFrameProps> = ({
               >
                 {header}
               </span>
+              {/* Animated bottom header accent wipe sweeping cleanly from inline-start */}
+              <div
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  insetInline: 0,
+                  bottom: -2,
+                  height: 2.5,
+                  background: `linear-gradient(${direction === "RTL" ? "270deg" : "90deg"}, ${palette.accent_primary}, transparent 68%)`,
+                  transform: `scaleX(${Math.min(1, Math.max(0, headerEnter)).toFixed(3)})`,
+                  transformOrigin: direction === "RTL" ? "right center" : "left center",
+                }}
+              />
             </div>
           ) : null}
 

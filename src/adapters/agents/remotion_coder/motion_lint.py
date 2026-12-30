@@ -11,6 +11,18 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from src.adapters.agents.remotion_coder.motion_audit import (
+    _VALID_MOTION_PROPS as _VALID_MOTION_PROPS,
+)
+from src.adapters.agents.remotion_coder.motion_audit import (
+    _find_matching,
+    _line_no,
+    _scan_jsx_open_tag,
+    _string_mask,
+    _strip_ts_comments,
+    extract_motion_audit,
+)
+
 # Detect forbidden trigonometric ambient wobble calls in TSX motion expressions.
 _TRIG_WOBBLE_RE = re.compile(r"\bMath\.(sin|cos)\s*\(")
 # Match target multi-item kit components checked for clustered literal cueFrames.
@@ -59,47 +71,6 @@ _PALETTE_PROP_RE = re.compile(r"\bpalette\s*=\s*\{")
 _PALETTE_RESOLVED_RE = re.compile(r"\b(?:resolvePalette\s*\(|PALETTES\s*\[)")
 # Maximum literal frame below which >= 3-item cueFrames are considered clustered.
 _CLUSTERED_CUE_MAX_FRAME = 45.0
-# Canonical PR #47 Motion Grammar v2 prop sets enforced against blueprint enum leakage.
-_VALID_MOTION_PROPS: dict[str, frozenset[str]] = {
-    "cameraMove": frozenset(
-        {
-            "spatial_pan_left",
-            "spatial_pan_right",
-            "depth_zoom_push",
-            "isometric_tilt_3d",
-            "isometric_hud_tilt",
-            "parallax_drift",
-            "whip_slide_transition",
-            "directional_curtain_wipe",
-        }
-    ),
-    "energyTier": frozenset({"calm_editorial", "cinematic_dramatic", "punchy_explainer"}),
-    "atmosphere": frozenset(
-        {
-            "glass_bokeh_particles",
-            "drifting_bokeh_particles",
-            "circuit_grid_parallax",
-            "architectural_parallax_grid",
-            "editorial_paper_grain",
-            "radial_spotlight_sweep",
-        }
-    ),
-    "spotlightStyle": frozenset({"glow", "bracket_lock_on", "luminous_bracket_lock_on"}),
-    "choreography": frozenset(
-        {
-            "spring_cascade",
-            "staggered_spring_cascade",
-            "bracket_lock_on",
-            "luminous_bracket_lock_on",
-            "clip_mask_wipe",
-            "clip_path_mask_reveal",
-            "metric_roll_up",
-            "numeric_counter_rollup",
-            "focus_dimming_spotlight",
-            "packet_pulse_flow",
-        }
-    ),
-}
 _MOTION_PROP_RE = re.compile(
     r"\b(?P<prop>cameraMove|energyTier|atmosphere|spotlightStyle|choreography)"
     r"""\s*=\s*(?:\{\s*)?['"](?P<val>[^'"\r\n]+)['"](?:\s*\})?"""
@@ -113,175 +84,6 @@ class MotionLintResult:
 
     issues: tuple[str, ...]
     fix_hints: tuple[str, ...]
-
-
-# Convert a 0-based character offset to a 1-based line number.
-def _line_no(text: str, pos: int) -> int:
-    """Return 1-based line index for character offset `pos` in `text`.
-
-    Args:
-        text: Source text containing newline separators.
-        pos: Zero-based character offset.
-
-    Returns:
-        One-based line number.
-    """
-    return text.count("\n", 0, pos) + 1
-
-
-# Strip JS/TS comments outside strings while preserving newlines for exact line numbers.
-def _strip_ts_comments(source: str) -> str:
-    """Replace `//` and `/* ... */` comments outside string literals with spaces.
-
-    Args:
-        source: Raw TypeScript/TSX scene source code.
-
-    Returns:
-        Comment-stripped source with identical line count.
-    """
-    out: list[str] = []
-    idx, length = 0, len(source)
-    quote: str | None = None
-    while idx < length:
-        ch = source[idx]
-        nxt = source[idx + 1] if idx + 1 < length else ""
-        if quote is not None:
-            out.append(ch)
-            # Keep escaped characters intact inside quoted or template literals.
-            if ch == "\\" and idx + 1 < length:
-                out.append(nxt)
-                idx += 2
-                continue
-            if ch == quote:
-                quote = None
-            idx += 1
-            continue
-        if ch in ("'", '"', "`"):
-            quote = ch
-            out.append(ch)
-            idx += 1
-            continue
-        if ch == "/" and nxt == "/":
-            while idx < length and source[idx] != "\n":
-                out.append(" ")
-                idx += 1
-            continue
-        if ch == "/" and nxt == "*":
-            out.append("  ")
-            idx += 2
-            while idx < length:
-                if source[idx] == "*" and idx + 1 < length and source[idx + 1] == "/":
-                    out.append("  ")
-                    idx += 2
-                    break
-                out.append("\n" if source[idx] == "\n" else " ")
-                idx += 1
-            continue
-        out.append(ch)
-        idx += 1
-    return "".join(out)
-
-
-# Mark every byte index lying inside a quoted or template string literal.
-def _string_mask(cleaned: str) -> bytearray:
-    """Build a bytearray marking offsets inside quoted/template literals with `1`.
-
-    Args:
-        cleaned: Comment-stripped TSX source code.
-
-    Returns:
-        Bytearray of length `len(cleaned)` with `1` inside string literals.
-    """
-    mask = bytearray(len(cleaned))
-    quote: str | None = None
-    idx, length = 0, len(cleaned)
-    while idx < length:
-        ch = cleaned[idx]
-        if quote is not None:
-            mask[idx] = 1
-            if ch == "\\" and idx + 1 < length:
-                mask[idx + 1] = 1
-                idx += 2
-                continue
-            if ch == quote:
-                quote = None
-        elif ch in ("'", '"', "`"):
-            quote = ch
-            mask[idx] = 1
-        idx += 1
-    return mask
-
-
-# Find matching closing delimiter (`}` or `]`) outside string literals, or -1 if unmatched.
-def _find_matching(text: str, open_idx: int, opener: str, closer: str) -> int:
-    """Return index of `closer` matching `text[open_idx] == opener`, else `-1`.
-
-    Args:
-        text: Comment-stripped TSX source code.
-        open_idx: Offset of opening delimiter.
-        opener: Opening character (`'{'` or `'['`).
-        closer: Matching closing character (`'}'` or `']'`).
-
-    Returns:
-        Index of the matching closer, or `-1` when unbalanced.
-    """
-    depth = 0
-    quote: str | None = None
-    idx, length = open_idx, len(text)
-    while idx < length:
-        ch = text[idx]
-        if quote is not None:
-            if ch == "\\" and idx + 1 < length:
-                idx += 2
-                continue
-            if ch == quote:
-                quote = None
-            idx += 1
-            continue
-        if ch in ("'", '"', "`"):
-            quote = ch
-        elif ch == opener:
-            depth += 1
-        elif ch == closer:
-            depth -= 1
-            if depth == 0:
-                return idx
-        idx += 1
-    return -1
-
-
-# Scan from `<Tag` to its top-level closing `>` while respecting strings and `{...}` braces.
-def _scan_jsx_open_tag(text: str, start: int) -> tuple[str, int]:
-    """Extract a JSX opening (or self-closing) tag starting at `start`.
-
-    Args:
-        text: Comment-stripped TSX source code.
-        start: Character offset of `'<'`.
-
-    Returns:
-        Tuple `(tag_slice, end_index)` where `end_index` points at closing `'>'`,
-        or `("", -1)` if unterminated.
-    """
-    cursor, depth, quote = start, 0, None
-    length = len(text)
-    while cursor < length:
-        ch = text[cursor]
-        if quote is not None:
-            if ch == "\\" and cursor + 1 < length:
-                cursor += 2
-                continue
-            if ch == quote:
-                quote = None
-        elif ch in ("'", '"', "`"):
-            quote = ch
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth = max(0, depth - 1)
-        elif ch == ">" and depth == 0:
-            return text[start : cursor + 1], cursor
-        cursor += 1
-    return "", -1
 
 
 # Count top-level elements in a JS array literal `[a, b, c]`, returning None if not an array.
@@ -680,6 +482,36 @@ def lint_remotion_motion(source_code: str) -> MotionLintResult:
 
     # 5. Validate Motion Grammar v2 literal props (block blueprint camera_action leakage).
     _check_motion_preset_props(cleaned, mask, issues, fix_hints)
+
+    # 6. Resolve shared {...shell} spreads and enforce PR #49 anti-monotony on >= 3-beat scenes.
+    audit = extract_motion_audit(source_code)
+    for ln, prop, val in audit.invalid_spread_props:
+        allowed = ", ".join(sorted(_VALID_MOTION_PROPS[prop]))
+        issues.append(f"[L{ln}] Invalid spread prop {prop}={val!r}; expected one of: {allowed}.")
+        fix_hints.append(
+            f"Replace invalid spread {prop}={val!r} with a valid Motion Grammar v2 preset."
+        )
+    if audit.beat_count >= 3:
+        first_ln = audit.beats[0].line if audit.beats else 1
+        if audit.distinct_camera_moves < 2:
+            issues.append(
+                f"[L{first_ln}] Anti-monotony: {audit.beat_count}-beat scene uses only "
+                f"{audit.distinct_camera_moves} distinct cameraMove preset(s); require >= 2."
+            )
+            fix_hints.append(
+                "Vary StageFrame cameraMove per beat (e.g. depth_zoom_push, whip_slide_transition, "
+                "spatial_pan_left, isometric_hud_tilt, directional_curtain_wipe) instead of "
+                "spreading one static shell object."
+            )
+        if audit.distinct_atmospheres < 2:
+            issues.append(
+                f"[L{first_ln}] Anti-monotony: {audit.beat_count}-beat scene uses only "
+                f"{audit.distinct_atmospheres} distinct atmosphere preset(s); require >= 2."
+            )
+            fix_hints.append(
+                "Vary StageFrame atmosphere across beats using your playbook's atmosphere + "
+                "alt_atmosphere pair (e.g. editorial_paper_grain + radial_spotlight_sweep)."
+            )
 
     return MotionLintResult(
         issues=tuple(dict.fromkeys(issues)),

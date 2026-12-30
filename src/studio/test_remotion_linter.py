@@ -317,7 +317,7 @@ def test_remotion_zero_trust_audit_regressions() -> None:
         for p in kit_root.rglob("*")
         if p.suffix in {".ts", ".tsx"} and "node_modules" not in p.parts
     )
-    assert len(ts_files) == 15
+    assert len(ts_files) == 16
     for ts_file in ts_files:
         text = ts_file.read_text(encoding="utf-8")
         assert "@fileoverview" in text, f"Missing @fileoverview in {ts_file}"
@@ -335,9 +335,11 @@ def test_remotion_zero_trust_audit_regressions() -> None:
     tokens_ts = (_REMOTION_KIT_DIR / "tokens.ts").read_text(encoding="utf-8")
     assert '.normalize("NFC")' in tokens_ts
     assert "wordFrameInBeat" in tokens_ts and "toLocalFrame" in tokens_ts
-    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8") + (
-        _REMOTION_KIT_DIR / "CodeAndMetrics.tsx"
-    ).read_text(encoding="utf-8")
+    comps_ts = (
+        (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+        + (_REMOTION_KIT_DIR / "FlowDiagram.tsx").read_text(encoding="utf-8")
+        + (_REMOTION_KIT_DIR / "CodeAndMetrics.tsx").read_text(encoding="utf-8")
+    )
     assert 'dir="ltr"' in comps_ts and 'unicodeBidi: "isolate"' in comps_ts
     assert "scaleX(-1)" in comps_ts
     assert "Math.sin(" not in comps_ts
@@ -511,9 +513,11 @@ def test_pr47_motion_grammar_v2_physics_and_safety_guardrails() -> None:
     motion_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
     ambient_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
     stage_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
-    comps_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8") + (
-        _REMOTION_KIT_DIR / "CodeAndMetrics.tsx"
-    ).read_text(encoding="utf-8")
+    comps_ts = (
+        (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+        + (_REMOTION_KIT_DIR / "FlowDiagram.tsx").read_text(encoding="utf-8")
+        + (_REMOTION_KIT_DIR / "CodeAndMetrics.tsx").read_text(encoding="utf-8")
+    )
     index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
 
     # 1. Exact calibrated EnergyTier spring configs + 75ms staggered cascade calibration.
@@ -576,13 +580,14 @@ def test_pr47_motion_grammar_v2_physics_and_safety_guardrails() -> None:
 def test_pr48_remotion_flow_arrow_and_components_loc_headroom() -> None:
     """Verify FlowDiagram chevron opacity fade, 16-export lock, and components.tsx < 750 LOC."""
     comp_only = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    flow_src = (_REMOTION_KIT_DIR / "FlowDiagram.tsx").read_text(encoding="utf-8")
     cm_src = (_REMOTION_KIT_DIR / "CodeAndMetrics.tsx").read_text(encoding="utf-8")
     index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
 
     # 1. Arrowhead uses symmetric opacity fade (no partial strokeDashoffset half-slash).
-    assert 'd="M22 10 L31 18 L22 26"' in comp_only
-    assert "opacity={Math.min(1, Math.max(0, (drawProgress - 0.5) / 0.5))}" in comp_only
-    assert 'arrowTransform = stackVertical\n          ? "rotate(90deg)"' in comp_only
+    assert 'd="M22 10 L31 18 L22 26"' in flow_src
+    assert "opacity={Math.min(1, Math.max(0, (drawProgress - 0.5) / 0.5))}" in flow_src
+    assert 'arrowTransform = stackVertical\n          ? "rotate(90deg)"' in flow_src
 
     # 2. CodeWindow & MetricBars extracted to internal CodeAndMetrics.tsx; exports locked at 16.
     assert "export const CodeWindow:" in cm_src and "export const MetricBars:" in cm_src
@@ -597,3 +602,55 @@ def test_pr48_remotion_flow_arrow_and_components_loc_headroom() -> None:
         if ln.strip() and not ln.strip().startswith(("//", "/*", "*"))
     ]
     assert len(non_empty) < 750, f"components.tsx exceeded 750 LOC headroom: {len(non_empty)}"
+
+
+# PR #49 Slice 2a: Living motion presets, Ken Burns pan floor, light atmosphere & header wipe.
+def test_pr49_living_motion_core_and_ken_burns_pan_floor() -> None:
+    """Verify living camera push/drift, Ken Burns 1.05->1.11 pan, and clipped editorial bead."""
+    mp_ts = (_REMOTION_KIT_DIR / "motionPresets.ts").read_text(encoding="utf-8")
+    ab_ts = (_REMOTION_KIT_DIR / "AmbientBackdrop.tsx").read_text(encoding="utf-8")
+    sf_ts = (_REMOTION_KIT_DIR / "StageFrame.tsx").read_text(encoding="utf-8")
+    ml_ts = (_REMOTION_KIT_DIR / "MediaLayer.tsx").read_text(encoding="utf-8")
+    for tok in (
+        "lifeScale",
+        "lifeDriftX",
+        "resolveSpotlightProgress",
+        "resolveIconPopScale",
+        "resolveProgressiveCardEntry",
+        "palette?.name",
+        "scale(0.91)",
+    ):
+        assert tok in mp_ts, f"Missing {tok!r} in motionPresets.ts"
+    assert 'transform: "translateX(-50%)"' in ab_ts and "height: 4," in ab_ts
+    assert "scaleY(" in sf_ts and "scaleX(" in sf_ts and "insetInline: 0" in sf_ts
+    assert "[1.05, 1.11]" in ml_ts and "kenBurnsPanX" in ml_ts
+
+
+# PR #49 Slice 2b: Kit forbidden-token scan, FlowDiagram extraction, MetricBars & diff sweep.
+def test_pr49_kit_kinetic_v3_and_polish_contracts() -> None:
+    """Verify all kit files have zero forbidden tokens and PR #49 Pillar B/D contracts hold."""
+    for kit_file in sorted(_REMOTION_KIT_DIR.glob("*.ts*")):
+        body = kit_file.read_text(encoding="utf-8")
+        for forbidden in (
+            "Math.sin(",
+            "Math.cos(",
+            "feTurbulence",
+            "blur(",
+            "-1080px",
+            "[0.22, 1]",
+            "[0.25, 1]",
+        ):
+            assert forbidden not in body, f"Forbidden token {forbidden!r} in {kit_file.name}"
+    comp_ts = (_REMOTION_KIT_DIR / "components.tsx").read_text(encoding="utf-8")
+    flow_ts = (_REMOTION_KIT_DIR / "FlowDiagram.tsx").read_text(encoding="utf-8")
+    cm_ts = (_REMOTION_KIT_DIR / "CodeAndMetrics.tsx").read_text(encoding="utf-8")
+    mf_ts = (_REMOTION_KIT_DIR / "MockupFrame.tsx").read_text(encoding="utf-8")
+    index_ts = (_REMOTION_KIT_DIR / "index.ts").read_text(encoding="utf-8")
+    assert 'from "./FlowDiagram"' not in index_ts
+    assert 'export { FlowDiagram } from "./FlowDiagram";' in comp_ts
+    assert '"negative"' in comp_ts and "#E11D48" in comp_ts and "#FB7185" in comp_ts
+    assert "formatMetricValue" in cm_ts and "COMPACT_METRIC_UNITS" in cm_ts
+    assert 'textDecoration: isDel && isRevealed ? "line-through"' in mf_ts
+    assert "addSweepScale" in mf_ts
+    assert "resolveProgressiveCardEntry" in flow_ts and "resolveProgressiveCardEntry" in comp_ts
+    assert len(REMOTION_KIT_EXPORTS) == 16

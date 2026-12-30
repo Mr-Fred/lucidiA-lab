@@ -26,7 +26,7 @@ Authoritative machine-readable catalog: `references/motion_grammar_v2.json`. Sel
   - `focus_dimming_spotlight` *(v2)*: Active node `opacity(1.0)` + accent border; inactive siblings `opacity(0.72) saturate(0.7)` (strictly zero CSS blur).
 - **Atmospheres (`StageFrame.atmosphere`):**
   - `drifting_bokeh_particles` (`glass_bokeh_particles`), `architectural_parallax_grid` (`circuit_grid_parallax`), `editorial_paper_grain` (lightweight CSS radial vignette + rules, zero SVG noise).
-  - `radial_spotlight_sweep` *(v2)*: Soft CSS radial gradient sweeping `-35% -> +35%` over `1200ms` (RTL-mirrored).
+  - `radial_spotlight_sweep` *(v2)*: Soft CSS radial gradient sweeping `-35% -> +35%` on a `3.6s` continuous loop (RTL-mirrored).
 - **Micro-SFX (Automatic Post-Prod):**
   - `whoosh_tactile_paper` (`camera_whoosh`, `-20 dBFS`), `ui_tick_crisp` (`ui_tick`, `-22 dBFS`), `lock_on_ping_glass` (`lock_on_ping`, `-18 dBFS`).
   - `chapter_riser_subbass` *(v2)*: `30Hz -> 80Hz` sub-sine + `120Hz` mobile-audible harmonic (`1800ms`, clamped `-15 dBFS`).
@@ -49,10 +49,12 @@ Authoritative machine-readable catalog: `references/motion_grammar_v2.json`. Sel
 | `blueprint_grid_pan` | `editorial_light` | Top-down macro cyanotype architectural plan | High-opacity light scrim behind copy |
 | `museum_pedestal_dolly` | `editorial_light` | 50mm gallery tracking shot of porcelain sculpture | Clean anchor for `ComparisonSplit` beats |
 
-## 4. Five Director Mood Playbooks (Pick ONE Per Script)
+## 4. Five Director Mood Playbooks (Light-First `editorial_light` Default, Pick ONE Per Script)
 
-1. **Systems / Hardware Architecture Deep Dive (`systems_hardware_deep_dive`, `cinematic_dramatic` / `calm_editorial`):** `architectural_parallax_grid` + `macro_silicon_flyover` (or `isometric_chip_cutaway`), `depth_zoom_push` -> `spatial_pan_left` / `isometric_hud_tilt`, `packet_pulse_flow` + `focus_dimming_spotlight`, `ui_tick_crisp` + `chapter_riser_subbass`.
-2. **Failure -> Fix Code Walkthrough (`failure_fix_code_walkthrough`, `punchy_explainer`):** `radial_spotlight_sweep` + `dark_glass_caustics`, `whip_slide_transition` -> `spatial_pan_left`, `luminous_bracket_lock_on` + `MockupFrame variant="diff"`, `whoosh_tactile_paper` + `lock_on_ping_glass`.
-3. **Developer Tool / API Launch Short (`devtool_api_launch_short`, `punchy_explainer` / `cinematic_dramatic`):** `drifting_bokeh_particles` + `monolithic_obelisk_orbit`, `isometric_hud_tilt` -> `depth_zoom_push`, `staggered_spring_cascade` + `luminous_bracket_lock_on`, `ui_tick_crisp`.
-4. **Algorithm / Math Visual Proof (`algorithm_math_visual_proof`, `calm_editorial`):** `editorial_paper_grain` + `blueprint_grid_pan`, `directional_curtain_wipe` + `spatial_pan_left`, `clip_path_mask_reveal`, `whoosh_tactile_paper`.
-5. **Editorial Explainer / Trade-Off Comparison (`editorial_explainer_tradeoff`, `calm_editorial`):** `editorial_paper_grain` + `museum_pedestal_dolly`, `parallax_drift` -> `spatial_pan_left`, `numeric_counter_rollup` + `ComparisonSplit`, `whoosh_tactile_paper`.
+All 5 playbooks default to `editorial_light` (bright ceramic, brushed aluminum, frosted glass, warm ivory optics; explicit `--palette studio_dark` switches to each playbook's `dark_broll_presets`) and pair `atmosphere` + `alt_atmosphere` across `>= 3`-beat scenes:
+
+1. **Systems / Hardware Architecture Deep Dive (`systems_hardware_deep_dive`, `cinematic_dramatic` / `calm_editorial`):** `architectural_parallax_grid` + `editorial_paper_grain`, `isometric_chip_cutaway` / `factory_belt_isometric` (dark: `macro_silicon_flyover`), `depth_zoom_push` -> `spatial_pan_left` / `isometric_hud_tilt`, `packet_pulse_flow` + `focus_dimming_spotlight`, `ui_tick_crisp` + `chapter_riser_subbass`.
+2. **Failure -> Fix Code Walkthrough (`failure_fix_code_walkthrough`, `punchy_explainer`):** `radial_spotlight_sweep` + `editorial_paper_grain`, `cellular_network_drift` / `isometric_chip_cutaway` (dark: `dark_glass_caustics`), `whip_slide_transition` -> `spatial_pan_left`, `luminous_bracket_lock_on` + `MockupFrame variant="diff"`, `whoosh_tactile_paper` + `lock_on_ping_glass`.
+3. **Developer Tool / API Launch Short (`devtool_api_launch_short`, `punchy_explainer` / `cinematic_dramatic`):** `editorial_paper_grain` + `radial_spotlight_sweep`, `monolithic_obelisk_orbit` / `cellular_network_drift` (dark: `fiber_optic_surge`), `isometric_hud_tilt` -> `depth_zoom_push`, `staggered_spring_cascade` + `luminous_bracket_lock_on`, `ui_tick_crisp`.
+4. **Algorithm / Math Visual Proof (`algorithm_math_visual_proof`, `calm_editorial`):** `editorial_paper_grain` + `architectural_parallax_grid`, `blueprint_grid_pan` (dark: `neon_wireframe_tunnel`), `directional_curtain_wipe` + `spatial_pan_left`, `clip_path_mask_reveal`, `whoosh_tactile_paper`.
+5. **Editorial Explainer / Trade-Off Comparison (`editorial_explainer_tradeoff`, `calm_editorial`):** `editorial_paper_grain` + `radial_spotlight_sweep`, `museum_pedestal_dolly` (dark: `cosmic_scale_pullback`), `parallax_drift` -> `spatial_pan_left`, `numeric_counter_rollup` + `ComparisonSplit`, `whoosh_tactile_paper`.

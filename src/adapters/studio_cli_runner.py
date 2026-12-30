@@ -367,7 +367,7 @@ def _build_studio_orchestrator(
         postprod_cfg = _build_default_soundscape_config(
             audio_dir, volume_db=bgm_vol, accent_sfx_kind=cast(MicroSfxKind, raw_accent)
         )
-    raw_palette = str(getattr(args, "palette", None) or "editorial_light").strip()
+    raw_palette = str(getattr(args, "palette", None) or "editorial_light").strip().lower()
     palette_mood: Literal["editorial_light", "studio_dark"] = (
         "studio_dark" if raw_palette == "studio_dark" else "editorial_light"
     )

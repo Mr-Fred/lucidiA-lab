@@ -2706,3 +2706,22 @@ def test_pr48_hybrid_agy_routing_profiles_and_fallback_constraints() -> None:
             zero_cost_local=True,
             fallback=mid,
         )
+
+
+# PR #49 ratchet: Audio QA recognizes ASR letter/digit splits of alphanumeric specs (TP8/EP1/PP8).
+def test_pr49_audio_qa_alphanumeric_split_and_hallucination_guard() -> None:
+    """Verify TP8/EP1/2xPP8 ASR splits pass while genuine 4-word hallucinations still fail."""
+    from src.studio.audio_qa import score_transcript_alignment
+
+    ok = score_transcript_alignment(
+        "Disaggregated PP8 prefill streams into TP8 EP1 decode workers on 2xPP8 pods.",
+        "Disaggregated PP 8 prefill streams into TP 8 EP 1 decode workers on 2 x PP 8 pods.",
+    )
+    assert ok.passed is True and ok.max_unknown_word_run == 0
+
+    # Negative control: genuine 4-word ASR hallucination still fails max_unknown_run=3.
+    bad = score_transcript_alignment(
+        "Disaggregated PP8 prefill streams into TP8 EP1 decode workers.",
+        "Disaggregated PP 8 prefill please subscribe click bell now decode workers.",
+    )
+    assert bad.passed is False and bad.max_unknown_word_run == 5

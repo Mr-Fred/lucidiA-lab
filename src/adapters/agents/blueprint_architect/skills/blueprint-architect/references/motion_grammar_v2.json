@@ -276,51 +276,131 @@
       "energy_tier": "cinematic_dramatic",
       "alt_energy_tier": "calm_editorial",
       "atmosphere": "architectural_parallax_grid",
-      "broll_presets": ["macro_silicon_flyover", "isometric_chip_cutaway"],
-      "camera_sequence": ["depth_zoom_push", "spatial_pan_left", "isometric_hud_tilt"],
-      "choreography": ["packet_pulse_flow", "focus_dimming_spotlight"],
-      "sfx_cadence": ["ui_tick_crisp", "chapter_riser_subbass"]
+      "broll_presets": [
+        "isometric_chip_cutaway",
+        "factory_belt_isometric"
+      ],
+      "camera_sequence": [
+        "depth_zoom_push",
+        "spatial_pan_left",
+        "isometric_hud_tilt"
+      ],
+      "choreography": [
+        "packet_pulse_flow",
+        "focus_dimming_spotlight"
+      ],
+      "sfx_cadence": [
+        "ui_tick_crisp",
+        "chapter_riser_subbass"
+      ],
+      "default_palette": "editorial_light",
+      "alt_atmosphere": "editorial_paper_grain",
+      "dark_broll_presets": [
+        "macro_silicon_flyover"
+      ]
     },
     {
       "playbook_id": "failure_fix_code_walkthrough",
       "name": "Failure -> Fix Code Walkthrough",
       "energy_tier": "punchy_explainer",
       "atmosphere": "radial_spotlight_sweep",
-      "broll_presets": ["dark_glass_caustics"],
-      "camera_sequence": ["whip_slide_transition", "spatial_pan_left"],
-      "choreography": ["luminous_bracket_lock_on", "clip_path_mask_reveal"],
-      "sfx_cadence": ["whoosh_tactile_paper", "lock_on_ping_glass"]
+      "broll_presets": [
+        "cellular_network_drift",
+        "isometric_chip_cutaway"
+      ],
+      "camera_sequence": [
+        "whip_slide_transition",
+        "spatial_pan_left"
+      ],
+      "choreography": [
+        "luminous_bracket_lock_on",
+        "clip_path_mask_reveal"
+      ],
+      "sfx_cadence": [
+        "whoosh_tactile_paper",
+        "lock_on_ping_glass"
+      ],
+      "default_palette": "editorial_light",
+      "alt_atmosphere": "editorial_paper_grain",
+      "dark_broll_presets": [
+        "dark_glass_caustics"
+      ]
     },
     {
       "playbook_id": "devtool_api_launch_short",
       "name": "Developer Tool / API Launch Short",
       "energy_tier": "punchy_explainer",
       "alt_energy_tier": "cinematic_dramatic",
-      "atmosphere": "drifting_bokeh_particles",
-      "broll_presets": ["monolithic_obelisk_orbit"],
-      "camera_sequence": ["isometric_hud_tilt", "depth_zoom_push"],
-      "choreography": ["staggered_spring_cascade", "luminous_bracket_lock_on"],
-      "sfx_cadence": ["ui_tick_crisp"]
+      "atmosphere": "editorial_paper_grain",
+      "broll_presets": [
+        "monolithic_obelisk_orbit",
+        "cellular_network_drift"
+      ],
+      "camera_sequence": [
+        "isometric_hud_tilt",
+        "depth_zoom_push"
+      ],
+      "choreography": [
+        "staggered_spring_cascade",
+        "luminous_bracket_lock_on"
+      ],
+      "sfx_cadence": [
+        "ui_tick_crisp"
+      ],
+      "default_palette": "editorial_light",
+      "alt_atmosphere": "radial_spotlight_sweep",
+      "dark_broll_presets": [
+        "fiber_optic_surge"
+      ]
     },
     {
       "playbook_id": "algorithm_math_visual_proof",
       "name": "Algorithm / Math Visual Proof",
       "energy_tier": "calm_editorial",
       "atmosphere": "editorial_paper_grain",
-      "broll_presets": ["blueprint_grid_pan"],
-      "camera_sequence": ["directional_curtain_wipe", "spatial_pan_left"],
-      "choreography": ["clip_path_mask_reveal"],
-      "sfx_cadence": ["whoosh_tactile_paper"]
+      "broll_presets": [
+        "blueprint_grid_pan"
+      ],
+      "camera_sequence": [
+        "directional_curtain_wipe",
+        "spatial_pan_left"
+      ],
+      "choreography": [
+        "clip_path_mask_reveal"
+      ],
+      "sfx_cadence": [
+        "whoosh_tactile_paper"
+      ],
+      "default_palette": "editorial_light",
+      "alt_atmosphere": "architectural_parallax_grid",
+      "dark_broll_presets": [
+        "neon_wireframe_tunnel"
+      ]
     },
     {
       "playbook_id": "editorial_explainer_tradeoff",
       "name": "Editorial Explainer / Trade-Off Comparison",
       "energy_tier": "calm_editorial",
       "atmosphere": "editorial_paper_grain",
-      "broll_presets": ["museum_pedestal_dolly"],
-      "camera_sequence": ["parallax_drift", "spatial_pan_left"],
-      "choreography": ["numeric_counter_rollup", "staggered_spring_cascade"],
-      "sfx_cadence": ["whoosh_tactile_paper"]
+      "broll_presets": [
+        "museum_pedestal_dolly"
+      ],
+      "camera_sequence": [
+        "parallax_drift",
+        "spatial_pan_left"
+      ],
+      "choreography": [
+        "numeric_counter_rollup",
+        "staggered_spring_cascade"
+      ],
+      "sfx_cadence": [
+        "whoosh_tactile_paper"
+      ],
+      "default_palette": "editorial_light",
+      "alt_atmosphere": "radial_spotlight_sweep",
+      "dark_broll_presets": [
+        "cosmic_scale_pullback"
+      ]
     }
   ]
 }

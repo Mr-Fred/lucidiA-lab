@@ -56,7 +56,7 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     ("--accent-sfx", {"choices": tuple(sorted(VALID_MICRO_SFX_KINDS)), "default": "lock_on_ping"}),
     (
         "--palette",
-        {"choices": ("editorial_light", "studio_dark"), "default": "editorial_light"},
+        {"choices": ("auto", "editorial_light", "studio_dark"), "default": "editorial_light"},
     ),
     (
         "--remotion-gl",

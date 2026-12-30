@@ -3052,3 +3052,63 @@ def test_pr48_agy_preflight_banner_and_non_agy_noop(
         get_model_routing_profile("hybrid_agy_v1"), agy_bin=str(tmp_path / "missing_agy")
     )
     assert miss is not None and miss["available"] is False and miss["version"] == ""
+
+
+# PR #49 Pillar D (Nit 5): Verify English-gated deterministic TTS version/multiplier normalization.
+def test_pr49_tts_phonetic_normalization_and_negative_controls() -> None:
+    """Verify GLM-5.3 / 2xPP8 spoken normalization while preserving hex, URLs, semver & non-en."""
+    from src.adapters.wav_stitcher import compose_beat_texts, normalize_tts_technical_tokens
+    from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
+
+    # 1. Positive controls on en-US spoken narration.
+    assert (
+        normalize_tts_technical_tokens("GLM-5.3 scales across 2xPP8 slices.", locale="en-US")
+        == "GLM-5 point 3 scales across 2 times PP8 slices."
+    )
+    assert (
+        normalize_tts_technical_tokens("Compare GLM 5.3 with v2.0 kernels.", locale="en-GB")
+        == "Compare GLM 5 point 3 with v2 point 0 kernels."
+    )
+
+    # 2. Negative controls: hex, URLs, 3-part semver, ordinary prose, and non-English locales.
+    assert normalize_tts_technical_tokens("Mask 0xFF and 0x1A flags.", locale="en-US") == (
+        "Mask 0xFF and 0x1A flags."
+    )
+    url_txt = "Read https://example.com/v2.5/docs for Python 3.12.4 and v2.5.1 notes."
+    assert normalize_tts_technical_tokens(url_txt, locale="en-US") == url_txt
+    prose_txt = "Latency is 2.4 ms in 1.5 seconds costing USD 30.00 with 10x and 2.5D."
+    assert normalize_tts_technical_tokens(prose_txt, locale="en-US") == prose_txt
+    fr_txt = "GLM-5.3 utilise 2xPP8 en environ 3.5 secondes."
+    assert normalize_tts_technical_tokens(fr_txt, locale="fr-FR") == fr_txt
+
+    # 3. End-to-end compose_beat_texts preserves on-screen strings and honors glossary precedence.
+    pack = LocalizedScriptPack(
+        brief_id="brief-pr49-tts",
+        locale="en-US",
+        script_direction="LTR",
+        font_family="Noto Sans",
+        code_font_family="DejaVu Sans Mono",
+        visual_qa_supported=True,
+        hashtags=("#ai",),
+        title="GLM-5.3 on 2xPP8",
+        description="Benchmarks",
+        strings={"b1_title": "GLM-5.3 on 2xPP8"},
+        narration_beats={"b1": "GLM-5.3 runs on 2xPP8 pods at 0xFF mask."},
+        phonetic_glossary=(PhoneticEntry(term="PP8", display="PP8", tts_hint="P-P-8"),),
+        cc_by_attribution_footer="Source: Example",
+    )
+    beats = compose_beat_texts(pack)
+    assert beats == [("b1", "GLM-5 point 3 runs on 2 times P-P-8 pods at 0xFF mask.")]
+    assert pack.strings["b1_title"] == "GLM-5.3 on 2xPP8"
+
+    # Explicit full-token glossary override beats deterministic regex expansion.
+    pack_override = pack.model_copy(
+        update={
+            "phonetic_glossary": (
+                PhoneticEntry(term="GLM-5.3", display="GLM-5.3", tts_hint="G-L-M five dot three"),
+            )
+        }
+    )
+    assert compose_beat_texts(pack_override)[0][1].startswith(
+        "G-L-M five dot three runs on 2 times PP8"
+    )

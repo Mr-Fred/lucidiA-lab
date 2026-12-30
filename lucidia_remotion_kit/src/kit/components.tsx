@@ -1,53 +1,31 @@
 /**
  * @fileoverview Clean-room SaaS/editorial Remotion motion components
- * (`HeroCallout`, `FlowDiagram`, `ComparisonSplit`, `FeatureGrid`, `CodeWindow`,
- * `MetricBars`, `MockupFrame`) driven by crisp spring choreography, beat-paced
- * spotlights, and animated SVG data-packet connectors.
+ * (`HeroCallout`, `ComparisonSplit`, `FeatureGrid`) plus internal re-exports of
+ * `FlowDiagram`, `CodeWindow`, `MetricBars`, and `MockupFrame` (16 exports locked).
  */
 
 import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { CornerBrackets } from "./AmbientBackdrop";
 import { LucideGlyph, LucideIconName } from "./icons";
+import { BeatDurationContext, EnergyTierContext } from "./MediaLayer";
 import {
   ChoreographyPreset,
   SpotlightStyle,
+  activeIndexForFrame,
+  computeBeatStagger,
   defaultSpotlightForPalette,
   isBracketSpotlight,
   isDarkPalette,
   resolveCascadeEntry,
+  resolveIconPopScale,
+  resolveProgressiveCardEntry,
+  resolveSpotlightProgress,
   springConfigForTier,
 } from "./motionPresets";
-import { BeatDurationContext, EnergyTierContext, SplitPaneContext } from "./MediaLayer";
-import { AspectProfile, LucidiaPalette, ScriptDirection } from "./tokens";
+import { AspectProfile, LucidiaPalette } from "./tokens";
 
-// Distribute omitted item cues evenly across 75% of the active beat window.
-export function computeBeatStagger(fps: number, beatDurationInFrames: number, count: number): number {
-  const safeBeatDur = Math.max(1, beatDurationInFrames);
-  return Math.max(
-    Math.round(fps * 0.45),
-    Math.floor((safeBeatDur * 0.75) / Math.max(1, count)),
-  );
-}
-
-// Resolve the active spotlight item index for the current beat-local frame.
-export function activeIndexForFrame(
-  frame: number,
-  cueFrames: readonly number[] | undefined,
-  count: number,
-): number {
-  if (!cueFrames || cueFrames.length === 0 || count === 0) {
-    return count - 1;
-  }
-  // Return -1 before the first cue so items start dimmed until cued.
-  let idx = -1;
-  for (let i = 0; i < Math.min(cueFrames.length, count); i += 1) {
-    if (frame >= cueFrames[i]) {
-      idx = i;
-    }
-  }
-  return idx;
-}
+export { activeIndexForFrame, computeBeatStagger };
 
 /** Props for `HeroCallout`. */
 export interface HeroCalloutProps {
@@ -59,7 +37,7 @@ export interface HeroCalloutProps {
   readonly badge?: string;
 }
 
-/** Translucent opening hero card letting outer backdrop artwork frame the headline cleanly. */
+/** Staggered opening hero card with 0ms/80ms/160ms kinetic choreography and light sheen. */
 export const HeroCallout: React.FC<HeroCalloutProps> = ({
   palette,
   aspectProfile,
@@ -69,22 +47,52 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
   badge,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, width, height } = useVideoConfig();
-  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
-  // Crisp spring entrance with zero ambient sine wobble.
-  const enter = spring({ frame, fps, config: { damping: 16, stiffness: 120 } });
-  const scale = interpolate(enter, [0, 1], [0.94, 1]);
+  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
+  const beatDurCtx = React.useContext(BeatDurationContext);
+  const energyTier = React.useContext(EnergyTierContext);
+  const beatDur = Math.max(1, beatDurCtx ?? compDuration);
+  const isPortrait =
+    aspectProfile === "PORTRAIT_9X16" ||
+    (aspectProfile !== "LANDSCAPE_16X9" && height > width);
+
+  // Staggered kinetic choreography: icon (0ms) -> title clip-reveal (80ms) -> subtitle (160ms).
+  const cfg = springConfigForTier(energyTier);
+  const iconPop = spring({ frame: Math.max(0, frame), fps, config: cfg });
+  const titleDelay = Math.max(2, Math.round(fps * 0.08));
+  const subDelay = Math.max(4, Math.round(fps * 0.16));
+  const titleEnter = spring({ frame: Math.max(0, frame - titleDelay), fps, config: cfg });
+  const subEnter = spring({ frame: Math.max(0, frame - subDelay), fps, config: cfg });
+  // Keep frame 0 shell immediately visible (>= 0.92) while accent bar & sheen glide across beat.
+  const cardOpacity = interpolate(iconPop, [0, 1], [0.92, 1]);
+  const livingScale = interpolate(frame, [0, beatDur], [0.99, 1.015], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  // Reveal headline via vertical clip-path wipe synchronized to titleEnter.
+  const titleClipPct = Math.max(0, (1 - titleEnter) * 100);
+  // Expand gradient accent bar from 0% -> 100% beneath the opening title.
+  const accentRulePct = interpolate(titleEnter, [0, 1], [0, 100], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const sheenX = interpolate(frame, [Math.round(beatDur * 0.28), Math.round(beatDur * 0.72)], [-40, 140], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+
   const isEditorialLight =
-    palette.name === "editorial_light" ||
-    palette.background.toUpperCase() === "#FAF7F2";
-  // Translucent card lets vivid Beat 1 margin artwork peek around the frame.
+    palette?.name === "editorial_light" ||
+    (palette?.background || "").toUpperCase() === "#FAF7F2";
+  // Translucent card lets vivid Beat 1 margin artwork frame the headline cleanly.
   const cardBg = isEditorialLight
-    ? "rgba(255, 255, 255, 0.88)"
+    ? "rgba(255, 255, 255, 0.90)"
     : "rgba(15, 23, 42, 0.86)";
 
   return (
     <div
       style={{
+        position: "relative",
+        overflow: "hidden",
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
@@ -93,16 +101,30 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
         width: "100%",
         maxWidth: isPortrait ? 900 : 1120,
         boxSizing: "border-box",
-        gap: isPortrait ? 28 : 24,
+        gap: isPortrait ? 26 : 22,
         padding: isPortrait ? 44 : 56,
         backgroundColor: cardBg,
         border: `2px solid ${palette.border}`,
         borderRadius: 28,
-        boxShadow: "0 20px 54px rgba(15, 23, 42, 0.14)",
-        opacity: enter,
-        transform: `scale(${scale})`,
+        boxShadow: isEditorialLight
+          ? "0 22px 54px rgba(15, 23, 42, 0.10)"
+          : "0 22px 54px rgba(2, 6, 23, 0.45)",
+        opacity: cardOpacity,
+        transform: `scale(${livingScale.toFixed(4)})`,
       }}
     >
+      {/* Mid-beat diagonal light-sheen sweep keeping opening hero frame alive */}
+      <div
+        aria-hidden="true"
+        style={{
+          position: "absolute",
+          inset: 0,
+          pointerEvents: "none",
+          background: isEditorialLight
+            ? `linear-gradient(115deg, transparent ${sheenX - 18}%, rgba(37,99,235,0.08) ${sheenX}%, transparent ${sheenX + 18}%)`
+            : `linear-gradient(115deg, transparent ${sheenX - 18}%, rgba(255,255,255,0.08) ${sheenX}%, transparent ${sheenX + 18}%)`,
+        }}
+      />
       <div
         style={{
           width: isPortrait ? 96 : 104,
@@ -113,6 +135,7 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
+          transform: `scale(${interpolate(iconPop, [0, 1], [0.84, 1]).toFixed(3)}) rotate(${interpolate(iconPop, [0, 1], [-8, 0]).toFixed(2)}deg)`,
         }}
       >
         <LucideGlyph name={icon} color={palette.accent_primary} size={isPortrait ? 48 : 54} />
@@ -127,6 +150,8 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
             fontSize: isPortrait ? 22 : 20,
             fontWeight: 700,
             letterSpacing: 0.4,
+            opacity: interpolate(iconPop, [0, 1], [0.85, 1]),
+            transform: `translateY(${interpolate(iconPop, [0, 1], [10, 0]).toFixed(1)}px)`,
           }}
         >
           {badge}
@@ -140,9 +165,31 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
           letterSpacing: -1.1,
           color: palette.text_primary,
           maxWidth: isPortrait ? 820 : 980,
+          clipPath: `inset(0% 0% ${titleClipPct.toFixed(1)}% 0%)`,
+          transform: `translateY(${interpolate(titleEnter, [0, 1], [14, 0]).toFixed(1)}px)`,
         }}
       >
         {title}
+      </div>
+      {/* Animated expanding gradient accent bar (width 0% -> 100%) */}
+      <div
+        aria-hidden="true"
+        style={{
+          width: isPortrait ? 220 : 280,
+          height: 5,
+          borderRadius: 999,
+          backgroundColor: `${palette.accent_primary}20`,
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            width: `${accentRulePct.toFixed(1)}%`,
+            height: "100%",
+            borderRadius: 999,
+            background: `linear-gradient(90deg, ${palette.accent_primary}, ${palette.accent_secondary})`,
+          }}
+        />
       </div>
       {subtitle ? (
         <div
@@ -151,6 +198,8 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
             lineHeight: 1.38,
             color: palette.text_secondary,
             maxWidth: isPortrait ? 780 : 920,
+            opacity: interpolate(subEnter, [0, 1], [0.2, 1]),
+            transform: `translateY(${interpolate(subEnter, [0, 1], [16, 0]).toFixed(1)}px)`,
           }}
         >
           {subtitle}
@@ -160,247 +209,8 @@ export const HeroCallout: React.FC<HeroCalloutProps> = ({
   );
 };
 
-/** Single node descriptor rendered by `FlowDiagram`. */
-export interface FlowNode {
-  readonly id: string;
-  readonly label: string;
-  readonly icon?: LucideIconName;
-}
-
-/** Props for `FlowDiagram`. */
-export interface FlowDiagramProps {
-  readonly palette: LucidiaPalette;
-  readonly aspectProfile: AspectProfile;
-  readonly nodes: readonly FlowNode[];
-  readonly edges: readonly (readonly [string, string])[];
-  readonly cueFrames?: readonly number[];
-  readonly direction?: ScriptDirection;
-  readonly spotlightStyle?: SpotlightStyle;
-  readonly choreography?: ChoreographyPreset;
-}
-
-/** Responsive flow diagram with animated SVG path-draw connectors and RTL mirroring. */
-export const FlowDiagram: React.FC<FlowDiagramProps> = ({
-  palette,
-  aspectProfile,
-  nodes,
-  edges,
-  cueFrames,
-  direction = "LTR",
-  spotlightStyle,
-  choreography,
-}) => {
-  const frame = useCurrentFrame();
-  const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
-  const inSplitPane = React.useContext(SplitPaneContext);
-  const beatDurCtx = React.useContext(BeatDurationContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
-  // Stack vertically inside portrait Shorts and narrow 16:9 split panes to prevent overflow.
-  const stackVertical = isPortrait || inSplitPane;
-  const isRtlLandscape = !stackVertical && direction === "RTL";
-  // Guard optional array props so runtime undefined inputs never crash bundle evaluation.
-  const safeNodes = nodes ?? [];
-  const safeEdges = edges ?? [];
-  const defaultStagger = computeBeatStagger(fps, beatDurCtx ?? compDuration, safeNodes.length);
-  // Auto-distribute spotlight & connector cues across the beat when cueFrames is omitted.
-  const effectiveCues =
-    cueFrames && cueFrames.length > 0
-      ? cueFrames
-      : safeNodes.map((_, idx) => idx * defaultStagger);
-  const activeIdx = activeIndexForFrame(frame, effectiveCues, safeNodes.length);
-  // Index declared edges once for O(1) connector arrow lookups while rendering nodes.
-  const edgeSet = new Set(safeEdges.map(([from, to]) => `${from}->${to}`));
-  const compactSplit = inSplitPane && !isPortrait;
-  const dark = isDarkPalette(palette);
-  const energyTier = React.useContext(EnergyTierContext);
-  const resolvedSpotlight = spotlightStyle ?? defaultSpotlightForPalette(palette);
-
-  return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: stackVertical ? "column" : "row",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: compactSplit ? 10 : isPortrait ? 18 : 20,
-        width: "100%",
-        boxSizing: "border-box",
-      }}
-    >
-      {safeNodes.map((node, idx) => {
-        const cue = effectiveCues[idx] ?? idx * defaultStagger;
-        const isCurrent = idx === activeIdx;
-        const entry = resolveCascadeEntry({
-          frame,
-          fps,
-          index: idx,
-          cueFrame: cue,
-          choreography,
-          direction,
-          isActive: isCurrent,
-          energyTier,
-        });
-        const hasNextEdge =
-          idx < safeNodes.length - 1 && edgeSet.has(`${node.id}->${safeNodes[idx + 1].id}`);
-        // Drive SVG connector draw and glowing data-packet pulse across the transition window.
-        const nextCue = effectiveCues[idx + 1] ?? (idx + 1) * defaultStagger;
-        const drawProgress = interpolate(frame, [nextCue - 22, nextCue + 6], [0, 1], {
-          extrapolateLeft: "clamp",
-          extrapolateRight: "clamp",
-        });
-        const pulseStart = Math.max(cue, Math.min(cue + Math.round(fps * 0.15), nextCue - 2));
-        const pulseEnd = Math.max(pulseStart + 1, nextCue + Math.round(fps * 0.12));
-        const packetProgress = interpolate(frame, [pulseStart, pulseEnd], [0, 1], {
-          extrapolateLeft: "clamp",
-          extrapolateRight: "clamp",
-        });
-        const packetX = interpolate(packetProgress, [0, 1], [4, 30]);
-        const packetOpacity = interpolate(packetProgress, [0, 0.08, 0.9, 1], [0, 1, 1, 0], {
-          extrapolateLeft: "clamp",
-          extrapolateRight: "clamp",
-        });
-        const strokeColor =
-          isCurrent || drawProgress >= 0.99
-            ? palette.accent_primary
-            : palette.text_secondary;
-        // Rotate arrow down in stacked flows; mirror horizontally in RTL landscape (reverses pulse).
-        const arrowTransform = stackVertical
-          ? "rotate(90deg)"
-          : isRtlLandscape
-            ? "scaleX(-1)"
-            : undefined;
-        const arrowSize = compactSplit ? 30 : 44;
-
-        return (
-          <React.Fragment key={node.id}>
-            <div
-              style={{
-                position: "relative",
-                flex: stackVertical ? undefined : 1,
-                width: stackVertical ? "96%" : undefined,
-                boxSizing: "border-box",
-                minHeight: compactSplit ? 84 : isPortrait ? 116 : 168,
-                padding: compactSplit ? "16px 24px" : isPortrait ? "24px 28px" : "28px 24px",
-                borderRadius: 20,
-                backgroundColor: palette.surface,
-                border: `3px solid ${isCurrent ? palette.accent_primary : palette.border}`,
-                boxShadow: isCurrent
-                  ? dark
-                    ? `0 16px 36px rgba(15, 23, 42, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14)`
-                    : "0 14px 32px rgba(37, 99, 235, 0.16)"
-                  : dark
-                    ? "0 8px 22px rgba(2, 6, 23, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
-                    : "0 6px 18px rgba(15, 23, 42, 0.05)",
-                display: "flex",
-                flexDirection: stackVertical ? "row" : "column",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: compactSplit ? 14 : 16,
-                opacity: entry.opacity,
-                transform: `translateY(${entry.translateY}px) scale(${entry.scale * (isCurrent ? 1.02 : 1)})`,
-                clipPath: entry.clipPath,
-                filter: entry.filter,
-              }}
-            >
-              <CornerBrackets
-                active={isCurrent && isBracketSpotlight(resolvedSpotlight)}
-                accent={palette.accent_primary}
-                cueFrame={cue}
-                isDark={dark}
-              />
-              {node.icon ? (
-                <LucideGlyph
-                  name={node.icon}
-                  color={isCurrent ? palette.accent_primary : palette.text_secondary}
-                  size={compactSplit ? 32 : isPortrait ? 38 : 42}
-                />
-              ) : null}
-              <span
-                style={{
-                  fontSize: compactSplit ? 26 : isPortrait ? 30 : 28,
-                  fontWeight: 700,
-                  textAlign: "center",
-                  color: palette.text_primary,
-                }}
-              >
-                {node.label}
-              </span>
-            </div>
-            {hasNextEdge ? (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                  transform: arrowTransform,
-                }}
-              >
-                {/* Animated SVG stroke-draw connector synced to spoken cue progression */}
-                <svg
-                  width={arrowSize}
-                  height={arrowSize}
-                  viewBox="0 0 36 36"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <line
-                    x1="4"
-                    y1="18"
-                    x2="30"
-                    y2="18"
-                    stroke={palette.border}
-                    strokeWidth={3.5}
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d="M4 18 H30"
-                    pathLength={1}
-                    stroke={strokeColor}
-                    strokeWidth={3.5}
-                    strokeLinecap="round"
-                    strokeDasharray="1"
-                    strokeDashoffset={1 - drawProgress}
-                  />
-                  <path
-                    d="M22 10 L31 18 L22 26"
-                    stroke={strokeColor}
-                    strokeWidth={3.5}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    opacity={Math.min(1, Math.max(0, (drawProgress - 0.5) / 0.5))}
-                  />
-                  {/* Glowing data-packet pulse traveling start->end (mirrored cleanly in RTL) */}
-                  {packetOpacity > 0.01 ? (
-                    <>
-                      <circle
-                        cx={packetX}
-                        cy={18}
-                        r={5.8}
-                        fill={palette.accent_primary}
-                        opacity={packetOpacity * 0.28}
-                      />
-                      <circle
-                        cx={packetX}
-                        cy={18}
-                        r={3.1}
-                        fill={palette.accent_primary}
-                        opacity={packetOpacity}
-                      />
-                    </>
-                  ) : null}
-                </svg>
-              </div>
-            ) : null}
-          </React.Fragment>
-        );
-      })}
-    </div>
-  );
-};
-
 /** Semantic accent polarity for each side of `ComparisonSplit`. */
-export type ComparisonTone = "neutral" | "positive" | "warning";
+export type ComparisonTone = "neutral" | "positive" | "warning" | "negative";
 
 /** Props for `ComparisonSplit`. */
 export interface ComparisonSplitProps {
@@ -421,12 +231,17 @@ export interface ComparisonSplitProps {
   readonly choreography?: ChoreographyPreset;
 }
 
-// Resolve accent color and default icon for a ComparisonSplit column tone.
+// Resolve column accent and icon polarity — never force emerald/check unless tone === "positive".
 function resolveComparisonStyle(
   tone: ComparisonTone,
   side: "left" | "right",
   palette: LucidiaPalette,
+  dark: boolean,
 ): { readonly accent: string; readonly defaultIcon: LucideIconName } {
+  // Negative tone renders coral/rose with alert glyph (never emerald/check).
+  if (tone === "negative") {
+    return { accent: dark ? "#FB7185" : "#E11D48", defaultIcon: "alert" };
+  }
   if (tone === "warning") {
     return { accent: palette.accent_warning, defaultIcon: "alert" };
   }
@@ -438,7 +253,7 @@ function resolveComparisonStyle(
     : { accent: palette.accent_secondary, defaultIcon: "arrow_right" };
 }
 
-/** Vertically balanced comparison cards with BeatDurationContext 2-step spotlight and semantic tones. */
+/** Progressive comparison cards with BeatDurationContext 2-step spotlight and semantic tones. */
 export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   palette,
   aspectProfile,
@@ -459,16 +274,25 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
+  const isPortrait =
+    aspectProfile === "PORTRAIT_9X16" ||
+    (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   // Accept both array items and singular body strings so LLM prop drift never crashes runtime.
   const resolvedLeft = leftItems ?? (leftBody ? [leftBody] : []);
   const resolvedRight = rightItems ?? (rightBody ? [rightBody] : []);
   const beatDur = Math.max(1, beatDurCtx ?? compDuration);
   // Hand off active focus from left to right at ~48% of beat duration (or explicit cueFrames[1]).
   const firstCue = cueFrames?.[0] ?? 0;
-  const secondCue = cueFrames?.[1] ?? Math.max(firstCue + Math.round(fps * 0.45), Math.round(beatDur * 0.48));
-  const rightEnterDelay = Math.min(secondCue, firstCue + Math.round(fps * 0.55));
+  const secondCue =
+    cueFrames?.[1] ??
+    Math.max(firstCue + Math.round(fps * 0.45), Math.round(beatDur * 0.48));
+  // Spring the right card progressively onto canvas when its narration phase begins (~22% or cue).
+  const rightRevealCue = Math.min(
+    secondCue,
+    Math.max(firstCue + Math.round(fps * 0.35), Math.round(beatDur * 0.22)),
+  );
   const transitionHalf = Math.max(4, Math.round(fps * 0.14));
+  // Cross-transition active spotlight smoothly from left card to right card.
   const rightFocusWeight = interpolate(
     frame,
     [secondCue - transitionHalf, secondCue + transitionHalf],
@@ -477,36 +301,53 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
   );
   const leftFocusWeight = 1 - rightFocusWeight;
 
-  const leftStyle = resolveComparisonStyle(leftTone, "left", palette);
-  const rightStyle = resolveComparisonStyle(rightTone, "right", palette);
   const dark = isDarkPalette(palette);
+  const leftStyle = resolveComparisonStyle(leftTone, "left", palette, dark);
+  const rightStyle = resolveComparisonStyle(rightTone, "right", palette, dark);
   const energyTier = React.useContext(EnergyTierContext);
   const resolvedSpotlight = spotlightStyle ?? defaultSpotlightForPalette(palette);
 
-  // Shared column renderer keeping inactive side crisp (>= 0.76 opacity) while elevating active focus.
+  // Shared column renderer keeping left card visible at frame 0 and springing right progressively.
   const renderColumn = (
     title: string,
     items: readonly string[],
     icon: LucideIconName,
     accent: string,
-    delay: number,
+    revealCue: number,
     focusWeight: number,
     colIdx: number,
-    bracketCue: number,
+    railStart: number,
+    railEnd: number,
   ) => {
     const isSpot = focusWeight >= 0.5;
-    const enter = spring({
-      frame: Math.max(0, frame - delay),
+    const prog = resolveProgressiveCardEntry({
+      frame,
       fps,
-      config: springConfigForTier(energyTier),
+      index: colIdx,
+      cueFrame: revealCue,
+      energyTier,
     });
     const cascade = choreography
-      ? resolveCascadeEntry({ frame, fps, index: colIdx, cueFrame: delay, choreography, isActive: isSpot, energyTier })
+      ? resolveCascadeEntry({
+          frame,
+          fps,
+          index: colIdx,
+          cueFrame: revealCue,
+          choreography,
+          isActive: isSpot,
+          energyTier,
+        })
       : undefined;
-    // Keep inactive column fully legible (>= 0.76 >= 0.72 minimum) while visibly shifting spotlight.
+    // Keep inactive column fully legible (>= 0.76) while visibly shifting active spotlight.
     const focusOpacity = interpolate(focusWeight, [0, 1], [0.76, 1]);
     const focusScale = interpolate(focusWeight, [0, 1], [0.99, 1.016]);
     const focusLift = interpolate(focusWeight, [0, 1], [0, -4]);
+    // Combine progressive entry with spotlight dimming while keeping text crisp.
+    const colOpacity =
+      choreography === "focus_dimming_spotlight"
+        ? prog.opacity * (isSpot ? 1 : 0.72)
+        : prog.opacity * focusOpacity;
+
     return (
       <div
         style={{
@@ -514,7 +355,7 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
           flex: 1,
           minWidth: 0,
           minHeight: isPortrait ? 240 : 320,
-          backgroundColor: palette.surface,
+          backgroundColor: isSpot && !dark ? "#EFF6FF" : palette.surface,
           border: `3px solid ${isSpot ? accent : palette.border}`,
           borderTop: `8px solid ${accent}`,
           borderRadius: 22,
@@ -528,11 +369,8 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
           flexDirection: "column",
           justifyContent: "flex-start",
           gap: 24,
-          opacity:
-            choreography === "focus_dimming_spotlight" && cascade
-              ? cascade.opacity
-              : (cascade ? cascade.opacity : enter) * focusOpacity,
-          transform: `translateY(${(cascade ? cascade.translateY : interpolate(enter, [0, 1], [20, 0])) + focusLift}px) scale(${focusScale})`,
+          opacity: colOpacity,
+          transform: `translateY(${prog.translateY + focusLift}px) scale(${(prog.scale * focusScale).toFixed(4)})`,
           clipPath: cascade?.clipPath,
           filter: cascade?.filter,
         }}
@@ -540,18 +378,19 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
         <CornerBrackets
           active={isSpot && isBracketSpotlight(resolvedSpotlight)}
           accent={accent}
-          cueFrame={bracketCue}
+          cueFrame={railStart}
           isDark={dark}
         />
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-          <LucideGlyph name={icon} color={accent} size={34} />
           <span
             style={{
-              fontSize: isPortrait ? 32 : 30,
-              fontWeight: 800,
-              color: palette.text_primary,
+              display: "inline-flex",
+              transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: railStart, isActive: isSpot, energyTier }).toFixed(3)})`,
             }}
           >
+            <LucideGlyph name={icon} color={accent} size={34} />
+          </span>
+          <span style={{ fontSize: isPortrait ? 34 : 32, fontWeight: 800, color: palette.text_primary }}>
             {title}
           </span>
         </div>
@@ -572,6 +411,30 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
             </div>
           ))}
         </div>
+        {isSpot ? (
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              left: 20,
+              right: 20,
+              bottom: 8,
+              height: 4,
+              borderRadius: 999,
+              backgroundColor: `${accent}24`,
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                width: `${(resolveSpotlightProgress({ frame, startFrame: railStart, endFrame: railEnd, isActive: isSpot }) * 100).toFixed(1)}%`,
+                height: "100%",
+                borderRadius: 999,
+                backgroundColor: accent,
+              }}
+            />
+          </div>
+        ) : null}
       </div>
     );
   };
@@ -595,16 +458,18 @@ export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
         leftFocusWeight,
         0,
         firstCue,
+        secondCue,
       )}
       {renderColumn(
         rightTitle,
         resolvedRight,
         rightIcon ?? rightStyle.defaultIcon,
         rightStyle.accent,
-        rightEnterDelay,
+        rightRevealCue,
         rightFocusWeight,
         1,
         secondCue,
+        beatDur,
       )}
     </div>
   );
@@ -627,7 +492,7 @@ export interface FeatureGridProps {
   readonly choreography?: ChoreographyPreset;
 }
 
-/** Responsive 2-column (16:9) or single-column (9:16) feature card grid with cue spotlighting. */
+/** Responsive 2-column (16:9) or single-column (9:16) feature grid with progressive reveals. */
 export const FeatureGrid: React.FC<FeatureGridProps> = ({
   palette,
   aspectProfile,
@@ -639,16 +504,18 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames: compDuration } = useVideoConfig();
   const beatDurCtx = React.useContext(BeatDurationContext);
-  const isPortrait = aspectProfile === "PORTRAIT_9X16" || (aspectProfile !== "LANDSCAPE_16X9" && height > width);
+  const isPortrait =
+    aspectProfile === "PORTRAIT_9X16" ||
+    (aspectProfile !== "LANDSCAPE_16X9" && height > width);
   // Guard optional cards array so undefined runtime props fail gracefully.
   const safeCards = cards ?? [];
-  const defaultStagger = computeBeatStagger(fps, beatDurCtx ?? compDuration, safeCards.length);
-  // Auto-distribute card spotlights across the beat when cueFrames is omitted.
+  const beatDur = Math.max(1, beatDurCtx ?? compDuration);
+  const defaultStagger = computeBeatStagger(fps, beatDur, safeCards.length);
+  // Auto-distribute card reveals & spotlights across ~55% of beat when cueFrames is omitted.
   const effectiveCues =
     cueFrames && cueFrames.length > 0
       ? cueFrames
       : safeCards.map((_, idx) => idx * defaultStagger);
-  // Highlight whichever card matches the latest elapsed narration cue timestamp.
   const activeIdx = activeIndexForFrame(frame, effectiveCues, safeCards.length);
   const dark = isDarkPalette(palette);
   const energyTier = React.useContext(EnergyTierContext);
@@ -671,28 +538,43 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
     >
       {safeCards.map((card, idx) => {
         const cue = effectiveCues[idx] ?? idx * defaultStagger;
+        const nextCue = effectiveCues[idx + 1] ?? beatDur;
         const isSpot = idx === activeIdx;
-        const entry = resolveCascadeEntry({
+        const prog = resolveProgressiveCardEntry({
           frame,
           fps,
           index: idx,
           cueFrame: cue,
-          choreography: choreography ?? "spring_cascade",
-          isActive: isSpot,
           energyTier,
         });
+        const cascade = choreography
+          ? resolveCascadeEntry({
+              frame,
+              fps,
+              index: idx,
+              cueFrame: cue,
+              choreography,
+              isActive: isSpot,
+              energyTier,
+            })
+          : undefined;
         // Static crisp spotlight scale elevation without sine-wave wobble.
+        // Apply crisp spotlight elevation without trig wobble or blur.
         const spotScale = isSpot ? 1.018 : 1;
         // Omit redundant body line when a generated scene mirrors title verbatim.
         const cardTitle = typeof card.title === "string" ? card.title.trim() : "";
         const cardBody = typeof card.body === "string" ? card.body.trim() : "";
         const hasBody = cardBody.length > 0 && cardBody.toLowerCase() !== cardTitle.toLowerCase();
+        const cardOpacity =
+          choreography === "focus_dimming_spotlight"
+            ? prog.opacity * (isSpot ? 1 : 0.72)
+            : prog.opacity;
         return (
           <div
             key={`${card.title}-${idx}`}
             style={{
               position: "relative",
-              backgroundColor: palette.surface,
+              backgroundColor: isSpot && !dark ? "#EFF6FF" : palette.surface,
               border: `3px solid ${isSpot ? palette.accent_primary : palette.border}`,
               borderRadius: 22,
               padding: isPortrait ? 28 : 34,
@@ -707,10 +589,10 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
               flexDirection: "column",
               justifyContent: hasBody ? "flex-start" : "center",
               gap: hasBody ? 14 : 0,
-              opacity: entry.opacity,
-              transform: `translateY(${entry.translateY + (isSpot ? -3 : 0)}px) scale(${entry.scale * spotScale})`,
-              clipPath: entry.clipPath,
-              filter: entry.filter,
+              opacity: cardOpacity,
+              transform: `translateY(${prog.translateY + (isSpot ? -3 : 0)}px) scale(${(prog.scale * spotScale).toFixed(4)})`,
+              clipPath: cascade?.clipPath,
+              filter: cascade?.filter,
             }}
           >
             <CornerBrackets
@@ -721,11 +603,18 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
             />
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
               {card.icon ? (
-                <LucideGlyph
-                  name={card.icon}
-                  color={isSpot ? palette.accent_primary : palette.accent_secondary}
-                  size={30}
-                />
+                <span
+                  style={{
+                    display: "inline-flex",
+                    transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: cue, isActive: isSpot, energyTier }).toFixed(3)})`,
+                  }}
+                >
+                  <LucideGlyph
+                    name={card.icon}
+                    color={isSpot ? palette.accent_primary : palette.accent_secondary}
+                    size={30}
+                  />
+                </span>
               ) : null}
               <span
                 style={{
@@ -748,6 +637,31 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
                 {card.body}
               </div>
             ) : null}
+            {/* Active spotlight progress rail filling smoothly across card cue window */}
+            {isSpot ? (
+              <div
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  left: 18,
+                  right: 18,
+                  bottom: 8,
+                  height: 4,
+                  borderRadius: 999,
+                  backgroundColor: `${palette.accent_primary}24`,
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    width: `${(resolveSpotlightProgress({ frame, startFrame: cue, endFrame: nextCue, isActive: isSpot }) * 100).toFixed(1)}%`,
+                    height: "100%",
+                    borderRadius: 999,
+                    backgroundColor: palette.accent_primary,
+                  }}
+                />
+              </div>
+            ) : null}
           </div>
         );
       })}
@@ -755,7 +669,9 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
   );
 };
 
-// Re-export extracted CodeWindow, MetricBars, and MockupFrame cleanly (16 exports locked).
+// Re-export extracted FlowDiagram, CodeWindow, MetricBars, and MockupFrame (16 exports locked).
+export { FlowDiagram } from "./FlowDiagram";
+export type { FlowDiagramProps, FlowNode } from "./FlowDiagram";
 export { CodeWindow, MetricBars } from "./CodeAndMetrics";
 export type { CodeWindowProps, MetricBarItem, MetricBarsProps } from "./CodeAndMetrics";
 export { MockupFrame } from "./MockupFrame";

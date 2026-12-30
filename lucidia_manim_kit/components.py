@@ -655,6 +655,56 @@ def feature_cards(
     return group
 
 
+# Replace literal `_` / `\_` inside LaTeX `\text{...}` blocks with spaces via O(n) brace scan.
+def _sanitize_tex_text_underscores(expr: str) -> str:
+    r"""Scrub `\_` and raw `_` inside `\text{...}` prose without touching math subscripts."""
+    if "\\text{" not in expr:
+        return expr
+    out: list[str] = []
+    idx, length = 0, len(expr)
+    while idx < length:
+        if expr.startswith("\\text{", idx):
+            out.append("\\text{")
+            idx += 6
+            depth, in_math = 1, False
+            while idx < length and depth > 0:
+                ch = expr[idx]
+                nxt = expr[idx + 1] if idx + 1 < length else ""
+                if ch == "\\" and nxt in ("{", "}", "$"):
+                    out.append(ch + nxt)
+                    idx += 2
+                    continue
+                if ch == "$":
+                    in_math = not in_math
+                    out.append(ch)
+                    idx += 1
+                    continue
+                if ch == "{":
+                    depth += 1
+                    out.append(ch)
+                    idx += 1
+                    continue
+                if ch == "}":
+                    depth -= 1
+                    out.append(ch)
+                    idx += 1
+                    continue
+                if not in_math and ch == "\\" and nxt == "_":
+                    out.append(" ")
+                    idx += 2
+                    continue
+                if not in_math and ch == "_":
+                    out.append(" ")
+                    idx += 1
+                    continue
+                out.append(ch)
+                idx += 1
+            continue
+        out.append(expr[idx])
+        idx += 1
+    return "".join(out)
+
+
 # Vertical MathTex equation stack highlighting active step and dimming others.
 def dim_and_reveal_tex(
     tex_lines: Sequence[str],
@@ -694,8 +744,9 @@ def dim_and_reveal_tex(
     pal = resolve_palette(eff_pal) if eff_pal is not None else None
     manim = _load_manim()
     items: list[Any] = []
-    # Stack MathTex equations vertically and tint ink when palette is supplied.
-    for idx, expr in enumerate(tex_lines):
+    # Stack MathTex equations vertically after scrubbing escaped underscores in \text{...}.
+    for idx, raw_expr in enumerate(tex_lines):
+        expr = _sanitize_tex_text_underscores(raw_expr)
         tex = (
             manim.MathTex(expr, color=pal.text_primary) if pal is not None else manim.MathTex(expr)
         )
@@ -778,25 +829,41 @@ def attribution_footer(
     """
     pal = resolve_palette(palette if palette is not None else get_active_palette())
     compact = _compact_attribution_text(attribution_text)
-    txt = _lbl(compact, layout, font_profile, font_size, 0.92, None, pal.footer_text)
+    source_label = compact if compact.lower().startswith("source:") else f"Source: {compact}"
+    is_rtl = getattr(font_profile, "direction", "LTR") == "RTL"
+    # Match Remotion StageFrame baseline: Lucidia Lab inline-start, Source attribution inline-end.
+    brand = _lbl(
+        "Lucidia Lab",
+        layout,
+        font_profile,
+        max(14.0, font_size - 1.0),
+        0.26,
+        None,
+        pal.accent_primary,
+    )
+    source = _lbl(source_label, layout, font_profile, font_size, 0.62, None, pal.footer_text)
     manim = _load_manim()
-    # Back footer label with a high-contrast pill so CC-BY attribution stays readable.
-    req_w, req_h = _dim(txt, "width", 3.0) + 0.36, _dim(txt, "height", 0.25) + 0.16
+    bar_w = round(layout.safe_width * 0.88, 6)
+    bar_half = bar_w / 2.0
+    bw, sw = _dim(brand, "width", 1.2), _dim(source, "width", 3.0)
+    brand.move_to([bar_half - bw / 2.0 if is_rtl else -bar_half + bw / 2.0, 0.0, 0.0])
+    source.move_to([-bar_half + sw / 2.0 if is_rtl else bar_half - sw / 2.0, 0.0, 0.0])
+    req_h = max(_dim(brand, "height", 0.25), _dim(source, "height", 0.25)) + 0.10
     footer, _ = _framed_card(
         manim,
-        (txt,),
-        req_w,
+        (brand, source),
+        bar_w,
         req_h,
         "footer:CC-BY-4.0",
-        stroke_color=pal.border,
-        fill_color=pal.footer_bg,
-        stroke_width=1.2,
-        fill_opacity=0.90,
-        corner_radius=0.10,
+        stroke_color=pal.background,
+        fill_color=pal.background,
+        stroke_width=0.0,
+        fill_opacity=0.0,
+        corner_radius=0.0,
     )
-    _fit_to_safe_zone(footer, layout, max_width_ratio=0.96, max_height_ratio=0.12)
+    _fit_to_safe_zone(footer, layout, max_width_ratio=0.92, max_height_ratio=0.12)
     # Pin center above y_min_safe so the bottom edge never clips the 4% safe margin.
-    footer.move_to([0.0, layout.y_min_safe + _dim(footer, "height", 0.36) / 2.0 + 0.05, 0.0])
+    footer.move_to([0.0, layout.y_min_safe + _dim(footer, "height", 0.34) / 2.0 + 0.05, 0.0])
     return footer
 
 

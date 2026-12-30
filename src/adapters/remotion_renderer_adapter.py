@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from lucidia_manim_kit.layout import srt_from_alignment
+from src.adapters.agents.remotion_coder.motion_audit import extract_motion_audit
 from src.adapters.ffmpeg_media_finalizer import (
     atomic_write_text,
     finalize_rendered_media,
@@ -369,8 +370,15 @@ class RemotionRendererAdapter:
             json.dumps(props_payload, ensure_ascii=False),
         )
 
-        # Clear any stale Manim mobject telemetry so prior runs cannot pollute Remotion Gate A.
+        # Unlink stale audit receipts & persist verified PR #49 motion_audit.json atomically.
         (work_dir / "mobject_telemetry.json").unlink(missing_ok=True)
+        (work_dir / "motion_audit.json").unlink(missing_ok=True)
+        motion_audit = extract_motion_audit(source_code, blueprint=blueprint)
+        atomic_write_text(
+            work_dir / "motion_audit.json",
+            work_dir,
+            json.dumps(motion_audit.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        )
         # Stage isolated TSX entry files and prefer local Remotion bin (avoiding npx cache/net).
         entry_ts = _stage_remotion_workspace(work_dir, self._kit_dir, source_code)
         raw_mp4 = work_dir / f"{blueprint.scene_id}_{locale}_raw.mp4"

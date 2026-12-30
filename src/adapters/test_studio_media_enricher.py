@@ -2386,3 +2386,48 @@ def test_pr47_broll_preset_lookup_sanitization_and_negative_controls() -> None:
         BeatMediaCue(kind="keyframe", prompt="test", broll_preset_id="../escape")
     with pytest.raises(ValidationError, match="control/whitespace"):
         BeatMediaCue(kind="keyframe", prompt="abstract glass", broll_preset_id="ab\n")
+
+
+# PR #49 Pillar A: Verify light-first B-roll resolution and CLI --palette auto/default behavior.
+def test_pr49_light_first_broll_mapping_and_palette_defaults() -> None:
+    """Verify editorial_light maps dark-only B-roll presets while preserving studio_dark."""
+    import lucidia_tool
+    from src.adapters._media_enrichment_planner import _compose_prompt
+    from src.adapters._motion_grammar_catalog import (
+        get_broll_preset_templates,
+        resolve_palette_broll_preset,
+    )
+
+    templates = get_broll_preset_templates()
+    # Every studio_dark-only preset maps to a light-compatible preset on editorial_light.
+    for pid, entry in templates.items():
+        if entry["palette_fit"] == "studio_dark":
+            mapped = resolve_palette_broll_preset(pid, "editorial_light")
+            assert mapped is not None and templates[mapped]["palette_fit"] in (
+                "editorial_light",
+                "both",
+            )
+            assert resolve_palette_broll_preset(pid, "studio_dark") == pid
+    assert resolve_palette_broll_preset("unknown_broll_xyz", "editorial_light") is None
+    assert resolve_palette_broll_preset(None, "editorial_light") is None
+
+    # Default MediaEnrichmentConfig uses editorial_light and produces bright studio optics.
+    light_cfg = MediaEnrichmentConfig(enabled=True, enable_keyframes=True)
+    assert light_cfg.palette_mood == "editorial_light"
+    composed = _compose_prompt(
+        "async view transition state bridge",
+        light_cfg,
+        AspectProfile.PORTRAIT_9X16,
+        "backdrop",
+        broll_preset_id="dark_glass_caustics",
+    ).lower()
+    assert "frosted-glass" in composed and "warm cream" in composed and "obsidian" not in composed
+
+    # CLI parser accepts --palette auto, defaults to editorial_light, and honors studio_dark.
+    parser = lucidia_tool.build_parser()
+    p_def = parser.parse_args(["studio-draft", "brief.json"])
+    p_auto = parser.parse_args(["studio-draft", "brief.json", "--palette", "auto"])
+    p_dark = parser.parse_args(["studio-draft", "brief.json", "--palette", "studio_dark"])
+    assert p_def.palette == "editorial_light"
+    assert p_auto.palette == "auto"
+    assert p_dark.palette == "studio_dark"

@@ -14,7 +14,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from src.adapters._motion_grammar_catalog import render_broll_preset_prompt
+from src.adapters._motion_grammar_catalog import (
+    render_broll_preset_prompt,
+    resolve_palette_broll_preset,
+)
 from src.ports.media_worker_port import (
     DEFAULT_NEGATIVE_PROMPT,
     OverlayMode,
@@ -233,7 +236,8 @@ def _compose_prompt(
     cleaned = _sanitize_diffusion_prompt(base_text)
     # Apply optional PR #47 Bucket B camera template and re-sanitize before FLUX diffusion.
     if broll_preset_id:
-        templated = render_broll_preset_prompt(broll_preset_id, cleaned)
+        resolved_broll = resolve_palette_broll_preset(broll_preset_id, config.palette_mood)
+        templated = render_broll_preset_prompt(resolved_broll, cleaned)
         if templated:
             cleaned = _sanitize_diffusion_prompt(templated)
     return (

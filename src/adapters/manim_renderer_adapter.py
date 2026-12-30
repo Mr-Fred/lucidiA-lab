@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import json
 import logging
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -210,18 +212,27 @@ class DefaultSubprocessRunner:
             Returns:
                 Captured `SubprocessResult` from the completed process.
             """
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd),
                 env=clean_env,
-                input=input_text,
+                stdin=subprocess.PIPE if input_text is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 shell=False,
-                capture_output=True,
                 text=True,
-                timeout=timeout,
-                check=False,
+                start_new_session=True,
             )
-            return SubprocessResult(proc.returncode, proc.stdout, proc.stderr)
+            try:
+                stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # Reap entire child process group so grandchild browsers never leak CPU/RAM.
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.communicate(timeout=2.0)
+                raise
+            return SubprocessResult(proc.returncode, stdout, stderr)
 
         try:
             return await asyncio.to_thread(_exec)

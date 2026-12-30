@@ -50,6 +50,74 @@ def validate_cadence_seconds(value: float, name: str) -> float:
     return float(value)
 
 
+# Match URL spans so TTS technical normalization never rewrites web paths.
+_TTS_URL_SPAN_RE = re.compile(r"https?://\S+")
+# Match hardware multiplier tokens like `2xPP8` while excluding hex literals (`0xFF`, `0x1A`).
+_TTS_MULT_RE = re.compile(r"\b([1-9]\d*)x([A-Z][A-Za-z0-9]*)\b")
+# Match model/version decimals (`GLM-5.3`, `GLM 5.3`, `v2.0`) excluding 3-part semver & prose.
+_TTS_VERSION_RE = re.compile(
+    r"(?<![A-Za-z0-9/\.])"
+    r"(?!(?:USD|EUR|GBP|JPY|CAD|AUD|CHF|INR|CNY)\s+)"
+    r"([A-Za-z][A-Za-z0-9]{0,12}-|[A-Z]{2,}\s+|v)(\d+)\.(\d+)(?!\.\d|\w)"
+)
+
+
+# Normalize English technical decimal versions and multipliers for Kokoro TTS speech clarity.
+def normalize_tts_technical_tokens(text: str, *, locale: str = "en-US") -> str:
+    """Expand English model decimals (`GLM-5.3`) and multipliers (`2xPP8`) for TTS clarity.
+
+    Strictly gated to `en-*` locales, leaves URLs, hex literals (`0xFF`), 3-part semver
+    (`v2.5.1`), ordinary decimal prose, and on-screen `strings` completely untouched.
+
+    Args:
+        text: Spoken narration text for one beat.
+        locale: Active BCP-47 locale tag (only `en*` locales apply English spoken words).
+
+    Returns:
+        NFC-normalized spoken text with technical version/multiplier expansions applied.
+    """
+    normalized = normalize_unicode_nfc(text)
+    if not normalized.strip() or not locale.strip().lower().startswith("en"):
+        return normalized
+
+    # Protect URL segments verbatim while applying deterministic regexes only to prose spans.
+    parts: list[str] = []
+    last = 0
+    for um in _TTS_URL_SPAN_RE.finditer(normalized):
+        chunk = normalized[last : um.start()]
+        chunk = _TTS_MULT_RE.sub(r"\1 times \2", chunk)
+        chunk = _TTS_VERSION_RE.sub(r"\1\2 point \3", chunk)
+        parts.append(chunk)
+        parts.append(um.group(0))
+        last = um.end()
+    tail = normalized[last:]
+    tail = _TTS_MULT_RE.sub(r"\1 times \2", tail)
+    tail = _TTS_VERSION_RE.sub(r"\1\2 point \3", tail)
+    parts.append(tail)
+    return "".join(parts)
+
+
+# Apply exact-match glossary keys first, deterministic TTS expansion second, then remaining keys.
+def _apply_tts_pronunciation(
+    text: str,
+    glossary: Sequence[PhoneticEntry],
+    *,
+    locale: str,
+) -> str:
+    """Combine explicit `phonetic_glossary` entries with deterministic English TTS normalization."""
+    pre_entries = [
+        e
+        for e in glossary
+        if any(_TTS_MULT_RE.search(s) or _TTS_VERSION_RE.search(s) for s in (e.term, e.display))
+    ]
+    post_entries = [e for e in glossary if e not in pre_entries]
+    spoken = (
+        apply_phonetic_glossary(text, pre_entries) if pre_entries else normalize_unicode_nfc(text)
+    )
+    spoken = normalize_tts_technical_tokens(spoken, locale=locale)
+    return apply_phonetic_glossary(spoken, post_entries) if post_entries else spoken
+
+
 # Apply longest-first phonetic substitutions before TTS narration synthesis.
 def apply_phonetic_glossary(text: str, glossary: Sequence[PhoneticEntry]) -> str:
     """Apply deterministic longest-first phonetic substitutions for TTS clarity.
@@ -98,7 +166,14 @@ def compose_beat_texts(script_pack: LocalizedScriptPack) -> list[tuple[str, str]
         AudioQaError: If no non-blank narration beats exist.
     """
     beats = [
-        (beat_id, apply_phonetic_glossary(raw.strip(), script_pack.phonetic_glossary))
+        (
+            beat_id,
+            _apply_tts_pronunciation(
+                raw.strip(),
+                script_pack.phonetic_glossary,
+                locale=script_pack.locale,
+            ),
+        )
         for beat_id, raw in script_pack.narration_beats.items()
         if raw.strip()
     ]
