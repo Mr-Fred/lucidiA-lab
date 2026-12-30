@@ -315,6 +315,10 @@ class ChapterArtifact(BaseModel):
     gate_b_verdict: GateBVerdictLiteral
     cost_usd: StrictFloat = Field(default=0.0, ge=0.0)
     contact_sheet_path: str = ""
+    # Optional Track C Media RAG and broll_hero counters preserved across resume checkpoints.
+    media_rag_hits: StrictInt = Field(default=0, ge=0)
+    media_rag_misses: StrictInt = Field(default=0, ge=0)
+    broll_hero_count: StrictInt = Field(default=0, ge=0)
 
     @field_validator("chapter_id", "raw_video_path", "raw_audio_path", "subtitle_path")
     @classmethod
@@ -338,6 +342,9 @@ class EpisodeManifest(BaseModel):
     blackdetect_count: StrictInt = Field(default=0, ge=0)
     silencedetect_count: StrictInt = Field(default=0, ge=0)
     total_cost_usd: StrictFloat = Field(default=0.0, ge=0.0)
+    # Aggregate Track C Media RAG counts summed across all episode chapters.
+    media_rag_hits: StrictInt = Field(default=0, ge=0)
+    media_rag_misses: StrictInt = Field(default=0, ge=0)
 
 
 # Materialize a valid checksum-verified SynthesisBrief scoped to a single episode chapter.

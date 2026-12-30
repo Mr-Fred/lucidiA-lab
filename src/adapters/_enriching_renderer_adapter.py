@@ -486,11 +486,14 @@ class EnrichingRendererAdapter:
             )
             if self._pre_enrichment_hook is not None:
                 await self._pre_enrichment_hook()
+            # Persist atomic work_dir/media_rag_audit.json alongside staged Remotion media.
+            work_dir.mkdir(parents=True, exist_ok=True)
             prep = await self._enricher.prepare_assets(
                 blueprint,
                 alignment,
                 output_dir=str((work_dir / "media").resolve()),
                 base_postprod_config=base_cfg,
+                audit_work_dir=work_dir,
             )
             public_dir, media_assets = _stage_remotion_public_media(work_dir, prep.overlay_cues)
             postprod_override = (
@@ -562,11 +565,13 @@ class EnrichingRendererAdapter:
         base_cfg = self._base_postprod_config or getattr(manim_target, "_postprod_config", None)
         if self._pre_enrichment_hook is not None:
             await self._pre_enrichment_hook()
+        # Persist atomic work_dir/media_rag_audit.json alongside native Manim workspace media.
         prep = await self._enricher.prepare_assets(
             blueprint,
             alignment,
             output_dir=str((work_dir / "track_b_raw").resolve()),
             base_postprod_config=base_cfg,
+            audit_work_dir=work_dir,
         )
         media_assets = _stage_manim_workspace_media(work_dir, prep.overlay_cues)
         postprod_override = (

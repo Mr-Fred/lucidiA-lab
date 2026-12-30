@@ -29,6 +29,15 @@ from src.adapters.ffmpeg_broll_compositor import (
 )
 from src.adapters.ffmpeg_postprod import AudioPostProdConfig, PostProdRunner, postprocess_audio
 from src.adapters.manim_renderer_adapter import DefaultSubprocessRunner, build_scrubbed_env
+from src.adapters.media_rag_store import (
+    MediaRagAuditReceipt,
+    MediaRagBeatAudit,
+    MediaRagEntry,
+    MediaRagStore,
+    extract_concept_tokens,
+    resolve_media_rag_flag,
+    write_media_rag_audit,
+)
 from src.adapters.media_worker_http_adapter import probe_media_worker_health
 from src.ports.media_worker_port import (
     MediaOverlayCue,
@@ -98,6 +107,18 @@ class MediaEnrichmentResult:
     overlay_cues: tuple[MediaOverlayCue, ...]
     postprod_config: AudioPostProdConfig
     artifact_refs: tuple[ArtifactRef, ...]
+    # Optional Track C Media RAG audit receipt recorded on every prepare_assets pass.
+    media_rag_audit: MediaRagAuditReceipt | None = None
+
+    @property
+    def media_rag_hits(self) -> int:
+        """Return total Track C Media RAG cache hits for this enrichment pass."""
+        return int(self.media_rag_audit.hits) if self.media_rag_audit is not None else 0
+
+    @property
+    def media_rag_misses(self) -> int:
+        """Return total Track C Media RAG cache misses for this enrichment pass."""
+        return int(self.media_rag_audit.misses) if self.media_rag_audit is not None else 0
 
 
 # Build standardized Track C Media RAG metadata dictionary for persisted blobs.
@@ -246,6 +267,8 @@ class StudioMediaEnricher:
         self._sfx_cache: dict[tuple[Any, ...], SfxAssetResult] = {}
         self._persisted_keys: set[tuple[str, str]] = set()
         self._persisted_refs: dict[tuple[str, str], ArtifactRef] = {}
+        # Bind Track C Media RAG store whenever an ArtifactStorePort is provided.
+        self._rag_store = MediaRagStore(artifact_store) if artifact_store is not None else None
 
     @property
     def config(self) -> MediaEnrichmentConfig:
@@ -313,113 +336,147 @@ class StudioMediaEnricher:
         self._persisted_refs[key] = ref
         return ref
 
-    # Resolve one visual job (keyframe or B-roll) with caching and artifact persistence.
+    # Resolve one visual job with master cache, Track C Media RAG lookup/index, and persistence.
     async def _run_visual_job(
         self,
         job: PlannedVisualJob,
         plan: MediaEnrichmentPlan,
         aspect: AspectProfile,
         session_id: str,
+        *,
+        rag_entries: list[MediaRagEntry] | None = None,
+        rag_work_dir: Path | None = None,
     ) -> tuple[
-        VisualAssetResult | None, VideoClipResult | None, MediaOverlayCue, ArtifactRef | None
+        VisualAssetResult | None,
+        VideoClipResult | None,
+        MediaOverlayCue,
+        ArtifactRef | None,
+        MediaRagBeatAudit,
+        int,
+        bool,
+        bool,
     ]:
-        """Execute or reuse one planned keyframe/B-roll job and build its overlay cue."""
-        if job.visual_request is not None:
-            # Keyframe cache key includes resolution and deterministic article seed.
-            req = job.visual_request
-            ck = (
-                plan.brief_id,
-                plan.scene_id,
-                req.beat_id,
-                "keyframe",
-                req.width,
-                req.height,
-                req.seed,
-            )
-            cached_v = self._visual_cache.get(ck)
-            # Reuse cached keyframe only while the backing file remains on disk.
-            if cached_v is not None and Path(cached_v.image_path).is_file():
-                res_v = cached_v
-            else:
-                if self._visual_port is None:
-                    raise RenderError("Keyframes enabled but no VisualAssetPort is configured.")
-                res_v = await self._visual_port.generate_visual(
-                    req, self._resolve_endpoint("image")
+        """Execute or reuse one keyframe/B-roll job and report RAG audit counters."""
+        is_kf = job.visual_request is not None
+        req_any = job.visual_request if job.visual_request is not None else job.video_request
+        if req_any is None:
+            raise RenderError(f"Missing video_request for B-roll beat {job.beat_id!r}.")
+        w, h, seed = req_any.width, req_any.height, req_any.seed
+        ck = (plan.brief_id, plan.scene_id, job.beat_id, job.kind, w, h, seed)
+        cached_v = self._visual_cache.get(ck) if is_kf else None
+        cached_b = self._video_cache.get(ck) if not is_kf else None
+        in_mem = (cached_v is not None and Path(cached_v.image_path).is_file()) or (
+            cached_b is not None and Path(cached_b.video_path).is_file()
+        )
+        rag_active = (
+            rag_entries is not None
+            and self._rag_store is not None
+            and self._config.enable_media_rag
+            and job.mode in ("backdrop", "pip_card")
+        )
+        beat_audit = MediaRagBeatAudit(beat_id=job.beat_id, status="skipped")
+        cross_pal, rag_dirty, indexed_new = 0, False, False
+        res_v: VisualAssetResult | None = cached_v if in_mem else None
+        res_b: VideoClipResult | None = cached_b if in_mem else None
+
+        # On cold in-memory cache, attempt zero-VRAM Track C Media RAG reuse before GPU calls.
+        if not in_mem:
+            tokens = extract_concept_tokens(job.concept_text) if rag_active else ()
+            if rag_active and self._rag_store is not None and rag_entries is not None:
+                (
+                    res_v,
+                    res_b,
+                    beat_audit,
+                    cross_pal,
+                    rag_dirty,
+                ) = await self._rag_store.try_resolve_visual_hit(
+                    palette_mood=self._config.palette_mood,
+                    modality=job.kind,
+                    slot_mode=cast(Literal["backdrop", "pip_card"], job.mode),
+                    width=w,
+                    height=h,
+                    seed=seed,
+                    beat_id=job.beat_id,
+                    concept_tokens=tokens,
+                    broll_preset_id=job.broll_preset_id,
+                    work_dir=rag_work_dir,
+                    min_similarity=self._config.media_rag_min_similarity,
+                    entries=rag_entries,
+                    duration_seconds=job.video_request.duration_seconds
+                    if job.video_request is not None
+                    else 4.0,
+                    fps=job.video_request.fps if job.video_request is not None else 24,
                 )
-                self._visual_cache[ck] = res_v
-            # Bind the resolved image path to the active locale's beat timing window.
-            cue = MediaOverlayCue(
-                job.beat_id,
-                "keyframe",
-                res_v.image_path,
-                job.start_seconds,
-                job.end_seconds,
-                job.mode,
-                job.ken_burns,
-                job.opacity,
-            )
-            ext = _EXT_BY_MIME.get(res_v.mime_type, ".png")
-            # Record SHA-256 and provenance metadata for Track C Media RAG reuse.
+                if res_v is not None:
+                    self._visual_cache[ck] = res_v
+                elif res_b is not None:
+                    self._video_cache[ck] = res_b
+
+            # Invoke worker only on Media RAG miss (or when Media RAG is disabled/unapplicable).
+            if res_v is None and res_b is None:
+                if is_kf:
+                    if self._visual_port is None:
+                        raise RenderError("Keyframes enabled but no VisualAssetPort is configured.")
+                    assert job.visual_request is not None
+                    res_v = await self._visual_port.generate_visual(
+                        job.visual_request, self._resolve_endpoint("image")
+                    )
+                    self._visual_cache[ck] = res_v
+                else:
+                    if self._video_port is None:
+                        raise RenderError("B-roll enabled but no VideoGeneratorPort is configured.")
+                    assert job.video_request is not None
+                    res_b = await self._video_port.generate_video_clip(
+                        job.video_request, self._resolve_endpoint("video")
+                    )
+                    self._video_cache[ck] = res_b
+                # Index newly generated verified asset into the shared Track C RAG catalog.
+                if rag_active and self._rag_store is not None and rag_entries is not None:
+                    is_new = await self._rag_store.index_generated_visual(
+                        res_v=res_v,
+                        res_b=res_b,
+                        palette_mood=self._config.palette_mood,
+                        modality=job.kind,
+                        slot_mode=cast(Literal["backdrop", "pip_card"], job.mode),
+                        width=w,
+                        height=h,
+                        broll_preset_id=job.broll_preset_id,
+                        concept_tokens=tokens,
+                        source_brief_id=plan.brief_id,
+                        entries=rag_entries,
+                    )
+                    if is_new:
+                        indexed_new, rag_dirty = True, True
+
+        # Build timed overlay cue and persist scene-scoped media/* blob provenance once.
+        mime: str
+        if res_v is not None:
+            fp, mime = res_v.image_path, res_v.mime_type
+            fname = f"media/keyframe_{job.beat_id}{_EXT_BY_MIME.get(mime, '.png')}"
             meta = _artifact_meta(
                 plan, aspect, job.beat_id, "image", res_v.seed, res_v.model_name, res_v.sha256
             )
-            ref = await self._persist_once(
-                session_id=session_id,
-                filename=f"media/keyframe_{job.beat_id}{ext}",
-                file_path=res_v.image_path,
-                mime_type=res_v.mime_type,
-                metadata=meta,
-            )
-            return res_v, None, cue, ref
-
-        # Fail closed if a B-roll job is missing its typed VideoClipRequest.
-        if job.video_request is None:
-            raise RenderError(f"Missing video_request for B-roll beat {job.beat_id!r}.")
-        req_b = job.video_request
-        # B-roll cache key matches resolution and article-scoped seed identically.
-        ck_b = (
-            plan.brief_id,
-            plan.scene_id,
-            req_b.beat_id,
-            "broll",
-            req_b.width,
-            req_b.height,
-            req_b.seed,
-        )
-        cached_b = self._video_cache.get(ck_b)
-        # Reuse cached MP4 clip only while the backing file remains on disk.
-        if cached_b is not None and Path(cached_b.video_path).is_file():
-            res_b = cached_b
         else:
-            if self._video_port is None:
-                raise RenderError("B-roll enabled but no VideoGeneratorPort is configured.")
-            res_b = await self._video_port.generate_video_clip(
-                req_b, self._resolve_endpoint("video")
+            assert res_b is not None
+            fp, mime = res_b.video_path, res_b.mime_type
+            fname = f"media/broll_{job.beat_id}.mp4"
+            meta = _artifact_meta(
+                plan, aspect, job.beat_id, "video", res_b.seed, res_b.model_name, res_b.sha256
             )
-            self._video_cache[ck_b] = res_b
-        # Re-anchor B-roll overlay timing to the active locale's BeatSpan window.
-        cue_b = MediaOverlayCue(
+        cue = MediaOverlayCue(
             job.beat_id,
-            "broll",
-            res_b.video_path,
+            job.kind,
+            fp,
             job.start_seconds,
             job.end_seconds,
             job.mode,
             job.ken_burns,
             job.opacity,
         )
-        # Record provenance tags for Track C Media RAG cataloging.
-        meta_b = _artifact_meta(
-            plan, aspect, job.beat_id, "video", res_b.seed, res_b.model_name, res_b.sha256
+        ref = await self._persist_once(
+            session_id=session_id, filename=fname, file_path=fp, mime_type=mime, metadata=meta
         )
-        ref_b = await self._persist_once(
-            session_id=session_id,
-            filename=f"media/broll_{job.beat_id}.mp4",
-            file_path=res_b.video_path,
-            mime_type=res_b.mime_type,
-            metadata=meta_b,
-        )
-        return None, res_b, cue_b, ref_b
+        return res_v, res_b, cue, ref, beat_audit, cross_pal, rag_dirty, indexed_new
 
     async def prepare_assets(
         self,
@@ -429,8 +486,9 @@ class StudioMediaEnricher:
         output_dir: str | None = None,
         session_id: str | None = None,
         base_postprod_config: AudioPostProdConfig | None = None,
+        audit_work_dir: Path | None = None,
     ) -> MediaEnrichmentResult:
-        """Generate or reuse cached Track B assets and time cues to `alignment`.
+        """Generate or reuse Track B/C assets, time cues, and write `media_rag_audit.json`.
 
         Args:
             blueprint: Language-neutral scene blueprint.
@@ -438,28 +496,43 @@ class StudioMediaEnricher:
             output_dir: Optional directory for generated media asset files.
             session_id: Optional `ArtifactStorePort` session identifier override.
             base_postprod_config: Optional existing audio post-prod config.
+            audit_work_dir: Optional scene `work_dir` receiving `media_rag_audit.json`
+                and materialized `rag_hit_<beat_id>.<ext>` files.
 
         Returns:
-            `MediaEnrichmentResult` holding assets, timed overlay cues, and SFX config.
+            `MediaEnrichmentResult` holding assets, timed cues, SFX config, and RAG audit.
 
         Raises:
             RenderError: If an enabled modality lacks a bound worker port.
         """
-        # Derive deterministic plan without touching network or filesystem.
         plan = plan_media_enrichment(blueprint, alignment, self._config, output_dir=output_dir)
         active_sid = (
             session_id or self._session_id or _derive_scene_session_id(plan.brief_id, plan.scene_id)
         )
+        rag_enabled = self._rag_store is not None and self._config.enable_media_rag
+        rag_entries = (
+            await self._rag_store.load_catalog()
+            if (rag_enabled and self._rag_store is not None)
+            else None
+        )
+        rag_work_dir = audit_work_dir or (Path(output_dir) if output_dir else None)
         vis_res: list[VisualAssetResult] = []
         vid_res: list[VideoClipResult] = []
         sfx_res: list[SfxAssetResult] = []
         cues: list[MediaOverlayCue] = []
         refs: list[ArtifactRef] = []
+        beat_audits: list[MediaRagBeatAudit] = []
+        hits, misses, indexed_new, cross_pal, rag_dirty = 0, 0, 0, 0, False
 
-        # Run visual/video jobs, reusing cached master files across locales and retries.
+        # Run visual/video jobs, consulting Track C Media RAG once per cold beat.
         for job in plan.visual_jobs:
-            v_item, b_item, cue, ref = await self._run_visual_job(
-                job, plan, blueprint.aspect_profile, active_sid
+            v_item, b_item, cue, ref, b_aud, cp_inc, dirty, is_new = await self._run_visual_job(
+                job,
+                plan,
+                blueprint.aspect_profile,
+                active_sid,
+                rag_entries=rag_entries,
+                rag_work_dir=rag_work_dir,
             )
             if v_item is not None:
                 vis_res.append(v_item)
@@ -468,6 +541,19 @@ class StudioMediaEnricher:
             cues.append(cue)
             if ref is not None:
                 refs.append(ref)
+            beat_audits.append(b_aud)
+            cross_pal += cp_inc
+            rag_dirty = rag_dirty or dirty
+            if b_aud.status == "hit":
+                hits += 1
+            elif b_aud.status == "miss":
+                misses += 1
+            if is_new:
+                indexed_new += 1
+
+        # Flush updated Track C Media RAG catalog ONCE per scene pass to prevent version sprawl.
+        if rag_dirty and self._rag_store is not None and rag_entries is not None:
+            await self._rag_store.save_catalog(rag_entries)
 
         # Reuse cached SFX WAV while updating cue offset for the active locale.
         for req_s in plan.sfx_requests:
@@ -481,7 +567,6 @@ class StudioMediaEnricher:
                 res_s = await self._sfx_port.generate_sfx(req_s, self._resolve_endpoint("sfx"))
                 self._sfx_cache[ck_s] = res_s
             sfx_res.append(res_s)
-            # Attach provenance metadata so Track C can freely reuse neutral SFX.
             meta_s = _artifact_meta(
                 plan,
                 blueprint.aspect_profile,
@@ -500,10 +585,37 @@ class StudioMediaEnricher:
             ):
                 refs.append(ref_s)
 
-        # Merge generated SFX events onto any pre-existing BGM/loudnorm config.
+        receipt = MediaRagAuditReceipt(
+            enabled=rag_enabled,
+            palette_mood=self._config.palette_mood,
+            queries_total=hits + misses,
+            hits=hits,
+            misses=misses,
+            indexed_new=indexed_new,
+            cross_palette_filtered=cross_pal,
+            beats=tuple(beat_audits),
+        )
+        if audit_work_dir is not None:
+            write_media_rag_audit(audit_work_dir, receipt)
+        if hits or misses or cross_pal:
+            _logger.info(
+                "Media RAG (%s): hits=%d misses=%d indexed=%d cross_palette_filtered=%d",
+                self._config.palette_mood,
+                hits,
+                misses,
+                indexed_new,
+                cross_pal,
+            )
         merged_cfg = merge_sfx_into_postprod_config(base_postprod_config, sfx_res)
         return MediaEnrichmentResult(
-            "", tuple(vis_res), tuple(vid_res), tuple(sfx_res), tuple(cues), merged_cfg, tuple(refs)
+            "",
+            tuple(vis_res),
+            tuple(vid_res),
+            tuple(sfx_res),
+            tuple(cues),
+            merged_cfg,
+            tuple(refs),
+            media_rag_audit=receipt,
         )
 
     async def enrich_rendered_video(
@@ -546,6 +658,7 @@ class StudioMediaEnricher:
             output_dir=str((work_dir / "media").resolve()),
             session_id=session_id,
             base_postprod_config=base_postprod_config,
+            audit_work_dir=work_dir,
         )
         current_path = base_video_path
         # Composite timed keyframes and muted B-roll overlays when video exists.
@@ -646,6 +759,10 @@ def build_enriching_renderer_from_cli(
         UrlPolicyError: Fail-closed if `--media-worker-url` violates loopback SSRF policy on probe.
     """
     kf_mode = resolve_keyframes_flag(args)
+    rag_mode = resolve_media_rag_flag(args)
+    # Fail closed when --media-rag=on is requested without an ArtifactStorePort.
+    if rag_mode == "on" and artifact_store is None:
+        raise StudioError("--media-rag=on requires a configured artifact_store (--artifacts-dir).")
     enable_br = bool(getattr(args, "enable_broll", False))
     enable_sfx = bool(getattr(args, "enable_sfx", False))
     profile_id = str(getattr(args, "media_worker_profile", "local_l4_v2") or "local_l4_v2")
@@ -685,6 +802,13 @@ def build_enriching_renderer_from_cli(
     # Return inner untouched only when keyframes, B-roll, and SFX are all inactive.
     if not (enable_kf or enable_br or enable_sfx):
         return inner
+    # Honor cross-chapter remaining broll_hero budget in episode mode (<=2 episode, <=1 single).
+    raw_rem_broll = getattr(args, "_remaining_broll_hero", None)
+    max_broll_hero = (
+        max(0, min(4, int(raw_rem_broll)))
+        if raw_rem_broll is not None
+        else (2 if getattr(args, "mode", "single") == "episode" else 1)
+    )
     cfg = MediaEnrichmentConfig(
         enabled=True,
         worker_profile_id=profile_id,
@@ -693,6 +817,8 @@ def build_enriching_renderer_from_cli(
         enable_sfx=enable_sfx,
         palette_mood=palette_mood,
         worker_base_url_override=url_override,
+        enable_media_rag=(rag_mode != "off" and artifact_store is not None),
+        max_broll_hero=max_broll_hero,
     )
     if dry_run:
         # Use hermetic fakes with zero sockets or FFmpeg during dry-run smoke checks.

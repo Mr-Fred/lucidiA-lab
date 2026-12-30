@@ -2777,3 +2777,203 @@ def test_pr52_planner_media_mode_guardrails_and_broll_hero_caps(
     assert all(j.ken_burns is True for j in plan_flag_off.visual_jobs)
     assert plan_flag_off.visual_jobs[0].mode == "backdrop"
     assert plan_flag_off.visual_jobs[0].opacity == 0.92
+
+
+# 21. Verify Track C Media RAG cross-run hits, palette isolation, single flush, & 3 paths.
+def test_pr52_enricher_media_rag_cross_run_isolation_and_audit_paths(tmp_path: Path) -> None:
+    """Confirm cross-run RAG hits, dark isolation, single flush, CLI flag, and all 3 audit paths."""
+    import json
+
+    from src.adapters.media_rag_store import (
+        MEDIA_RAG_CATALOG_FILENAME,
+        MEDIA_RAG_SESSION_ID,
+        MediaRagAuditReceipt,
+    )
+    from src.adapters.remotion_renderer_adapter import RemotionRendererAdapter
+
+    async def _run() -> None:
+        store = FakeArtifactStorePort()
+        al = _make_alignment(
+            spans=(
+                BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=5.0),
+                BeatSpan(beat_id="b2_flow", start_seconds=5.0, end_seconds=10.0),
+            ),
+            total_duration=10.0,
+        )
+        beats_light = (
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("k1",),
+                visual_intent="Ironwood TPU optical interconnect mesh",
+                visual_archetype="callout",
+            ),
+            SceneBeatSpec(
+                beat_id="b2_flow",
+                string_keys=("k2",),
+                visual_intent="SGLang TorchTPU disaggregated prefill decode",
+                visual_archetype="diagram",
+            ),
+        )
+        bp1 = _make_blueprint(
+            brief_id="brief-ep1",
+            scene_id="ch01_scene",
+            style=VisualStyle.REMOTION_MOTION,
+            beats=beats_light,
+        )
+        cfg_light = MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, palette_mood="editorial_light"
+        )
+
+        # Run 1 (cold editorial_light): 2 misses, 2 worker calls, 1 SINGLE catalog flush!
+        w1 = tmp_path / "run1"
+        w1.mkdir()
+        vis1 = FakeVisualAssetPort()
+        enr1 = StudioMediaEnricher(cfg_light, visual_port=vis1, artifact_store=store)
+        r1 = await enr1.prepare_assets(bp1, al, output_dir=str(w1 / "media"), audit_work_dir=w1)
+        assert len(vis1.calls) == 2
+        assert r1.media_rag_hits == 0 and r1.media_rag_misses == 2
+        assert r1.media_rag_audit is not None and r1.media_rag_audit.indexed_new == 2
+        audit1 = MediaRagAuditReceipt.model_validate_json(
+            (w1 / "media_rag_audit.json").read_text(encoding="utf-8")
+        )
+        assert audit1.enabled is True and audit1.hits == 0 and audit1.misses == 2
+        # Verify single batched catalog write (version 1) despite 2 newly indexed beats.
+        cat_versions = store._blobs[(MEDIA_RAG_SESSION_ID, MEDIA_RAG_CATALOG_FILENAME)]
+        assert len(cat_versions) == 1
+
+        # Run 2 (warm editorial_light on fresh enricher sharing store): 2 RAG hits, 0 worker calls!
+        w2 = tmp_path / "run2"
+        w2.mkdir()
+        vis2 = FakeVisualAssetPort()
+        bp2 = _make_blueprint(
+            brief_id="brief-short2",
+            scene_id="short_scene",
+            style=VisualStyle.REMOTION_MOTION,
+            beats=beats_light,
+        )
+        enr2 = StudioMediaEnricher(cfg_light, visual_port=vis2, artifact_store=store)
+        r2 = await enr2.prepare_assets(bp2, al, output_dir=str(w2 / "media"), audit_work_dir=w2)
+        assert len(vis2.calls) == 0
+        assert r2.media_rag_hits == 2 and r2.media_rag_misses == 0
+        assert (w2 / "rag_hit_b1_intro_hook.png").is_file()
+        assert (w2 / "rag_hit_b2_flow.png").is_file()
+        # Single batched catalog flush increments reuse_count once per prepare_assets (version 2).
+        assert len(store._blobs[(MEDIA_RAG_SESSION_ID, MEDIA_RAG_CATALOG_FILENAME)]) == 2
+        cat_doc = json.loads(
+            store._blobs[(MEDIA_RAG_SESSION_ID, MEDIA_RAG_CATALOG_FILENAME)][-1][0].decode("utf-8")
+        )
+        assert all(ent["reuse_count"] == 1 for ent in cat_doc["entries"])
+
+        # Run 3 (studio_dark on same store): hard palette isolation -> 0 hits, >=2 filtered.
+        w3 = tmp_path / "run3_dark"
+        w3.mkdir()
+        vis3 = FakeVisualAssetPort()
+        cfg_dark = MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, palette_mood="studio_dark"
+        )
+        enr3 = StudioMediaEnricher(cfg_dark, visual_port=vis3, artifact_store=store)
+        r3 = await enr3.prepare_assets(bp2, al, output_dir=str(w3 / "media"), audit_work_dir=w3)
+        assert len(vis3.calls) == 2
+        assert r3.media_rag_hits == 0 and r3.media_rag_misses == 2
+        assert r3.media_rag_audit is not None and r3.media_rag_audit.cross_palette_filtered >= 2
+
+        # Run 4 (--media-rag off): bypasses RAG reads/writes and emits enabled=False receipt.
+        w4 = tmp_path / "run4_off"
+        w4.mkdir()
+        vis4 = FakeVisualAssetPort()
+        cfg_off = MediaEnrichmentConfig(
+            enabled=True,
+            enable_keyframes=True,
+            enable_broll=False,
+            palette_mood="editorial_light",
+            enable_media_rag=False,
+        )
+        enr4 = StudioMediaEnricher(cfg_off, visual_port=vis4, artifact_store=store)
+        r4 = await enr4.prepare_assets(bp2, al, output_dir=str(w4 / "media"), audit_work_dir=w4)
+        assert len(vis4.calls) == 2
+        assert r4.media_rag_audit is not None and r4.media_rag_audit.enabled is False
+        assert all(b.status == "skipped" for b in r4.media_rag_audit.beats)
+
+        # Verify all 3 render paths write work_dir/media_rag_audit.json:
+        # (a) enrich_rendered_video with compose_video=False
+        w_ff = tmp_path / "path_ffmpeg"
+        w_ff.mkdir()
+        enr_ff = StudioMediaEnricher(
+            cfg_light, visual_port=FakeVisualAssetPort(), artifact_store=store
+        )
+        await enr_ff.enrich_rendered_video(
+            str(w_ff / "base.mp4"), bp2, al, work_dir=w_ff, compose_video=False
+        )
+        assert (w_ff / "media_rag_audit.json").is_file()
+
+        # (b) native Remotion path (_render_remotion_enriched)
+        narr = tmp_path / "narr.wav"
+        narr.write_bytes(_fake_wav_bytes(3, 0.5))
+        rem_out = tmp_path / "path_remotion"
+        rem_inner = RemotionRendererAdapter(
+            runner=_FakeRemotionPipelineRunner(), kit_dir=_REPO_ROOT / "lucidia_remotion_kit"
+        )
+        rem_wrap = EnrichingRendererAdapter(
+            inner=rem_inner,
+            enricher=StudioMediaEnricher(
+                cfg_light, visual_port=FakeVisualAssetPort(), artifact_store=store
+            ),
+        )
+        await rem_wrap.render_scene(
+            _VALID_REMOTION_TSX, bp2, _make_pack(), al, str(narr), output_dir=str(rem_out)
+        )
+        assert (rem_out / bp2.scene_id / "fr-FR" / "media_rag_audit.json").is_file()
+
+        # (c) native Manim path (_render_manim_enriched)
+        man_out = tmp_path / "path_manim"
+        bp_man = _make_blueprint(
+            brief_id="brief-man",
+            scene_id="man_scene",
+            style=VisualStyle.MANIM_TECHNICAL,
+            beats=beats_light,
+        )
+        man_src = (
+            "from lucidia_manim_kit import BeatStage, framed_media_card\n"
+            "class Demo(BeatStage):\n"
+            "    def construct(self):\n"
+            "        framed_media_card('x.png')\n"
+        )
+        man_wrap = EnrichingRendererAdapter(
+            inner=FakeRendererPort(),
+            enricher=StudioMediaEnricher(
+                cfg_light, visual_port=FakeVisualAssetPort(), artifact_store=store
+            ),
+        )
+        await man_wrap.render_scene(
+            man_src, bp_man, _make_pack(), al, str(narr), output_dir=str(man_out)
+        )
+        assert (man_out / bp_man.scene_id / "fr-FR" / "media_rag_audit.json").is_file()
+
+    asyncio.run(_run())
+
+    # CLI flag wiring: auto default, --media-rag=on requires store, --media-rag=off skips.
+    import lucidia_tool
+    from src.adapters.studio_media_enricher import build_enriching_renderer_from_cli
+    from src.studio.exceptions import StudioError
+
+    parser = lucidia_tool.build_parser()
+    inner = FakeRendererPort()
+    a_def = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on"])
+    assert a_def.media_rag == "auto"
+    w_on = build_enriching_renderer_from_cli(
+        a_def, inner, dry_run=True, artifact_store=FakeArtifactStorePort()
+    )
+    assert isinstance(w_on, EnrichingRendererAdapter)
+    assert w_on._enricher._config.enable_media_rag is True
+    assert w_on._enricher._config.max_broll_hero == 1
+
+    a_off = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on", "--media-rag", "off"])
+    w_off = build_enriching_renderer_from_cli(
+        a_off, inner, dry_run=True, artifact_store=FakeArtifactStorePort()
+    )
+    assert isinstance(w_off, EnrichingRendererAdapter)
+    assert w_off._enricher._config.enable_media_rag is False
+
+    a_req = parser.parse_args(["studio-draft", "b.json", "--keyframes", "on", "--media-rag", "on"])
+    with pytest.raises(StudioError, match="media-rag=on"):
+        build_enriching_renderer_from_cli(a_req, inner, dry_run=True, artifact_store=None)

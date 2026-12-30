@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, Valid
 
 from src.adapters.ffmpeg_media_finalizer import atomic_write_text
 from src.curation.content_normalizer import normalize_unicode_nfc
+from src.ports.media_worker_port import VideoClipResult, VisualAssetResult
 from src.ports.studio_port import ArtifactStorePort
 from src.studio.exceptions import StudioError
 
@@ -478,6 +479,7 @@ class MediaRagStore:
             ):
                 active_entries[idx] = updated_entry
                 break
+        # Persist immediately for standalone calls; prepare_assets flushes once at end.
         if not batched:
             await self.save_catalog(active_entries)
         return (
@@ -519,6 +521,7 @@ class MediaRagStore:
         batched = entries is not None
         active_entries = entries if entries is not None else await self.load_catalog()
         # Deduplicate existing (asset_id, palette_mood, modality, slot_mode, w, h) entries.
+        # Skip duplicate entries sharing content digest, palette, modality, slot, and size.
         for existing in active_entries:
             if (
                 existing.asset_id == asset_id
@@ -569,6 +572,135 @@ class MediaRagStore:
         if not batched:
             await self.save_catalog(active_entries)
         return entry, True
+
+    # Query the palette-partitioned catalog and wrap materialized bytes into typed results.
+    async def try_resolve_visual_hit(
+        self,
+        *,
+        palette_mood: RagPaletteMood,
+        modality: RagModality,
+        slot_mode: RagSlotMode,
+        width: int,
+        height: int,
+        seed: int,
+        beat_id: str,
+        concept_tokens: tuple[str, ...],
+        broll_preset_id: str | None,
+        work_dir: Path | None,
+        min_similarity: float,
+        entries: list[MediaRagEntry],
+        duration_seconds: float = 4.0,
+        fps: int = 24,
+    ) -> tuple[
+        VisualAssetResult | None,
+        VideoClipResult | None,
+        MediaRagBeatAudit,
+        int,
+        bool,
+    ]:
+        """Query Track C Media RAG and materialize a typed visual/video result on hit."""
+        # Build hard-partitioned lookup key matching palette, modality, slot, and geometry.
+        query = MediaRagQuery(
+            palette_mood=palette_mood,
+            modality=modality,
+            slot_mode=slot_mode,
+            width=width,
+            height=height,
+            concept_tokens=concept_tokens,
+            broll_preset_id=broll_preset_id,
+        )
+        mat_path, match, cross_pal, hit_dirty = await self.lookup_and_materialize(
+            query,
+            work_dir=work_dir,
+            beat_id=beat_id,
+            min_similarity=min_similarity,
+            entries=entries,
+        )
+        # Degrade cleanly to a recorded cache miss whenever no verified asset matches.
+        if mat_path is None or match is None:
+            return None, None, MediaRagBeatAudit(beat_id=beat_id, status="miss"), cross_pal, False
+        audit = MediaRagBeatAudit(
+            beat_id=beat_id,
+            status="hit",
+            matched_asset_id=match.entry.asset_id,
+            similarity_score=round(match.similarity_score, 4),
+        )
+        model_tag = f"media_rag:{match.entry.asset_id}"
+        # Derive image MIME strictly from the verified materialized extension.
+        if modality == "keyframe":
+            mime_map: dict[str, Literal["image/png", "image/jpeg", "image/webp"]] = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+            }
+            mime_img = mime_map.get(mat_path.suffix.lower(), "image/png")
+            res_v = VisualAssetResult(
+                beat_id,
+                str(mat_path),
+                mime_img,
+                width,
+                height,
+                seed,
+                match.entry.sha256,
+                model_tag,
+                0.0,
+            )
+            return res_v, None, audit, cross_pal, hit_dirty
+        # Materialized B-roll hits always carry verified MP4 magic bytes and zero cost.
+        res_b = VideoClipResult(
+            beat_id,
+            str(mat_path),
+            "video/mp4",
+            width,
+            height,
+            duration_seconds,
+            fps,
+            seed,
+            match.entry.sha256,
+            model_tag,
+            0.0,
+        )
+        return None, res_b, audit, cross_pal, hit_dirty
+
+    # Persist and catalog a newly generated visual/video artifact in-memory for batch flush.
+    async def index_generated_visual(
+        self,
+        *,
+        res_v: VisualAssetResult | None,
+        res_b: VideoClipResult | None,
+        palette_mood: RagPaletteMood,
+        modality: RagModality,
+        slot_mode: RagSlotMode,
+        width: int,
+        height: int,
+        broll_preset_id: str | None,
+        concept_tokens: tuple[str, ...],
+        source_brief_id: str,
+        entries: list[MediaRagEntry],
+    ) -> bool:
+        """Index a newly generated keyframe or B-roll asset and return `True` if added."""
+        # Resolve the generated file path from either image keyframe or B-roll result.
+        if res_v is not None:
+            fp = res_v.image_path
+        elif res_b is not None:
+            fp = res_b.video_path
+        else:
+            return False
+        # Delegate magic-byte verification, deduplication, and blob persistence to index_asset.
+        _ent, is_new = await self.index_asset(
+            file_path=fp,
+            palette_mood=palette_mood,
+            modality=modality,
+            slot_mode=slot_mode,
+            width=width,
+            height=height,
+            broll_preset_id=broll_preset_id,
+            concept_tokens=concept_tokens,
+            source_brief_id=source_brief_id,
+            entries=entries,
+        )
+        return is_new
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.

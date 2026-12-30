@@ -343,3 +343,160 @@ def test_pr46_mixed_engine_episode_routes_styles_and_manim_progress_range(tmp_pa
     dispatcher = orch._steps._renderer_port
     assert dispatcher.remotion._episode_progress_range == (0.5, 0.75)
     assert dispatcher.manim._episode_progress_range == (0.5, 0.75)
+
+
+# PR #52 Slice 1b: Shared episode ArtifactStorePort RAG reuse & cross-chapter broll_hero <= 2 cap.
+def test_pr52_episode_shared_media_rag_and_cross_chapter_broll_cap(tmp_path: Path) -> None:
+    """Confirm episode chapters share Media RAG store, sum totals, and preserve broll_hero <= 2."""
+    from src.adapters.episode_orchestrator import _persist_chapter_checkpoint
+    from src.adapters.ffmpeg_episode_assembler import FfmpegEpisodeAssembler
+    from src.adapters.manim_renderer_adapter import SubprocessResult
+    from src.studio.episode_models import ChapterArtifact
+
+    # 1. Dry-run episode with --keyframes on reuses keyframes across chapters via shared store.
+    brief_path = tmp_path / "brief_ep_rag.json"
+    brief_path.write_text(_make_brief().model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "ep_rag_out"
+    ckpt_dir = tmp_path / "ep_rag_ckpt"
+    rc = asyncio.run(
+        lucidia_tool.run_async_cli(
+            [
+                "studio-draft",
+                str(brief_path),
+                "--db",
+                str(tmp_path / "ep_rag.db"),
+                "--mode",
+                "episode",
+                "--target-minutes",
+                "4.0",
+                "--aspect",
+                "16:9",
+                "--keyframes",
+                "on",
+                "--media-rag",
+                "auto",
+                "--output-dir",
+                str(out_dir),
+                "--episode-checkpoint-dir",
+                str(ckpt_dir),
+                "--dry-run-studio",
+            ]
+        )
+    )
+    assert rc == 0
+    manifest = EpisodeManifest.model_validate_json(
+        (out_dir / "episode_manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest.media_rag_misses >= 1
+    assert manifest.media_rag_hits >= 1
+    assert manifest.media_rag_hits == sum(c.media_rag_hits for c in manifest.chapters)
+    assert manifest.media_rag_misses == sum(c.media_rag_misses for c in manifest.chapters)
+
+    # 2. Cross-chapter broll_hero cap <= 2 is enforced across checkpointed chapters on resume.
+    ckpt_broll = tmp_path / "ep_broll_ckpt"
+    plan = _make_plan()
+    (ckpt_broll).mkdir(parents=True, exist_ok=True)
+    (ckpt_broll / "episode_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+    for idx in (1, 2):
+        ch_dir = ckpt_broll / "chapters" / f"ch_{idx:02d}"
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        mp4 = ch_dir / "src.mp4"
+        wav = ch_dir / "src.wav"
+        srt = ch_dir / "src.srt"
+        mp4.write_bytes(b"mp4")
+        wav.write_bytes(b"wav")
+        srt.write_text("1\n00:00:00,100 --> 00:00:01,000\nhi\n", encoding="utf-8")
+        _persist_chapter_checkpoint(
+            ChapterArtifact(
+                chapter_id=f"ch0{idx}_ckpt",
+                chapter_index=idx,
+                raw_video_path=str(mp4),
+                raw_audio_path=str(wav),
+                subtitle_path=str(srt),
+                duration_seconds=60.0,
+                gate_a_passed=True,
+                gate_b_verdict="APPROVE",
+                media_rag_hits=idx,
+                media_rag_misses=1,
+                broll_hero_count=1,
+            ),
+            ch_dir,
+            None,
+        )
+    # Resume with --enable-broll --keyframes on: Chapters 3-4 get remaining_broll_hero == 0!
+    out_broll = tmp_path / "ep_broll_out"
+    rc_b = asyncio.run(
+        lucidia_tool.run_async_cli(
+            [
+                "studio-draft",
+                str(brief_path),
+                "--db",
+                str(tmp_path / "ep_broll.db"),
+                "--mode",
+                "episode",
+                "--target-minutes",
+                "4.0",
+                "--aspect",
+                "16:9",
+                "--keyframes",
+                "on",
+                "--enable-broll",
+                "--output-dir",
+                str(out_broll),
+                "--episode-checkpoint-dir",
+                str(ckpt_broll),
+                "--dry-run-studio",
+            ]
+        )
+    )
+    assert rc_b == 0
+    man_b = EpisodeManifest.model_validate_json(
+        (out_broll / "episode_manifest.json").read_text(encoding="utf-8")
+    )
+    assert sum(c.broll_hero_count for c in man_b.chapters) == 2
+    assert man_b.chapters[2].broll_hero_count == 0
+    assert man_b.chapters[3].broll_hero_count == 0
+
+    # 3. FfmpegEpisodeAssembler sums ChapterArtifact media_rag_hits/misses onto EpisodeManifest.
+    class _StubAsmRunner:
+        async def run(self, argv: list[str], **_kwargs: object) -> SubprocessResult:
+            # Create non-empty output file for ffmpeg calls; emit numeric duration for ffprobe.
+            if argv and "ffprobe" in Path(argv[0]).name:
+                return SubprocessResult(returncode=0, stdout="119.65\n", stderr="")
+            if argv and not argv[-1].startswith("-") and argv[-1] != "-":
+                Path(argv[-1]).write_bytes(b"stub-media")
+            return SubprocessResult(returncode=0, stdout="", stderr="")
+
+    asm_dir = tmp_path / "asm_rag"
+    asm_dir.mkdir()
+    chs: list[ChapterArtifact] = []
+    for idx in (1, 2):
+        v = asm_dir / f"c{idx}.mp4"
+        a = asm_dir / f"c{idx}.wav"
+        s = asm_dir / f"c{idx}.srt"
+        v.write_bytes(b"mp4")
+        a.write_bytes(b"wav")
+        s.write_text("1\n00:00:00,200 --> 00:00:01,500\nLine\n", encoding="utf-8")
+        chs.append(
+            ChapterArtifact(
+                chapter_id=f"ch0{idx}_asm",
+                chapter_index=idx,
+                raw_video_path=str(v),
+                raw_audio_path=str(a),
+                subtitle_path=str(s),
+                duration_seconds=60.0,
+                gate_a_passed=True,
+                gate_b_verdict="APPROVE",
+                media_rag_hits=idx,
+                media_rag_misses=2 - idx,
+            )
+        )
+    ep_man = asyncio.run(
+        FfmpegEpisodeAssembler(runner=_StubAsmRunner()).assemble(
+            plan.model_copy(update={"chapters": plan.chapters[:2], "target_total_seconds": 180.0}),
+            chs,
+            asm_dir,
+        )
+    )
+    assert ep_man.media_rag_hits == 3
+    assert ep_man.media_rag_misses == 1
