@@ -3229,3 +3229,171 @@ def test_google_genai_transport_disables_automatic_function_calling(
     afc = captured_cfg.get("automatic_function_calling")
     assert isinstance(afc, _FakeAfcConfig)
     assert afc.disable is True
+
+
+# PR #53 Slice 1b: idempotent SQLite migration, ON CONFLICT update, hydration warning, Fake parity.
+def test_pr53_sqlite_idempotent_archetype_migration_and_hydration(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Upgrade a pre-PR-#53 DB twice cleanly, round-trip archetypes, and warn on corrupt rows."""
+    import logging
+    import sqlite3
+
+    from src.adapters.fakes.fake_ports import FakeStorage
+    from src.adapters.sqlite_repository import SqliteRepository
+    from src.curation.content_models import (
+        ContentArchetype,
+        ContentItem,
+        ContentRevision,
+        ContentState,
+        SourceSpec,
+        SourceTier,
+        VideoFormat,
+    )
+    from src.curation.triage_scoring import TriageEvaluation, TriageScores
+
+    db_path = tmp_path / "legacy_pre_pr53.db"
+    # Seed a genuine pre-PR-#53 database lacking TRIAGE_EVALUATIONS.recommended_archetype.
+    raw_conn = sqlite3.connect(str(db_path))
+    raw_conn.executescript(
+        """
+        CREATE TABLE SOURCES (source_id TEXT PRIMARY KEY, seed_url TEXT NOT NULL,
+            source_locale TEXT NOT NULL, primary_tier TEXT NOT NULL,
+            allowed_hosts_json TEXT NOT NULL, path_prefixes_json TEXT NOT NULL,
+            etag TEXT, last_modified TEXT, license_type TEXT NOT NULL, last_polled_at TEXT);
+        CREATE TABLE CONTENT_ITEMS (item_id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
+            canonical_url TEXT NOT NULL UNIQUE, source_locale TEXT NOT NULL, title TEXT NOT NULL,
+            lifecycle_state TEXT NOT NULL, latest_content_sha256 TEXT NOT NULL,
+            simhash_64 TEXT NOT NULL, cluster_parent_id TEXT,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            attribution_text TEXT NOT NULL, discovered_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE CONTENT_REVISIONS (revision_id TEXT PRIMARY KEY, item_id TEXT NOT NULL,
+            revision_number INTEGER NOT NULL, content_sha256 TEXT NOT NULL,
+            delta_ratio REAL NOT NULL,
+            word_count INTEGER NOT NULL, markdown_body TEXT NOT NULL, retrieved_at TEXT NOT NULL);
+        CREATE TABLE TRIAGE_EVALUATIONS (eval_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL,
+            audience_profile_id TEXT NOT NULL, weighted_score REAL NOT NULL,
+            depth_score INTEGER NOT NULL, visual_score INTEGER NOT NULL,
+            learner_relevance_score INTEGER NOT NULL, language_gap_score INTEGER NOT NULL,
+            hook_score INTEGER NOT NULL, recommended_format TEXT,
+            learner_angles_json TEXT NOT NULL, rationale_json TEXT NOT NULL,
+            model_name TEXT NOT NULL, evaluated_at TEXT NOT NULL);
+        INSERT INTO SOURCES VALUES ('s1','https://example.com','en-US','TIER1_FEED','["example.com"]',
+            '["/"]',NULL,NULL,'CC-BY-4.0',NULL);
+        INSERT INTO CONTENT_ITEMS VALUES ('item-old','s1','https://example.com/old','en-US','Old',
+            'TRIAGED_CANDIDATE','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            '0000000000000000',NULL,0,'Source: Example',
+            '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+        INSERT INTO CONTENT_REVISIONS VALUES ('rev-old','item-old',1,
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1.0,500,'# Old',
+            '2026-01-01T00:00:00Z');
+        INSERT INTO TRIAGE_EVALUATIONS VALUES ('eval-old','rev-old','francophone_africa_v1',85.0,
+            85,85,85,85,85,'DUAL_FUNNEL','{"en-US":"Legacy"}','"Solid"','gemini',
+            '2026-01-01T00:00:00Z');
+        """
+    )
+    raw_conn.close()
+
+    # Opening SqliteRepository twice must be idempotent, preserve EC-09 count=0, and end txn.
+    with SqliteRepository(db_path) as repo1:
+        assert repo1.commit_count == 0
+        assert repo1._conn.in_transaction is False
+        old_eval = repo1.get_latest_evaluations_by_item_ids(["item-old"])["item-old"]
+        assert old_eval.recommended_archetype is ContentArchetype.CONCEPT_EXPLAINER
+
+    with SqliteRepository(db_path) as repo2:
+        assert repo2.commit_count == 0
+        assert repo2._conn.in_transaction is False
+        # Persist non-default BENCHMARK_BREAKDOWN then overwrite via ON CONFLICT to RELEASE_BRIEF.
+        src = SourceSpec(
+            source_id="s2",
+            seed_url="https://developer.chrome.com/blog/feed.xml",
+            source_locale="en-US",
+            primary_tier=SourceTier.TIER1_FEED,
+            allowed_hosts=frozenset({"developer.chrome.com"}),
+            path_prefixes=("/blog",),
+            license_type="CC-BY-4.0",
+        )
+        item = ContentItem(
+            item_id="item-new",
+            source_id="s2",
+            canonical_url="https://developer.chrome.com/blog/bench",
+            source_locale="en-US",
+            title="Bench",
+            lifecycle_state=ContentState.TRIAGED_CANDIDATE,
+            latest_content_sha256="b" * 64,
+            simhash_64="1" * 16,
+            attribution_text="Source: Chrome (CC-BY-4.0)",
+            discovered_at="2026-12-30T15:00:00Z",
+            updated_at="2026-12-30T15:00:00Z",
+        )
+        rev = ContentRevision(
+            "rev-new", "item-new", 1, "b" * 64, 1.0, 600, "# Bench", "2026-12-30T15:00:00Z"
+        )
+        repo2.upsert_sources([src])
+        repo2.save_discovery_batch([item], [rev])
+        scores = TriageScores(
+            conceptual_depth=88,
+            visual_explainability=85,
+            learner_relevance=84,
+            language_gap=78,
+            hook_strength=80,
+        )
+        ev_bench = TriageEvaluation(
+            eval_id="eval-new",
+            item_id="item-new",
+            revision_id="rev-new",
+            audience_profile_id="francophone_africa_v1",
+            scores=scores,
+            weighted_score=84.0,
+            recommended_format=VideoFormat.DUAL_FUNNEL,
+            next_state=ContentState.TRIAGED_CANDIDATE,
+            learner_angles_by_locale={"en-US": "Benchmarks"},
+            rationale="Latency study.",
+            model_name="gemini-4-carbon-low",
+            evaluated_at="2026-12-30T15:00:00Z",
+            recommended_archetype=ContentArchetype.BENCHMARK_BREAKDOWN,
+        )
+        repo2.save_triage_evaluations([ev_bench])
+        assert (
+            repo2.get_latest_evaluations_by_item_ids(["item-new"])["item-new"].recommended_archetype
+            is ContentArchetype.BENCHMARK_BREAKDOWN
+        )
+        ev_rel = TriageEvaluation(
+            eval_id="eval-new",
+            item_id="item-new",
+            revision_id="rev-new",
+            audience_profile_id="francophone_africa_v1",
+            scores=scores,
+            weighted_score=84.0,
+            recommended_format=VideoFormat.SHORT_ONLY,
+            next_state=ContentState.TRIAGED_CANDIDATE,
+            learner_angles_by_locale={"en-US": "Release"},
+            rationale="Release notes.",
+            model_name="gemini-4-carbon-low",
+            evaluated_at="2026-12-30T15:01:00Z",
+            recommended_archetype=ContentArchetype.RELEASE_BRIEF,
+        )
+        repo2.save_triage_evaluations([ev_rel])
+        assert (
+            repo2.get_latest_evaluations_by_item_ids(["item-new"])["item-new"].recommended_archetype
+            is ContentArchetype.RELEASE_BRIEF
+        )
+        # Corrupt DB value logs a warning and falls back cleanly to CONCEPT_EXPLAINER.
+        with repo2._conn:
+            repo2._conn.execute(
+                "UPDATE TRIAGE_EVALUATIONS SET recommended_archetype=? WHERE eval_id=?",
+                ("CORRUPT_VALUE", "eval-new"),
+            )
+        with caplog.at_level(logging.WARNING, logger="src.adapters.sqlite_repository"):
+            hydrated = repo2.get_latest_evaluations_by_item_ids(["item-new"])["item-new"]
+        assert hydrated.recommended_archetype is ContentArchetype.CONCEPT_EXPLAINER
+        assert any("Unexpected recommended_archetype" in r.message for r in caplog.records)
+
+    # Verify FakeStorage preserves non-default recommended_archetype in memory.
+    fake = FakeStorage()
+    fake.save_triage_evaluations([ev_bench])
+    assert (
+        fake.get_latest_evaluations_by_item_ids(["item-new"])["item-new"].recommended_archetype
+        is ContentArchetype.BENCHMARK_BREAKDOWN
+    )

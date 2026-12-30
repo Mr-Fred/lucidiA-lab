@@ -13,7 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from src.application._protocols import _BudgetGuardPort
-from src.curation.content_models import BudgetUsageEntry, ContentItem, ContentState, VideoFormat
+from src.curation.content_models import (
+    BudgetUsageEntry,
+    ContentArchetype,
+    ContentItem,
+    ContentState,
+    VideoFormat,
+)
 from src.curation.content_normalizer import (
     fence_untrusted_content,
     filter_grounded_tech_terms,
@@ -287,6 +293,7 @@ class CurationPipeline:
         *,
         target_locales: Sequence[str],
         target_format: VideoFormat = VideoFormat.DUAL_FUNNEL,
+        content_archetype: ContentArchetype | None = None,
         preserved_tech_terms: Sequence[str] = (),
         now_iso: str | None = None,
     ) -> tuple[SynthesisBrief, Path]:
@@ -297,6 +304,7 @@ class CurationPipeline:
             briefs_dir: Output directory holding exported `.json` briefs.
             target_locales: Ordered BCP-47 locales (e.g., `["fr-FR", "en-US"]`).
             target_format: Target synthesis video format (`EC-14`).
+            content_archetype: Optional Gate 1 archetype override (`None` inherits triage).
             preserved_tech_terms: Technical terms protected from translation/dubbing.
             now_iso: Optional ISO-8601 UTC timestamp override.
         Returns:
@@ -357,6 +365,8 @@ class CurationPipeline:
             target_format=target_format,
             merged_source_markdown=merged_md,
             preserved_tech_terms=filter_grounded_tech_terms(merged_md, preserved_tech_terms),
+            # Forward optional Gate 1 archetype override; None inherits evaluation recommendation.
+            content_archetype=content_archetype,
         )
         if not verify_brief_integrity(brief):
             raise StorageError(f"SynthesisBrief checksum verification failed for {brief_id!r}")
