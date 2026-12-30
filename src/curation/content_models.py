@@ -44,6 +44,40 @@ class VideoFormat(StrEnum):
     SHORT_ONLY = "SHORT_ONLY"
 
 
+class ContentArchetype(StrEnum):
+    """Closed 4-value editorial archetype routing Context B script voice and visuals."""
+
+    # Deep architecture, ML mechanics, or paper breakdown with 1 Beat-2 analogy.
+    CONCEPT_EXPLAINER = "CONCEPT_EXPLAINER"
+    # Product launches, changelogs, or API release notes framed as Before -> After.
+    RELEASE_BRIEF = "RELEASE_BRIEF"
+    # Hands-on CLI setups, API recipes, or coding workflows structured as sequential steps.
+    HOW_TO_TUTORIAL = "HOW_TO_TUTORIAL"
+    # Model evaluations, latency/throughput studies, and quantitative tradeoff analyses.
+    BENCHMARK_BREAKDOWN = "BENCHMARK_BREAKDOWN"
+
+
+# Shared pure normalizer used by LLM triage validation and SQLite row hydration.
+def normalize_content_archetype(raw: object) -> ContentArchetype:
+    """Coerce an untrusted value into a valid `ContentArchetype`, defaulting safely.
+
+    Args:
+        raw: Untrusted enum, string, or arbitrary JSON/DB value.
+
+    Returns:
+        Matched `ContentArchetype` or `ContentArchetype.CONCEPT_EXPLAINER` fallback.
+    """
+    if isinstance(raw, ContentArchetype):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip().upper()
+        try:
+            return ContentArchetype(cleaned)
+        except ValueError:
+            return ContentArchetype.CONCEPT_EXPLAINER
+    return ContentArchetype.CONCEPT_EXPLAINER
+
+
 class SourceTier(StrEnum):
     """Adaptive scraping strategy tier assigned to an allowlisted seed source."""
 
@@ -139,3 +173,17 @@ class BudgetUsageEntry:
             raise ValueError("BudgetUsageEntry.estimated_usd must be finite and >= 0.0.")
         if self.input_tokens < 0 or self.output_tokens < 0 or self.tts_chars < 0:
             raise ValueError("BudgetUsageEntry usage counters must be >= 0.")
+
+
+# Explicit alphabetically sorted exports required by Ruff RUF022.
+__all__ = [
+    "BudgetUsageEntry",
+    "ContentArchetype",
+    "ContentItem",
+    "ContentRevision",
+    "ContentState",
+    "SourceSpec",
+    "SourceTier",
+    "VideoFormat",
+    "normalize_content_archetype",
+]

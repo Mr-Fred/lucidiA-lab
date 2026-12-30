@@ -8,8 +8,6 @@ Defines provider-agnostic immutable Pydantic v2 schemas (`EpisodeConfig`,
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from typing import Any, Literal
 
@@ -28,7 +26,7 @@ from pydantic import (
 from src.curation.content_models import VideoFormat
 from src.curation.exceptions import LocaleError
 from src.curation.locale_policy import validate_bcp47_locale
-from src.curation.synthesis_brief import SynthesisBrief
+from src.curation.synthesis_brief import SynthesisBrief, compute_brief_sha256
 from src.studio.models import AspectProfile, VisualStyle
 
 # Strict Pydantic v2 config preventing extra keys, mutation, and NaN/Inf floats.
@@ -411,6 +409,7 @@ def build_chapter_synthesis_brief(
         "brief_id": chapter_brief_id,
         "cc_by_attribution_lines": attributions,
         "clustered_source_urls": list(source_brief.clustered_source_urls),
+        "content_archetype": source_brief.content_archetype.value,
         "learner_angles_by_locale": {locale: chapter_angle},
         "merged_source_markdown": chapter_markdown,
         "preserved_tech_terms": merged_terms,
@@ -420,8 +419,7 @@ def build_chapter_synthesis_brief(
         "target_format": VideoFormat.DUAL_FUNNEL.value,
         "target_locales": [locale],
     }
-    canon = json.dumps(unsigned, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    digest = compute_brief_sha256(unsigned)
     return SynthesisBrief.model_validate({**unsigned, "brief_sha256": digest})
 
 

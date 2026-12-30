@@ -8,7 +8,6 @@ adapter wiring while lazily importing `StudioGraphOrchestrator` and
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import subprocess
@@ -49,9 +48,14 @@ from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
 from src.adapters.studio_llm_adapter import StudioLlmAdapter
 from src.adapters.studio_media_enricher import build_enriching_renderer_from_cli
+from src.curation.content_models import ContentArchetype
 from src.curation.exceptions import LucidiaError, SchemaValidationError
 from src.curation.locale_policy import resolve_target_locales
-from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
+from src.curation.synthesis_brief import (
+    SynthesisBrief,
+    compute_brief_sha256,
+    verify_brief_integrity,
+)
 from src.ports.studio_port import ArtifactStorePort, AudioTranscriptionResult
 from src.studio.exceptions import StudioError
 from src.studio.graph_state import (
@@ -713,11 +717,11 @@ def build_smoke_brief(locales: Sequence[str]) -> SynthesisBrief:
         "cc_by_attribution_lines": ["Source: Google Developers Blog (CC-BY-4.0)"],
         "merged_source_markdown": "# Ollama\n\nOllama serves local inference with KV-Cache.",
         "target_format": "DUAL_FUNNEL",
+        "content_archetype": ContentArchetype.CONCEPT_EXPLAINER.value,
         "learner_angles_by_locale": {loc: "Explain Ollama loopback." for loc in canonical_locs},
         "preserved_tech_terms": ["Ollama", "KV-Cache"],
     }
-    canon = json.dumps(raw_brief, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    raw_brief["brief_sha256"] = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    raw_brief["brief_sha256"] = compute_brief_sha256(raw_brief)
     return SynthesisBrief.model_validate(raw_brief)
 
 

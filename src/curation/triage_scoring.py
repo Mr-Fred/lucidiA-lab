@@ -17,7 +17,12 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
-from src.curation.content_models import ContentState, VideoFormat
+from src.curation.content_models import (
+    ContentArchetype,
+    ContentState,
+    VideoFormat,
+    normalize_content_archetype,
+)
 from src.curation.exceptions import LocaleError, SchemaValidationError
 from src.curation.locale_policy import AudienceProfile, validate_bcp47_locale
 
@@ -83,6 +88,14 @@ class LlmTriageItem(BaseModel):
     scores: TriageScores
     learner_angles_by_locale: dict[str, str]
     rationale: str = Field(min_length=1)
+    content_archetype: ContentArchetype = ContentArchetype.CONCEPT_EXPLAINER
+
+    @field_validator("content_archetype", mode="before")
+    @classmethod
+    def _normalize_archetype(cls, value: object) -> ContentArchetype:
+        """Normalize untrusted archetype text with deterministic fallback for local LLMs."""
+        # Prevent small local models from failing batch parsing on omitted/noisy enum text.
+        return normalize_content_archetype(value)
 
     @field_validator("learner_angles_by_locale")
     @classmethod
@@ -135,6 +148,7 @@ class TriageEvaluation:
     rationale: str
     model_name: str
     evaluated_at: str
+    recommended_archetype: ContentArchetype = ContentArchetype.CONCEPT_EXPLAINER
 
     def __post_init__(self) -> None:
         """Replace the angle map with a read-only copy so the record is deeply frozen."""
@@ -345,4 +359,5 @@ def evaluate_triage_item(
         rationale=llm_item.rationale,
         model_name=model_name,
         evaluated_at=evaluated_at,
+        recommended_archetype=llm_item.content_archetype,
     )

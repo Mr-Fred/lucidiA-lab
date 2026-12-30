@@ -212,3 +212,49 @@ def test_chapter_artifact_and_episode_manifest_contracts() -> None:
     )
     assert manifest.blackdetect_count == 0
     assert len(manifest.chapters) == 2
+
+
+# PR #53 Slice 1a: verify chapter brief and smoke brief propagate & hash content_archetype.
+def test_pr53_chapter_brief_and_smoke_brief_archetype_hashing() -> None:
+    """Verify non-default archetype propagation in chapters and PR #53 hashing in smoke briefs."""
+    from src.adapters.studio_cli_runner import build_smoke_brief
+    from src.curation.content_models import ContentArchetype
+    from src.curation.synthesis_brief import compute_brief_sha256
+
+    # Build a non-default HOW_TO_TUTORIAL parent brief and propagate into a chapter brief.
+    unsigned = {
+        "audience_profile_id": "francophone_africa_v1",
+        "brief_id": "brief-tut-ep",
+        "cc_by_attribution_lines": ["Source: Chrome Developers (CC-BY-4.0)"],
+        "clustered_source_urls": [],
+        "content_archetype": ContentArchetype.HOW_TO_TUTORIAL.value,
+        "learner_angles_by_locale": {"en-US": "Step-by-step recipe"},
+        "merged_source_markdown": "# View Transitions\n\nStep 1: install mock.",
+        "preserved_tech_terms": ["View Transitions"],
+        "primary_url": "https://developer.chrome.com/blog/view-transitions-mock",
+        "schema_version": "1.0",
+        "source_locale": "en-US",
+        "target_format": "DUAL_FUNNEL",
+        "target_locales": ["en-US"],
+    }
+    parent = SynthesisBrief.model_validate(
+        {**unsigned, "brief_sha256": compute_brief_sha256(unsigned)}
+    )
+    plan = EpisodePlan(
+        episode_id="ep-tut",
+        title="Tutorial Episode",
+        target_total_seconds=240.0,
+        style_sheet=_make_style_sheet(),
+        chapters=_make_chapters((60.0, 60.0, 60.0, 60.0)),
+    )
+    ch_brief = build_chapter_synthesis_brief(parent, plan, plan.chapters[0])
+    assert ch_brief.content_archetype is ContentArchetype.HOW_TO_TUTORIAL
+    assert verify_brief_integrity(ch_brief) is True
+
+    # build_smoke_brief emits a PR #53 brief that hashes content_archetype cleanly.
+    smoke = build_smoke_brief(["en-US"])
+    assert smoke.content_archetype is ContentArchetype.CONCEPT_EXPLAINER
+    assert verify_brief_integrity(smoke) is True
+    assert smoke.brief_sha256 == compute_brief_sha256(
+        smoke.model_dump(mode="json", exclude={"brief_sha256"})
+    )
