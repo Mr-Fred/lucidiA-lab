@@ -407,11 +407,12 @@ export const CornerBrackets: React.FC<CornerBracketsProps> = ({
 
 /** Subtle spoiler-free skeleton bars rendered inside unrevealed progressive ghost slots. */
 export const GhostCardSkeleton: React.FC<{
-  readonly palette: LucidiaPalette;
+  readonly palette?: LucidiaPalette;
   readonly compact?: boolean;
   readonly centered?: boolean;
 }> = ({ palette, compact = false, centered = false }) => {
   const barHeight = compact ? 11 : 14;
+  const barColor = palette?.border ?? "#D6CFC2";
   return (
     <div
       aria-hidden="true"
@@ -429,7 +430,7 @@ export const GhostCardSkeleton: React.FC<{
           width: centered ? "58%" : "52%",
           height: barHeight,
           borderRadius: 999,
-          backgroundColor: palette.border,
+          backgroundColor: barColor,
           opacity: 0.72,
         }}
       />
@@ -438,7 +439,7 @@ export const GhostCardSkeleton: React.FC<{
           width: centered ? "76%" : "78%",
           height: Math.max(8, barHeight - 4),
           borderRadius: 999,
-          backgroundColor: palette.border,
+          backgroundColor: barColor,
           opacity: 0.45,
         }}
       />

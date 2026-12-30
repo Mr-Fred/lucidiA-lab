@@ -948,3 +948,21 @@ def test_pr49_subprocess_runner_reaps_process_group_on_timeout(tmp_path: Path) -
                 timeout_seconds=0.15,
             )
         )
+
+
+# PR #51 live-E2E ratchet: verify --remotion-gl auto resolves egl on NVIDIA GPU else swangle.
+def test_pr51_resolve_remotion_gl_auto_and_explicit() -> None:
+    """Resolve `auto` to hardware `egl` on NVIDIA Linux GPUs and `swangle` on CPU hosts."""
+    from src.adapters.remotion_renderer_adapter import resolve_remotion_gl
+
+    assert resolve_remotion_gl("auto", egl_gpu_available=True) == "egl"
+    assert resolve_remotion_gl("auto", egl_gpu_available=False) == "swangle"
+    assert resolve_remotion_gl("", egl_gpu_available=True) == "egl"
+    assert resolve_remotion_gl(None, egl_gpu_available=False) == "swangle"
+    assert resolve_remotion_gl("swangle", egl_gpu_available=True) == "swangle"
+    assert resolve_remotion_gl("angle-egl", egl_gpu_available=False) == "angle-egl"
+    with pytest.raises(RenderError, match="Unsupported --remotion-gl"):
+        resolve_remotion_gl("invalid-gl")
+    # Confirm studio-draft defaults --remotion-gl to "auto".
+    parsed = lucidia_tool.build_parser().parse_args(["studio-draft", "brief.json"])
+    assert parsed.remotion_gl == "auto"

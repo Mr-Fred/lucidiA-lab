@@ -47,6 +47,45 @@ _DEFAULT_PROMOTION_TIMEOUT_SECONDS = 480.0
 _ALLOWED_GL_BACKENDS: frozenset[str] = frozenset(
     {"", "angle", "angle-egl", "egl", "swangle", "swiftshader", "vulkan"}
 )
+
+
+# Resolve `--remotion-gl auto` to hardware `egl` on Linux NVIDIA GPUs, else `swangle`.
+def resolve_remotion_gl(
+    requested: str | None,
+    *,
+    egl_gpu_available: bool | None = None,
+) -> str:
+    """Normalize `--remotion-gl` CLI value into a concrete Remotion GL backend.
+
+    Args:
+        requested: Raw CLI value (`"auto"`, blank, or an explicit Remotion GL backend).
+        egl_gpu_available: Optional bool override for hermetic testing (probes NVIDIA
+            device node and GLVND EGL vendor directory when `None`).
+
+    Returns:
+        Concrete Remotion `--gl` backend string (e.g. `"egl"` or `"swangle"`).
+
+    Raises:
+        RenderError: If an explicit backend token is not in `_ALLOWED_GL_BACKENDS`.
+    """
+    cleaned = str(requested or "").strip().lower()
+    if not cleaned or cleaned == "auto":
+        gpu_ok = (
+            egl_gpu_available
+            if egl_gpu_available is not None
+            else (Path("/dev/nvidia0").exists() and Path("/usr/share/glvnd/egl_vendor.d").is_dir())
+        )
+        resolved = "egl" if gpu_ok else "swangle"
+        _logger.info("Remotion --remotion-gl=auto resolved to %s", resolved)
+        return resolved
+    if cleaned not in _ALLOWED_GL_BACKENDS:
+        valid = sorted(b for b in _ALLOWED_GL_BACKENDS if b)
+        raise RenderError(
+            f"Unsupported --remotion-gl value {requested!r}; expected auto or one of {valid}."
+        )
+    return cleaned
+
+
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Markers identifying missing Chromium ATK/X11 shared libraries on Ubuntu 24.04.
@@ -563,4 +602,5 @@ class StyleDispatchRendererAdapter:
 __all__ = [
     "RemotionRendererAdapter",
     "StyleDispatchRendererAdapter",
+    "resolve_remotion_gl",
 ]

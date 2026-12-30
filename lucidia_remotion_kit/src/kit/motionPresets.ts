@@ -740,7 +740,7 @@ export function isGhostSlot(index: number, activeIndex: number, revealOpacity: n
 
 /** Low-contrast wireframe slot styles balancing progressive-reveal canvases from frame 0. */
 export function resolveGhostSlotStyle(
-  palette: LucidiaPalette,
+  palette: LucidiaPalette | undefined,
   isDark: boolean,
 ): {
   readonly opacity: number;
@@ -748,9 +748,10 @@ export function resolveGhostSlotStyle(
   readonly backgroundColor: string;
   readonly boxShadow: string;
 } {
+  const borderColor = palette?.border ?? "#D6CFC2";
   return {
     opacity: 0.22,
-    border: `1.5px dashed ${palette.border}`,
+    border: `1.5px dashed ${borderColor}`,
     backgroundColor: isDark ? "rgba(148, 163, 184, 0.06)" : "rgba(15, 23, 42, 0.03)",
     boxShadow: "none",
   };

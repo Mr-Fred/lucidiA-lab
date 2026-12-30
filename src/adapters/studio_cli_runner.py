@@ -43,6 +43,7 @@ from src.adapters.manim_renderer_adapter import ManimRendererAdapter
 from src.adapters.remotion_renderer_adapter import (
     RemotionRendererAdapter,
     StyleDispatchRendererAdapter,
+    resolve_remotion_gl,
 )
 from src.adapters.sqlite_repository import SqliteRepository
 from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter, StudioTtsAdapter
@@ -424,7 +425,7 @@ def _build_studio_orchestrator(
     palette_mood: Literal["editorial_light", "studio_dark"] = (
         "studio_dark" if raw_palette == "studio_dark" else "editorial_light"
     )
-    remotion_gl = str(getattr(args, "remotion_gl", None) or "swangle").strip()
+    remotion_gl = resolve_remotion_gl(getattr(args, "remotion_gl", None))
     delivery_cfg = VideoDeliveryConfig(
         burn_captions=bool(getattr(args, "burn_captions", False)),
         encoding_profile=getattr(args, "encoding_profile", "standard") or "standard",

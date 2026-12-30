@@ -57,8 +57,8 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     (
         "--remotion-gl",
         {
-            "choices": ("swangle", "angle-egl", "angle", "egl", "swiftshader", "vulkan"),
-            "default": "swangle",
+            "choices": ("auto", "swangle", "angle-egl", "angle", "egl", "swiftshader", "vulkan"),
+            "default": "auto",
         },
     ),
     ("--openai-base-url", {"default": None}),

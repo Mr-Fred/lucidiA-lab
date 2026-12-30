@@ -24,7 +24,7 @@ import {
   resolveProgressiveCardEntry,
   resolveSpotlightProgress,
 } from "./motionPresets";
-import { AspectProfile, LucidiaPalette, ScriptDirection } from "./tokens";
+import { AspectProfile, EDITORIAL_LIGHT, LucidiaPalette, ScriptDirection } from "./tokens";
 
 /** Single node descriptor rendered by `FlowDiagram`. */
 export interface FlowNode {
@@ -47,7 +47,7 @@ export interface FlowDiagramProps {
 
 /** Horizontal (16:9) or vertical (9:16) flow diagram with progressive reveals & live SVG arrows. */
 export const FlowDiagram: React.FC<FlowDiagramProps> = ({
-  palette,
+  palette = EDITORIAL_LIGHT,
   aspectProfile,
   direction,
   nodes,

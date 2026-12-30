@@ -25,7 +25,7 @@ import {
   resolveSpotlightProgress,
   springConfigForTier,
 } from "./motionPresets";
-import { AspectProfile, LucidiaPalette } from "./tokens";
+import { AspectProfile, EDITORIAL_LIGHT, LucidiaPalette } from "./tokens";
 
 export { activeIndexForFrame, computeBeatStagger };
 
@@ -41,7 +41,7 @@ export interface HeroCalloutProps {
 
 /** Staggered opening hero card with 0ms/80ms/160ms kinetic choreography and light sheen. */
 export const HeroCallout: React.FC<HeroCalloutProps> = ({
-  palette,
+  palette = EDITORIAL_LIGHT,
   aspectProfile,
   title,
   subtitle,
@@ -257,7 +257,7 @@ function resolveComparisonStyle(
 
 /** Progressive comparison cards with BeatDurationContext 2-step spotlight and semantic tones. */
 export const ComparisonSplit: React.FC<ComparisonSplitProps> = ({
-  palette,
+  palette = EDITORIAL_LIGHT,
   aspectProfile,
   leftTitle,
   leftItems,
@@ -496,7 +496,7 @@ export interface FeatureGridProps {
 
 /** Responsive 2-column (16:9) or single-column (9:16) feature grid with progressive reveals. */
 export const FeatureGrid: React.FC<FeatureGridProps> = ({
-  palette,
+  palette = EDITORIAL_LIGHT,
   aspectProfile,
   cards,
   cueFrames,

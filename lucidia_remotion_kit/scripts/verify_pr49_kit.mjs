@@ -438,4 +438,30 @@ const gridLate = ReactDOMServer.renderToStaticMarkup(
 assert(gridLate.includes("Card One") && gridLate.includes("Card Two") && gridLate.includes("Card Three"));
 assert.equal((gridLate.match(/data-slot-state="ghost"/g) || []).length, 0, "Expected 0 FeatureGrid ghost slots at late frame");
 
-console.log("PR49_KIT_SSR_VERIFY_PASS | exports=16 | ts_files=16 | checks=13/13");
+// 14. Defensive EDITORIAL_LIGHT fallback when palette is omitted at runtime (zero TypeError).
+globalThis.__MOCK_FRAME = 0;
+globalThis.__MOCK_CFG = { width: 1080, height: 1920, fps: 60, durationInFrames: 300 };
+const flowNoPal = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(kit.FlowDiagram, {
+    aspectProfile: "PORTRAIT_9X16",
+    direction: "LTR",
+    nodes: [
+      { id: "a", label: "First" },
+      { id: "b", label: "Second" },
+    ],
+    edges: [["a", "b"]],
+  }),
+);
+const gridNoPal = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(kit.FeatureGrid, {
+    aspectProfile: "PORTRAIT_9X16",
+    cards: [
+      { title: "One", body: "Alpha" },
+      { title: "Two", body: "Beta" },
+    ],
+  }),
+);
+assert(flowNoPal.includes('data-slot-state="ghost"') && !flowNoPal.includes("NaN"));
+assert(gridNoPal.includes('data-slot-state="ghost"') && !gridNoPal.includes("NaN"));
+
+console.log("PR49_KIT_SSR_VERIFY_PASS | exports=16 | ts_files=16 | checks=14/14");
