@@ -33,6 +33,18 @@ const kitFiles = fs
   .readdirSync(srcKit)
   .filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"))
   .sort();
+assert.equal(kitFiles.length, 12, `Expected 12 src/kit TS/TSX files, got ${kitFiles.length}: ${kitFiles}`);
+function countTsFiles(dir) {
+  let n = 0;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) n += countTsFiles(full);
+    else if (ent.name.endsWith(".ts") || ent.name.endsWith(".tsx")) n += 1;
+  }
+  return n;
+}
+assert.equal(countTsFiles(kitRoot), 16, `Expected ts_files == 16 in lucidia_remotion_kit`);
 const forbiddenTokens = [
   "Math.sin(",
   "Math.cos(",
@@ -328,4 +340,102 @@ for (const direction of ["LTR", "RTL"]) {
   assert(sfHtml.includes(direction === "RTL" ? "270deg" : "90deg"), `Wrong RTL/LTR gradient angle in StageFrame ${direction}`);
 }
 
-console.log("PR49_KIT_SSR_VERIFY_PASS | exports=16 | checks=12/12");
+// 13. PR #51 ghost placeholder slots on FlowDiagram & FeatureGrid (frame 0 vs late active frame).
+globalThis.__MOCK_FRAME = 0;
+globalThis.__MOCK_CFG = { width: 1080, height: 1920, fps: 60, durationInFrames: 300 };
+const flowF0 = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(kit.FlowDiagram, {
+    palette: kit.EDITORIAL_LIGHT,
+    aspectProfile: "PORTRAIT_9X16",
+    direction: "LTR",
+    nodes: [
+      { id: "a", label: "Node Alpha", icon: "code" },
+      { id: "b", label: "Node Beta", icon: "check" },
+      { id: "c", label: "Node Gamma", icon: "clock" },
+    ],
+    edges: [
+      ["a", "b"],
+      ["b", "c"],
+    ],
+  }),
+);
+assert(flowF0.includes("Node Alpha"), "FlowDiagram item 0 must be readable at frame 0");
+assert(!flowF0.includes("Node Beta") && !flowF0.includes("Node Gamma"), "Ghost FlowDiagram slots must hide spoiler text at frame 0");
+assert.equal((flowF0.match(/data-slot-state="ghost"/g) || []).length, 2, "Expected 2 FlowDiagram ghost slots at frame 0");
+assert.equal((flowF0.match(/data-slot-state="active"/g) || []).length, 1, "Expected 1 active FlowDiagram slot at frame 0");
+assert(flowF0.includes("1.5px dashed"), "Expected 1.5px dashed border on ghost FlowDiagram slots");
+assert(flowF0.includes('stroke-dasharray="4 4"'), "Expected dashed guide stroke on ghost FlowDiagram connectors");
+assert(!flowF0.includes("<circle"), "Ghost FlowDiagram connector must not emit packet pulse at frame 0");
+
+globalThis.__MOCK_FRAME = 240;
+const flowLate = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(kit.FlowDiagram, {
+    palette: kit.EDITORIAL_LIGHT,
+    aspectProfile: "PORTRAIT_9X16",
+    direction: "LTR",
+    nodes: [
+      { id: "a", label: "Node Alpha", icon: "code" },
+      { id: "b", label: "Node Beta", icon: "check" },
+      { id: "c", label: "Node Gamma", icon: "clock" },
+    ],
+    edges: [
+      ["a", "b"],
+      ["b", "c"],
+    ],
+  }),
+);
+assert(flowLate.includes("Node Alpha") && flowLate.includes("Node Beta") && flowLate.includes("Node Gamma"));
+assert.equal((flowLate.match(/data-slot-state="ghost"/g) || []).length, 0, "Expected 0 ghost slots at late frame");
+
+// Edge controls: RTL FlowDiagram and explicit empty cueFrames array produce zero NaN.
+globalThis.__MOCK_FRAME = 0;
+globalThis.__MOCK_CFG = { width: 1920, height: 1080, fps: 60, durationInFrames: 300 };
+const flowRtl = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(kit.FlowDiagram, {
+    palette: kit.EDITORIAL_LIGHT,
+    aspectProfile: "LANDSCAPE_16X9",
+    direction: "RTL",
+    cueFrames: [],
+    nodes: [
+      { id: "a", label: "RTL A" },
+      { id: "b", label: "RTL B" },
+    ],
+  }),
+);
+assert(!flowRtl.includes("NaN") && flowRtl.includes("scaleX(-1)") && flowRtl.includes('data-slot-state="ghost"'));
+
+// FeatureGrid frame 0 ghost slots vs late active frame.
+globalThis.__MOCK_FRAME = 0;
+globalThis.__MOCK_CFG = { width: 1080, height: 1920, fps: 60, durationInFrames: 300 };
+const gridF0 = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(kit.FeatureGrid, {
+    palette: kit.EDITORIAL_LIGHT,
+    aspectProfile: "PORTRAIT_9X16",
+    cards: [
+      { title: "Card One", body: "Visible immediately", icon: "cpu" },
+      { title: "Card Two", body: "Spoiler body two", icon: "layers" },
+      { title: "Card Three", body: "Spoiler body three", icon: "check" },
+    ],
+  }),
+);
+assert(gridF0.includes("Card One") && gridF0.includes("Visible immediately"));
+assert(!gridF0.includes("Card Two") && !gridF0.includes("Spoiler body two") && !gridF0.includes("Card Three"));
+assert.equal((gridF0.match(/data-slot-state="ghost"/g) || []).length, 2, "Expected 2 FeatureGrid ghost slots at frame 0");
+assert(gridF0.includes("1.5px dashed") && !gridF0.includes("NaN"));
+
+globalThis.__MOCK_FRAME = 240;
+const gridLate = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(kit.FeatureGrid, {
+    palette: kit.EDITORIAL_LIGHT,
+    aspectProfile: "PORTRAIT_9X16",
+    cards: [
+      { title: "Card One", body: "Visible immediately", icon: "cpu" },
+      { title: "Card Two", body: "Spoiler body two", icon: "layers" },
+      { title: "Card Three", body: "Spoiler body three", icon: "check" },
+    ],
+  }),
+);
+assert(gridLate.includes("Card One") && gridLate.includes("Card Two") && gridLate.includes("Card Three"));
+assert.equal((gridLate.match(/data-slot-state="ghost"/g) || []).length, 0, "Expected 0 FeatureGrid ghost slots at late frame");
+
+console.log("PR49_KIT_SSR_VERIFY_PASS | exports=16 | ts_files=16 | checks=13/13");

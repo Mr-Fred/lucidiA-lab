@@ -512,6 +512,17 @@ def lint_remotion_motion(source_code: str) -> MotionLintResult:
                 "Vary StageFrame atmosphere across beats using your playbook's atmosphere + "
                 "alt_atmosphere pair (e.g. editorial_paper_grain + radial_spotlight_sweep)."
             )
+        if audit.distinct_choreographies < 1:
+            issues.append(
+                f"[L{first_ln}] Anti-monotony: {audit.beat_count}-beat scene uses "
+                "0 named choreography presets; require >= 1."
+            )
+            fix_hints.append(
+                "Assign at least 1 named choreography preset on FlowDiagram, FeatureGrid, "
+                "ComparisonSplit, or MetricBars (e.g. packet_pulse_flow, "
+                "focus_dimming_spotlight, staggered_spring_cascade, clip_path_mask_reveal, "
+                "luminous_bracket_lock_on)."
+            )
 
     return MotionLintResult(
         issues=tuple(dict.fromkeys(issues)),

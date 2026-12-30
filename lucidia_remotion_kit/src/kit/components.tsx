@@ -6,7 +6,7 @@
 
 import React from "react";
 import { interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
-import { CornerBrackets } from "./AmbientBackdrop";
+import { CornerBrackets, GhostCardSkeleton } from "./AmbientBackdrop";
 import { LucideGlyph, LucideIconName } from "./icons";
 import { BeatDurationContext, EnergyTierContext } from "./MediaLayer";
 import {
@@ -17,7 +17,9 @@ import {
   defaultSpotlightForPalette,
   isBracketSpotlight,
   isDarkPalette,
+  isGhostSlot,
   resolveCascadeEntry,
+  resolveGhostSlotStyle,
   resolveIconPopScale,
   resolveProgressiveCardEntry,
   resolveSpotlightProgress,
@@ -565,6 +567,8 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
         const cardTitle = typeof card.title === "string" ? card.title.trim() : "";
         const cardBody = typeof card.body === "string" ? card.body.trim() : "";
         const hasBody = cardBody.length > 0 && cardBody.toLowerCase() !== cardTitle.toLowerCase();
+        const isGhost = isGhostSlot(idx, activeIdx, prog.opacity);
+        const ghostStyle = resolveGhostSlotStyle(palette, dark);
         const cardOpacity =
           choreography === "focus_dimming_spotlight"
             ? prog.opacity * (isSpot ? 1 : 0.72)
@@ -572,96 +576,115 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({
         return (
           <div
             key={`${card.title}-${idx}`}
+            data-slot-state={isGhost ? "ghost" : "active"}
+            aria-hidden={isGhost ? "true" : undefined}
             style={{
               position: "relative",
-              backgroundColor: isSpot && !dark ? "#EFF6FF" : palette.surface,
-              border: `3px solid ${isSpot ? palette.accent_primary : palette.border}`,
+              minHeight: isPortrait ? 132 : 164,
+              backgroundColor: isGhost
+                ? ghostStyle.backgroundColor
+                : isSpot && !dark
+                  ? "#EFF6FF"
+                  : palette.surface,
+              border: isGhost
+                ? ghostStyle.border
+                : `3px solid ${isSpot ? palette.accent_primary : palette.border}`,
               borderRadius: 22,
               padding: isPortrait ? 28 : 34,
-              boxShadow: isSpot
-                ? dark
-                  ? "0 18px 38px rgba(2, 6, 23, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.14)"
-                  : "0 16px 36px rgba(37, 99, 235, 0.14)"
-                : dark
-                  ? "0 8px 22px rgba(2, 6, 23, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
-                  : "0 6px 18px rgba(15, 23, 42, 0.05)",
+              boxShadow: isGhost
+                ? ghostStyle.boxShadow
+                : isSpot
+                  ? dark
+                    ? "0 18px 38px rgba(2, 6, 23, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.14)"
+                    : "0 16px 36px rgba(37, 99, 235, 0.14)"
+                  : dark
+                    ? "0 8px 22px rgba(2, 6, 23, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+                    : "0 6px 18px rgba(15, 23, 42, 0.05)",
               display: "flex",
               flexDirection: "column",
-              justifyContent: hasBody ? "flex-start" : "center",
+              justifyContent: isGhost ? "center" : hasBody ? "flex-start" : "center",
               gap: hasBody ? 14 : 0,
-              opacity: cardOpacity,
-              transform: `translateY(${prog.translateY + (isSpot ? -3 : 0)}px) scale(${(prog.scale * spotScale).toFixed(4)})`,
-              clipPath: cascade?.clipPath,
-              filter: cascade?.filter,
+              opacity: isGhost ? ghostStyle.opacity : cardOpacity,
+              transform: isGhost
+                ? "none"
+                : `translateY(${prog.translateY + (isSpot ? -3 : 0)}px) scale(${(prog.scale * spotScale).toFixed(4)})`,
+              clipPath: isGhost ? undefined : cascade?.clipPath,
+              filter: isGhost ? undefined : cascade?.filter,
             }}
           >
-            <CornerBrackets
-              active={isSpot && isBracketSpotlight(resolvedSpotlight)}
-              accent={palette.accent_primary}
-              cueFrame={cue}
-              isDark={dark}
-            />
-            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-              {card.icon ? (
-                <span
-                  style={{
-                    display: "inline-flex",
-                    transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: cue, isActive: isSpot, energyTier }).toFixed(3)})`,
-                  }}
-                >
-                  <LucideGlyph
-                    name={card.icon}
-                    color={isSpot ? palette.accent_primary : palette.accent_secondary}
-                    size={30}
-                  />
-                </span>
-              ) : null}
-              <span
-                style={{
-                  fontSize: isPortrait ? 30 : 28,
-                  fontWeight: 800,
-                  color: palette.text_primary,
-                }}
-              >
-                {card.title}
-              </span>
-            </div>
-            {hasBody ? (
-              <div
-                style={{
-                  fontSize: isPortrait ? 25 : 23,
-                  lineHeight: 1.4,
-                  color: palette.text_secondary,
-                }}
-              >
-                {card.body}
-              </div>
-            ) : null}
-            {/* Active spotlight progress rail filling smoothly across card cue window */}
-            {isSpot ? (
-              <div
-                aria-hidden="true"
-                style={{
-                  position: "absolute",
-                  left: 18,
-                  right: 18,
-                  bottom: 8,
-                  height: 4,
-                  borderRadius: 999,
-                  backgroundColor: `${palette.accent_primary}24`,
-                  overflow: "hidden",
-                }}
-              >
-                <div
-                  style={{
-                    width: `${(resolveSpotlightProgress({ frame, startFrame: cue, endFrame: nextCue, isActive: isSpot }) * 100).toFixed(1)}%`,
-                    height: "100%",
-                    borderRadius: 999,
-                    backgroundColor: palette.accent_primary,
-                  }}
+            {isGhost ? (
+              <GhostCardSkeleton palette={palette} />
+            ) : (
+              <>
+                <CornerBrackets
+                  active={isSpot && isBracketSpotlight(resolvedSpotlight)}
+                  accent={palette.accent_primary}
+                  cueFrame={cue}
+                  isDark={dark}
                 />
-              </div>
-            ) : null}
+                <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                  {card.icon ? (
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        transform: `scale(${resolveIconPopScale({ frame, fps, cueFrame: cue, isActive: isSpot, energyTier }).toFixed(3)})`,
+                      }}
+                    >
+                      <LucideGlyph
+                        name={card.icon}
+                        color={isSpot ? palette.accent_primary : palette.accent_secondary}
+                        size={30}
+                      />
+                    </span>
+                  ) : null}
+                  <span
+                    style={{
+                      fontSize: isPortrait ? 30 : 28,
+                      fontWeight: 800,
+                      color: palette.text_primary,
+                    }}
+                  >
+                    {card.title}
+                  </span>
+                </div>
+                {hasBody ? (
+                  <div
+                    style={{
+                      fontSize: isPortrait ? 25 : 23,
+                      lineHeight: 1.4,
+                      color: palette.text_secondary,
+                    }}
+                  >
+                    {card.body}
+                  </div>
+                ) : null}
+                {/* Active spotlight progress rail filling smoothly across card cue window */}
+                {isSpot ? (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      left: 18,
+                      right: 18,
+                      bottom: 8,
+                      height: 4,
+                      borderRadius: 999,
+                      backgroundColor: `${palette.accent_primary}24`,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${(resolveSpotlightProgress({ frame, startFrame: cue, endFrame: nextCue, isActive: isSpot }) * 100).toFixed(1)}%`,
+                        height: "100%",
+                        borderRadius: 999,
+                        backgroundColor: palette.accent_primary,
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </>
+            )}
           </div>
         );
       })}

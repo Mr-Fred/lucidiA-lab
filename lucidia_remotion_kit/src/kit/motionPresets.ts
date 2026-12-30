@@ -731,3 +731,27 @@ export function resolveProgressiveCardEntry(params: {
     scale: interpolate(enter, [0, 1], [0.96, 1]),
   };
 }
+
+
+/** Return true when a progressive-reveal slot is still awaiting its cue and should show a ghost wireframe. */
+export function isGhostSlot(index: number, activeIndex: number, revealOpacity: number): boolean {
+  return index > activeIndex && revealOpacity < 0.05;
+}
+
+/** Low-contrast wireframe slot styles balancing progressive-reveal canvases from frame 0. */
+export function resolveGhostSlotStyle(
+  palette: LucidiaPalette,
+  isDark: boolean,
+): {
+  readonly opacity: number;
+  readonly border: string;
+  readonly backgroundColor: string;
+  readonly boxShadow: string;
+} {
+  return {
+    opacity: 0.22,
+    border: `1.5px dashed ${palette.border}`,
+    backgroundColor: isDark ? "rgba(148, 163, 184, 0.06)" : "rgba(15, 23, 42, 0.03)",
+    boxShadow: "none",
+  };
+}

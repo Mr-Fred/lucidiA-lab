@@ -436,9 +436,15 @@ def extract_motion_audit(
         child_choreo: str | None = resolved.get("choreography")
         if not open_tag.endswith("/>"):
             close_m = _STAGE_CLOSE_RE.search(cleaned, end_idx + 1)
-            body_slice = cleaned[end_idx + 1 : close_m.start()] if close_m is not None else ""
+            body_start = end_idx + 1
+            body_slice = cleaned[body_start : close_m.start()] if close_m is not None else ""
             for cm in _CHILD_PROP_RE.finditer(body_slice):
+                # Skip matches inside string/template literals so code snippets cannot spoof audit.
+                if mask[body_start + cm.start()]:
+                    continue
                 cp, cv = cm.group("prop"), cm.group("val").strip()
+                if cv not in _VALID_MOTION_PROPS[cp]:
+                    continue
                 if cp == "spotlightStyle" and child_spot is None:
                     child_spot = cv
                 elif cp == "choreography" and child_choreo is None:
