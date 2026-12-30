@@ -2198,3 +2198,16 @@ def test_pr54_agy_cli_serialize_cli_prevents_concurrent_overlap(tmp_path: Path) 
 
     asyncio.run(_run_pair())
     assert peak == 1
+
+
+# Verify flush_active_ollama_model skips GPU lock when no Ollama model was ever loaded.
+def test_pr54_flush_active_ollama_model_skips_gpu_lock_when_idle(tmp_path: Path) -> None:
+    """Confirm pure agy runs with `_last_ollama_target is None` never acquire `gpu_lock`."""
+    from src.adapters.agent_runtime.transport import DefaultStudioChatTransport
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "idle.lock", recorder=rec)
+    transport = DefaultStudioChatTransport(gpu_lock=lock)
+    asyncio.run(transport.flush_active_ollama_model())
+    assert len(rec.events) == 0

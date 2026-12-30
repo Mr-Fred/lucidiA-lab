@@ -92,7 +92,7 @@ def safe_brief_slug(brief_id: str, root: Path) -> Path:
 def read_regular_json_text(path: Path, *, label: str) -> str:
     """Read a regular non-symlink file capped at `_MAX_JSON_BYTES`."""
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as err:
         raise ValueError(f"Rejected {label} {path}: {err}") from err
     try:

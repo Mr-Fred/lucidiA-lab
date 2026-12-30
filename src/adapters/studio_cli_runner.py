@@ -551,13 +551,15 @@ def check_agy_cli_preflight(
 def resolve_studio_gpu_lock(
     args: argparse.Namespace, *, recorder: GpuLockRecorder | None = None
 ) -> GpuResourceLock | None:
-    """Return `GpuResourceLock` for live runs, or `None` in `--dry-run-studio` mode."""
+    """Return `GpuResourceLock` for live runs, validating explicit paths even in dry-run."""
+    raw_path = getattr(args, "gpu_lock_path", None)
     if getattr(args, "dry_run_studio", False):
+        if raw_path is not None:
+            from src.adapters.gpu_resource_lock import validate_gpu_lock_path
+
+            validate_gpu_lock_path(raw_path)
         return None
-    return GpuResourceLock.from_env(
-        lock_path=getattr(args, "gpu_lock_path", None),
-        recorder=recorder,
-    )
+    return GpuResourceLock.from_env(lock_path=raw_path, recorder=recorder)
 
 
 # Construct shared Studio chat transport honoring optional --openai-base-url override.
@@ -619,7 +621,10 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
         # Flush Stage A Ollama VRAM and close any pooled media worker client.
         await _close_orchestrator_resources(orch)
         if chat_transport is not None:
-            await chat_transport.flush_active_ollama_model()
+            try:
+                await chat_transport.flush_active_ollama_model()
+            except StudioError as err:
+                _logger.warning("Ignoring Ollama flush error during Studio cleanup: %s", err)
     pending = result.pending_interrupt
     summary = {
         "status": result.status.value,
@@ -692,7 +697,10 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
         # Reclaim VRAM and close pooled media worker client on CLI exit.
         await _close_orchestrator_resources(orch)
         if chat_transport is not None:
-            await chat_transport.flush_active_ollama_model()
+            try:
+                await chat_transport.flush_active_ollama_model()
+            except StudioError as err:
+                _logger.warning("Ignoring Ollama flush error during Studio cleanup: %s", err)
     pending = result.pending_interrupt
     rescue_payload = pending.payload if (pending is not None and pending.kind == "rescue") else None
     if rescue_payload is not None:

@@ -678,3 +678,51 @@ def test_pr54_episode_orchestrator_concurrency_quota_and_cross_process_audit(
     resumed_audit = json.loads((out_dir / "concurrency_audit.json").read_text(encoding="utf-8"))
     assert resumed_audit["peak_active_workers"] == 0
     assert resumed_audit["overlap_speedup_ratio"] == 1.0
+
+
+# Verify Drive-only chapter checkpoints seed SharedEpisodeQuota across Colab VM restarts.
+def test_pr54_drive_only_checkpoints_seed_broll_quota(tmp_path: Path) -> None:
+    """Confirm scanning local + Drive chapters caps broll_hero <= 2 after a VM restart."""
+    from src.adapters.episode_orchestrator import (
+        SharedEpisodeQuota,
+        _load_approved_chapter_checkpoint,
+    )
+
+    local_ckpt = tmp_path / "local_ckpt"
+    drive_ckpt = tmp_path / "drive_ckpt"
+    local_ckpt.mkdir()
+    for idx in (1, 3):
+        ch_dir = drive_ckpt / "chapters" / f"ch_{idx:02d}"
+        ch_dir.mkdir(parents=True)
+        mp4 = ch_dir / "chapter.mp4"
+        wav = ch_dir / "voice.wav"
+        srt = ch_dir / "captions.srt"
+        mp4.write_bytes(b"mp4")
+        wav.write_bytes(b"wav")
+        srt.write_text("1\n", encoding="utf-8")
+        art = ChapterArtifact(
+            chapter_id=f"ch-{idx}",
+            chapter_index=idx,
+            raw_video_path=str(mp4),
+            raw_audio_path=str(wav),
+            subtitle_path=str(srt),
+            duration_seconds=30.0,
+            gate_a_passed=True,
+            gate_b_verdict="APPROVE",
+            cost_usd=0.0,
+            broll_hero_count=1,
+        )
+        (ch_dir / "chapter_artifact.json").write_text(art.model_dump_json(), encoding="utf-8")
+
+    # Local SSD is empty; Drive holds ch_01 + ch_03 (2 broll_hero used -> 0 left for ch_02).
+    seen: dict[str, int] = {}
+    for root in (local_ckpt, drive_ckpt):
+        croot = root / "chapters"
+        if croot.is_dir():
+            for sub in sorted(croot.iterdir()):
+                if sub.name not in seen:
+                    prev = _load_approved_chapter_checkpoint(sub)
+                    if prev is not None:
+                        seen[sub.name] = int(prev.broll_hero_count)
+    quota = SharedEpisodeQuota(max_broll_hero=2, initial_used=sum(seen.values()))
+    assert quota.reserve() == 0

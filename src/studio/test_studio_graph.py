@@ -1832,3 +1832,28 @@ def test_pr54_stage_a_concurrent_locales_order_and_budget_precedence(tmp_path: P
     )
     with pytest.raises(BudgetExceededError, match="Hard cap"):
         asyncio.run(steps_err.stage_a(run_err))
+
+
+# Verify outer cancellation of localize_locales_bounded cancels spawned sibling tasks cleanly.
+def test_pr54_localize_locales_bounded_outer_cancellation_cleans_siblings() -> None:
+    """Confirm cancelling the outer `localize_locales_bounded` task cancels all child tasks."""
+    from src.studio.graph_hitl import localize_locales_bounded
+
+    cancelled: list[str] = []
+
+    async def _slow_loc(loc: str) -> Any:
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled.append(loc)
+            raise
+
+    async def _run() -> None:
+        task = asyncio.create_task(localize_locales_bounded(("fr-FR", "en-US"), 2, _slow_loc))
+        await asyncio.sleep(0.03)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+    assert sorted(cancelled) == ["en-US", "fr-FR"]

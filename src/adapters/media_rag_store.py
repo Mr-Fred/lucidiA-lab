@@ -362,10 +362,12 @@ def resolve_media_rag_flag(args: Any) -> Literal["auto", "on", "off"]:
 
 _RagEntryKey = tuple[str, RagPaletteMood, RagModality, RagSlotMode, int, int]
 # Loop-aware lock registries shared across distinct MediaRagStore instances on one store.
-_CATALOG_LOCKS_BY_ROOT: dict[tuple[int, str], asyncio.Lock] = {}
-_CATALOG_LOCKS_BY_OBJ: weakref.WeakKeyDictionary[object, dict[int, asyncio.Lock]] = (
-    weakref.WeakKeyDictionary()
-)
+_CATALOG_LOCKS_BY_ROOT: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_CATALOG_LOCKS_BY_OBJ: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.WeakKeyDictionary[object, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
 
 
 # Canonical 6-tuple uniqueness key preventing slot/dimension collisions in catalog merges.
@@ -402,34 +404,39 @@ class MediaRagStore:
         """Bind `MediaRagStore` to a shared `ArtifactStorePort` instance."""
         self._store = artifact_store
         self._pending_reuse_deltas: dict[_RagEntryKey, int] = {}
-        self._fallback_locks: dict[int, asyncio.Lock] = {}
+        self._fallback_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
 
     def _get_catalog_lock(self) -> asyncio.Lock:
         """Return the shared event-loop `asyncio.Lock` serializing catalog writes."""
-        loop_id = id(asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
         root_key = _store_root_key(self._store)
         if root_key is not None:
-            key = (loop_id, root_key)
-            lock = _CATALOG_LOCKS_BY_ROOT.get(key)
+            by_root = _CATALOG_LOCKS_BY_ROOT.get(loop)
+            if by_root is None:
+                by_root = {}
+                _CATALOG_LOCKS_BY_ROOT[loop] = by_root
+            lock = by_root.get(root_key)
             if lock is None:
                 lock = asyncio.Lock()
-                _CATALOG_LOCKS_BY_ROOT[key] = lock
+                by_root[root_key] = lock
             return lock
         try:
-            per_loop = _CATALOG_LOCKS_BY_OBJ.get(self._store)
-            if per_loop is None:
-                per_loop = {}
-                _CATALOG_LOCKS_BY_OBJ[self._store] = per_loop
-            lock = per_loop.get(loop_id)
+            by_obj = _CATALOG_LOCKS_BY_OBJ.get(loop)
+            if by_obj is None:
+                by_obj = weakref.WeakKeyDictionary()
+                _CATALOG_LOCKS_BY_OBJ[loop] = by_obj
+            lock = by_obj.get(self._store)
             if lock is None:
                 lock = asyncio.Lock()
-                per_loop[loop_id] = lock
+                by_obj[self._store] = lock
             return lock
         except TypeError:
-            lock = self._fallback_locks.get(loop_id)
+            lock = self._fallback_locks.get(loop)
             if lock is None:
                 lock = asyncio.Lock()
-                self._fallback_locks[loop_id] = lock
+                self._fallback_locks[loop] = lock
             return lock
 
     async def load_catalog(self) -> list[MediaRagEntry]:

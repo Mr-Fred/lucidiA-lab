@@ -539,3 +539,29 @@ def test_pr54_all_orchestrator_call_sites_forward_gpu_lock() -> None:
                 kw_names = {kw.arg for kw in node.keywords if kw.arg}
                 assert "gpu_lock" in kw_names, f"{path.name}:{node.lineno} missing gpu_lock="
     assert checked >= 9
+
+
+# Verify FIFO brief JSON fails instantly via O_NONBLOCK and dry-run-studio validates FUSE path.
+def test_pr54_fifo_brief_rejected_instantly_and_dry_run_validates_fuse_lock(
+    tmp_path: Path,
+) -> None:
+    """Confirm FIFO brief fails non-blocking and dry-run-studio rejects Drive FUSE lock paths."""
+    import argparse
+    import os
+    import time
+
+    from src.adapters.studio_cli_runner import resolve_studio_gpu_lock
+
+    bdir = tmp_path / "fifo_briefs"
+    bdir.mkdir()
+    fifo = bdir / "pipe.json"
+    os.mkfifo(fifo)
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match=r"non-regular|Rejected"):
+        discover_batch_briefs(briefs_dir=bdir)
+    assert (time.monotonic() - t0) < 0.5
+
+    # Explicit Drive FUSE --gpu-lock-path must fail closed even in --dry-run-studio mode.
+    ns = argparse.Namespace(dry_run_studio=True, gpu_lock_path="/content/drive/MyDrive/x.lock")
+    with pytest.raises(ValueError, match="Drive FUSE"):
+        resolve_studio_gpu_lock(ns)

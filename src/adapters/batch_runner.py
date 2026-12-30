@@ -222,7 +222,7 @@ class StudioBatchRunner:
                 )
             )
             active_workers += 1
-            peak_workers = max(peak_workers, min(self._max_workers, active_workers))
+            peak_workers = max(peak_workers, active_workers)
             t0 = time.monotonic()
             try:
                 fn = self._run_episode if job.kind == "episode" else self._run_short
@@ -236,7 +236,7 @@ class StudioBatchRunner:
                 )
                 sum_worker_wall_s += max(0.0, worker_wall)
                 if job.kind == "episode":
-                    peak_workers = max(peak_workers, min(self._max_workers, outcome.worker_peak))
+                    peak_workers = max(peak_workers, outcome.worker_peak)
                 await _commit(
                     BatchJobRecord(
                         job_id=job.job_id,
@@ -637,7 +637,10 @@ async def run_studio_batch(args: argparse.Namespace, repo: Any) -> int:
     finally:
         # Flush active local Ollama model once after all parallel jobs complete.
         if shared_transport is not None:
-            await shared_transport.flush_active_ollama_model()
+            try:
+                await shared_transport.flush_active_ollama_model()
+            except StudioError as err:
+                _logger.warning("Ignoring Ollama flush error during batch cleanup: %s", err)
     print(res.manifest.model_dump_json())
     return res.exit_code
 

@@ -318,6 +318,9 @@ class DefaultStudioChatTransport:
 
     async def flush_active_ollama_model(self) -> None:
         """Unload the most recently used loopback Ollama model if one is cached."""
+        # Skip GPU lock acquisition completely on pure agy/Gemini runs with no active Ollama model.
+        if self._last_ollama_target is None:
+            return
         async with AsyncExitStack() as stack:
             if self._gpu_lock is not None:
                 await stack.enter_async_context(self._gpu_lock.acquire_async("ollama_llm"))

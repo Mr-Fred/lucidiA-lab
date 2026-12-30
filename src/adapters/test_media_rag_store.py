@@ -490,3 +490,32 @@ def test_pr54_concurrent_distinct_media_rag_stores_preserve_entries_and_exact_re
         assert pip_final.reuse_count == 8
 
     asyncio.run(_run())
+
+
+# Verify MediaRagStore._get_catalog_lock uses WeakKeyDictionary without leaking closed loops.
+def test_pr54_media_rag_catalog_lock_uses_weak_loop_keys(tmp_path: Path) -> None:
+    """Confirm sequential event loops receive distinct locks and do not leak registry keys."""
+    import gc
+
+    from src.adapters.media_rag_store import _CATALOG_LOCKS_BY_ROOT, MediaRagStore
+
+    class _RootedStore:
+        def __init__(self, root: Path) -> None:
+            self.root_dir = root
+
+    store = _RootedStore(tmp_path / "rag_root")
+    from typing import Any
+
+    rooted_any: Any = store
+    rag = MediaRagStore(rooted_any)
+
+    async def _grab() -> int:
+        return id(rag._get_catalog_lock())
+
+    id1 = asyncio.run(_grab())
+    gc.collect()
+    id2 = asyncio.run(_grab())
+    gc.collect()
+    # Closed event loops must be weakly evicted from _CATALOG_LOCKS_BY_ROOT.
+    assert len(_CATALOG_LOCKS_BY_ROOT) == 0
+    assert isinstance(id1, int) and isinstance(id2, int)

@@ -408,11 +408,18 @@ async def localize_locales_bounded(
             return loc, await localize_one(loc)
 
     tasks = [asyncio.create_task(_one(loc)) for loc in ordered]
-    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-    if any(not tk.cancelled() and tk.exception() is not None for tk in done):
-        for p_task in pending:
-            p_task.cancel()
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        if any(not tk.cancelled() and tk.exception() is not None for tk in done):
+            for p_task in pending:
+                p_task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except BaseException:
+        for tk in tasks:
+            if not tk.done():
+                tk.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     errs = [
         r
         for r in results

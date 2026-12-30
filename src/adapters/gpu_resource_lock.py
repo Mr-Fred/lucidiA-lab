@@ -275,13 +275,17 @@ def read_gpu_lock_events(lock_path: Path, *, since_mono_ns: int = 0) -> tuple[Gp
     """
     log_path = events_log_path_for(lock_path)
     try:
-        fd = os.open(str(log_path), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(log_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return ()
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return ()
+        # Tail-read the newest 4 MiB window so long-lived logs never drop recent events.
+        trimmed = st.st_size > _MAX_EVENTS_FILE_BYTES
+        if trimmed:
+            os.lseek(fd, st.st_size - _MAX_EVENTS_FILE_BYTES, os.SEEK_SET)
         chunks: list[bytes] = []
         total = 0
         while total < _MAX_EVENTS_FILE_BYTES:
@@ -293,7 +297,8 @@ def read_gpu_lock_events(lock_path: Path, *, since_mono_ns: int = 0) -> tuple[Gp
     finally:
         os.close(fd)
     events: list[GpuLockEvent] = []
-    for raw_line in b"".join(chunks).decode("utf-8", errors="replace").splitlines():
+    raw_lines = b"".join(chunks).decode("utf-8", errors="replace").splitlines()
+    for raw_line in raw_lines[1:] if trimmed and raw_lines else raw_lines:
         line = raw_line.strip()
         if not line:
             continue
@@ -467,7 +472,7 @@ class GpuResourceLock:
                 wait_ms=max(0.0, (acq_ns - wait_start_ns) / 1_000_000.0),
             )
             return fd, lease
-        except Exception:
+        except BaseException:
             if fd is not None:
                 with suppress(OSError):
                     fcntl.flock(fd, fcntl.LOCK_UN)
@@ -479,7 +484,7 @@ class GpuResourceLock:
     def _read_owner_metadata(self) -> str:
         """Read active owner JSON bounded to `_MAX_OWNER_BYTES` without mutating the lock."""
         try:
-            fd = os.open(str(self._lock_path), os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(str(self._lock_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             return "unknown"
         try:
@@ -505,7 +510,7 @@ class GpuResourceLock:
         try:
             efd = os.open(
                 str(log_path),
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
                 0o600,
             )
             try:

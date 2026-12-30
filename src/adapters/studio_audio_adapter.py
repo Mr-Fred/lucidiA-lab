@@ -141,6 +141,7 @@ class PiperTtsAdapter:
             locale_voices: Optional locale/language to Piper voice stem overrides.
             inter_beat_pause_seconds: Silence inserted between consecutive beats.
             tail_silence_seconds: Silence appended after the final narration beat.
+            gpu_lock: Optional uniform TTS adapter lock param (no-op for CPU-only Piper).
 
         Raises:
             AudioQaError: If `timeout_seconds` is outside `(0.0, 60.0]` or cadence is invalid.

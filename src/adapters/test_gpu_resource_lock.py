@@ -287,3 +287,55 @@ def test_gpu_overlap_interval_math_and_audit_writer(tmp_path: Path) -> None:
     loaded = json.loads(out.read_text(encoding="utf-8"))
     assert loaded["overlap_speedup_ratio"] == 1.0
     assert loaded["gpu_overlap_violations"] == 0
+
+
+# Verify FIFO lock/events paths fail or degrade immediately via O_NONBLOCK (no hang).
+def test_pr54_fifo_nonblocking_and_events_tail_read(tmp_path: Path) -> None:
+    """Confirm O_NONBLOCK rejects FIFOs immediately and tail-read keeps newest events."""
+    import os
+
+    from src.adapters.gpu_resource_lock import (
+        _MAX_EVENTS_FILE_BYTES,
+        GpuLockEvent,
+        events_log_path_for,
+        read_gpu_lock_events,
+    )
+
+    fifo_lock = tmp_path / "pipe.lock"
+    os.mkfifo(fifo_lock)
+    lock_fifo = GpuResourceLock(fifo_lock, poll_interval_s=0.005)
+    t0 = time.monotonic()
+    assert lock_fifo._read_owner_metadata() in {"unknown", "unreadable"}
+    assert (time.monotonic() - t0) < 0.5
+
+    reg_lock = tmp_path / "real.lock"
+    fifo_ev = events_log_path_for(reg_lock)
+    os.mkfifo(fifo_ev)
+    t1 = time.monotonic()
+    assert read_gpu_lock_events(reg_lock) == ()
+    assert (time.monotonic() - t1) < 0.5
+
+    # Append event to readerless FIFO must fail non-blocking (ENXIO) without hanging.
+    lock_reg = GpuResourceLock(reg_lock, poll_interval_s=0.005)
+    t2 = time.monotonic()
+    with lock_reg.acquire_sync("fifo_append_test"):
+        pass
+    assert (time.monotonic() - t2) < 0.5
+
+    # Tail-read retains the newest event even when the JSONL log exceeds 4 MiB.
+    big_lock = tmp_path / "big.lock"
+    big_log = events_log_path_for(big_lock)
+    newest = GpuLockEvent(
+        holder="newest_tail",
+        pid=42,
+        wait_ms=1.0,
+        hold_ms=2.0,
+        acquired_mono_ns=100,
+        released_mono_ns=200,
+        acquired_at_utc="2026-12-30T00:00:00Z",
+        released_at_utc="2026-12-30T00:00:01Z",
+    )
+    pad = (b'{"bad":true}\n') * ((_MAX_EVENTS_FILE_BYTES // 13) + 100)
+    big_log.write_bytes(pad + (newest.model_dump_json() + "\n").encode("utf-8"))
+    tail_events = read_gpu_lock_events(big_lock, since_mono_ns=50)
+    assert [e.holder for e in tail_events] == ["newest_tail"]

@@ -600,15 +600,17 @@ async def run_studio_episode(
             if chat_transport is not None:
                 await chat_transport.flush_active_ollama_model()
 
-    # Initialize episode-wide broll_hero quota from all already-approved chapter checkpoints.
-    existing_broll = 0
-    chapters_root = ckpt_dir / "chapters"
-    if chapters_root.is_dir():
-        for ch_sub in sorted(chapters_root.iterdir()):
-            prev_ckpt = _load_approved_chapter_checkpoint(ch_sub)
-            if prev_ckpt is not None:
-                existing_broll += int(prev_ckpt.broll_hero_count)
-    quota = SharedEpisodeQuota(max_broll_hero=2, initial_used=existing_broll)
+    # Seed broll_hero quota from local + Drive chapter checkpoints (survives VM restarts).
+    seen_ch: dict[str, int] = {}
+    for root_dir in (ckpt_dir, drive_dir):
+        ch_root = (root_dir / "chapters") if root_dir is not None else None
+        if ch_root is not None and ch_root.is_dir():
+            for ch_sub in sorted(ch_root.iterdir()):
+                if ch_sub.name not in seen_ch:
+                    prev_ckpt = _load_approved_chapter_checkpoint(ch_sub)
+                    if prev_ckpt is not None:
+                        seen_ch[ch_sub.name] = int(prev_ckpt.broll_hero_count)
+    quota = SharedEpisodeQuota(max_broll_hero=2, initial_used=sum(seen_ch.values()))
 
     # Chapter hook executes unchanged StudioGraphOrchestrator with skip_final_master=True.
     async def _render_chapter_fn(
@@ -625,7 +627,7 @@ async def run_studio_episode(
         # Reserve cross-chapter broll_hero slot atomically via SharedEpisodeQuota (<= 2 total).
         reserved_broll = quota.reserve()
         quota_reconciled = False
-        chapter_args = argparse.Namespace(**vars(args), _remaining_broll_hero=reserved_broll)
+        chapter_args = argparse.Namespace(**{**vars(args), "_remaining_broll_hero": reserved_broll})
         # Keep ADK SQLite session DB strictly on local disk inside chapter work dir.
         svc = _open_session_service(ch_work / "adk_sessions.db")
         draft_orch: Any = None
@@ -805,9 +807,12 @@ async def run_studio_episode(
             drive_checkpoint_dir=drive_dir,
         )
     finally:
-        # Flush active Ollama model once at episode end (never mid-chapter during overlap).
+        # Flush active Ollama model once at episode end without masking primary failures.
         if chat_transport is not None:
-            await chat_transport.flush_active_ollama_model()
+            try:
+                await chat_transport.flush_active_ollama_model()
+            except StudioError as err:
+                _logger.warning("Ignoring Ollama flush error during episode cleanup: %s", err)
     _logger.info(
         "Episode %s complete: media_rag_hits=%d media_rag_misses=%d",
         manifest.episode_id,
