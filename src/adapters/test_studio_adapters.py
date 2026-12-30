@@ -3162,8 +3162,10 @@ def test_pr51_studio_defaults_profile_auto_and_style_resolution(
     monkeypatch.setattr(scr, "resolve_agy_bin", lambda: "/usr/local/bin/agy")
     assert resolve_studio_profile("auto") == "hybrid_agy_v1"
 
+    from src.adapters.agent_runtime._agy_cli_chat import AgyCliUnavailableError
+
     def _no_agy() -> str:
-        raise scr.AgyCliUnavailableError("missing")
+        raise AgyCliUnavailableError("missing")
 
     monkeypatch.setattr(scr, "resolve_agy_bin", _no_agy)
     assert resolve_studio_profile("auto") == "local_ollama_gpu_v1"

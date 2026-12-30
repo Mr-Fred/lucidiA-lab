@@ -1,9 +1,8 @@
 """Thin Context A & Studio composition root wiring adapters into pipelines.
 
-Instantiates concrete adapters while keeping Context B (`src.studio.graph` +
-`studio_cli_runner`) lazily imported so Context A stays free of `google-adk`.
 Desktop -> Colab handoff: keep SQLite single-writer on desktop and export immutable
 JSON briefs via `lucidia_tool approve <item_id> --briefs-dir <synced_drive_queue_dir>`.
+Context B (`src.studio.graph` + `studio_cli_runner`) stays lazily imported (`google-adk`-free).
 """
 
 from __future__ import annotations
