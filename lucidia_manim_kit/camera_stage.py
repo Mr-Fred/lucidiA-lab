@@ -610,7 +610,17 @@ class CameraStage(BeatStage):
             return
         tx, ty = _center_xy(target)
         move_dt = max(0.10, float(duration) / 2.0 if restore else float(duration))
-        self._move_camera(tx, ty, self._default_cam_width * float(scale_factor), move_dt)
+        # Clamp zoom width to keep wide targets (e.g. MathTex equations) inside 4% safe margins.
+        safe_span = max(0.5, 1.0 - 2.0 * self._layout.safe_margin - 0.04)
+        ar = self._default_cam_width / max(1e-4, self._layout.frame_height)
+        min_w = max(
+            _mob_dim(target, "width", 0.0) / safe_span,
+            (_mob_dim(target, "height", 0.0) / safe_span) * ar,
+        )
+        eff_w = max(
+            self._default_cam_width * float(scale_factor), min(self._default_cam_width, min_w)
+        )
+        self._move_camera(tx, ty, eff_w, move_dt)
         if float(hold_duration) > 0.02:
             self.hold(float(hold_duration))
         # Restore original framing cleanly when requested.

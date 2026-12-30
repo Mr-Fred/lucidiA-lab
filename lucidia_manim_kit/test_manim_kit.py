@@ -3095,3 +3095,22 @@ def test_pr52_editorial_light_default_workspace_palette_and_components(
     (tmp_path / "scene_workspace.json").write_text(json.dumps({"palette": None}), encoding="utf-8")
     assert load_workspace_palette(tmp_path) is None
     set_active_palette(None)
+
+
+# PR #52 Ratchet C: CameraStage.focus_zoom clamps zoom width so wide MathTex never clips 4% margins.
+def test_pr52_focus_zoom_clamps_wide_target_inside_safe_margin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirm zooming onto a wide equation clamps camera width to avoid 4% safe-border clipping."""
+    mod = _install_camera_manim(monkeypatch)
+    ly = CanvasLayout.for_aspect(AspectProfile.LANDSCAPE_16X9)
+    en = resolve_locale_font_profile("en-US")
+    scene = mod.MovingCameraScene(ly)
+    stage = CameraStage(scene, layout=ly, font_profile=en, total_duration=4.0)
+    wide_eq = mod.Rectangle(width=11.4, height=1.2).move_to([0.0, 0.0, 0.0])
+    stage.present(wide_eq, enter_time=0.2)
+    stage.focus_zoom(wide_eq, scale_factor=0.65, duration=0.4, restore=False)
+    # Clamped zoom width guarantees >= 6% side margin around wide_eq (never clips 4% Gate A border).
+    assert scene.camera.frame.width >= wide_eq.width / 0.88 - 1e-4
+    boxes = extract_scene_bounding_boxes(scene, ly)
+    assert all(not b.clips_margin(ly.safe_margin) for b in boxes)
