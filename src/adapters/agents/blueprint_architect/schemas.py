@@ -194,7 +194,7 @@ def build_blueprint_prompt(
     )
     lines = [
         f"brief_id={brief.brief_id} style={visual_style.value} aspect={aspect_profile.value} "
-        f"format={brief.target_format.value}",
+        f"format={brief.target_format.value} content_archetype={brief.content_archetype.value}",
         f"target_duration_range=[{min_dur:.1f}, {max_dur:.1f}] "
         f"locales={','.join(brief.target_locales)} preserved_tech_terms={terms_json}",
     ]

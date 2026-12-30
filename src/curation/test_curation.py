@@ -1328,3 +1328,228 @@ def test_normalize_document_is_markdown_preserves_generics_and_pre_blocks() -> N
     # Raw HTML without is_markdown continues sanitizing embedded tags cleanly.
     doc_html = normalize_document("<article><h2>Intro</h2><p>Hi</p></article>")
     assert doc_html.markdown_body.startswith("## Intro")
+
+
+# PR #53 Slice 1a: ContentArchetype normalization, legacy SHA-256 compatibility, and Gate 1 digest.
+def test_pr53_content_archetype_triage_scoring_and_fallback() -> None:
+    """Verify 4-value ContentArchetype enum, resilient LLM fallback, and evaluation propagation."""
+    import json
+
+    from src.curation.content_models import ContentArchetype, normalize_content_archetype
+    from src.curation.locale_policy import get_audience_profile
+    from src.curation.triage_scoring import (
+        evaluate_triage_item,
+        parse_llm_triage_batch,
+    )
+
+    assert [a.value for a in ContentArchetype] == [
+        "CONCEPT_EXPLAINER",
+        "RELEASE_BRIEF",
+        "HOW_TO_TUTORIAL",
+        "BENCHMARK_BREAKDOWN",
+    ]
+    # Pure normalizer handles whitespace, case, and corrupt/non-string inputs deterministically.
+    assert (
+        normalize_content_archetype(ContentArchetype.RELEASE_BRIEF)
+        is ContentArchetype.RELEASE_BRIEF
+    )
+    assert normalize_content_archetype("  release_brief ") is ContentArchetype.RELEASE_BRIEF
+    assert normalize_content_archetype("how_to_tutorial") is ContentArchetype.HOW_TO_TUTORIAL
+    bad_inputs: tuple[object, ...] = (None, "", "   ", 123, {}, ["RELEASE_BRIEF"], "UNKNOWN_STYLE")
+    for bad in bad_inputs:
+        assert normalize_content_archetype(bad) is ContentArchetype.CONCEPT_EXPLAINER
+
+    scores = dict.fromkeys(
+        (
+            "conceptual_depth",
+            "visual_explainability",
+            "learner_relevance",
+            "language_gap",
+            "hook_strength",
+        ),
+        82,
+    )
+
+    def _parse(extra: dict[str, object]) -> ContentArchetype:
+        """Parse a single triage item payload with optional archetype field."""
+        item: dict[str, object] = {
+            "item_id": "item-arch-1",
+            "scores": scores,
+            "learner_angles_by_locale": {"en-US": "Clear angle"},
+            "rationale": "Strong technical fit.",
+            **extra,
+        }
+        return parse_llm_triage_batch(json.dumps({"items": [item]})).items[0].content_archetype
+
+    # Omitted, blank, non-string, and unrecognized values fall back cleanly to CONCEPT_EXPLAINER.
+    assert _parse({}) is ContentArchetype.CONCEPT_EXPLAINER
+    bad_json_vals: tuple[object, ...] = (None, "", "   ", 123, {}, "UNKNOWN")
+    for bad in bad_json_vals:
+        assert _parse({"content_archetype": bad}) is ContentArchetype.CONCEPT_EXPLAINER
+    assert (
+        _parse({"content_archetype": "  benchmark_breakdown "})
+        is ContentArchetype.BENCHMARK_BREAKDOWN
+    )
+
+    # evaluate_triage_item propagates the classified archetype onto TriageEvaluation.
+    batch = parse_llm_triage_batch(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "item_id": "item-arch-2",
+                        "scores": scores,
+                        "learner_angles_by_locale": {"en-US": "Step-by-step recipe"},
+                        "rationale": "Hands-on CLI walkthrough.",
+                        "content_archetype": "HOW_TO_TUTORIAL",
+                    }
+                ]
+            }
+        )
+    )
+    ev = evaluate_triage_item(
+        batch.items[0],
+        eval_id="eval-arch-2",
+        revision_id="rev-arch-2",
+        word_count=900,
+        profile=get_audience_profile("francophone_africa_v1"),
+        model_name="gemini-4-carbon-low",
+        evaluated_at="2026-12-30T15:00:00Z",
+    )
+    assert ev.recommended_archetype is ContentArchetype.HOW_TO_TUTORIAL
+
+
+def test_pr53_synthesis_brief_archetype_legacy_sha256_and_digest() -> None:
+    """Verify legacy SHA-256 compatibility, tamper fail-closed checks, and digest Archetype."""
+    import json
+
+    from src.curation.content_models import (
+        ContentArchetype,
+        ContentItem,
+        ContentState,
+        VideoFormat,
+    )
+    from src.curation.locale_policy import get_audience_profile
+    from src.curation.synthesis_brief import (
+        SynthesisBrief,
+        build_synthesis_brief,
+        compute_brief_sha256,
+        render_gate1_digest_markdown,
+        verify_brief_integrity,
+    )
+    from src.curation.triage_scoring import LlmTriageItem, TriageScores, evaluate_triage_item
+
+    item = ContentItem(
+        item_id="item-tut-1",
+        source_id="chrome_dev",
+        canonical_url="https://developer.chrome.com/blog/view-transitions-mock",
+        source_locale="en-US",
+        title="Mocking View Transitions in Tests",
+        lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        latest_content_sha256="a" * 64,
+        simhash_64="0" * 16,
+        attribution_text="Source: Chrome for Developers (CC-BY-4.0)",
+        discovered_at="2026-12-30T15:00:00Z",
+        updated_at="2026-12-30T15:00:00Z",
+    )
+    llm_item = LlmTriageItem(
+        item_id=item.item_id,
+        scores=TriageScores(
+            conceptual_depth=84,
+            visual_explainability=86,
+            learner_relevance=85,
+            language_gap=78,
+            hook_strength=80,
+        ),
+        learner_angles_by_locale={"en-US": "Step-by-step test setup."},
+        rationale="Practical coding workflow.",
+        content_archetype=ContentArchetype.HOW_TO_TUTORIAL,
+    )
+    ev = evaluate_triage_item(
+        llm_item,
+        eval_id="eval-tut-1",
+        revision_id="rev-tut-1",
+        word_count=850,
+        profile=get_audience_profile("francophone_africa_v1"),
+        model_name="gemini-4-carbon-low",
+        evaluated_at="2026-12-30T15:00:00Z",
+    )
+
+    # Gate 1 digest displays Archetype alongside item metadata.
+    digest_md = render_gate1_digest_markdown([ev], {item.item_id: item}, "2026-12-30T15:00:00Z")
+    assert "**Archetype:** `HOW_TO_TUTORIAL`" in digest_md
+
+    # Default build_synthesis_brief inherits evaluation.recommended_archetype cleanly.
+    brief_auto = build_synthesis_brief(
+        brief_id="brief-tut-auto",
+        primary_item=item,
+        evaluation=ev,
+        clustered_items=(),
+        target_locales=("en-US",),
+        target_format=VideoFormat.SHORT_ONLY,
+        merged_source_markdown="# Setup\n\nStep 1: install mock.",
+        preserved_tech_terms=("View Transitions",),
+    )
+    assert brief_auto.content_archetype is ContentArchetype.HOW_TO_TUTORIAL
+    assert verify_brief_integrity(brief_auto) is True
+
+    # Explicit override binds RELEASE_BRIEF into brief_sha256; downgrade/strip fails closed.
+    brief_override = build_synthesis_brief(
+        brief_id="brief-tut-override",
+        primary_item=item,
+        evaluation=ev,
+        clustered_items=(),
+        target_locales=("en-US",),
+        target_format=VideoFormat.SHORT_ONLY,
+        merged_source_markdown="# Release\n\nShipped v2.",
+        preserved_tech_terms=("View Transitions",),
+        content_archetype=ContentArchetype.RELEASE_BRIEF,
+    )
+    assert brief_override.content_archetype is ContentArchetype.RELEASE_BRIEF
+    assert verify_brief_integrity(brief_override) is True
+    assert (
+        verify_brief_integrity(
+            brief_override.model_copy(
+                update={"content_archetype": ContentArchetype.CONCEPT_EXPLAINER}
+            )
+        )
+        is False
+    )
+    stripped_payload = brief_override.model_dump(mode="json")
+    stripped_payload.pop("content_archetype")
+    assert verify_brief_integrity(SynthesisBrief.model_validate(stripped_payload)) is False
+
+    # Legacy pre-PR-#53 JSON (omitting content_archetype) verifies cleanly & survives round-trip.
+    legacy_unsigned = {
+        "audience_profile_id": "francophone_africa_v1",
+        "brief_id": "brief-legacy-1",
+        "cc_by_attribution_lines": ["Source: Example (CC-BY-4.0)"],
+        "clustered_source_urls": [],
+        "learner_angles_by_locale": {"en-US": "Legacy angle"},
+        "merged_source_markdown": "# Legacy\n\nOriginal text.",
+        "preserved_tech_terms": ["Python"],
+        "primary_url": "https://developers.googleblog.com/en/legacy",
+        "schema_version": "1.0",
+        "source_locale": "en-US",
+        "target_format": "DUAL_FUNNEL",
+        "target_locales": ["en-US"],
+    }
+    legacy_raw = {**legacy_unsigned, "brief_sha256": compute_brief_sha256(legacy_unsigned)}
+    legacy_brief = SynthesisBrief.model_validate_json(json.dumps(legacy_raw))
+    assert legacy_brief.content_archetype is ContentArchetype.CONCEPT_EXPLAINER
+    assert verify_brief_integrity(legacy_brief) is True
+    reloaded = SynthesisBrief.model_validate_json(legacy_brief.model_dump_json())
+    assert verify_brief_integrity(reloaded) is True
+    # Tampering body or escalating archetype on legacy brief fails closed.
+    assert (
+        verify_brief_integrity(
+            legacy_brief.model_copy(update={"merged_source_markdown": "Tampered"})
+        )
+        is False
+    )
+    assert (
+        verify_brief_integrity(
+            legacy_brief.model_copy(update={"content_archetype": ContentArchetype.RELEASE_BRIEF})
+        )
+        is False
+    )

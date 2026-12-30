@@ -15,11 +15,13 @@ from src.adapters import sqlite_schema as _sql
 from src.adapters.budget_guard import MonthlyBudgetGuard as MonthlyBudgetGuard
 from src.curation.content_models import (
     BudgetUsageEntry,
+    ContentArchetype,
     ContentItem,
     ContentRevision,
     ContentState,
     SourceSpec,
     VideoFormat,
+    normalize_content_archetype,
 )
 from src.curation.exceptions import StorageError
 from src.curation.lifecycle_fsm import validate_transition
@@ -29,6 +31,7 @@ from src.curation.triage_scoring import TriageEvaluation, TriageScores
 logger = logging.getLogger(__name__)
 # Chunk canonical URL lookups safely beneath SQLite's bind-parameter ceiling.
 _URL_CHUNK_SIZE = 500
+_VALID_ARCHETYPES: frozenset[str] = frozenset(a.value for a in ContentArchetype)
 _SqlRow = tuple[str | int | float | None, ...]
 
 
@@ -101,6 +104,19 @@ class SqliteRepository:
             conn.execute("PRAGMA synchronous=NORMAL;")
             # Initialize all 7 tables and indexes idempotently on connection startup.
             conn.executescript(_sql.SCHEMA_SQL)
+            # Upgrade pre-PR-#53 TRIAGE_EVALUATIONS tables atomically before resetting EC-09 count.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(TRIAGE_EVALUATIONS)")
+                }
+                if "recommended_archetype" not in cols:
+                    conn.execute(_sql.ALTER_EVALS_ADD_ARCHETYPE_SQL)
+                conn.commit()
+            except sqlite3.OperationalError as mig_err:
+                conn.rollback()
+                if "duplicate column name" not in str(mig_err).lower():
+                    raise
         except (sqlite3.Error, OSError) as err:
             if conn is not None:
                 conn.close()
@@ -290,7 +306,16 @@ class SqliteRepository:
             rat = _jdump(ev.rationale)
             h = (ev.eval_id, ev.revision_id, ev.audience_profile_id, ev.weighted_score)
             m = (sc.conceptual_depth, sc.visual_explainability, sc.learner_relevance)
-            t = (sc.language_gap, sc.hook_strength, fmt, ang, rat, ev.model_name, ev.evaluated_at)
+            t = (
+                sc.language_gap,
+                sc.hook_strength,
+                fmt,
+                ang,
+                rat,
+                ev.model_name,
+                ev.evaluated_at,
+                ev.recommended_archetype.value,
+            )
             rows.append((*h, *m, *t))
         try:
             # Single executemany transaction commits the whole evaluation batch atomically.
@@ -601,20 +626,32 @@ class SqliteRepository:
                     language_gap=int(r["language_gap_score"]),
                     hook_strength=int(r["hook_score"]),
                 )
+                raw_arch = r["recommended_archetype"]
+                # Warn on corrupt/unknown DB archetype text before safe fallback hydration.
+                if (
+                    not isinstance(raw_arch, str)
+                    or raw_arch.strip().upper() not in _VALID_ARCHETYPES
+                ):
+                    logger.warning(
+                        "Unexpected recommended_archetype %.40r for eval_id=%s; defaulting.",
+                        raw_arch,
+                        r["eval_id"],
+                    )
                 iid = str(r["item_id"])
                 found[iid] = TriageEvaluation(
-                    str(r["eval_id"]),
-                    iid,
-                    str(r["revision_id"]),
-                    str(r["audience_profile_id"]),
-                    sc,
-                    w,
-                    VideoFormat(str(fmt_raw)) if fmt_raw is not None else None,
-                    nxt,
-                    ang,
-                    str(json.loads(str(r["rationale_json"]))),
-                    str(r["model_name"]),
-                    str(r["evaluated_at"]),
+                    eval_id=str(r["eval_id"]),
+                    item_id=iid,
+                    revision_id=str(r["revision_id"]),
+                    audience_profile_id=str(r["audience_profile_id"]),
+                    scores=sc,
+                    weighted_score=w,
+                    recommended_format=VideoFormat(str(fmt_raw)) if fmt_raw is not None else None,
+                    next_state=nxt,
+                    learner_angles_by_locale=ang,
+                    rationale=str(json.loads(str(r["rationale_json"]))),
+                    model_name=str(r["model_name"]),
+                    evaluated_at=str(r["evaluated_at"]),
+                    recommended_archetype=normalize_content_archetype(raw_arch),
                 )
         return found
 

@@ -8,6 +8,7 @@ attributions, validated BCP-47 fan-out locales, and canonical SHA-256 integrity.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import unicodedata
@@ -23,7 +24,12 @@ from pydantic import (
     field_validator,
 )
 
-from src.curation.content_models import ContentItem, ContentState, VideoFormat
+from src.curation.content_models import (
+    ContentArchetype,
+    ContentItem,
+    ContentState,
+    VideoFormat,
+)
 from src.curation.content_normalizer import normalize_unicode_nfc
 from src.curation.exceptions import ContentStateError, SchemaValidationError
 from src.curation.locale_policy import resolve_target_locales, validate_bcp47_locale
@@ -49,6 +55,7 @@ class SynthesisBrief(BaseModel):
     cc_by_attribution_lines: tuple[str, ...] = Field(min_length=1)
     merged_source_markdown: str = Field(min_length=1)
     target_format: VideoFormat
+    content_archetype: ContentArchetype = ContentArchetype.CONCEPT_EXPLAINER
     learner_angles_by_locale: Mapping[str, str]
     preserved_tech_terms: tuple[str, ...]
     brief_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -73,7 +80,7 @@ class SynthesisBrief(BaseModel):
         return value
 
 
-def _digest_fields(fields: Mapping[str, Any]) -> str:
+def compute_brief_sha256(fields: Mapping[str, Any]) -> str:
     """Hash canonical UTF-8 JSON of all contract fields except `brief_sha256`.
 
     Args:
@@ -87,8 +94,16 @@ def _digest_fields(fields: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
+# Backwards-compatible internal alias retained for existing callers/tests.
+_digest_fields = compute_brief_sha256
+
+
 def verify_brief_integrity(brief: SynthesisBrief) -> bool:
     """Recompute the canonical SHA-256 of `brief` and compare to `brief.brief_sha256`.
+
+    Supports both PR #53 briefs (which hash `content_archetype`) and legacy
+    pre-PR-#53 JSON briefs (which omitted `content_archetype` and default to
+    `CONCEPT_EXPLAINER`) without weakening tamper detection.
 
     Args:
         brief: Brief to verify (e.g., after loading from disk).
@@ -98,7 +113,15 @@ def verify_brief_integrity(brief: SynthesisBrief) -> bool:
     """
     # Rebuild the unsigned payload exactly as the builder hashed it.
     unsigned = brief.model_dump(mode="json", exclude={"brief_sha256"})
-    return _digest_fields(unsigned) == brief.brief_sha256
+    if hmac.compare_digest(compute_brief_sha256(unsigned), brief.brief_sha256):
+        return True
+    # Allow pre-PR-#53 briefs hashed before content_archetype existed (default archetype only).
+    if brief.content_archetype is ContentArchetype.CONCEPT_EXPLAINER:
+        legacy_unsigned = brief.model_dump(
+            mode="json", exclude={"brief_sha256", "content_archetype"}
+        )
+        return hmac.compare_digest(compute_brief_sha256(legacy_unsigned), brief.brief_sha256)
+    return False
 
 
 def _dedupe_preserving_order(items: Sequence[str]) -> tuple[str, ...]:
@@ -132,6 +155,7 @@ def build_synthesis_brief(
     target_format: VideoFormat,
     merged_source_markdown: str,
     preserved_tech_terms: Sequence[str],
+    content_archetype: ContentArchetype | None = None,
 ) -> SynthesisBrief:
     """Build an immutable `SynthesisBrief` v1 with deterministic canonical SHA-256.
 
@@ -145,6 +169,8 @@ def build_synthesis_brief(
         target_format: Approved publishing format (`DUAL_FUNNEL` or `SHORT_ONLY`).
         merged_source_markdown: Clean merged source Markdown body.
         preserved_tech_terms: English CS/AI terms protected from translation.
+        content_archetype: Optional Gate 1 archetype override; defaults to
+            `evaluation.recommended_archetype` when omitted.
 
     Returns:
         Frozen, schema-valid `SynthesisBrief` v1 with computed `brief_sha256`.
@@ -182,12 +208,17 @@ def build_synthesis_brief(
         for loc, angle in sorted(evaluation.learner_angles_by_locale.items())
     }
 
+    # Inherit Stage-1 recommended archetype unless explicitly overridden at Gate 1.
+    resolved_archetype = (
+        content_archetype if content_archetype is not None else evaluation.recommended_archetype
+    )
     # Hash every contract field except brief_sha256 itself.
     fields: dict[str, Any] = {
         "audience_profile_id": evaluation.audience_profile_id,
         "brief_id": brief_id.strip(),
         "cc_by_attribution_lines": list(attributions),
         "clustered_source_urls": list(clustered_urls),
+        "content_archetype": resolved_archetype.value,
         "learner_angles_by_locale": clean_angles,
         "merged_source_markdown": clean_markdown,
         "preserved_tech_terms": list(clean_terms),
@@ -197,7 +228,7 @@ def build_synthesis_brief(
         "target_format": target_format.value,
         "target_locales": list(canonical_targets),
     }
-    digest = _digest_fields(fields)
+    digest = compute_brief_sha256(fields)
 
     # Validate final handoff contract under strict extra="forbid" Pydantic rules.
     try:
@@ -211,6 +242,7 @@ def build_synthesis_brief(
             cc_by_attribution_lines=attributions,
             merged_source_markdown=clean_markdown,
             target_format=target_format,
+            content_archetype=resolved_archetype,
             learner_angles_by_locale=clean_angles,
             preserved_tech_terms=clean_terms,
             brief_sha256=digest,
@@ -271,7 +303,8 @@ def render_gate1_digest_markdown(
         lines.extend(
             [
                 f"## {rank}. {title} (`{ev.weighted_score:.2f}/100` — `{fmt_label}`)",
-                f"- **Item ID:** `{ev.item_id}` | **State:** `{ev.next_state.value}`",
+                f"- **Item ID:** `{ev.item_id}` | **State:** `{ev.next_state.value}` "
+                f"| **Archetype:** `{ev.recommended_archetype.value}`",
                 f"- **Source URL:** {url}",
                 f"- **Scores:** depth={ev.scores.conceptual_depth}, "
                 f"visual={ev.scores.visual_explainability}, "

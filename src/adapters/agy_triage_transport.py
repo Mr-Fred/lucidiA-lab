@@ -33,6 +33,7 @@ from src.adapters.ollama_transport import (
     probe_ollama_health,
     validate_loopback_base_url,
 )
+from src.curation.content_models import ContentArchetype
 from src.curation.exceptions import LlmError
 from src.ports.llm_port import BatchTriageLlmPort
 from src.ports.storage_port import StoragePort
@@ -73,8 +74,18 @@ TRIAGE_BATCH_JSON_SCHEMA: dict[str, Any] = {
                         "additionalProperties": {"type": "string"},
                     },
                     "rationale": {"type": "string", "minLength": 1},
+                    "content_archetype": {
+                        "type": "string",
+                        "enum": [a.value for a in ContentArchetype],
+                    },
                 },
-                "required": ["item_id", "scores", "learner_angles_by_locale", "rationale"],
+                "required": [
+                    "item_id",
+                    "scores",
+                    "learner_angles_by_locale",
+                    "rationale",
+                    "content_archetype",
+                ],
                 "additionalProperties": False,
             },
         }

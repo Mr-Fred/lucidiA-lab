@@ -3304,3 +3304,131 @@ def test_pr52_locale_translator_total_spoken_word_budget() -> None:
     )
     ok_issues, _ = verify_submission(crisp, bp, {})
     assert ok_issues == []
+
+
+# PR #53 Slice 2: mirrored editorial_playbooks.md, Spoken Voice Contract, and archetype routing.
+def test_pr53_editorial_playbooks_mirror_voice_contract_and_propagation() -> None:
+    """Verify mirrored editorial playbooks, voice contract, hygiene, and archetype routing."""
+    import re
+
+    from src.adapters.agents.blueprint_architect.schemas import build_blueprint_prompt
+    from src.adapters.agents.locale_translator.schemas import build_translator_prompt
+    from src.curation.content_models import ContentArchetype
+    from src.curation.locale_policy import resolve_locale_font_profile
+    from src.curation.synthesis_brief import SynthesisBrief, compute_brief_sha256
+    from src.studio.models import SceneBeatSpec
+
+    agents_dir = Path(__file__).resolve().parent
+    bp_skill = agents_dir / "blueprint_architect" / "skills" / "blueprint-architect"
+    lt_skill = agents_dir / "locale_translator" / "skills" / "locale-translator"
+    bp_pb = bp_skill / "references" / "editorial_playbooks.md"
+    lt_pb = lt_skill / "references" / "editorial_playbooks.md"
+
+    # Both mirrored editorial_playbooks.md files must exist, match byte-for-byte, and be linked.
+    assert bp_pb.is_file() and lt_pb.is_file()
+    pb_text = bp_pb.read_text(encoding="utf-8")
+    assert len(pb_text.strip()) >= 200
+    assert pb_text == lt_pb.read_text(encoding="utf-8")
+    assert "references/editorial_playbooks.md" in (bp_skill / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "references/editorial_playbooks.md" in (lt_skill / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+
+    bp_prompt = (agents_dir / "blueprint_architect" / "prompt.md").read_text(encoding="utf-8")
+    lt_prompt = (agents_dir / "locale_translator" / "prompt.md").read_text(encoding="utf-8")
+    ep_prompt = (agents_dir / "episode_planner" / "prompt.md").read_text(encoding="utf-8")
+
+    # Zero ADK bare {var} placeholders and zero banned topic-leakage words across all docs.
+    banned_topics = (
+        "longitudinal",
+        "student outcome",
+        "student_outcome",
+        "event jumping",
+        "event_jumping",
+        "kv-cache",
+        "kv_cache",
+        "webgpu",
+    )
+    for prompt_txt in (bp_prompt, lt_prompt, ep_prompt):
+        assert re.findall(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", prompt_txt) == []
+    for doc_txt in (
+        pb_text,
+        (bp_skill / "SKILL.md").read_text(encoding="utf-8"),
+        (lt_skill / "SKILL.md").read_text(encoding="utf-8"),
+        bp_prompt,
+        lt_prompt,
+        ep_prompt,
+    ):
+        low = doc_txt.lower()
+        for bad in banned_topics:
+            assert bad not in low, f"Topic leakage {bad!r} found"
+
+    # Playbook and all 3 prompts enforce all 4 archetypes, acronym budget, attribution, clichés.
+    assert "editorial_playbooks.md" not in ep_prompt
+    for text_block in (pb_text, bp_prompt, lt_prompt, ep_prompt):
+        low = text_block.lower()
+        for arch in ContentArchetype:
+            assert arch.value in text_block
+        assert "<= 2" in text_block
+        assert "chef/kitchen/restaurant" in low
+        assert "highway/traffic/cars" in low
+        assert "librarian/library" in low
+        assert "conductor/orchestra" in low
+        assert "post office/mailroom" in low
+    assert "[source] presents" in pb_text.lower()
+    assert "[source] presents" in lt_prompt.lower()
+    assert "[source] presents" in ep_prompt.lower()
+    assert "show the specs, speak the story" in pb_text.lower()
+    assert "show the specs, speak the story" in lt_prompt.lower()
+    assert "<= 15" in pb_text
+
+    # Non-default HOW_TO_TUTORIAL archetype propagates before <untrusted_source_content>.
+    unsigned = {
+        "audience_profile_id": "francophone_africa_v1",
+        "brief_id": "brief-arch-prop",
+        "cc_by_attribution_lines": ["Source: Chrome Developers (CC-BY-4.0)"],
+        "clustered_source_urls": [],
+        "content_archetype": ContentArchetype.HOW_TO_TUTORIAL.value,
+        "learner_angles_by_locale": {"en-US": "Step-by-step setup."},
+        "merged_source_markdown": "# Setup Guide\n\nStep 1: install mock helper.",
+        "preserved_tech_terms": ["View Transitions"],
+        "primary_url": "https://developer.chrome.com/blog/setup-guide",
+        "schema_version": "1.0",
+        "source_locale": "en-US",
+        "target_format": "SHORT_ONLY",
+        "target_locales": ["en-US"],
+    }
+    brief = SynthesisBrief.model_validate(
+        {**unsigned, "brief_sha256": compute_brief_sha256(unsigned)}
+    )
+    bp_user = build_blueprint_prompt(
+        brief, VisualStyle.REMOTION_MOTION, AspectProfile.PORTRAIT_9X16
+    )
+    assert "content_archetype=HOW_TO_TUTORIAL" in bp_user
+    assert bp_user.index("content_archetype=HOW_TO_TUTORIAL") < bp_user.index(
+        "<untrusted_source_content"
+    )
+
+    blueprint = SceneBlueprint(
+        scene_id="setup_guide",
+        brief_id=brief.brief_id,
+        visual_style=VisualStyle.REMOTION_MOTION,
+        aspect_profile=AspectProfile.PORTRAIT_9X16,
+        target_duration_seconds=45.0,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("intro_title", "hook_label"),
+                visual_intent="Introduce setup guide for View Transitions.",
+                visual_archetype="callout",
+                camera_action="focus_zoom",
+            ),
+        ),
+    )
+    lt_user, _toks = build_translator_prompt(brief, blueprint, resolve_locale_font_profile("en-US"))
+    assert "content_archetype=HOW_TO_TUTORIAL" in lt_user
+    assert lt_user.index("content_archetype=HOW_TO_TUTORIAL") < lt_user.index(
+        "<untrusted_source_content"
+    )

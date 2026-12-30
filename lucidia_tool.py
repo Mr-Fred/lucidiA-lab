@@ -29,7 +29,7 @@ from src.adapters.tier1_feed_adapter import Tier1FeedAdapter
 from src.adapters.tier2_doc_adapter import Tier2DocAdapter
 from src.adapters.tier3_browser_adapter import PlaywrightBrowserAdapter, extract_catalog_entries
 from src.application import CurationPipeline, DiscoveryPipeline
-from src.curation.content_models import VideoFormat
+from src.curation.content_models import ContentArchetype, VideoFormat
 from src.curation.exceptions import LucidiaError
 from src.ports.llm_port import BatchTriageLlmPort
 
@@ -101,6 +101,14 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
     "approve": [
         ("--briefs-dir", {"default": "data/briefs"}),
         ("--format", {"default": "DUAL_FUNNEL"}),
+        (
+            "--archetype",
+            {
+                "type": lambda s: "auto" if s.strip().lower() == "auto" else s.strip().upper(),
+                "choices": ("auto", *(a.value for a in ContentArchetype)),
+                "default": "auto",
+            },
+        ),
         ("--locales", {"default": "fr-FR,en-US"}),
         ("--terms", {"default": ""}),
     ],
@@ -313,6 +321,9 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
             Path(args.briefs_dir),
             target_locales=_csv(args.locales),
             target_format=VideoFormat[args.format.strip().upper()],
+            content_archetype=(
+                None if args.archetype == "auto" else ContentArchetype(args.archetype)
+            ),
             preserved_tech_terms=_csv(args.terms),
         )
         print(f"{brief.brief_id} -> {path}")

@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS TRIAGE_EVALUATIONS (eval_id TEXT PRIMARY KEY,
  visual_score INTEGER NOT NULL,learner_relevance_score INTEGER NOT NULL,
  language_gap_score INTEGER NOT NULL,hook_score INTEGER NOT NULL,recommended_format TEXT,
  learner_angles_json TEXT NOT NULL,rationale_json TEXT NOT NULL,model_name TEXT NOT NULL,
- evaluated_at TEXT NOT NULL);
+ evaluated_at TEXT NOT NULL,
+ recommended_archetype TEXT NOT NULL DEFAULT 'CONCEPT_EXPLAINER');
 CREATE TABLE IF NOT EXISTS HITL_DECISIONS (decision_id TEXT PRIMARY KEY,
  eval_id TEXT NOT NULL REFERENCES TRIAGE_EVALUATIONS(eval_id),gate_name TEXT NOT NULL,
  decision TEXT NOT NULL,chosen_format TEXT,target_locales_json TEXT NOT NULL,
@@ -70,18 +71,25 @@ revision_number=excluded.revision_number,content_sha256=excluded.content_sha256,
 delta_ratio=excluded.delta_ratio,word_count=excluded.word_count,
 markdown_body=excluded.markdown_body,retrieved_at=excluded.retrieved_at"""
 
-# Store Stage-1 rubric scores linked via revision_id.
+# Idempotent column migration applied on pre-PR-#53 databases during repository startup.
+ALTER_EVALS_ADD_ARCHETYPE_SQL = (
+    "ALTER TABLE TRIAGE_EVALUATIONS ADD COLUMN "
+    "recommended_archetype TEXT NOT NULL DEFAULT 'CONCEPT_EXPLAINER';"
+)
+
+# Store Stage-1 rubric scores and classified content archetype linked via revision_id.
 UPSERT_EVAL_SQL = """INSERT INTO TRIAGE_EVALUATIONS (eval_id,revision_id,audience_profile_id,
 weighted_score,depth_score,visual_score,learner_relevance_score,language_gap_score,hook_score,
-recommended_format,learner_angles_json,rationale_json,model_name,evaluated_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(eval_id) DO UPDATE SET
+recommended_format,learner_angles_json,rationale_json,model_name,evaluated_at,
+recommended_archetype)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(eval_id) DO UPDATE SET
 revision_id=excluded.revision_id,audience_profile_id=excluded.audience_profile_id,
 weighted_score=excluded.weighted_score,depth_score=excluded.depth_score,
 visual_score=excluded.visual_score,learner_relevance_score=excluded.learner_relevance_score,
 language_gap_score=excluded.language_gap_score,hook_score=excluded.hook_score,
 recommended_format=excluded.recommended_format,learner_angles_json=excluded.learner_angles_json,
 rationale_json=excluded.rationale_json,model_name=excluded.model_name,
-evaluated_at=excluded.evaluated_at"""
+evaluated_at=excluded.evaluated_at,recommended_archetype=excluded.recommended_archetype"""
 
 UPSERT_BRIEF_SQL = """INSERT INTO SYNTHESIS_BRIEFS (brief_id,item_id,schema_version,
 target_locales_json,brief_json_path,brief_sha256,created_at) VALUES (?,?,?,?,?,?,?)
@@ -115,10 +123,12 @@ WHERE item_id IN (SELECT value FROM json_each(?))) WHERE rn=1"""
 # Windowed batch query joining latest triage evaluation back to its item_id.
 SELECT_LATEST_EVALS_BY_ITEMS_SQL = """SELECT item_id,eval_id,revision_id,audience_profile_id,
 weighted_score,depth_score,visual_score,learner_relevance_score,language_gap_score,hook_score,
-recommended_format,learner_angles_json,rationale_json,model_name,evaluated_at FROM (
+recommended_format,learner_angles_json,rationale_json,model_name,evaluated_at,
+recommended_archetype FROM (
 SELECT r.item_id,e.eval_id,e.revision_id,e.audience_profile_id,e.weighted_score,
 e.depth_score,e.visual_score,e.learner_relevance_score,e.language_gap_score,e.hook_score,
 e.recommended_format,e.learner_angles_json,e.rationale_json,e.model_name,e.evaluated_at,
+e.recommended_archetype,
 ROW_NUMBER() OVER (PARTITION BY r.item_id ORDER BY e.evaluated_at DESC, r.revision_number DESC,
 e.rowid DESC) AS rn FROM TRIAGE_EVALUATIONS e JOIN CONTENT_REVISIONS r
 ON r.revision_id=e.revision_id WHERE r.item_id IN (SELECT value FROM json_each(?))) WHERE rn=1"""

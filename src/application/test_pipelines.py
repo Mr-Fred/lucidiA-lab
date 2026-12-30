@@ -1562,3 +1562,144 @@ def test_cli_triage_gemini_soft_override_and_hard_cap_enforcement(
         )
         == 1
     )
+
+
+# PR #53 Slice 1b: CLI digest Archetype rendering + approve --archetype auto/override/invalid.
+def test_pr53_cli_digest_and_approve_archetype_override(tmp_path: Path) -> None:
+    """Verify Gate 1 digest displays Archetype and approve --archetype honors auto/override."""
+    from src.adapters.sqlite_repository import SqliteRepository
+    from src.curation.content_models import (
+        ContentArchetype,
+        ContentItem,
+        ContentRevision,
+        ContentState,
+        SourceSpec,
+        SourceTier,
+        VideoFormat,
+    )
+    from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
+    from src.curation.triage_scoring import TriageEvaluation, TriageScores
+
+    db_path = tmp_path / "cli_arch.db"
+    briefs_dir = tmp_path / "briefs"
+    digest_path = tmp_path / "gate1_digest.md"
+
+    # Seed one TRIAGED_CANDIDATE item with HOW_TO_TUTORIAL recommendation in SQLite.
+    with SqliteRepository(db_path) as repo:
+        src = SourceSpec(
+            source_id="chrome_dev",
+            seed_url="https://developer.chrome.com/blog/feed.xml",
+            source_locale="en-US",
+            primary_tier=SourceTier.TIER1_FEED,
+            allowed_hosts=frozenset({"developer.chrome.com"}),
+            path_prefixes=("/blog",),
+            license_type="CC-BY-4.0",
+        )
+        item = ContentItem(
+            item_id="item-tut-cli",
+            source_id="chrome_dev",
+            canonical_url="https://developer.chrome.com/blog/view-transitions-mock",
+            source_locale="en-US",
+            title="Mocking View Transitions",
+            lifecycle_state=ContentState.TRIAGED_CANDIDATE,
+            latest_content_sha256="c" * 64,
+            simhash_64="2" * 16,
+            attribution_text="Source: Chrome for Developers (CC-BY-4.0)",
+            discovered_at="2026-12-30T15:00:00Z",
+            updated_at="2026-12-30T15:00:00Z",
+        )
+        rev = ContentRevision(
+            "rev-tut-cli",
+            "item-tut-cli",
+            1,
+            "c" * 64,
+            1.0,
+            600,
+            "# Mocking View Transitions\n\nStep 1: install mock.",
+            "2026-12-30T15:00:00Z",
+        )
+        ev = TriageEvaluation(
+            eval_id="eval-tut-cli",
+            item_id="item-tut-cli",
+            revision_id="rev-tut-cli",
+            audience_profile_id="francophone_africa_v1",
+            scores=TriageScores(
+                conceptual_depth=85,
+                visual_explainability=85,
+                learner_relevance=85,
+                language_gap=80,
+                hook_strength=80,
+            ),
+            weighted_score=83.5,
+            recommended_format=VideoFormat.SHORT_ONLY,
+            next_state=ContentState.TRIAGED_CANDIDATE,
+            learner_angles_by_locale={"en-US": "Step-by-step recipe."},
+            rationale="Hands-on tutorial.",
+            model_name="gemini-4-carbon-low",
+            evaluated_at="2026-12-30T15:00:00Z",
+            recommended_archetype=ContentArchetype.HOW_TO_TUTORIAL,
+        )
+        repo.upsert_sources([src])
+        repo.save_discovery_batch([item], [rev])
+        repo.save_triage_evaluations([ev])
+
+    # 1. Gate 1 digest displays Archetype cleanly.
+    assert _run_cli("digest", "--db", str(db_path), "--out", str(digest_path)) == 0
+    assert "**Archetype:** `HOW_TO_TUTORIAL`" in digest_path.read_text(encoding="utf-8")
+
+    # 2. Default --archetype auto inherits HOW_TO_TUTORIAL into exported immutable JSON.
+    assert (
+        _run_cli(
+            "approve",
+            "item-tut-cli",
+            "--db",
+            str(db_path),
+            "--briefs-dir",
+            str(briefs_dir),
+            "--locales",
+            "en-US",
+            "--format",
+            "SHORT_ONLY",
+        )
+        == 0
+    )
+    exported = briefs_dir / "brief-item-tut-cli.json"
+    b_auto = SynthesisBrief.model_validate_json(exported.read_text(encoding="utf-8"))
+    assert b_auto.content_archetype is ContentArchetype.HOW_TO_TUTORIAL
+    assert verify_brief_integrity(b_auto) is True
+
+    # 3. Explicit case-insensitive --archetype override locks RELEASE_BRIEF into exported JSON.
+    assert (
+        _run_cli(
+            "approve",
+            "item-tut-cli",
+            "--db",
+            str(db_path),
+            "--briefs-dir",
+            str(briefs_dir),
+            "--locales",
+            "en-US",
+            "--format",
+            "SHORT_ONLY",
+            "--archetype",
+            "release_brief",
+        )
+        == 0
+    )
+    b_over = SynthesisBrief.model_validate_json(exported.read_text(encoding="utf-8"))
+    assert b_over.content_archetype is ContentArchetype.RELEASE_BRIEF
+    assert verify_brief_integrity(b_over) is True
+
+    # 4. Invalid --archetype value fails argparse with exit code 2.
+    with pytest.raises(SystemExit) as exc_info:
+        _run_cli(
+            "approve",
+            "item-tut-cli",
+            "--db",
+            str(db_path),
+            "--briefs-dir",
+            str(briefs_dir),
+            "--archetype",
+            "BOGUS",
+        )
+    assert exc_info.value.code == 2

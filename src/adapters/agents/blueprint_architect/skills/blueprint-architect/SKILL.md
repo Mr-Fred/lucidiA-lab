@@ -6,7 +6,7 @@ description: Storyboard pacing, beat key naming, and preserved technical term ru
 # Blueprint Architect Skill
 
 ## Pacing & Beat Decomposition
-- Consult `references/visual_storytelling_playbook.md` (narrative arcs, Variety Audit, macro tempo curve, 6-element cap), `references/dual_format_and_pruning.md` (core-insight pruning, `9:16` vs. `16:9` pacing), and `references/motion_catalog.md` (15-preset Motion Grammar Library topic-to-mood pairings).
+- Consult `references/visual_storytelling_playbook.md` (narrative arcs, Variety Audit, macro tempo curve, 6-element cap), `references/dual_format_and_pruning.md` (core-insight pruning, `9:16` vs. `16:9` pacing), `references/motion_catalog.md` (15-preset Motion Grammar Library topic-to-mood pairings), and `references/editorial_playbooks.md` (4-archetype routing and Spoken Voice Contract).
 - Aim for 2 to 5 focused visual beats per short-form (`20s-60s`) explainer.
 - **Mandatory Beat 1 (`b1_intro_hook`):** Always set `beats[0].beat_id = "b1_intro_hook"` with at least 1 `string_key` (`intro_title` / `hook_label`) for a Topic Intro / Title Hook (1-sentence topic introduction + title/icon visual) BEFORE presenting the problem statement in Beat 2+.
 - Put structural diagrams or code walkthroughs in middle beats and takeaways at the end.

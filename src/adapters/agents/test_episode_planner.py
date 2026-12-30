@@ -233,3 +233,35 @@ def test_episode_planner_self_repair_and_ollama_hint_isolation() -> None:
     asyncio.run(run_episode_planner(brief=brief, config=cfg, endpoint=ollama_ep, ctx=ctx2))
     ollama_prompt = "\n".join(m.content for m in t2.recorded_messages[0])
     assert "runtime_payload_budget=ollama_gemma4" in ollama_prompt
+
+
+# PR #53 Slice 2: verify episode_planner prompt propagates non-default content_archetype.
+def test_pr53_episode_planner_propagates_content_archetype() -> None:
+    """Verify non-default content_archetype appears before untrusted source fence."""
+    from src.adapters.agents.episode_planner.schemas import build_episode_planner_prompt
+    from src.curation.content_models import ContentArchetype
+    from src.curation.synthesis_brief import compute_brief_sha256
+
+    unsigned = {
+        "audience_profile_id": "francophone_africa_v1",
+        "brief_id": "brief-ep-arch",
+        "cc_by_attribution_lines": ["Source: Chrome Developers (CC-BY-4.0)"],
+        "clustered_source_urls": [],
+        "content_archetype": ContentArchetype.HOW_TO_TUTORIAL.value,
+        "learner_angles_by_locale": {"en-US": "Step-by-step tutorial."},
+        "merged_source_markdown": "# Workflow\n\nStep 1: run CLI.",
+        "preserved_tech_terms": ["CLI"],
+        "primary_url": "https://developer.chrome.com/blog/workflow",
+        "schema_version": "1.0",
+        "source_locale": "en-US",
+        "target_format": "DUAL_FUNNEL",
+        "target_locales": ["en-US"],
+    }
+    brief = SynthesisBrief.model_validate(
+        {**unsigned, "brief_sha256": compute_brief_sha256(unsigned)}
+    )
+    prompt = build_episode_planner_prompt(brief, EpisodeConfig(target_total_seconds=240.0))
+    assert "content_archetype=HOW_TO_TUTORIAL" in prompt
+    assert prompt.index("content_archetype=HOW_TO_TUTORIAL") < prompt.index(
+        "<untrusted_source_content"
+    )

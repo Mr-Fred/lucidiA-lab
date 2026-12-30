@@ -91,6 +91,8 @@ def build_episode_planner_prompt(
         f"aspect={config.aspect_profile.value}",
         f"palette={config.palette_name}",
         f"locale={config.locale}",
+        # Propagate Context A content archetype to route chapter narrative arcs.
+        f"content_archetype={brief.content_archetype.value}",
         f"default_visual_style={config.visual_style.value}",
         f"preserved_tech_terms={json.dumps(list(grounded_terms), ensure_ascii=False)}",
     ]
