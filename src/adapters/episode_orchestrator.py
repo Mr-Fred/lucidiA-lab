@@ -41,7 +41,7 @@ from src.studio.episode_models import (
 )
 from src.studio.exceptions import StudioError
 from src.studio.model_routing import NodeRole, get_model_routing_profile
-from src.studio.models import AspectProfile, VisualStyle
+from src.studio.models import AspectProfile
 
 _logger = logging.getLogger(__name__)
 
@@ -402,6 +402,8 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         _open_session_service,
         _resolve_aspect_profile,
         check_agy_cli_preflight,
+        resolve_studio_profile,
+        resolve_visual_style,
     )
     from src.studio.graph import load_session_state
 
@@ -413,7 +415,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         raise StudioError(
             f"--target-minutes must map to 180..360s (3..6 minutes), got {target_minutes!r}."
         )
-    style = VisualStyle[args.style.strip().upper()]
+    style = resolve_visual_style(args.style)
     aspect = (
         _resolve_aspect_profile(getattr(args, "aspect", "auto")) or AspectProfile.LANDSCAPE_16X9
     )
@@ -428,7 +430,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         palette_name=palette,
         locale=brief.target_locales[0],
     )
-    routing = get_model_routing_profile(args.profile)
+    routing = get_model_routing_profile(resolve_studio_profile(args.profile))
     if not args.dry_run_studio:
         check_agy_cli_preflight(routing)
     out_dir = Path(args.output_dir).resolve()
