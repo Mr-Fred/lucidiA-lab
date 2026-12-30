@@ -387,3 +387,106 @@ def test_media_rag_ztv_audit_ratchets(tmp_path: Path) -> None:
     s1 = _safe_beat_stem("a" * 64)
     s2 = _safe_beat_stem("a" * 64 + "_extra")
     assert s1 != s2 and len(s1) <= 64 and len(s2) <= 64
+
+
+# PR #54 Slice 3: distinct MediaRagStore instances serialize catalog merges with exact deltas.
+def test_pr54_concurrent_distinct_media_rag_stores_preserve_entries_and_exact_reuse_count(
+    tmp_path: Path,
+) -> None:
+    """Verify distinct `MediaRagStore` instances preserve entries and exact `reuse_count`."""
+    from src.adapters.fakes.fake_studio_ports import FakeArtifactStorePort
+
+    shared_store = FakeArtifactStorePort()
+    seed_rag = MediaRagStore(shared_store)
+    png_a = tmp_path / "a.png"
+    png_b = tmp_path / "b.png"
+    png_c = tmp_path / "c.png"
+    png_hdr = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+    png_a.write_bytes(png_hdr + b"A" * 16)
+    png_b.write_bytes(png_hdr + b"B" * 16)
+    png_c.write_bytes(png_hdr + b"C" * 16)
+
+    async def _run() -> None:
+        # Seed entry A (reuse_count=5) plus same-bytes backdrop slot entry (6-tuple key).
+        e_pip, _ = await seed_rag.index_asset(
+            file_path=png_a,
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="pip_card",
+            width=1024,
+            height=1024,
+            broll_preset_id="isometric_chip_cutaway",
+            concept_tokens=("ironwood", "tensor", "wafer"),
+            source_brief_id="seed",
+        )
+        assert e_pip is not None
+        e_back, _ = await seed_rag.index_asset(
+            file_path=png_a,
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="backdrop",
+            width=1920,
+            height=1080,
+            broll_preset_id="isometric_chip_cutaway",
+            concept_tokens=("ironwood", "tensor", "wafer"),
+            source_brief_id="seed",
+        )
+        assert e_back is not None
+        # Set initial reuse_count=5 on e_pip explicitly via replace=True.
+        await seed_rag.save_catalog(
+            [e_pip.model_copy(update={"reuse_count": 5}), e_back], replace=True
+        )
+
+        # Two separate chapter MediaRagStore instances load concurrently, hit & index, then save.
+        rag1 = MediaRagStore(shared_store)
+        rag2 = MediaRagStore(shared_store)
+        cat1 = await rag1.load_catalog()
+        cat2 = await rag2.load_catalog()
+        q = MediaRagQuery(
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="pip_card",
+            width=1024,
+            height=1024,
+            broll_preset_id="isometric_chip_cutaway",
+            concept_tokens=("ironwood", "tensor", "wafer"),
+        )
+        # Ch1 hits twice (+2) and indexes png_b; Ch2 hits once (+1) and indexes png_c.
+        await rag1.lookup_and_materialize(q, work_dir=tmp_path / "w1", beat_id="b1", entries=cat1)
+        await rag1.lookup_and_materialize(q, work_dir=tmp_path / "w1", beat_id="b2", entries=cat1)
+        await rag1.index_asset(
+            file_path=png_b,
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="pip_card",
+            width=1024,
+            height=1024,
+            broll_preset_id=None,
+            concept_tokens=("optical", "laser"),
+            source_brief_id="ch1",
+            entries=cat1,
+        )
+        await rag2.lookup_and_materialize(q, work_dir=tmp_path / "w2", beat_id="b3", entries=cat2)
+        await rag2.index_asset(
+            file_path=png_c,
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="pip_card",
+            width=1024,
+            height=1024,
+            broll_preset_id=None,
+            concept_tokens=("rolling", "mill"),
+            source_brief_id="ch2",
+            entries=cat2,
+        )
+        await asyncio.gather(rag1.save_catalog(cat1), rag2.save_catalog(cat2))
+
+        final_cat = await MediaRagStore(shared_store).load_catalog()
+        # All 4 distinct 6-tuple entries survive (e_pip, e_back, png_b, png_c) and count == 5+2+1=8!
+        assert len(final_cat) == 4
+        pip_final = next(
+            e for e in final_cat if e.asset_id == e_pip.asset_id and e.slot_mode == "pip_card"
+        )
+        assert pip_final.reuse_count == 8
+
+    asyncio.run(_run())

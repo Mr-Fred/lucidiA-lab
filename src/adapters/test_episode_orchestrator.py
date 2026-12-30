@@ -511,3 +511,170 @@ def test_pr52_episode_shared_media_rag_and_cross_chapter_broll_cap(tmp_path: Pat
     )
     assert ep_man.media_rag_hits == 3
     assert ep_man.media_rag_misses == 1
+
+
+# PR #54 Slice 3: overlapped chapters, 1..N assembly, cross-process audit, SharedEpisodeQuota.
+def test_pr54_episode_orchestrator_concurrency_quota_and_cross_process_audit(
+    tmp_path: Path,
+) -> None:
+    """Verify chapter_concurrency=2 overlaps, orders 1..N, enforces quota<=2, and logs audit."""
+    import json
+    import subprocess
+    import sys
+    import time
+
+    from src.adapters.episode_orchestrator import EpisodeOrchestrator, SharedEpisodeQuota
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+
+    # 1. SharedEpisodeQuota enforces <= 2 total across resume and concurrent reservations.
+    q_resume = SharedEpisodeQuota(max_broll_hero=2, initial_used=2)
+    assert q_resume.reserve() == 0
+    q_live = SharedEpisodeQuota(max_broll_hero=2, initial_used=0)
+    r1, r2, r3 = q_live.reserve(), q_live.reserve(), q_live.reserve()
+    assert (r1, r2, r3) == (1, 1, 0)
+    # Chapter 1 fails (actual=0) -> releases 1 slot so Chapter 3 can reserve cleanly.
+    q_live.reconcile(r1, 0)
+    assert q_live.reserve() == 1
+
+    # 2. Invalid chapter_concurrency fails closed.
+    async def _noop_plan(b, c):
+        return _make_plan()
+
+    async def _noop_render(b, p, ch, d):
+        raise RuntimeError("unused")
+
+    async def _noop_assemble(p, arts, o):
+        raise RuntimeError("unused")
+
+    for bad_c in (0, 3, True):
+        with pytest.raises(ValueError, match="chapter_concurrency"):
+            EpisodeOrchestrator(
+                plan_episode=_noop_plan,
+                render_chapter=_noop_render,
+                assemble_episode=_noop_assemble,
+                chapter_concurrency=bad_c,
+            )
+
+    # 3. Overlapped chapters finish out-of-order, assemble 1..4, and merge cross-proc audit.
+    lock_path = tmp_path / "ep_gpu.lock"
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(lock_path, poll_interval_s=0.005, recorder=rec)
+    assembled_indices: list[int] = []
+    active = 0
+    peak = 0
+    child_spawned = False
+
+    async def _render_ch(
+        _brief: SynthesisBrief,
+        _plan: EpisodePlan,
+        ch: ChapterBrief,
+        ch_dir: Path,
+    ) -> ChapterArtifact:
+        nonlocal active, peak, child_spawned
+        active += 1
+        peak = max(peak, active)
+        try:
+            # Make Chapter 1 slower than Chapter 2 so Ch2 finishes first (proving index sort).
+            delay = 0.08 if ch.chapter_index % 2 == 1 else 0.02
+            await asyncio.sleep(delay)
+            if not child_spawned:
+                child_spawned = True
+                # Emit a genuine separate-process `flux_worker` lock event on the same lock file!
+                code = (
+                    "import sys, time; from pathlib import Path\n"
+                    "from src.adapters.gpu_resource_lock import GpuResourceLock\n"
+                    "lk = GpuResourceLock(Path(sys.argv[1]), poll_interval_s=0.005)\n"
+                    "with lk.acquire_sync('flux_worker', timeout_s=5.0):\n"
+                    "    time.sleep(0.01)\n"
+                )
+                assert (
+                    subprocess.run(
+                        [sys.executable, "-c", code, str(lock_path)], check=False
+                    ).returncode
+                    == 0
+                )
+            async with lock.acquire_async("kokoro_tts", timeout_s=5.0):
+                await asyncio.sleep(0.01)
+            ch_dir.mkdir(parents=True, exist_ok=True)
+            v = ch_dir / f"v_{ch.chapter_index}.mp4"
+            a = ch_dir / f"a_{ch.chapter_index}.wav"
+            s = ch_dir / f"s_{ch.chapter_index}.srt"
+            v.write_text("mp4", encoding="utf-8")
+            a.write_text("wav", encoding="utf-8")
+            s.write_text("srt", encoding="utf-8")
+            return ChapterArtifact(
+                chapter_id=ch.chapter_id,
+                chapter_index=ch.chapter_index,
+                raw_video_path=str(v),
+                raw_audio_path=str(a),
+                subtitle_path=str(s),
+                duration_seconds=55.0,
+                gate_a_passed=True,
+                gate_b_verdict="APPROVE",
+                cost_usd=0.0,
+            )
+        finally:
+            active -= 1
+
+    async def _assemble(
+        plan: EpisodePlan, arts: Sequence[ChapterArtifact], out_dir: Path
+    ) -> EpisodeManifest:
+        assembled_indices.extend(a.chapter_index for a in arts)
+        mp4 = out_dir / "ep.mp4"
+        srt = out_dir / "ep.srt"
+        mp4.write_text("ep", encoding="utf-8")
+        srt.write_text("srt", encoding="utf-8")
+        return EpisodeManifest(
+            episode_id=plan.episode_id,
+            title=plan.title,
+            final_mp4_path=str(mp4),
+            subtitle_path=str(srt),
+            duration_seconds=220.0,
+            chapters=tuple(arts),
+            blackdetect_count=0,
+            silencedetect_count=0,
+            total_cost_usd=0.0,
+        )
+
+    orch = EpisodeOrchestrator(
+        plan_episode=_noop_plan,
+        render_chapter=_render_ch,
+        assemble_episode=_assemble,
+        chapter_concurrency=2,
+        gpu_lock=lock,
+        concurrency_mode="2",
+    )
+    out_dir = tmp_path / "out"
+    ckpt_dir = tmp_path / "ckpt"
+    t0 = time.monotonic()
+    asyncio.run(
+        orch.run(
+            source_brief=_make_brief(),
+            config=EpisodeConfig(target_total_seconds=240.0),
+            output_dir=out_dir,
+            checkpoint_dir=ckpt_dir,
+        )
+    )
+    _elapsed = time.monotonic() - t0
+    assert peak == 2
+    assert assembled_indices == [1, 2, 3, 4]
+    audit = json.loads((out_dir / "concurrency_audit.json").read_text(encoding="utf-8"))
+    assert audit["peak_active_workers"] == 2
+    assert audit["gpu_overlap_violations"] == 0
+    # Cross-process flux_worker (1) + 4 main-process kokoro_tts = 5 total acquisitions merged!
+    assert audit["gpu_lock_acquisitions"] == 5
+    assert audit["overlap_speedup_ratio"] >= 1.0
+
+    # 4. Full resume (0 chapters rendered) must avoid ZeroDivisionError cleanly.
+    assembled_indices.clear()
+    asyncio.run(
+        orch.run(
+            source_brief=_make_brief(),
+            config=EpisodeConfig(target_total_seconds=240.0),
+            output_dir=out_dir,
+            checkpoint_dir=ckpt_dir,
+        )
+    )
+    resumed_audit = json.loads((out_dir / "concurrency_audit.json").read_text(encoding="utf-8"))
+    assert resumed_audit["peak_active_workers"] == 0
+    assert resumed_audit["overlap_speedup_ratio"] == 1.0

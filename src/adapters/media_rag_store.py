@@ -9,6 +9,7 @@ integrity verification, symlink/traversal-safe materialization, and atomic
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ import math
 import os
 import re
 import tempfile
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -358,6 +360,40 @@ def resolve_media_rag_flag(args: Any) -> Literal["auto", "on", "off"]:
     return cast(Literal["auto", "on", "off"], mode)
 
 
+_RagEntryKey = tuple[str, RagPaletteMood, RagModality, RagSlotMode, int, int]
+# Loop-aware lock registries shared across distinct MediaRagStore instances on one store.
+_CATALOG_LOCKS_BY_ROOT: dict[tuple[int, str], asyncio.Lock] = {}
+_CATALOG_LOCKS_BY_OBJ: weakref.WeakKeyDictionary[object, dict[int, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+# Canonical 6-tuple uniqueness key preventing slot/dimension collisions in catalog merges.
+def _entry_key(entry: MediaRagEntry) -> _RagEntryKey:
+    """Return full 6-tuple partition key for `entry`."""
+    return (
+        entry.asset_id,
+        entry.palette_mood,
+        entry.modality,
+        entry.slot_mode,
+        entry.width,
+        entry.height,
+    )
+
+
+# Resolve canonical root_dir if backed by FileArtifactService so separate handles share one lock.
+def _store_root_key(store: ArtifactStorePort) -> str | None:
+    """Return resolved filesystem root path string for file-backed stores, else None."""
+    svc = getattr(store, "_service", None)
+    root = getattr(svc, "root_dir", None) or getattr(store, "root_dir", None)
+    if root is None:
+        return None
+    try:
+        return str(Path(root).resolve())
+    except OSError:
+        return str(root)
+
+
 # Content-addressed, palette-partitioned Media RAG store backed by ArtifactStorePort.
 class MediaRagStore:
     """Deterministic zero-VRAM Media RAG index persisted inside `ArtifactStorePort`."""
@@ -365,6 +401,36 @@ class MediaRagStore:
     def __init__(self, artifact_store: ArtifactStorePort) -> None:
         """Bind `MediaRagStore` to a shared `ArtifactStorePort` instance."""
         self._store = artifact_store
+        self._pending_reuse_deltas: dict[_RagEntryKey, int] = {}
+        self._fallback_locks: dict[int, asyncio.Lock] = {}
+
+    def _get_catalog_lock(self) -> asyncio.Lock:
+        """Return the shared event-loop `asyncio.Lock` serializing catalog writes."""
+        loop_id = id(asyncio.get_running_loop())
+        root_key = _store_root_key(self._store)
+        if root_key is not None:
+            key = (loop_id, root_key)
+            lock = _CATALOG_LOCKS_BY_ROOT.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                _CATALOG_LOCKS_BY_ROOT[key] = lock
+            return lock
+        try:
+            per_loop = _CATALOG_LOCKS_BY_OBJ.get(self._store)
+            if per_loop is None:
+                per_loop = {}
+                _CATALOG_LOCKS_BY_OBJ[self._store] = per_loop
+            lock = per_loop.get(loop_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                per_loop[loop_id] = lock
+            return lock
+        except TypeError:
+            lock = self._fallback_locks.get(loop_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._fallback_locks[loop_id] = lock
+            return lock
 
     async def load_catalog(self) -> list[MediaRagEntry]:
         """Load and validate catalog entries, degrading cleanly to `[]` on corruption."""
@@ -398,27 +464,62 @@ class MediaRagStore:
                 continue
         return out
 
-    async def save_catalog(self, entries: Sequence[MediaRagEntry]) -> None:
-        """Persist validated catalog entries atomically as the next artifact version."""
-        bounded = list(entries)[-_MAX_CATALOG_ENTRIES:]
-        payload = json.dumps(
-            {"schema_version": "1.0", "entries": [e.model_dump(mode="json") for e in bounded]},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        if len(payload) > _MAX_CATALOG_BYTES:
-            _logger.warning("Media RAG catalog exceeds byte ceiling; skipping catalog save.")
-            return
-        try:
-            await self._store.save_bytes(
-                session_id=MEDIA_RAG_SESSION_ID,
-                filename=MEDIA_RAG_CATALOG_FILENAME,
-                data=payload,
-                mime_type="application/json",
-                metadata={"schema_version": "1.0", "entry_count": str(len(bounded))},
-            )
-        except (StudioError, OSError) as err:
-            _logger.warning("Media RAG catalog save failed cleanly: %s", err)
+    async def save_catalog(
+        self, entries: Sequence[MediaRagEntry], *, replace: bool = False
+    ) -> None:
+        """Merge under shared store lock and persist validated catalog entries atomically."""
+        async with self._get_catalog_lock():
+            if replace:
+                bounded = list(entries)[-_MAX_CATALOG_ENTRIES:]
+            else:
+                # Reload disk catalog under lock so concurrent chapters never lose updates.
+                disk_entries = await self.load_catalog()
+                merged: dict[_RagEntryKey, MediaRagEntry] = {_entry_key(e): e for e in disk_entries}
+                applied_deltas: set[_RagEntryKey] = set()
+                for incoming in entries:
+                    key = _entry_key(incoming)
+                    delta = self._pending_reuse_deltas.get(key, 0)
+                    if key in merged:
+                        base = merged[key]
+                        next_count = (
+                            base.reuse_count + delta
+                            if delta > 0
+                            else max(base.reuse_count, incoming.reuse_count)
+                        )
+                        merged[key] = base.model_copy(update={"reuse_count": next_count})
+                        applied_deltas.add(key)
+                    else:
+                        merged[key] = incoming
+                        applied_deltas.add(key)
+                # Apply any leftover pending deltas whose entries were already on disk.
+                for key, delta in self._pending_reuse_deltas.items():
+                    if key not in applied_deltas and delta > 0 and key in merged:
+                        base = merged[key]
+                        merged[key] = base.model_copy(
+                            update={"reuse_count": base.reuse_count + delta}
+                        )
+                bounded = list(merged.values())[-_MAX_CATALOG_ENTRIES:]
+            payload = json.dumps(
+                {"schema_version": "1.0", "entries": [e.model_dump(mode="json") for e in bounded]},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(payload) > _MAX_CATALOG_BYTES:
+                _logger.warning("Media RAG catalog exceeds byte ceiling; skipping catalog save.")
+                return
+            try:
+                await self._store.save_bytes(
+                    session_id=MEDIA_RAG_SESSION_ID,
+                    filename=MEDIA_RAG_CATALOG_FILENAME,
+                    data=payload,
+                    mime_type="application/json",
+                    metadata={"schema_version": "1.0", "entry_count": str(len(bounded))},
+                )
+            except (StudioError, OSError) as err:
+                _logger.warning("Media RAG catalog save failed cleanly: %s", err)
+                return
+            # Clear pending deltas strictly after disk persistence succeeds.
+            self._pending_reuse_deltas.clear()
 
     async def lookup_and_materialize(
         self,
@@ -481,18 +582,12 @@ class MediaRagStore:
         except (ValueError, OSError, StudioError) as err:
             _logger.warning("Media RAG materialization rejected for %s: %s", beat_id, err)
             return None, None, cross_filtered, False
-        # Increment reuse_count in memory (flushed immediately unless caller batches writes).
+        # Track exact reuse_count delta so concurrent saves never lose or double-count hits.
         updated_entry = match.entry.model_copy(update={"reuse_count": match.entry.reuse_count + 1})
-        # Match full 6-tuple partition key so coexisting slot/size entries are never clobbered.
+        hit_key = _entry_key(updated_entry)
+        self._pending_reuse_deltas[hit_key] = self._pending_reuse_deltas.get(hit_key, 0) + 1
         for idx, item in enumerate(active_entries):
-            if (
-                item.asset_id == updated_entry.asset_id
-                and item.palette_mood == updated_entry.palette_mood
-                and item.modality == updated_entry.modality
-                and item.slot_mode == updated_entry.slot_mode
-                and item.width == updated_entry.width
-                and item.height == updated_entry.height
-            ):
+            if _entry_key(item) == hit_key:
                 active_entries[idx] = updated_entry
                 break
         # Persist immediately for standalone calls; prepare_assets flushes once at end.
@@ -538,17 +633,10 @@ class MediaRagStore:
         artifact_name = f"media/rag_{palette_mood}_{asset_id}{ext}"
         batched = entries is not None
         active_entries = entries if entries is not None else await self.load_catalog()
-        # Deduplicate existing (asset_id, palette_mood, modality, slot_mode, w, h) entries.
-        # Skip duplicate entries sharing content digest, palette, modality, slot, and size.
+        # Deduplicate existing 6-tuple entries sharing digest, palette, modality, slot, and size.
+        target_key: _RagEntryKey = (asset_id, palette_mood, modality, slot_mode, width, height)
         for existing in active_entries:
-            if (
-                existing.asset_id == asset_id
-                and existing.palette_mood == palette_mood
-                and existing.modality == modality
-                and existing.slot_mode == slot_mode
-                and existing.width == width
-                and existing.height == height
-            ):
+            if _entry_key(existing) == target_key:
                 return existing, False
         try:
             existing_blob = await self._store.load_bytes(

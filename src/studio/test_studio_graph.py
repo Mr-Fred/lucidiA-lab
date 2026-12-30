@@ -1707,3 +1707,116 @@ def test_artifact_store_versions_full_studio_lifecycle(tmp_path: Path) -> None:
         store.load_bytes(session_id=done.session_id, filename="fr-FR/final.mp4")
     ) == (b"mp4-final-qh", "video/mp4")
     assert isinstance(FakeArtifactStorePort(), object)
+
+
+# PR #54 Slice 3: parallel stage_a locale overlap, French-first ordering, and exception precedence.
+def test_pr54_stage_a_concurrent_locales_order_and_budget_precedence(tmp_path: Path) -> None:
+    """Verify stage_a overlaps locales, preserves French-first order, and prefers budget err."""
+    from src.adapters.fakes.fake_studio_ports import (
+        FakeAudioTranscriptionPort,
+        FakeRendererPort,
+        FakeSceneCoderPort,
+        FakeScriptSynthesisPort,
+        FakeTtsPort,
+        FakeVisionCriticPort,
+    )
+    from src.curation.exceptions import BudgetExceededError
+    from src.studio import graph_state as gs
+    from src.studio.exceptions import ClarificationRequestedError
+    from src.studio.graph_steps import StudioStageSteps
+    from src.studio.model_routing import get_model_routing_profile
+    from src.studio.models import AspectProfile, VisualStyle
+
+    routing = get_model_routing_profile("hybrid_ultra_v1")
+    # Invalid max_llm_concurrency values fail closed.
+    for bad in (0, 5, True):
+        with pytest.raises(ValueError, match="max_llm_concurrency"):
+            StudioStageSteps(
+                routing=routing,
+                script_port=FakeScriptSynthesisPort(),
+                tts_port=FakeTtsPort(),
+                transcription_port=FakeAudioTranscriptionPort(),
+                coder_port=FakeSceneCoderPort(),
+                renderer_port=FakeRendererPort(),
+                vision_port=FakeVisionCriticPort(),
+                max_llm_concurrency=bad,
+            )
+
+    # Track real overlap across fr-FR and en-US where en-US finishes faster than fr-FR.
+    active = 0
+    peak = 0
+    base_fake = FakeScriptSynthesisPort()
+
+    class _OverlappingScriptPort(FakeScriptSynthesisPort):
+        async def localize_script(
+            self, brief, blueprint, font_profile, endpoint, *, human_notes=()
+        ):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.06 if font_profile.locale == "fr-FR" else 0.01)
+                return await base_fake.localize_script(
+                    brief, blueprint, font_profile, endpoint, human_notes=human_notes
+                )
+            finally:
+                active -= 1
+
+    steps = StudioStageSteps(
+        routing=routing,
+        script_port=_OverlappingScriptPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=FakeAudioTranscriptionPort(),
+        coder_port=FakeSceneCoderPort(),
+        renderer_port=FakeRendererPort(),
+        vision_port=FakeVisionCriticPort(),
+        max_llm_concurrency=2,
+    )
+    brief = _make_brief(target_locales=("en-US", "fr-FR"))
+    run = gs.StudioRunState(
+        session_id="sess-par",
+        profile_id="hybrid_ultra_v1",
+        brief=brief,
+        visual_style=VisualStyle.REMOTION_MOTION,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        reviews_dir=str(tmp_path / "reviews"),
+        output_dir=str(tmp_path / "renders"),
+        billing_month="2026-12",
+    )
+    asyncio.run(steps.stage_a(run))
+    assert peak == 2
+    assert list(run.locale_packs.keys()) == ["fr-FR", "en-US"]
+    assert list(run.review_paths.keys()) == ["fr-FR", "en-US"]
+
+    # Concurrent BudgetExceededError beats ClarificationRequestedError (bare, no group).
+    class _BudgetAndClarifyScriptPort(FakeScriptSynthesisPort):
+        async def localize_script(
+            self, brief, blueprint, font_profile, endpoint, *, human_notes=()
+        ):
+            del brief, blueprint, endpoint, human_notes
+            if font_profile.locale == "fr-FR":
+                raise ClarificationRequestedError(["Unclear term?"])
+            raise BudgetExceededError("Hard cap reached.")
+
+    steps_err = StudioStageSteps(
+        routing=routing,
+        script_port=_BudgetAndClarifyScriptPort(),
+        tts_port=FakeTtsPort(),
+        transcription_port=FakeAudioTranscriptionPort(),
+        coder_port=FakeSceneCoderPort(),
+        renderer_port=FakeRendererPort(),
+        vision_port=FakeVisionCriticPort(),
+        max_llm_concurrency=2,
+    )
+    run_err = gs.StudioRunState(
+        session_id="sess-err",
+        profile_id="hybrid_ultra_v1",
+        brief=brief,
+        visual_style=VisualStyle.REMOTION_MOTION,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        reviews_dir=str(tmp_path / "reviews2"),
+        output_dir=str(tmp_path / "renders2"),
+        billing_month="2026-12",
+    )
+    with pytest.raises(BudgetExceededError, match="Hard cap"):
+        asyncio.run(steps_err.stage_a(run_err))
