@@ -2592,10 +2592,10 @@ def test_pr52_planner_media_mode_guardrails_and_broll_hero_caps(
     assert MediaEnrichmentConfig(max_broll_hero=0).max_broll_hero == 0
     for bad_cap in (True, -1, 5):
         with pytest.raises(ValueError, match="max_broll_hero"):
-            MediaEnrichmentConfig(max_broll_hero=bad_cap)  # type: ignore[arg-type]
+            MediaEnrichmentConfig(max_broll_hero=bad_cap)
     for bad_sim in (True, 0.0, -0.1, 1.01, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="media_rag_min_similarity"):
-            MediaEnrichmentConfig(media_rag_min_similarity=bad_sim)  # type: ignore[arg-type]
+            MediaEnrichmentConfig(media_rag_min_similarity=bad_sim)
 
     # 2. media_mode="none" suppresses visual enrichment unconditionally while leaving SFX intact.
     beats_none = (
@@ -2665,7 +2665,7 @@ def test_pr52_planner_media_mode_guardrails_and_broll_hero_caps(
                 beat_id="b2_bad",
                 string_keys=("k2",),
                 visual_intent="Dense beat",
-                visual_archetype=bad_arch,  # type: ignore[arg-type]
+                visual_archetype=bad_arch,
                 media_cue=BeatMediaCue(
                     kind="keyframe",
                     prompt="Atmospheric rack corridor",

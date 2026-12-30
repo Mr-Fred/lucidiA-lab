@@ -458,8 +458,19 @@ def test_pr52_episode_shared_media_rag_and_cross_chapter_broll_cap(tmp_path: Pat
     assert man_b.chapters[3].broll_hero_count == 0
 
     # 3. FfmpegEpisodeAssembler sums ChapterArtifact media_rag_hits/misses onto EpisodeManifest.
+    from collections.abc import Mapping
+
     class _StubAsmRunner:
-        async def run(self, argv: list[str], **_kwargs: object) -> SubprocessResult:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
             # Create non-empty output file for ffmpeg calls; emit numeric duration for ffprobe.
             if argv and "ffprobe" in Path(argv[0]).name:
                 return SubprocessResult(returncode=0, stdout="119.65\n", stderr="")

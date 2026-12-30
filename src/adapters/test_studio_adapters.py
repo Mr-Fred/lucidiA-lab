@@ -3224,7 +3224,16 @@ def test_pr52_manim_renderer_palette_propagation_and_prompts(tmp_path: Path) -> 
     ws_seen: dict[str, str] = {}
 
     class _CaptureWsRunner:
-        async def run(self, argv: list[str], *, cwd: Path, **_kw: object) -> SubprocessResult:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del argv, env, timeout_seconds, input_text
             ws_file = cwd / "scene_workspace.json"
             if ws_file.is_file():
                 ws_seen["palette"] = str(json.loads(ws_file.read_text(encoding="utf-8"))["palette"])
@@ -3258,7 +3267,7 @@ def test_pr52_manim_renderer_palette_propagation_and_prompts(tmp_path: Path) -> 
         ws_seen.clear()
         adapter = ManimRendererAdapter(
             runner=_CaptureWsRunner(),
-            palette=pal_val,  # type: ignore[arg-type]
+            palette=pal_val,
         )
         with pytest.raises(RenderError, match="intentional stop"):
             asyncio.run(
