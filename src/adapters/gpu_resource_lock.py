@@ -33,7 +33,7 @@ from src.studio.exceptions import GpuLockTimeoutError
 _logger = logging.getLogger(__name__)
 GPU_LOCK_ENV_VAR = "LUCIDIA_GPU_LOCK_PATH"
 DEFAULT_GPU_LOCK_FILENAME = "lucidia_gpu_vram.lock"
-DEFAULT_GPU_LOCK_TIMEOUT_S = 300.0
+DEFAULT_GPU_LOCK_TIMEOUT_S = 660.0
 DEFAULT_GPU_POLL_INTERVAL_S = 0.05
 _DRIVE_FUSE_ROOT = Path("/content/drive")
 _MAX_OWNER_BYTES = 4096

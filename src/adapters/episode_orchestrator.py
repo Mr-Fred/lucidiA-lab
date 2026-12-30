@@ -625,7 +625,11 @@ async def run_studio_episode(
         # Reserve cross-chapter broll_hero slot atomically via SharedEpisodeQuota (<= 2 total).
         reserved_broll = quota.reserve()
         quota_reconciled = False
-        chapter_args = argparse.Namespace(**vars(args), _remaining_broll_hero=reserved_broll)
+        chapter_args = argparse.Namespace(
+            **vars(args),
+            _remaining_broll_hero=reserved_broll,
+            _active_concurrency=chapter_concurrency,
+        )
         # Keep ADK SQLite session DB strictly on local disk inside chapter work dir.
         svc = _open_session_service(ch_work / "adk_sessions.db")
         draft_orch: Any = None

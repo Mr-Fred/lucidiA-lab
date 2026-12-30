@@ -2086,3 +2086,54 @@ def test_pr54_default_chat_transport_ollama_gpu_lock_switch_and_flush(tmp_path: 
         ("/api/generate", "qwen3-vl:8b-instruct"),
     ]
     assert [ev.holder for ev in rec.events] == ["ollama_llm", "ollama_llm", "ollama_llm"]
+
+
+# Verify call_agy_cli_chat retries a single transient rc=3 print timeout and succeeds.
+def test_pr54_agy_cli_retries_transient_rc3_print_timeout(tmp_path: Path) -> None:
+    """Confirm transient `agy` exit code 3 print timeout retries once cleanly."""
+    from src.adapters.agent_runtime._agy_cli_chat import call_agy_cli_chat
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    ep = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name="gemini-4-carbon-medium",
+        tier=ModelTier.FRONTIER_FLASH,
+        zero_cost_local=True,
+        timeout_seconds=120.0,
+    )
+    calls = 0
+
+    class _RcProc:
+        def __init__(self, rc: int, out: bytes, err: bytes) -> None:
+            self.returncode = rc
+            self._out = out
+            self._err = err
+            self.pid = 99999
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._out, self._err
+
+    async def _flaky_exec(*args: Any, **kwargs: Any) -> _RcProc:
+        nonlocal calls
+        del args, kwargs
+        calls += 1
+        if calls == 1:
+            return _RcProc(3, b"", b"print timeout after 2m0s")
+        return _RcProc(
+            0, json.dumps({"status": "SUCCESS", "response": '{"ok":true}'}).encode(), b""
+        )
+
+    resp = asyncio.run(
+        call_agy_cli_chat(
+            endpoint=ep,
+            messages=(ChatMessage(role="user", content="plan"),),
+            json_mode=True,
+            agy_bin=str(fake_bin),
+            subprocess_exec=_flaky_exec,
+        )
+    )
+    assert calls == 2
+    assert resp.text == '{"ok":true}'

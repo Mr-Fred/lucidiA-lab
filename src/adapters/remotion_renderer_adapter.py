@@ -58,6 +58,7 @@ def resolve_remotion_gl(
     requested: str | None,
     *,
     egl_gpu_available: bool | None = None,
+    prefer_cpu_for_concurrency: bool = False,
 ) -> str:
     """Normalize `--remotion-gl` CLI value into a concrete Remotion GL backend.
 
@@ -74,6 +75,12 @@ def resolve_remotion_gl(
     """
     cleaned = str(requested or "").strip().lower()
     if not cleaned or cleaned == "auto":
+        # Prefer lock-free CPU swangle when concurrent workers share the GPU mutex.
+        if prefer_cpu_for_concurrency:
+            _logger.info(
+                "Remotion --remotion-gl=auto resolved to swangle (lock-free concurrent overlap)"
+            )
+            return "swangle"
         gpu_ok = (
             egl_gpu_available
             if egl_gpu_available is not None

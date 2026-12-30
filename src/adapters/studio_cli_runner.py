@@ -431,7 +431,10 @@ def _build_studio_orchestrator(
     palette_mood: Literal["editorial_light", "studio_dark"] = (
         "studio_dark" if raw_palette == "studio_dark" else "editorial_light"
     )
-    remotion_gl = resolve_remotion_gl(getattr(args, "remotion_gl", None))
+    remotion_gl = resolve_remotion_gl(
+        getattr(args, "remotion_gl", None),
+        prefer_cpu_for_concurrency=int(getattr(args, "_active_concurrency", 1) or 1) > 1,
+    )
     delivery_cfg = VideoDeliveryConfig(
         burn_captions=bool(getattr(args, "burn_captions", False)),
         encoding_profile=getattr(args, "encoding_profile", "standard") or "standard",

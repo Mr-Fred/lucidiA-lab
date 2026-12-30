@@ -1100,3 +1100,19 @@ def test_pr54_remotion_gpu_lock_gl_policy_and_cancel_killpg(tmp_path: Path) -> N
             await task
 
     asyncio.run(_test_cancel())
+
+
+# Verify concurrent auto GL resolves to lock-free swangle while explicit egl stays honored.
+def test_pr54_resolve_remotion_gl_prefers_swangle_under_concurrency() -> None:
+    """Confirm `--remotion-gl=auto` selects lock-free `swangle` when concurrency > 1."""
+    from src.adapters.remotion_renderer_adapter import resolve_remotion_gl
+
+    assert resolve_remotion_gl("auto", egl_gpu_available=True) == "egl"
+    assert (
+        resolve_remotion_gl("auto", egl_gpu_available=True, prefer_cpu_for_concurrency=True)
+        == "swangle"
+    )
+    # Explicit GPU override is still honored even when concurrency > 1.
+    assert (
+        resolve_remotion_gl("egl", egl_gpu_available=True, prefer_cpu_for_concurrency=True) == "egl"
+    )

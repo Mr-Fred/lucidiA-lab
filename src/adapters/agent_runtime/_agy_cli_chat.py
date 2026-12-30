@@ -393,6 +393,7 @@ async def call_agy_cli_chat(
     json_schema: Mapping[str, Any] | None = None,
     agy_bin: str | None = None,
     subprocess_exec: Callable[..., Any] | None = None,
+    max_timeout_retries: int = 1,
 ) -> ChatResponse:
     """Invoke unmodified `agy` in headless mode inside an ephemeral scratch directory."""
     exe = resolve_agy_bin(agy_bin)
@@ -429,28 +430,40 @@ async def call_agy_cli_chat(
         # Start an isolated POSIX process group for real subprocesses to reap descendants.
         if subprocess_exec is None and os.name == "posix":
             exec_kwargs["start_new_session"] = True
-        try:
-            proc = await exec_fn(*argv, **exec_kwargs)
-        except OSError as err:
-            raise AgyCliUnavailableError(f"Failed launching agy CLI: {err}") from err
         wall_timeout = float(endpoint.timeout_seconds) + 15.0
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=wall_timeout)
-        except TimeoutError as err:
-            # Always kill and reap timed-out process groups so Colab never leaks orphans.
-            await _reap_process(proc)
-            raise AgyCliUnavailableError(
-                f"agy CLI timed out after {wall_timeout:.0f}s for model {endpoint.model_name!r}."
-            ) from err
-        except BaseException:
-            # Reap child process group cleanly on asyncio task cancellation too.
-            await _reap_process(proc)
-            raise
-        stdout_s = stdout_b.decode("utf-8", errors="replace")
-        stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0:
+        attempts = max(1, 1 + max(0, int(max_timeout_retries)))
+        stdout_s, stderr_s = "", ""
+        for attempt_idx in range(attempts):
+            try:
+                proc = await exec_fn(*argv, **exec_kwargs)
+            except OSError as err:
+                raise AgyCliUnavailableError(f"Failed launching agy CLI: {err}") from err
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=wall_timeout
+                )
+            except TimeoutError as err:
+                # Always kill and reap timed-out process groups so Colab never leaks orphans.
+                await _reap_process(proc)
+                raise AgyCliUnavailableError(
+                    f"agy CLI timed out after {wall_timeout:.0f}s "
+                    f"for model {endpoint.model_name!r}."
+                ) from err
+            except BaseException:
+                # Reap child process group cleanly on asyncio task cancellation too.
+                await _reap_process(proc)
+                raise
+            stdout_s = stdout_b.decode("utf-8", errors="replace")
+            stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode == 0:
+                break
             raw_detail = (stderr_s or stdout_s.strip())[:240]
             detail = _STDERR_TOKEN_RE.sub("[REDACTED]", raw_detail)
+            # Retry transient agy rc=3 print timeouts once before failing over.
+            if proc.returncode == 3 and attempt_idx + 1 < attempts:
+                if subprocess_exec is None:
+                    await asyncio.sleep(2.0)
+                continue
             raise AgyCliUnavailableError(
                 f"agy CLI exited rc={proc.returncode} for {endpoint.model_name!r}: {detail}"
             )
