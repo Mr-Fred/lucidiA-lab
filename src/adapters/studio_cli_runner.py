@@ -603,6 +603,7 @@ async def run_studio_draft(args: argparse.Namespace, repo: SqliteRepository) -> 
         session_service=svc,
         chat_transport=chat_transport,
         enable_default_soundscape=True,
+        gpu_lock=gpu_lock,
     )
     try:
         result = await orch.start(
@@ -679,6 +680,7 @@ async def run_studio_resume(args: argparse.Namespace, repo: SqliteRepository) ->
         session_service=svc,
         chat_transport=chat_transport,
         enable_default_soundscape=True,
+        gpu_lock=gpu_lock,
     )
     try:
         result = await orch.resume(
@@ -791,6 +793,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 chat_transport=chat_transport,
                 artifact_store=art_store,
                 enable_default_soundscape=True,
+                gpu_lock=gpu_lock,
             )
             draft = await draft_orch.start(
                 brief=brief,
@@ -815,6 +818,7 @@ async def run_studio_smoke(args: argparse.Namespace, repo: SqliteRepository) -> 
                 chat_transport=chat_transport,
                 artifact_store=art_store,
                 enable_default_soundscape=True,
+                gpu_lock=gpu_lock,
             )
             render = await resume_orch.resume(
                 session_id=draft.session_id,

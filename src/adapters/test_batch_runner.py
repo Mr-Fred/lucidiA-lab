@@ -513,3 +513,29 @@ def test_batch_runner_max_briefs_and_flat_concurrency_with_gpu_audit(tmp_path: P
     # Confirm zero cross-worker GPU mutex overlaps and real wall-time speedup.
     assert res_par.audit.gpu_overlap_violations == 0
     assert res_par.audit.overlap_speedup_ratio > 1.1
+
+
+# Ratchet test: every _build_studio_orchestrator call in CLI/episode/batch runners passes gpu_lock.
+def test_pr54_all_orchestrator_call_sites_forward_gpu_lock() -> None:
+    """Ensure every production `_build_studio_orchestrator(...)` call passes `gpu_lock=`."""
+    import ast
+
+    adapters_dir = Path(__file__).resolve().parent
+    targets = (
+        adapters_dir / "studio_cli_runner.py",
+        adapters_dir / "episode_orchestrator.py",
+        adapters_dir / "batch_runner.py",
+    )
+    checked = 0
+    for path in targets:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "_build_studio_orchestrator"
+            ):
+                checked += 1
+                kw_names = {kw.arg for kw in node.keywords if kw.arg}
+                assert "gpu_lock" in kw_names, f"{path.name}:{node.lineno} missing gpu_lock="
+    assert checked >= 9

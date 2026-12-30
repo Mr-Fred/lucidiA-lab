@@ -446,6 +446,7 @@ async def run_studio_batch(args: argparse.Namespace, repo: Any) -> int:
             session_service=svc,
             chat_transport=shared_transport,
             enable_default_soundscape=True,
+            gpu_lock=gpu_lock,
         )
         resume_orch: Any = None
         try:
@@ -479,6 +480,7 @@ async def run_studio_batch(args: argparse.Namespace, repo: Any) -> int:
                     session_service=svc,
                     chat_transport=shared_transport,
                     enable_default_soundscape=True,
+                    gpu_lock=gpu_lock,
                 )
                 try:
                     cur = await clr_orch.resume(
@@ -499,6 +501,7 @@ async def run_studio_batch(args: argparse.Namespace, repo: Any) -> int:
                 session_service=svc,
                 chat_transport=shared_transport,
                 enable_default_soundscape=True,
+                gpu_lock=gpu_lock,
             )
             done = await resume_orch.resume(
                 session_id=cur.session_id,
