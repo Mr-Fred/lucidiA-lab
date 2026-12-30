@@ -3173,3 +3173,71 @@ def test_pr47_motion_grammar_v2_cross_language_schema_contract() -> None:
     assert atmo_ids <= _VALID_MOTION_PROPS["atmosphere"]
     assert choreo_ids <= _VALID_MOTION_PROPS["choreography"]
     assert valid_tiers == _VALID_MOTION_PROPS["energyTier"]
+
+
+# PR #52 Slice 2: blueprint_architect tools.py media_mode normalization & prompt guidance.
+def test_pr52_blueprint_architect_media_mode_tool_and_prompt() -> None:
+    """Confirm null `media_mode` stripping, minimal `none` cue, and ADK-safe prompt text."""
+    import re
+
+    from src.adapters.agents.blueprint_architect.tools import build_submit_blueprint_tool
+
+    brief = _make_brief()
+    bp_tool = build_submit_blueprint_tool(
+        brief, VisualStyle.REMOTION_MOTION, AspectProfile.LANDSCAPE_16X9
+    )
+    res = bp_tool.handler(
+        "pr52_mode_scene",
+        40.0,
+        [
+            {
+                "beat_id": "b1_intro_hook",
+                "string_keys": ["intro_title"],
+                "visual_intent": "Hero hook",
+                "visual_archetype": "callout",
+                "camera_action": "focus_zoom",
+                "media_cue": {
+                    "kind": "keyframe",
+                    "prompt": "Sunlit ceramic prism",
+                    "mode": "backdrop",
+                    "opacity": 0.92,
+                    "media_mode": None,
+                },
+            },
+            {
+                "beat_id": "b2_code_clean",
+                "string_keys": ["b2_header", "b2_body"],
+                "visual_intent": "Clean code walk-through",
+                "visual_archetype": "code",
+                "camera_action": "step_reveal",
+                "code_snippet": "x = 1",
+                "media_cue": {"media_mode": "none", "kind": None, "prompt": None},
+            },
+            {
+                "beat_id": "b3_hero_diag",
+                "string_keys": ["b3_header", "b3_a", "b3_b"],
+                "visual_intent": "Data center optical routing",
+                "visual_archetype": "diagram",
+                "camera_action": "dock_and_zoom",
+                "media_cue": {
+                    "kind": "keyframe",
+                    "prompt": "Glass fiber data rack",
+                    "mode": "pip_card",
+                    "media_mode": "broll_hero",
+                },
+            },
+        ],
+    )
+    assert res["ok"] is True, res
+    bp = SceneBlueprint.model_validate(res["blueprint"])
+    assert bp.beats[0].media_cue is not None and bp.beats[0].media_cue.media_mode is None
+    assert bp.beats[1].media_cue is not None and bp.beats[1].media_cue.media_mode == "none"
+    assert bp.beats[2].media_cue is not None and bp.beats[2].media_cue.media_mode == "broll_hero"
+
+    # Prompt documents all three media_mode options with zero bare ADK `{identifier}` bugs.
+    prompt_txt = (Path(__file__).resolve().parent / "blueprint_architect" / "prompt.md").read_text(
+        encoding="utf-8"
+    )
+    for token in ('media_mode="none"', 'media_mode="keyframe"', 'media_mode="broll_hero"'):
+        assert token in prompt_txt
+    assert re.findall(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", prompt_txt) == []

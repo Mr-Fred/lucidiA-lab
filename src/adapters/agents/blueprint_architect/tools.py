@@ -22,7 +22,7 @@ from src.studio.exceptions import StudioError
 _KEY_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 # Optional beat and media_cue fields auto-stripped when an LLM passes explicit JSON null.
 _OPTIONAL_BEAT_FIELDS = frozenset({"code_snippet", "math_tex", "media_cue"})
-_OPTIONAL_CUE_FIELDS = frozenset({"mode", "ken_burns", "opacity", "broll_preset_id"})
+_OPTIONAL_CUE_FIELDS = frozenset({"mode", "ken_burns", "opacity", "broll_preset_id", "media_mode"})
 # Max BeatMediaCue backdrop opacity (planner promotes >= 0.45 to 0.92 for Remotion).
 _BACKDROP_MODEL_MAX_OPACITY = 0.5
 
@@ -51,6 +51,12 @@ def _normalize_raw_beats(beats: Sequence[dict[str, Any]]) -> list[dict[str, Any]
             cue = {
                 k: v for k, v in raw_cue.items() if not (k in _OPTIONAL_CUE_FIELDS and v is None)
             }
+            # Allow minimal media_mode='none' cues where an LLM emits explicit null kind/prompt.
+            if cue.get("media_mode") == "none":
+                if cue.get("kind") is None:
+                    cue.pop("kind", None)
+                if cue.get("prompt") is None:
+                    cue.pop("prompt", None)
             if cue.get("mode") == "backdrop":
                 op = cue.get("opacity")
                 is_first = idx == 0 or beat.get("beat_id") == "b1_intro_hook"
@@ -152,7 +158,7 @@ def build_submit_blueprint_tool(
                 dict requires `beat_id` (str), `string_keys` (list[str] of snake_case keys),
                 `visual_intent` (plain str sentence, NOT a dict), `visual_archetype` (str),
                 and non-static `camera_action` (str); optional `code_snippet` (str),
-                `math_tex` (str), and `media_cue` (`{kind, prompt, mode, ken_burns}`).
+                `math_tex` (str), and `media_cue` (`{kind, prompt, mode, ken_burns, media_mode}`).
 
         Returns:
             Terminal submission payload or Graceful Tool Failure error JSON.
@@ -237,7 +243,8 @@ def build_submit_blueprint_tool(
             if "media_cue" in joined or "description" in joined:
                 fix_hints.append(
                     "Format media_cue as {'kind': 'keyframe', 'prompt': '<visual subject>', "
-                    "'mode': 'backdrop' | 'pip_card', 'ken_burns': true} "
+                    "'mode': 'backdrop' | 'pip_card', 'ken_burns': true, "
+                    "'media_mode': 'keyframe' | 'broll_hero'} or {'media_mode': 'none'} "
                     "(use 'prompt', never 'description')."
                 )
             if "b1_intro_hook" in joined or "beats" in joined or "string_keys" in joined:

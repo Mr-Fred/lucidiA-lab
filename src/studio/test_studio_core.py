@@ -2725,3 +2725,50 @@ def test_pr49_audio_qa_alphanumeric_split_and_hallucination_guard() -> None:
         "Disaggregated PP 8 prefill please subscribe click bell now decode workers.",
     )
     assert bad.passed is False and bad.max_unknown_word_run == 5
+
+
+# PR #52 Slice 2: BeatMediaCue.media_mode strict validation & backwards compatibility.
+def test_pr52_beat_media_cue_media_mode_validation() -> None:
+    """Verify `BeatMediaCue.media_mode` bounds, minimal `'none'`, and SFX rejections."""
+    from src.studio.models import BeatMediaCue
+
+    # Minimal suppression cue requires neither kind nor prompt and stays frozen.
+    suppressed = BeatMediaCue.model_validate({"media_mode": "none"})
+    assert suppressed.kind == "keyframe"
+    assert suppressed.prompt == ""
+    assert suppressed.media_mode == "none"
+
+    # Legacy cues without media_mode default to None and stay 100% compatible.
+    legacy = BeatMediaCue(kind="keyframe", prompt="Isometric optical prism")
+    assert legacy.media_mode is None
+
+    # Explicit keyframe & broll_hero cues validate cleanly with extra="forbid".
+    hero = BeatMediaCue(
+        kind="keyframe",
+        prompt="Sunlit data center rack corridor",
+        mode="backdrop",
+        opacity=0.5,
+        media_mode="broll_hero",
+    )
+    assert hero.media_mode == "broll_hero"
+
+    # Blank prompt is still rejected whenever media_mode != "none" or kind == "sfx".
+    with pytest.raises(ValidationError, match="prompt"):
+        BeatMediaCue(kind="keyframe", prompt="   ")
+    with pytest.raises(ValidationError, match="prompt"):
+        BeatMediaCue(kind="keyframe", prompt="", media_mode="keyframe")
+    with pytest.raises(ValidationError, match="prompt"):
+        BeatMediaCue(kind="sfx", prompt="", media_mode="none")
+
+    # Audio SFX cues cannot request visual media_mode overrides.
+    for bad_mode in ("keyframe", "broll_hero"):
+        with pytest.raises(ValidationError, match="visual media_mode"):
+            BeatMediaCue.model_validate(
+                {"kind": "sfx", "prompt": "Soft chime", "media_mode": bad_mode}
+            )
+
+    # Unknown media_mode values and extra keys fail closed.
+    with pytest.raises(ValidationError):
+        BeatMediaCue.model_validate({"kind": "keyframe", "prompt": "Prism", "media_mode": "video"})
+    with pytest.raises(ValidationError):
+        BeatMediaCue.model_validate({"media_mode": "none", "unexpected": True})

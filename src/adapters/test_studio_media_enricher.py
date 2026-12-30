@@ -1409,9 +1409,14 @@ def test_plan_media_enrichment_remotion_vs_manim_defaults() -> None:
     # Subsequent eligible narrative beats keep full-opacity pip_card with Ken Burns enabled.
     assert (b2_narr.mode, b2_narr.opacity, b2_narr.ken_burns) == ("pip_card", 1.0, True)
 
-    # With keyframes off and broll on, Remotion Beat 0/callouts fall back to broll backdrop.
+    # With keyframes off and broll on (cap raised explicitly above PR #52 default 1),
+    # Remotion Beat 0/callouts fall back to broll backdrop.
     broll_only_cfg = MediaEnrichmentConfig(
-        enabled=True, enable_keyframes=False, enable_broll=True, max_visual_overlays=3
+        enabled=True,
+        enable_keyframes=False,
+        enable_broll=True,
+        max_visual_overlays=3,
+        max_broll_hero=3,
     )
     broll_only_plan = plan_media_enrichment(
         _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats), al, broll_only_cfg
@@ -2574,3 +2579,201 @@ def test_pr51_probe_media_worker_health_and_keyframes_auto_resolution(
         build_enriching_renderer_from_cli(
             args_on, inner, dry_run=False, health_probe=lambda _u: False
         )
+
+
+# 20. Verify PR #52 bounded media_mode guardrails, allowlist downgrades, and broll_hero caps.
+def test_pr52_planner_media_mode_guardrails_and_broll_hero_caps(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Confirm suppression, precedence, allowlist, cap, flag downgrade, and config validation."""
+    import logging
+
+    # 1. Config rejects bool / out-of-range max_broll_hero & media_rag_min_similarity; 0 is valid.
+    assert MediaEnrichmentConfig(max_broll_hero=0).max_broll_hero == 0
+    for bad_cap in (True, -1, 5):
+        with pytest.raises(ValueError, match="max_broll_hero"):
+            MediaEnrichmentConfig(max_broll_hero=bad_cap)  # type: ignore[arg-type]
+    for bad_sim in (True, 0.0, -0.1, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="media_rag_min_similarity"):
+            MediaEnrichmentConfig(media_rag_min_similarity=bad_sim)  # type: ignore[arg-type]
+
+    # 2. media_mode="none" suppresses visual enrichment unconditionally while leaving SFX intact.
+    beats_none = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="Hook visual suppressed",
+            visual_archetype="callout",
+            media_cue=BeatMediaCue(media_mode="none"),
+        ),
+        SceneBeatSpec(
+            beat_id="b2_flow",
+            string_keys=("k2",),
+            visual_intent="TPU mesh pipeline diagram",
+            visual_archetype="diagram",
+        ),
+    )
+    al_two = _make_alignment(
+        spans=(
+            BeatSpan(beat_id="b1_intro_hook", start_seconds=0.0, end_seconds=4.0),
+            BeatSpan(beat_id="b2_flow", start_seconds=4.0, end_seconds=8.0),
+        ),
+        total_duration=8.0,
+    )
+    plan_none = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats_none),
+        al_two,
+        MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, enable_sfx=True
+        ),
+    )
+    assert [j.beat_id for j in plan_none.visual_jobs] == ["b2_flow"]
+    assert [s.beat_id for s in plan_none.sfx_requests] == ["b1_intro_hook", "b2_flow"]
+    assert "TPU mesh pipeline" in plan_none.visual_jobs[0].concept_text
+
+    # 3. (kind, media_mode) precedence: media_mode="keyframe" wins over kind="broll".
+    beats_prec = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="TPU routing",
+            visual_archetype="callout",
+            media_cue=BeatMediaCue(
+                kind="broll",
+                prompt="TPU tensor core grid",
+                media_mode="keyframe",
+                broll_preset_id="isometric_architecture_orbit",
+            ),
+        ),
+    )
+    plan_prec = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=beats_prec),
+        al_two,
+        MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=True),
+    )
+    assert len(plan_prec.visual_jobs) == 1
+    assert plan_prec.visual_jobs[0].kind == "keyframe"
+    assert plan_prec.visual_jobs[0].broll_preset_id == "isometric_architecture_orbit"
+    assert "TPU tensor core grid" in plan_prec.visual_jobs[0].concept_text
+
+    # 4. Archetype allowlist: broll_hero on code/dag/comparison/equation/cards or code_snippet
+    #    downgrades to keyframe with ken_burns=True and emits a WARNING.
+    for bad_arch in ("code", "dag", "comparison", "equation", "cards"):
+        caplog.clear()
+        bad_beat = (
+            SceneBeatSpec(
+                beat_id="b2_bad",
+                string_keys=("k2",),
+                visual_intent="Dense beat",
+                visual_archetype=bad_arch,  # type: ignore[arg-type]
+                media_cue=BeatMediaCue(
+                    kind="keyframe",
+                    prompt="Atmospheric rack corridor",
+                    media_mode="broll_hero",
+                    ken_burns=False,
+                ),
+            ),
+        )
+        with caplog.at_level(logging.WARNING, logger="src.adapters._media_enrichment_planner"):
+            plan_bad = plan_media_enrichment(
+                _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=bad_beat),
+                _make_alignment(
+                    spans=(BeatSpan(beat_id="b2_bad", start_seconds=0.0, end_seconds=4.0),),
+                    total_duration=4.0,
+                ),
+                MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=True),
+            )
+        assert len(plan_bad.visual_jobs) == 1
+        assert plan_bad.visual_jobs[0].kind == "keyframe"
+        assert plan_bad.visual_jobs[0].ken_burns is True
+        assert any("outside allowlist" in r.getMessage() for r in caplog.records)
+
+    # b1_intro_hook with code_snippet also fails allowlist and downgrades to keyframe.
+    code_hook = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="Code hook",
+            visual_archetype="callout",
+            code_snippet="print(1)",
+            media_cue=BeatMediaCue(
+                kind="keyframe", prompt="Glass prism", media_mode="broll_hero", ken_burns=False
+            ),
+        ),
+    )
+    plan_code_hook = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=code_hook),
+        al_two,
+        MediaEnrichmentConfig(enabled=True, enable_keyframes=True, enable_broll=True),
+    )
+    assert plan_code_hook.visual_jobs[0].kind == "keyframe"
+    assert plan_code_hook.visual_jobs[0].ken_burns is True
+
+    # 5. Per-run max_broll_hero cap (default 1, plus 0 when episode budget is exhausted).
+    two_heroes = (
+        SceneBeatSpec(
+            beat_id="b1_intro_hook",
+            string_keys=("k1",),
+            visual_intent="Data center hall",
+            visual_archetype="callout",
+            media_cue=BeatMediaCue(
+                kind="keyframe",
+                prompt="Sunlit data center optics",
+                mode="backdrop",
+                opacity=0.5,
+                media_mode="broll_hero",
+            ),
+        ),
+        SceneBeatSpec(
+            beat_id="b2_flow",
+            string_keys=("k2",),
+            visual_intent="Fluid stream diagram",
+            visual_archetype="diagram",
+            media_cue=BeatMediaCue(
+                kind="keyframe",
+                prompt="Laminar fluid glass tubes",
+                mode="pip_card",
+                media_mode="broll_hero",
+            ),
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.adapters._media_enrichment_planner"):
+        plan_cap1 = plan_media_enrichment(
+            _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=two_heroes),
+            al_two,
+            MediaEnrichmentConfig(
+                enabled=True, enable_keyframes=True, enable_broll=True, max_visual_overlays=2
+            ),
+        )
+    assert [j.kind for j in plan_cap1.visual_jobs] == ["broll", "keyframe"]
+    assert plan_cap1.visual_jobs[1].ken_burns is True
+    assert any("max_broll_hero=1 cap reached" in r.getMessage() for r in caplog.records)
+
+    # max_broll_hero=0 downgrades even Beat 1 broll_hero cleanly to Ken Burns keyframe.
+    plan_cap0 = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=two_heroes),
+        al_two,
+        MediaEnrichmentConfig(
+            enabled=True,
+            enable_keyframes=True,
+            enable_broll=True,
+            max_visual_overlays=2,
+            max_broll_hero=0,
+        ),
+    )
+    assert [j.kind for j in plan_cap0.visual_jobs] == ["keyframe", "keyframe"]
+    assert all(j.ken_burns is True for j in plan_cap0.visual_jobs)
+
+    # 6. Flag precedence: enable_broll=False downgrades broll_hero to keyframe with ken_burns=True.
+    plan_flag_off = plan_media_enrichment(
+        _make_blueprint(style=VisualStyle.REMOTION_MOTION, beats=two_heroes),
+        al_two,
+        MediaEnrichmentConfig(
+            enabled=True, enable_keyframes=True, enable_broll=False, max_visual_overlays=2
+        ),
+    )
+    assert [j.kind for j in plan_flag_off.visual_jobs] == ["keyframe", "keyframe"]
+    assert all(j.ken_burns is True for j in plan_flag_off.visual_jobs)
+    assert plan_flag_off.visual_jobs[0].mode == "backdrop"
+    assert plan_flag_off.visual_jobs[0].opacity == 0.92
