@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -297,10 +298,10 @@ def _safe_beat_stem(beat_id: str) -> str:
     cleaned = _SAFE_BEAT_CHARS_RE.sub("_", beat_id.strip()).replace("..", "_").strip("._-")
     if not cleaned:
         cleaned = "beat"
-    if cleaned != beat_id:
+    if cleaned != beat_id or len(cleaned) > 64:
         suffix = hashlib.sha256(beat_id.encode("utf-8")).hexdigest()[:6]
-        cleaned = f"{cleaned[:48]}_{suffix}"
-    return cleaned[:64]
+        cleaned = f"{cleaned[:57]}_{suffix}"
+    return cleaned
 
 
 # Write binary bytes atomically inside work_dir while rejecting symlinks & escapes.
@@ -315,11 +316,16 @@ def _atomic_write_rag_bytes(work_dir: Path, filename: str, data: bytes) -> Path:
     dest = dest_raw.resolve()
     if not dest.is_relative_to(root):
         raise StudioError(f"RAG destination {dest} escapes workspace {root}.")
-    tmp = (root / f".{filename}.{os.getpid()}.tmp").resolve()
-    if not tmp.is_relative_to(root):
-        raise StudioError(f"RAG temp path {tmp} escapes workspace {root}.")
-    tmp.write_bytes(data)
-    os.replace(tmp, dest)
+    # Allocate an unpredictable O_EXCL temp file inside root to defeat temp-symlink clobbering.
+    fd, raw_tmp = tempfile.mkstemp(dir=root, prefix=f".{filename}.", suffix=".tmp")
+    tmp = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -394,7 +400,7 @@ class MediaRagStore:
 
     async def save_catalog(self, entries: Sequence[MediaRagEntry]) -> None:
         """Persist validated catalog entries atomically as the next artifact version."""
-        bounded = list(entries)[:_MAX_CATALOG_ENTRIES]
+        bounded = list(entries)[-_MAX_CATALOG_ENTRIES:]
         payload = json.dumps(
             {"schema_version": "1.0", "entries": [e.model_dump(mode="json") for e in bounded]},
             ensure_ascii=False,
@@ -436,8 +442,13 @@ class MediaRagStore:
         Returns:
             Four-tuple `(materialized_path, match, cross_palette_filtered, catalog_dirty)`.
         """
-        if isinstance(min_similarity, bool) or not math.isfinite(min_similarity):
-            raise ValueError("min_similarity must be a finite float.")
+        if (
+            isinstance(min_similarity, bool)
+            or not isinstance(min_similarity, (int, float))
+            or not math.isfinite(min_similarity)
+            or not (0.0 < float(min_similarity) <= 1.0)
+        ):
+            raise ValueError(f"min_similarity must be in (0.0, 1.0], got {min_similarity!r}.")
         batched = entries is not None
         active_entries = entries if entries is not None else await self.load_catalog()
         match, cross_filtered = select_best_rag_match(
@@ -472,10 +483,15 @@ class MediaRagStore:
             return None, None, cross_filtered, False
         # Increment reuse_count in memory (flushed immediately unless caller batches writes).
         updated_entry = match.entry.model_copy(update={"reuse_count": match.entry.reuse_count + 1})
+        # Match full 6-tuple partition key so coexisting slot/size entries are never clobbered.
         for idx, item in enumerate(active_entries):
             if (
                 item.asset_id == updated_entry.asset_id
                 and item.palette_mood == updated_entry.palette_mood
+                and item.modality == updated_entry.modality
+                and item.slot_mode == updated_entry.slot_mode
+                and item.width == updated_entry.width
+                and item.height == updated_entry.height
             ):
                 active_entries[idx] = updated_entry
                 break
@@ -510,6 +526,8 @@ class MediaRagStore:
         """
         src = Path(file_path)
         try:
+            if src.stat().st_size > _MAX_RAG_BLOB_BYTES:
+                raise ValueError(f"RAG blob exceeds {_MAX_RAG_BLOB_BYTES} bytes.")
             raw = src.read_bytes()
             mime, ext = validate_rag_blob_bytes(raw, modality)
         except (OSError, ValueError) as err:

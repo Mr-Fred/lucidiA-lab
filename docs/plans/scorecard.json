@@ -18,10 +18,10 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_media_rag_store.py",
       "est_loc": 320,
       "status": "passed",
-      "evidence": "exit=0 duration=1385ms sha256=2b5792df8d14 | .....                                                                    [100%]",
+      "evidence": "exit=0 duration=1360ms sha256=f9db84a4a815 | ......                                                                   [100%]",
       "exit_code": 0,
-      "duration_ms": 1385,
-      "output_digest": "sha256:2b5792df8d14f4dd32aaa16e44af403fab1825f28016468adb13bf22ddbb700f"
+      "duration_ms": 1360,
+      "output_digest": "sha256:f9db84a4a815d1a406354c327d8ffe64a83ac4ac9912965927dc4c0df9abfc9e"
     },
     {
       "id": "S2",
@@ -31,10 +31,10 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_media_rag_store.py src/adapters/test_studio_media_enricher.py src/adapters/test_episode_orchestrator.py",
       "est_loc": 220,
       "status": "passed",
-      "evidence": "exit=0 duration=7299ms sha256=625217eeaae1 | .....................................                                    [100%]",
+      "evidence": "exit=0 duration=7373ms sha256=65f327c02c02 | ......................................                                   [100%]",
       "exit_code": 0,
-      "duration_ms": 7299,
-      "output_digest": "sha256:625217eeaae1b2e787843fb3ef29601cd15ac4b309cba581e39452e44095dd5f"
+      "duration_ms": 7373,
+      "output_digest": "sha256:65f327c02c02602028a2ac652be445b9775d09bbf3837c9165f1082654ebd580"
     },
     {
       "id": "S3",
@@ -44,9 +44,9 @@
       "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py",
       "est_loc": 190,
       "status": "passed",
-      "evidence": "exit=0 duration=5419ms sha256=53e43c96c690 | ........................................................................ [ 90%] | ........                                                                 [100%]",
+      "evidence": "exit=0 duration=5453ms sha256=53e43c96c690 | ........................................................................ [ 90%] | ........                                                                 [100%]",
       "exit_code": 0,
-      "duration_ms": 5419,
+      "duration_ms": 5453,
       "output_digest": "sha256:53e43c96c69097dcaaf642511fdbea0e63d82aa8529086d487eaf85059969a71"
     },
     {
@@ -57,9 +57,9 @@
       "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py src/adapters/test_studio_adapters.py src/adapters/test_episode_orchestrator.py",
       "est_loc": 250,
       "status": "passed",
-      "evidence": "exit=0 duration=10601ms sha256=19f8ade3ee13 | ........................................................................ [100%]",
+      "evidence": "exit=0 duration=10609ms sha256=19f8ade3ee13 | ........................................................................ [100%]",
       "exit_code": 0,
-      "duration_ms": 10601,
+      "duration_ms": 10609,
       "output_digest": "sha256:19f8ade3ee13d93657b6dd7b11043913ee74d3138451551332dff50f60c578cb"
     },
     {
@@ -70,10 +70,10 @@
       "verification_command": ".venv/bin/pytest -q",
       "est_loc": 90,
       "status": "passed",
-      "evidence": "exit=0 duration=25623ms sha256=986b4b77f4d9 | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=25699ms sha256=e912a44474ea | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "exit_code": 0,
-      "duration_ms": 25623,
-      "output_digest": "sha256:986b4b77f4d98495c2c98a2d30f0ca9dfbd6acc3e81959b127dace25ae33ed36"
+      "duration_ms": 25699,
+      "output_digest": "sha256:e912a44474ea226df6dabecf13cc1df177ccbb4f37c13bae25d60f22f3a94b5f"
     }
   ],
   "rubric": [
@@ -81,61 +81,61 @@
       "id": "R1",
       "criterion": "R1 \u2014 `MediaRagStore` enforces hard `palette_mood`/`modality`/`slot_mode`/`(w,h)` partitioning, `sha256` + strict 8-byte PNG/JPEG/WebP/MP4 magic bytes (corrupt/truncated/missing blob, `StudioError`, corrupt JSON, and size caps degrade cleanly to miss), symlink/traversal/collision (`b/1` vs `b_1`, `work_dir=None`) safety, `jaccard((), ())==0.0`, style-token exclusion, `min_similarity=0.55` & tie-break determinism, atomic `media_rag_audit.json` across native Remotion + native Manim + FFmpeg (`compose_video=False`), `--media-rag auto|on|off`, single batched catalog flush per `prepare_assets`, and shared episode cross-chapter reuse & `EpisodeManifest` totals \u2014 `.venv/bin/pytest -q src/adapters/test_media_rag_store.py src/adapters/test_studio_media_enricher.py src/adapters/test_episode_orchestrator.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=7240ms sha256=625217eeaae1 | .....................................                                    [100%]",
+      "evidence": "exit=0 duration=7403ms sha256=65f327c02c02 | ......................................                                   [100%]",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_media_rag_store.py src/adapters/test_studio_media_enricher.py src/adapters/test_episode_orchestrator.py",
       "exit_code": 0,
-      "duration_ms": 7240,
-      "output_digest": "sha256:625217eeaae1b2e787843fb3ef29601cd15ac4b309cba581e39452e44095dd5f"
+      "duration_ms": 7403,
+      "output_digest": "sha256:65f327c02c02602028a2ac652be445b9775d09bbf3837c9165f1082654ebd580"
     },
     {
       "id": "R2",
       "criterion": "R2 \u2014 `BeatMediaCue.media_mode` (`\"none\"|\"keyframe\"|\"broll_hero\"|None`, minimal `{\"media_mode\":\"none\"}`, blank prompt rejected when `media_mode!=\"none\"`, `kind=\"sfx\"` rejects visual `media_mode`, `tools.py` strips null); `plan_media_enrichment` suppresses `media_mode=\"none\"` (SFX intact), enforces `(kind, media_mode)` precedence, downgrades non-allowlisted `broll_hero` to `\"keyframe\"` with warning, enforces `<= 1` single & `<= 2` cross-chapter episode `broll_hero` cap (preserved across resume, `max_broll_hero=0` valid), and downgrades `broll_hero` to `\"keyframe\"` (`ken_burns=True`) when `enable_broll=False` \u2014 `.venv/bin/pytest -q src/studio/test_studio_core.py src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=5353ms sha256=53e43c96c690 | ........................................................................ [ 90%] | ........                                                                 [100%]",
+      "evidence": "exit=0 duration=5598ms sha256=53e43c96c690 | ........................................................................ [ 90%] | ........                                                                 [100%]",
       "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py src/adapters/test_studio_media_enricher.py src/adapters/agents/test_studio_agents.py",
       "exit_code": 0,
-      "duration_ms": 5353,
+      "duration_ms": 5598,
       "output_digest": "sha256:53e43c96c69097dcaaf642511fdbea0e63d82aa8529086d487eaf85059969a71"
     },
     {
       "id": "R3",
       "criterion": "R3 \u2014 `resolve_palette(None)` defaults to `EDITORIAL_LIGHT` preserving explicit `STUDIO_DARK`; `ManimRendererAdapter` validates `palette` fail-closed and writes `\"palette\"` to `scene_workspace.json` without changing `SAFE_SUBPROCESS_ENV_KEYS`; `load_workspace_palette` fails closed (`RenderError`) on invalid values; `load_scene_workspace`, `BeatStage`, `CameraStage`, `safe_text`, `architecture_dag` (`node_fill` & `edge_color`), `feature_cards`, `dim_and_reveal_tex`, `lucide_icon`, and `media.py` inherit active/default `EDITORIAL_LIGHT`; `manim_coder` & `episode_planner` prompts align \u2014 `.venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py src/adapters/test_studio_adapters.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=6662ms sha256=6648a2a9fb00 | ...................................................................      [100%]",
+      "evidence": "exit=0 duration=6659ms sha256=6648a2a9fb00 | ...................................................................      [100%]",
       "verification_command": ".venv/bin/pytest -q lucidia_manim_kit/test_manim_kit.py src/adapters/test_studio_adapters.py",
       "exit_code": 0,
-      "duration_ms": 6662,
+      "duration_ms": 6659,
       "output_digest": "sha256:6648a2a9fb00e794d148084096037a5f55fc6a658c4cd9c86f75534c3209144b"
     },
     {
       "id": "R4",
       "criterion": "R4 \u2014 Remotion kit passes strict TypeScript typecheck with zero errors \u2014 `npm --prefix lucidia_remotion_kit run typecheck`",
       "status": "passed",
-      "evidence": "exit=0 duration=2588ms sha256=e3b16cc533bf | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit",
+      "evidence": "exit=0 duration=2580ms sha256=e3b16cc533bf | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit",
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck",
       "exit_code": 0,
-      "duration_ms": 2588,
+      "duration_ms": 2580,
       "output_digest": "sha256:e3b16cc533bff87318feac7026217602db3668f5b6675a5ac57bba1ea52cc0f4"
     },
     {
       "id": "R5",
       "criterion": "R5 \u2014 Node SSR probe confirms `REMOTION_KIT_EXPORTS == 16`, `ts_files == 16`, zero banned tokens, `editorial_light` ghost slots (`opacity: 0.30`, `#94A3B8` dashed border, skeleton bars `0.82`/`0.58`), and `studio_dark` (`opacity: 0.24`) \u2014 `node lucidia_remotion_kit/scripts/verify_pr49_kit.mjs`",
       "status": "passed",
-      "evidence": "exit=0 duration=197ms sha256=a823f85020f8 | PR49_KIT_SSR_VERIFY_PASS | exports=16 | ts_files=16 | checks=15/15",
+      "evidence": "exit=0 duration=190ms sha256=a823f85020f8 | PR49_KIT_SSR_VERIFY_PASS | exports=16 | ts_files=16 | checks=15/15",
       "verification_command": "node lucidia_remotion_kit/scripts/verify_pr49_kit.mjs",
       "exit_code": 0,
-      "duration_ms": 197,
+      "duration_ms": 190,
       "output_digest": "sha256:a823f85020f8acc6b78d2ff5be90871dd64468e1d5466fde4429912eafe3845d"
     },
     {
       "id": "R6",
       "criterion": "R6 \u2014 Full offline hermetic test suite passes with zero regressions (`lucidia_tool.py <= 350`, `>= 5.0%` comments, new/modified `.py <= 700` LOC) \u2014 `.venv/bin/pytest -q`",
       "status": "passed",
-      "evidence": "exit=0 duration=25067ms sha256=986b4b77f4d9 | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=24948ms sha256=e912a44474ea | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "verification_command": ".venv/bin/pytest -q",
       "exit_code": 0,
-      "duration_ms": 25067,
-      "output_digest": "sha256:986b4b77f4d98495c2c98a2d30f0ca9dfbd6acc3e81959b127dace25ae33ed36"
+      "duration_ms": 24948,
+      "output_digest": "sha256:e912a44474ea226df6dabecf13cc1df177ccbb4f37c13bae25d60f22f3a94b5f"
     },
     {
       "id": "R7",
@@ -151,41 +151,41 @@
       "id": "R8",
       "criterion": "R7b \u2014 Ruff formatting check passes cleanly across the entire repository \u2014 `.venv/bin/ruff format --check .`",
       "status": "passed",
-      "evidence": "exit=0 duration=12ms sha256=a371ac41bd56 | 191 files already formatted",
+      "evidence": "exit=0 duration=11ms sha256=a371ac41bd56 | 191 files already formatted",
       "verification_command": ".venv/bin/ruff format --check .",
       "exit_code": 0,
-      "duration_ms": 12,
+      "duration_ms": 11,
       "output_digest": "sha256:a371ac41bd5613f775a9f0887e26d3ba36d892ff1d8088aa8a18c9abeb68d458"
     },
     {
       "id": "R9",
       "criterion": "R8 \u2014 Strict `mypy --strict` passes with zero errors across `src`, `lucidia_manim_kit`, and `lucidia_tool.py` \u2014 `.venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=596ms sha256=b0547c489a7a | Success: no issues found in 160 source files",
+      "evidence": "exit=0 duration=617ms sha256=b0547c489a7a | Success: no issues found in 160 source files",
       "verification_command": ".venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py",
       "exit_code": 0,
-      "duration_ms": 596,
+      "duration_ms": 617,
       "output_digest": "sha256:b0547c489a7a0c26a64a101253279a4d96d7eccb051090e329865373838f93cf"
     },
     {
       "id": "R10",
       "criterion": "R9 \u2014 Architecture check passes strictly (`suppressions <= 6`, zero errors) \u2014 `hb arch-check --strict .`",
       "status": "passed",
-      "evidence": "exit=0 duration=3035ms sha256=dd94cb8649e7 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2407 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
+      "evidence": "exit=0 duration=3026ms sha256=dd94cb8649e7 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2407 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1498 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
       "verification_command": "hb arch-check --strict .",
       "exit_code": 0,
-      "duration_ms": 3035,
+      "duration_ms": 3026,
       "output_digest": "sha256:dd94cb8649e7663d79aeabe3855cd484f2f283b4dd1b13618f78d767ec000794"
     },
     {
       "id": "R11",
       "criterion": "R10 \u2014 Living code wiki matches generated output (`hb wiki --check .`) \u2014 `hb wiki --check .`",
       "status": "passed",
-      "evidence": "exit=0 duration=1833ms sha256=acd440207195 | Wiki Check (docs/CODE_WIKI.md): PASS | up to date | displayed=873, indexed=2092",
+      "evidence": "exit=0 duration=1815ms sha256=61f9a3810ca8 | Wiki Check (docs/CODE_WIKI.md): PASS | up to date | displayed=873, indexed=2093",
       "verification_command": "hb wiki --check .",
       "exit_code": 0,
-      "duration_ms": 1833,
-      "output_digest": "sha256:acd4402071958e8aef0eb5c692bf7372fe09b189023b0856e9a993087ef716f0"
+      "duration_ms": 1815,
+      "output_digest": "sha256:61f9a3810ca8de4b9c1d9a64965c95620248018161a0b5c5715047b2c436e788"
     },
     {
       "id": "R12",
@@ -198,13 +198,13 @@
       "output_digest": "sha256:6ec8c2b32e040388a7af59ab51b8004b88e0b5fd7963a52c373ce3476afa949b"
     }
   ],
-  "last_verified_at": "2026-12-30T14:19:36Z",
+  "last_verified_at": "2026-12-30T14:25:38Z",
   "verification_summary": {
     "passed": true,
     "executed": 17,
     "passed_count": 17,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-30T14:19:36Z"
+    "verified_at": "2026-12-30T14:25:38Z"
   }
 }

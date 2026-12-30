@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import types
 from pathlib import Path
 
@@ -310,3 +311,79 @@ def test_media_rag_store_corrupt_inputs_tampered_blob_and_audit_receipt(tmp_path
     assert resolve_media_rag_flag(types.SimpleNamespace(media_rag="on")) == "on"
     with pytest.raises(StudioError, match="Unsupported --media-rag"):
         resolve_media_rag_flag(types.SimpleNamespace(media_rag="invalid"))
+
+
+# 6. ZTV audit ratchets: 6-tuple reuse update, mkstemp symlink safety, long beat_id & sim bounds.
+def test_media_rag_ztv_audit_ratchets(tmp_path: Path) -> None:
+    """Guard against 6-tuple catalog overwrite, temp-symlink clobber, long stems, & sim bounds."""
+    from src.adapters.media_rag_store import _atomic_write_rag_bytes, _safe_beat_stem
+
+    async def _run() -> None:
+        store = MediaRagStore(FakeArtifactStorePort())
+        img = tmp_path / "shared.png"
+        img.write_bytes(_VALID_PNG_A)
+        toks = extract_concept_tokens("Ironwood TPU interconnect")
+        # Finding #1: same bytes indexed as BOTH backdrop and pip_card must not clobber on hit.
+        await store.index_asset(
+            file_path=img,
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="backdrop",
+            width=1024,
+            height=576,
+            broll_preset_id=None,
+            concept_tokens=toks,
+            source_brief_id="b1",
+        )
+        await store.index_asset(
+            file_path=img,
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="pip_card",
+            width=768,
+            height=768,
+            broll_preset_id=None,
+            concept_tokens=toks,
+            source_brief_id="b1",
+        )
+        q_pip = MediaRagQuery(
+            palette_mood="editorial_light",
+            modality="keyframe",
+            slot_mode="pip_card",
+            width=768,
+            height=768,
+            concept_tokens=toks,
+            broll_preset_id=None,
+        )
+        out_p, match, _cp, dirty = await store.lookup_and_materialize(
+            q_pip, work_dir=tmp_path / "out", beat_id="b2_pip"
+        )
+        assert out_p is not None and match is not None and dirty is True
+        entries = await store.load_catalog()
+        by_slot = {e.slot_mode: e.reuse_count for e in entries}
+        assert by_slot == {"backdrop": 0, "pip_card": 1}
+
+        # Finding #4a: min_similarity outside (0.0, 1.0] raises ValueError fail-closed.
+        for bad_sim in (0.0, -0.5, 1.5, True, float("nan")):
+            with pytest.raises(ValueError, match="min_similarity"):
+                await store.lookup_and_materialize(
+                    q_pip, work_dir=tmp_path / "out", beat_id="b2", min_similarity=bad_sim
+                )
+
+    asyncio.run(_run())
+
+    # Finding #2: pre-planted predictable .tmp symlink cannot clobber in-workspace victim file.
+    ws = tmp_path / "symlink_ws"
+    ws.mkdir()
+    victim = ws / "victim.txt"
+    victim.write_bytes(b"PROTECTED")
+    decoy_tmp = ws / f".rag_hit_b1.png.{os.getpid()}.tmp"
+    decoy_tmp.symlink_to(victim)
+    dest = _atomic_write_rag_bytes(ws, "rag_hit_b1.png", _VALID_PNG_B)
+    assert dest.is_file()
+    assert victim.read_bytes() == b"PROTECTED"
+
+    # Finding #3: >64-char safe beat_ids never collide on silent truncation.
+    s1 = _safe_beat_stem("a" * 64)
+    s2 = _safe_beat_stem("a" * 64 + "_extra")
+    assert s1 != s2 and len(s1) <= 64 and len(s2) <= 64
