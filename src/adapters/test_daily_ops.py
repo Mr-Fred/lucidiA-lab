@@ -53,6 +53,7 @@ def test_nightly_stage_order_cli_parity_and_atomic_drive_mirror(tmp_path: Path) 
     lock_path = tmp_path / "nightly.lock"
     calls: list[list[str]] = []
 
+    # Capture exact argv vectors and emit a synthetic digest when digest runs.
     def _fake_runner(
         argv: Sequence[str], _cwd: Path, _timeout: float
     ) -> subprocess.CompletedProcess[str]:
@@ -128,6 +129,7 @@ def test_nightly_overlap_lock_skips_when_already_held(tmp_path: Path) -> None:
         calls.append(list(argv))
         return subprocess.CompletedProcess(list(argv), 0, "", "")
 
+    # Hold an exclusive flock from this test process before invoking run_nightly.
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -160,6 +162,7 @@ def test_nightly_triage_failure_stops_before_digest_and_scrubs_secrets(tmp_path:
     drive_root.mkdir()
     calls: list[str] = []
 
+    # Inject multiple secret token patterns into failing triage stderr.
     def _fail_triage(
         argv: Sequence[str], _cwd: Path, _timeout: float
     ) -> subprocess.CompletedProcess[str]:
@@ -189,6 +192,7 @@ def test_nightly_triage_failure_stops_before_digest_and_scrubs_secrets(tmp_path:
     assert calls == ["discover", "triage"]
 
     status = json.loads((drive_root / "inbox" / "nightly_status.json").read_text(encoding="utf-8"))
+    # Confirm failed stage telemetry and complete redaction of secret strings.
     assert status["status"] == "FAILED"
     assert status["failed_stage"] == "triage"
     assert status["discover_exit"] == 0
@@ -285,6 +289,7 @@ def _make_verified_brief(brief_id: str, *, locales: tuple[str, ...] = ("fr-FR",)
     from src.curation.synthesis_brief import build_synthesis_brief
     from src.curation.triage_scoring import TriageEvaluation, TriageScores
 
+    # Build a Gate-1-approved ContentItem with valid CC-BY attribution.
     item = ContentItem(
         item_id=f"item-{brief_id}",
         source_id="src-daily",
@@ -298,6 +303,7 @@ def _make_verified_brief(brief_id: str, *, locales: tuple[str, ...] = ("fr-FR",)
         discovered_at="2026-12-31T00:00:00Z",
         updated_at="2026-12-31T00:00:00Z",
     )
+    # Pair with a valid Stage-1 TriageEvaluation matching the item.
     ev = TriageEvaluation(
         eval_id=f"eval-{brief_id}",
         item_id=item.item_id,
@@ -340,6 +346,7 @@ def _write_manifest(
     """Write a schema-valid `batch_manifest.json` fixture to `drive_root`."""
     ckpt = drive_root / "batch_checkpoints"
     ckpt.mkdir(parents=True, exist_ok=True)
+    # Match strict BatchManifest schema_version 1.0 counts and job records.
     payload = {
         "schema_version": "1.0",
         "format_mode": "auto",
@@ -366,6 +373,7 @@ def test_archive_completed_briefs_sha_status_and_dry_run_guards(tmp_path: Path) 
     approved_dir = drive_root / "approved_briefs"
     approved_dir.mkdir(parents=True)
 
+    # Create four distinct briefs covering ok, failed, mismatched-SHA, and partial cases.
     b_ok = _make_verified_brief("brief-ok")
     b_fail = _make_verified_brief("brief-fail")
     b_sha = _make_verified_brief("brief-sha")
@@ -474,6 +482,7 @@ def test_promote_backlog_briefs_drip_dedupe_and_corrupt_skip(tmp_path: Path) -> 
     (backlog_dir / "05_second_valid.json").write_text(b_next2.model_dump_json(), encoding="utf-8")
 
     # 1 existing pending + target 2 -> promotes exactly 1 sorted valid brief (04_first_valid).
+    # Corrupt, tampered-SHA, and duplicate brief_ids must be skipped without error.
     promoted, pending = nightly.promote_backlog_briefs(drive_root, backlog_dir, 2)
     assert (promoted, pending) == (1, 2)
     assert (approved_dir / "04_first_valid.json").exists()
@@ -581,6 +590,7 @@ def test_daily_ops_runbook_templates_and_cli_parity() -> None:
         assert required in text, f"Runbook missing required snippet: {required!r}"
 
     # Validate approve flags shown in the runbook against lucidia_tool.build_parser().
+    # Ensures documentation commands never drift from CLI definitions.
     allowed_approve = _allowed_flags_by_subcommand()["approve"]
     for flag in ("--briefs-dir", "--locales", "--format", "--archetype"):
         assert flag in allowed_approve
@@ -632,6 +642,7 @@ def test_nightly_dry_run_smoke_end_to_end(tmp_path: Path) -> None:
     assert (drive_root / "approved_briefs" / "02_brief-fr-02.json").is_file()
 
     # Simulate completed Colab batch manifest and confirm --archive-completed moves both briefs.
+    # Confirms full Desktop -> Backlog -> Approved -> Completed lifecycle.
     _write_manifest(
         drive_root,
         [
