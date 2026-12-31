@@ -1703,3 +1703,119 @@ def test_pr53_cli_digest_and_approve_archetype_override(tmp_path: Path) -> None:
             "BOGUS",
         )
     assert exc_info.value.code == 2
+
+
+# Test PR #54 studio-batch dry-run CLI, crash-resume, Gate 2 pause, and Drive FUSE lock guard.
+def test_pr54_studio_batch_cli_dry_run_resume_and_lock_guard(tmp_path: Path) -> None:
+    """Verify `studio-batch` CLI routing, Gate 2 pause, crash-resume, and FUSE rejection."""
+    import json
+
+    from lucidia_tool import build_parser
+    from src.curation.content_models import ContentArchetype, VideoFormat
+    from src.curation.synthesis_brief import SynthesisBrief, compute_brief_sha256
+
+    # Verify --concurrency and --gpu-lock-path parse cleanly on studio-draft and studio-batch.
+    parsed_ep = build_parser().parse_args(
+        ["studio-draft", "b.json", "--mode", "episode", "--concurrency", "2"]
+    )
+    assert parsed_ep.concurrency == "2"
+
+    # Stage 1 SHORT_ONLY and 1 DUAL_FUNNEL checksum-verified brief JSON.
+    briefs_dir = tmp_path / "briefs"
+    briefs_dir.mkdir()
+    for fname, bid, fmt in (
+        ("01_short.json", "brief-cli-short", VideoFormat.SHORT_ONLY),
+        ("02_dual.json", "brief-cli-dual", VideoFormat.DUAL_FUNNEL),
+    ):
+        raw = {
+            "brief_id": bid,
+            "schema_version": "1.0",
+            "source_locale": "en-US",
+            "target_locales": ["en-US"],
+            "audience_profile_id": "francophone_africa_v1",
+            "primary_url": f"https://developers.googleblog.com/en/{bid}",
+            "clustered_source_urls": [],
+            "cc_by_attribution_lines": ["Source: Google Developers Blog (CC-BY-4.0)"],
+            "merged_source_markdown": f"# {bid}\n\nDeterministic CLI batch dry-run brief.",
+            "target_format": fmt.value,
+            "content_archetype": ContentArchetype.CONCEPT_EXPLAINER.value,
+            "learner_angles_by_locale": {"en-US": "Explain clearly."},
+            "preserved_tech_terms": ["TPU"],
+        }
+        raw["brief_sha256"] = compute_brief_sha256(raw)
+        (briefs_dir / fname).write_text(
+            SynthesisBrief.model_validate(raw).model_dump_json(indent=2), encoding="utf-8"
+        )
+
+    db = str(tmp_path / "batch.db")
+    out_dir = tmp_path / "out"
+    ckpt_dir = tmp_path / "ckpt"
+    lock_file = tmp_path / "gpu.lock"
+
+    # 1. Drive FUSE --gpu-lock-path fails closed with exit code 1.
+    assert (
+        _run_cli(
+            "studio-batch",
+            "--db",
+            db,
+            "--briefs-dir",
+            str(briefs_dir),
+            "--dry-run",
+            "--gpu-lock-path",
+            "/content/drive/MyDrive/illegal.lock",
+        )
+        == 1
+    )
+
+    # 2. Default (--auto-approve-gate2 omitted) pauses at Gate 2 with exit code 0.
+    assert (
+        _run_cli(
+            "studio-batch",
+            "--db",
+            db,
+            "--briefs-dir",
+            str(briefs_dir),
+            "--dry-run",
+            "--output-dir",
+            str(tmp_path / "out_pause"),
+            "--checkpoint-dir",
+            str(tmp_path / "ckpt_pause"),
+            "--gpu-lock-path",
+            str(lock_file),
+        )
+        == 0
+    )
+    pause_m = json.loads((tmp_path / "ckpt_pause" / "batch_manifest.json").read_text("utf-8"))
+    assert pause_m["awaiting_gate2_count"] == 2
+    assert all(j["session_id"] and j["interrupt_id"] for j in pause_m["jobs"])
+
+    # 3. --auto-approve-gate2 runs end-to-end; immediate re-run resumes both jobs cleanly.
+    batch_args = (
+        "studio-batch",
+        "--db",
+        db,
+        "--briefs-dir",
+        str(briefs_dir),
+        "--format",
+        "auto",
+        "--concurrency",
+        "auto",
+        "--auto-approve-gate2",
+        "--dry-run",
+        "--output-dir",
+        str(out_dir),
+        "--checkpoint-dir",
+        str(ckpt_dir),
+        "--gpu-lock-path",
+        str(lock_file),
+    )
+    assert _run_cli(*batch_args) == 0
+    first_m = json.loads((ckpt_dir / "batch_manifest.json").read_text("utf-8"))
+    assert first_m["approved_count"] == 2
+    assert first_m["skipped_resumed"] == 0
+    assert (ckpt_dir / "concurrency_audit.json").is_file()
+
+    assert _run_cli(*batch_args) == 0
+    second_m = json.loads((ckpt_dir / "batch_manifest.json").read_text("utf-8"))
+    assert second_m["approved_count"] == 2
+    assert second_m["skipped_resumed"] == 2

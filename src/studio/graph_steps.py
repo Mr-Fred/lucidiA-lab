@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 from src.curation import locale_policy
@@ -20,7 +19,6 @@ from src.studio import (
     exceptions,
     graph_artifacts,
     graph_hitl,
-    locale_pack,
     pixel_qa,
     static_guard,
 )
@@ -55,6 +53,7 @@ class StudioStageSteps:
         allow_soft_override: bool = False,
         promote_final: bool = False,
         artifact_store: studio_port.ArtifactStorePort | None = None,
+        max_llm_concurrency: int = 2,
     ) -> None:
         """Bind hexagonal ports and budget policy for Studio stage handlers.
 
@@ -77,6 +76,7 @@ class StudioStageSteps:
         self._renderer_port, self._vision_port = renderer_port, vision_port
         self._budget_guard, self._allow_soft_override = budget_guard, allow_soft_override
         self._promote_final, self._artifact_store = promote_final, artifact_store
+        self._max_llm_concurrency = graph_hitl.validate_llm_concurrency(max_llm_concurrency)
 
     def _ep(self, role: NodeRole, run: gs.StudioRunState, attempt: int = 1) -> ModelEndpointSpec:
         """Resolve role endpoint and enforce `StudioBudgetGuardPort` when non-local.
@@ -108,7 +108,6 @@ class StudioStageSteps:
         # Synthesize storyboard blueprint and localized packs, surfacing agent clarifications.
         notes = tuple(run.human_notes)
         ordered = gs.order_locales_french_first(run.brief.target_locales)
-        packs: dict[str, locale_pack.LocalizedScriptPack] = {}
         try:
             bp = await self._script_port.synthesize_blueprint(
                 run.brief,
@@ -117,12 +116,17 @@ class StudioStageSteps:
                 self._ep(NodeRole.BLUEPRINT_ARCHITECT, run),
                 human_notes=notes,
             )
-            for loc in ordered:
-                ep = self._ep(NodeRole.LOCALE_TRANSLATOR, run)
-                fp = locale_policy.resolve_locale_font_profile(loc)
-                packs[loc] = await self._script_port.localize_script(
-                    run.brief, bp, fp, ep, human_notes=notes
-                )
+            packs = await graph_hitl.localize_locales_bounded(
+                ordered,
+                self._max_llm_concurrency,
+                lambda loc: self._script_port.localize_script(
+                    run.brief,
+                    bp,
+                    locale_policy.resolve_locale_font_profile(loc),
+                    self._ep(NodeRole.LOCALE_TRANSLATOR, run),
+                    human_notes=notes,
+                ),
+            )
         except (exceptions.ClarificationRequestedError, exceptions.HumanEscalationError) as err:
             # Surface incomplete Stage A draft so hitl_clarify pauses before Gate 2.
             asks = err.questions if isinstance(err, exceptions.ClarificationRequestedError) else ()
@@ -130,12 +134,7 @@ class StudioStageSteps:
             run.unclear_items = list(asks) or [str(err)]
             return
         # Persist Gate 2 review sheets atomically in French-first order once Stage A succeeds.
-        paths: dict[str, str] = {}
-        notes_md = gs.render_review_notes(run.revision, run.human_notes)
-        reviews_dir = Path(run.reviews_dir)
-        for loc, pack in packs.items():
-            md = locale_pack.render_hitl_gate2_review_markdown(pack, bp) + notes_md
-            paths[loc] = str(gs.write_gate2_review_sheet(reviews_dir, run.brief.brief_id, loc, md))
+        paths = graph_artifacts.write_stage_a_review_sheets(run, bp, packs)
         # Clear stale Gate 2 decision and flag any missing localized beats or keys.
         run.blueprint, run.locale_packs, run.review_paths = bp, packs, paths
         run.gate2_decision = None

@@ -8,10 +8,12 @@ Google Drive mirroring so Colab disconnects resume cleanly from the next chapter
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import shutil
 import subprocess
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -28,7 +30,15 @@ from src.adapters.ffmpeg_postprod import (
     MicroSfxKind,
     VideoDeliveryConfig,
 )
+from src.adapters.gpu_resource_lock import (
+    GpuLockRecorder,
+    GpuResourceLock,
+    build_concurrency_audit,
+    resolve_concurrency,
+    write_concurrency_audit,
+)
 from src.adapters.sqlite_repository import SqliteRepository
+from src.curation.exceptions import BudgetExceededError
 from src.curation.synthesis_brief import SynthesisBrief
 from src.studio.episode_models import (
     ChapterArtifact,
@@ -221,6 +231,29 @@ def _persist_chapter_checkpoint(
     return staged
 
 
+# Single-threaded asyncio reserve/reconcile tracker capping cross-chapter broll_hero <= 2.
+class SharedEpisodeQuota:
+    """Track episode-wide `broll_hero` reservations safely across concurrent chapters."""
+
+    def __init__(self, *, max_broll_hero: int = 2, initial_used: int = 0) -> None:
+        """Initialize quota with hard cap and already-consumed count from resumed chapters."""
+        self._max = max(0, int(max_broll_hero))
+        self._used = max(0, int(initial_used))
+        self._reserved = 0
+
+    def reserve(self) -> int:
+        """Reserve at most 1 `broll_hero` slot synchronously before starting a chapter."""
+        if self._used + self._reserved < self._max:
+            self._reserved += 1
+            return 1
+        return 0
+
+    def reconcile(self, reserved: int, actual_used: int) -> None:
+        """Release `reserved` slots and commit `actual_used` slots on chapter finish/failure."""
+        self._reserved = max(0, self._reserved - max(0, int(reserved)))
+        self._used = min(self._max, self._used + max(0, int(actual_used)))
+
+
 # Resumable multi-chapter episode orchestrator layered cleanly above StudioGraphOrchestrator.
 class EpisodeOrchestrator:
     """Plan, checkpoint-render per chapter, and assemble a cohesive 3-5 min episode."""
@@ -231,12 +264,24 @@ class EpisodeOrchestrator:
         plan_episode: PlanEpisodeFn,
         render_chapter: RenderChapterFn,
         assemble_episode: AssembleEpisodeFn,
+        chapter_concurrency: int = 1,
+        gpu_lock: GpuResourceLock | None = None,
+        concurrency_mode: str = "1",
     ) -> None:
-        """Initialize the orchestrator with injectable planning, chapter, and assembly hooks."""
-        # Store injected async collaborators for planning, rendering, and assembly.
+        """Initialize the orchestrator with injectable hooks and bounded concurrency cap."""
+        if (
+            isinstance(chapter_concurrency, bool)
+            or not isinstance(chapter_concurrency, int)
+            or not (1 <= chapter_concurrency <= 2)
+        ):
+            raise ValueError(f"chapter_concurrency must be 1 or 2, got {chapter_concurrency!r}.")
+        # Store injected async collaborators and bounded concurrency configuration.
         self._plan_episode = plan_episode
         self._render_chapter = render_chapter
         self._assemble_episode = assemble_episode
+        self._chapter_concurrency = chapter_concurrency
+        self._gpu_lock = gpu_lock
+        self._concurrency_mode = concurrency_mode
 
     async def run(
         self,
@@ -283,17 +328,20 @@ class EpisodeOrchestrator:
             if drive_root is not None:
                 _copy_if_distinct(plan_path, drive_root / "episode_plan.json")
 
-        # 2. Render each unapproved chapter independently and checkpoint immediately.
+        # 2. Pre-hydrate all approved chapter checkpoints before launching pending chapters.
+        run_start_mono_ns = time.monotonic_ns()
+        run_start_s = time.monotonic()
         approved: list[ChapterArtifact] = []
+        pending_jobs: list[tuple[ChapterBrief, Path, Path | None]] = []
         for chapter in plan.chapters:
             slug = f"ch_{chapter.chapter_index:02d}"
             ch_dir = ckpt_root / "chapters" / slug
             drive_ch_dir = (drive_root / "chapters" / slug) if drive_root is not None else None
-
-            # Check local checkpoint first, then hydrate from Drive after VM restarts.
             existing = _load_approved_chapter_checkpoint(ch_dir)
             if existing is None and drive_ch_dir is not None:
-                existing = _hydrate_chapter_from_drive(ch_dir, drive_ch_dir)
+                existing = await asyncio.to_thread(
+                    _hydrate_chapter_from_drive, ch_dir, drive_ch_dir
+                )
             if existing is not None:
                 _logger.info(
                     "Resuming episode %s: skipping already-approved Chapter %d (%s).",
@@ -302,38 +350,111 @@ class EpisodeOrchestrator:
                     chapter.chapter_id,
                 )
                 approved.append(existing)
-                continue
+            else:
+                pending_jobs.append((chapter, ch_dir, drive_ch_dir))
 
-            _logger.info(
-                "Rendering episode %s Chapter %d/%d (%s, target=%.0fs).",
-                plan.episode_id,
-                chapter.chapter_index,
-                len(plan.chapters),
-                chapter.chapter_id,
-                chapter.target_duration_seconds,
+        # Run unapproved chapters under bounded semaphore; persist each passing sibling cleanly.
+        sem = asyncio.Semaphore(self._chapter_concurrency)
+        active_workers = 0
+        peak_active_workers = 0
+        sum_worker_wall_s = 0.0
+        stop_scheduling = False
+
+        async def _run_chapter_job(
+            chapter: ChapterBrief, ch_dir: Path, drive_ch_dir: Path | None
+        ) -> ChapterArtifact | None:
+            nonlocal active_workers, peak_active_workers, sum_worker_wall_s, stop_scheduling
+            async with sem:
+                # Skip unstarted chapters after an earlier failure (in-flight sibling finishes).
+                if stop_scheduling:
+                    return None
+                active_workers += 1
+                peak_active_workers = max(peak_active_workers, active_workers)
+                t0 = time.monotonic()
+                try:
+                    _logger.info(
+                        "Rendering episode %s Chapter %d/%d (%s, target=%.0fs).",
+                        plan.episode_id,
+                        chapter.chapter_index,
+                        len(plan.chapters),
+                        chapter.chapter_id,
+                        chapter.target_duration_seconds,
+                    )
+                    artifact = await self._render_chapter(source_brief, plan, chapter, ch_dir)
+                    if not artifact.gate_a_passed or artifact.gate_b_verdict != "APPROVE":
+                        raise StudioError(
+                            f"Chapter {chapter.chapter_index} ({chapter.chapter_id}) failed QA "
+                            f"(gate_a={artifact.gate_a_passed}, gate_b={artifact.gate_b_verdict})."
+                        )
+                    return await asyncio.to_thread(
+                        _persist_chapter_checkpoint, artifact, ch_dir, drive_ch_dir
+                    )
+                except BaseException:
+                    stop_scheduling = True
+                    raise
+                finally:
+                    sum_worker_wall_s += max(0.0, time.monotonic() - t0)
+                    active_workers -= 1
+
+        if pending_jobs:
+            raw_results = await asyncio.gather(
+                *[_run_chapter_job(ch, cd, dd) for ch, cd, dd in pending_jobs],
+                return_exceptions=True,
             )
-            artifact = await self._render_chapter(source_brief, plan, chapter, ch_dir)
-            if not artifact.gate_a_passed or artifact.gate_b_verdict != "APPROVE":
-                raise StudioError(
-                    f"Chapter {chapter.chapter_index} ({chapter.chapter_id}) failed QA "
-                    f"(gate_a={artifact.gate_a_passed}, gate_b={artifact.gate_b_verdict})."
-                )
-            staged = _persist_chapter_checkpoint(artifact, ch_dir, drive_ch_dir)
-            approved.append(staged)
+            errors: list[BaseException] = []
+            for res in raw_results:
+                if isinstance(res, BaseException):
+                    errors.append(res)
+                elif res is not None:
+                    approved.append(res)
+            if errors:
+                for exc in errors:
+                    if isinstance(exc, BudgetExceededError):
+                        raise exc
+                raise errors[0]
+
+        # Sort strictly by chapter_index so xfade, SRT offsets, and manifests stay deterministic.
+        approved.sort(key=lambda a: a.chapter_index)
 
         # 3. Assemble all approved chapters with xfade, single continuous BGM, and loudnorm.
         manifest = await self._assemble_episode(plan, approved, out_root)
         manifest_json = manifest.model_dump_json(indent=2)
         atomic_write_text(out_root / "episode_manifest.json", out_root, manifest_json)
         atomic_write_text(ckpt_root / "episode_manifest.json", ckpt_root, manifest_json)
-        # Mirror final mastered MP4, continuous SRT, and manifest to persistent Drive.
+        audit = build_concurrency_audit(
+            concurrency_mode=self._concurrency_mode,
+            max_workers=self._chapter_concurrency,
+            gpu_lock=self._gpu_lock,
+            since_mono_ns=run_start_mono_ns,
+            peak_active_workers=peak_active_workers,
+            sum_worker_wall_seconds=sum_worker_wall_s,
+            total_wall_seconds=max(0.0, time.monotonic() - run_start_s),
+        )
+        write_concurrency_audit(out_root / "concurrency_audit.json", audit)
+        write_concurrency_audit(ckpt_root / "concurrency_audit.json", audit)
+        # Mirror final mastered MP4, continuous SRT, manifest, and audit to persistent Drive.
         if drive_root is not None:
             final_drive = drive_root / "final"
             final_drive.mkdir(parents=True, exist_ok=True)
-            _copy_if_distinct(Path(manifest.final_mp4_path), final_drive / f"{plan.episode_id}.mp4")
-            _copy_if_distinct(Path(manifest.subtitle_path), final_drive / f"{plan.episode_id}.srt")
-            _copy_if_distinct(
-                out_root / "episode_manifest.json", final_drive / "episode_manifest.json"
+            await asyncio.to_thread(
+                _copy_if_distinct,
+                Path(manifest.final_mp4_path),
+                final_drive / f"{plan.episode_id}.mp4",
+            )
+            await asyncio.to_thread(
+                _copy_if_distinct,
+                Path(manifest.subtitle_path),
+                final_drive / f"{plan.episode_id}.srt",
+            )
+            await asyncio.to_thread(
+                _copy_if_distinct,
+                out_root / "episode_manifest.json",
+                final_drive / "episode_manifest.json",
+            )
+            await asyncio.to_thread(
+                _copy_if_distinct,
+                out_root / "concurrency_audit.json",
+                final_drive / "concurrency_audit.json",
             )
         return manifest
 
@@ -382,7 +503,13 @@ def _build_dry_run_episode_plan(brief: SynthesisBrief, config: EpisodeConfig) ->
 
 
 # CLI entrypoint for `lucidia_tool.py studio-draft --mode episode --target-minutes N`.
-async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -> EpisodeManifest:
+async def run_studio_episode(
+    args: argparse.Namespace,
+    repo: SqliteRepository,
+    *,
+    gpu_lock: GpuResourceLock | None = None,
+    emit_stdout: bool = True,
+) -> EpisodeManifest:
     """Run a resumable multi-chapter episode from CLI `studio-draft --mode episode`.
 
     Args:
@@ -402,6 +529,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         _open_session_service,
         _resolve_aspect_profile,
         check_agy_cli_preflight,
+        resolve_studio_gpu_lock,
         resolve_studio_profile,
         resolve_visual_style,
     )
@@ -438,7 +566,12 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
     ckpt_dir = Path(raw_ckpt).resolve() if raw_ckpt else (out_dir / "episode_checkpoint")
     raw_drive = getattr(args, "drive_checkpoint_dir", None)
     drive_dir = Path(raw_drive).resolve() if raw_drive else None
-    chat_transport: DefaultStudioChatTransport | None = _make_chat_transport(args)
+    conc_mode = str(getattr(args, "concurrency", "auto") or "auto").strip().lower()
+    chapter_concurrency = resolve_concurrency(conc_mode, dry_run=bool(args.dry_run_studio))
+    active_gpu_lock = gpu_lock or resolve_studio_gpu_lock(args, recorder=GpuLockRecorder())
+    chat_transport: DefaultStudioChatTransport | None = _make_chat_transport(
+        args, gpu_lock=active_gpu_lock
+    )
     # Share ONE ArtifactStorePort across all chapters so Track C Media RAG reuses assets.
     if args.dry_run_studio:
         from src.adapters.fakes.fake_studio_ports import FakeArtifactStorePort
@@ -467,6 +600,18 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
             if chat_transport is not None:
                 await chat_transport.flush_active_ollama_model()
 
+    # Seed broll_hero quota from local + Drive chapter checkpoints (survives VM restarts).
+    seen_ch: dict[str, int] = {}
+    for root_dir in (ckpt_dir, drive_dir):
+        ch_root = (root_dir / "chapters") if root_dir is not None else None
+        if ch_root is not None and ch_root.is_dir():
+            for ch_sub in sorted(ch_root.iterdir()):
+                if ch_sub.name not in seen_ch:
+                    prev_ckpt = _load_approved_chapter_checkpoint(ch_sub)
+                    if prev_ckpt is not None:
+                        seen_ch[ch_sub.name] = int(prev_ckpt.broll_hero_count)
+    quota = SharedEpisodeQuota(max_broll_hero=2, initial_used=sum(seen_ch.values()))
+
     # Chapter hook executes unchanged StudioGraphOrchestrator with skip_final_master=True.
     async def _render_chapter_fn(
         src_brief: SynthesisBrief,
@@ -479,17 +624,10 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         ep_progress_range = compute_episode_progress_range(plan, chapter)
         ch_work = ch_dir / "work"
         ch_work.mkdir(parents=True, exist_ok=True)
-        # Compute remaining episode broll_hero budget (<= 2 total) across checkpoints & restarts.
-        prior_broll = 0
-        for prev_idx in range(1, chapter.chapter_index):
-            prev_ckpt = _load_approved_chapter_checkpoint(
-                ckpt_dir / "chapters" / f"ch_{prev_idx:02d}"
-            )
-            if prev_ckpt is not None:
-                prior_broll += int(prev_ckpt.broll_hero_count)
-        chapter_args = argparse.Namespace(
-            **vars(args), _remaining_broll_hero=max(0, 2 - prior_broll)
-        )
+        # Reserve cross-chapter broll_hero slot atomically via SharedEpisodeQuota (<= 2 total).
+        reserved_broll = quota.reserve()
+        quota_reconciled = False
+        chapter_args = argparse.Namespace(**{**vars(args), "_remaining_broll_hero": reserved_broll})
         # Keep ADK SQLite session DB strictly on local disk inside chapter work dir.
         svc = _open_session_service(ch_work / "adk_sessions.db")
         draft_orch: Any = None
@@ -505,6 +643,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 enable_default_soundscape=False,
                 skip_final_master=True,
                 episode_progress_range=ep_progress_range,
+                gpu_lock=active_gpu_lock,
             )
             draft = await draft_orch.start(
                 brief=ch_brief,
@@ -530,21 +669,26 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
                 enable_default_soundscape=False,
                 skip_final_master=True,
                 episode_progress_range=ep_progress_range,
+                gpu_lock=active_gpu_lock,
             )
             render = await resume_orch.resume(
                 session_id=draft.session_id,
                 interrupt_id=draft.pending_interrupt.interrupt_id,
                 response={"decision": "approve", "human_notes": ""},
             )
+        except BaseException:
+            quota.reconcile(reserved_broll, 0)
+            quota_reconciled = True
+            raise
         finally:
             await _close_orchestrator_resources(draft_orch)
             await _close_orchestrator_resources(resume_orch)
-            if chat_transport is not None:
-                await chat_transport.flush_active_ollama_model()
 
         locale = plan.style_sheet.locale
         loc_res = render.locale_results.get(locale)
         if render.status.value != "COMPLETED" or loc_res is None or loc_res.status != "APPROVED":
+            if not quota_reconciled:
+                quota.reconcile(reserved_broll, 0)
             raise StudioError(
                 f"Chapter {chapter.chapter_index} ({chapter.chapter_id}) failed render: "
                 f"status={render.status.value}"
@@ -554,6 +698,7 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         ch_rag_hits = int(getattr(last_enr, "media_rag_hits", 0)) if last_enr is not None else 0
         ch_rag_misses = int(getattr(last_enr, "media_rag_misses", 0)) if last_enr is not None else 0
         ch_broll_used = len(getattr(last_enr, "video_results", ())) if last_enr is not None else 0
+        quota.reconcile(reserved_broll, ch_broll_used)
         if args.dry_run_studio:
             # Materialize placeholder non-empty dry-run files for hermetic CLI testing.
             v_p = atomic_write_text(ch_work / "dry.mp4", ch_work, "dry-mp4")
@@ -649,23 +794,40 @@ async def run_studio_episode(args: argparse.Namespace, repo: SqliteRepository) -
         plan_episode=_plan_fn,
         render_chapter=_render_chapter_fn,
         assemble_episode=_assemble_fn,
+        chapter_concurrency=chapter_concurrency,
+        gpu_lock=active_gpu_lock,
+        concurrency_mode=conc_mode,
     )
-    manifest = await orchestrator.run(
-        source_brief=brief,
-        config=config,
-        output_dir=out_dir,
-        checkpoint_dir=ckpt_dir,
-        drive_checkpoint_dir=drive_dir,
-    )
+    try:
+        manifest = await orchestrator.run(
+            source_brief=brief,
+            config=config,
+            output_dir=out_dir,
+            checkpoint_dir=ckpt_dir,
+            drive_checkpoint_dir=drive_dir,
+        )
+    finally:
+        # Flush active Ollama model once at episode end without masking primary failures.
+        if chat_transport is not None:
+            try:
+                await chat_transport.flush_active_ollama_model()
+            except StudioError as err:
+                _logger.warning("Ignoring Ollama flush error during episode cleanup: %s", err)
     _logger.info(
         "Episode %s complete: media_rag_hits=%d media_rag_misses=%d",
         manifest.episode_id,
         manifest.media_rag_hits,
         manifest.media_rag_misses,
     )
-    print(json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False))
+    if emit_stdout:
+        print(json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False))
     return manifest
 
 
 # Explicit alphabetically sorted exports required by Ruff RUF022.
-__all__ = ["EpisodeOrchestrator", "compute_episode_progress_range", "run_studio_episode"]
+__all__ = [
+    "EpisodeOrchestrator",
+    "SharedEpisodeQuota",
+    "compute_episode_progress_range",
+    "run_studio_episode",
+]

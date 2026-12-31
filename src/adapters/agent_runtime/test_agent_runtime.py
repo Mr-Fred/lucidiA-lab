@@ -2034,3 +2034,180 @@ def test_pr48_agy_cli_image_staging_cleanup_timeout_and_ollama_fallback(
         _decode_agy_response(
             {"error": "quota exhausted"}, has_tools=False, json_mode=False, has_schema=False
         )
+
+
+# PR #54 Slice 2: DefaultStudioChatTransport model switch + flush zero self-deadlock under gpu_lock.
+def test_pr54_default_chat_transport_ollama_gpu_lock_switch_and_flush(tmp_path: Path) -> None:
+    """Verify Ollama model switch and `flush_active_ollama_model()` never self-deadlock."""
+    import httpx
+
+    from src.adapters.agent_runtime.transport import ChatMessage, DefaultStudioChatTransport
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    calls: list[tuple[str, str]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append((req.url.path, str(body.get("model", ""))))
+        if req.url.path.endswith("/api/generate"):
+            return httpx.Response(200, json={"done": True})
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "ok"}, "done": True},
+        )
+
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "ollama_rt.lock", poll_interval_s=0.005, recorder=rec)
+    transport = DefaultStudioChatTransport(
+        ollama_http_transport=httpx.MockTransport(_handler),
+        gpu_lock=lock,
+    )
+    ep_a = ModelEndpointSpec(
+        provider="ollama",
+        model_name="gemma4:26b",
+        tier=ModelTier.LITE_FAST,
+        zero_cost_local=True,
+        base_url="http://127.0.0.1:11434",
+    )
+    ep_b = ep_a.model_copy(update={"model_name": "qwen3-vl:8b-instruct"})
+
+    async def _run() -> None:
+        await transport.chat(endpoint=ep_a, messages=(ChatMessage(role="user", content="hi"),))
+        # Model switch calls internal _unload_ollama_model_unlocked while holding gpu_lock.
+        await transport.chat(endpoint=ep_b, messages=(ChatMessage(role="user", content="check"),))
+        await transport.flush_active_ollama_model()
+
+    asyncio.run(_run())
+    assert calls == [
+        ("/api/chat", "gemma4:26b"),
+        ("/api/generate", "gemma4:26b"),
+        ("/api/chat", "qwen3-vl:8b-instruct"),
+        ("/api/generate", "qwen3-vl:8b-instruct"),
+    ]
+    assert [ev.holder for ev in rec.events] == ["ollama_llm", "ollama_llm", "ollama_llm"]
+
+
+# Verify call_agy_cli_chat retries a single transient rc=3 print timeout and succeeds.
+def test_pr54_agy_cli_retries_transient_rc3_print_timeout(tmp_path: Path) -> None:
+    """Confirm transient `agy` exit code 3 print timeout retries once cleanly."""
+    from src.adapters.agent_runtime._agy_cli_chat import call_agy_cli_chat
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    ep = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name="gemini-4-carbon-medium",
+        tier=ModelTier.FRONTIER_FLASH,
+        zero_cost_local=True,
+        timeout_seconds=120.0,
+    )
+    calls = 0
+
+    class _RcProc:
+        def __init__(self, rc: int, out: bytes, err: bytes) -> None:
+            self.returncode = rc
+            self._out = out
+            self._err = err
+            self.pid = 99999
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._out, self._err
+
+    async def _flaky_exec(*args: Any, **kwargs: Any) -> _RcProc:
+        nonlocal calls
+        del args, kwargs
+        calls += 1
+        if calls == 1:
+            return _RcProc(3, b"", b"print timeout after 2m0s")
+        return _RcProc(
+            0, json.dumps({"status": "SUCCESS", "response": '{"ok":true}'}).encode(), b""
+        )
+
+    resp = asyncio.run(
+        call_agy_cli_chat(
+            endpoint=ep,
+            messages=(ChatMessage(role="user", content="plan"),),
+            json_mode=True,
+            agy_bin=str(fake_bin),
+            subprocess_exec=_flaky_exec,
+        )
+    )
+    assert calls == 2
+    assert resp.text == '{"ok":true}'
+
+
+# Verify serialize_cli=True prevents overlapping live agy subprocesses on the same loop.
+def test_pr54_agy_cli_serialize_cli_prevents_concurrent_overlap(tmp_path: Path) -> None:
+    """Confirm two concurrent `call_agy_cli_chat(serialize_cli=True)` calls serialize."""
+    from src.adapters.agent_runtime._agy_cli_chat import call_agy_cli_chat
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    ep = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name="gemini-4-carbon-medium",
+        tier=ModelTier.FRONTIER_FLASH,
+        zero_cost_local=True,
+        timeout_seconds=120.0,
+    )
+    active, peak = 0, 0
+
+    class _SlowProc:
+        def __init__(self) -> None:
+            self.returncode = 0
+            self.pid = 99998
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.04)
+                return json.dumps({"status": "SUCCESS", "response": '{"ok":1}'}).encode(), b""
+            finally:
+                active -= 1
+
+    async def _slow_exec(*args: Any, **kwargs: Any) -> _SlowProc:
+        del args, kwargs
+        return _SlowProc()
+
+    async def _run_pair() -> None:
+        await asyncio.gather(
+            call_agy_cli_chat(
+                endpoint=ep,
+                messages=(ChatMessage(role="user", content="a"),),
+                json_mode=True,
+                agy_bin=str(fake_bin),
+                subprocess_exec=_slow_exec,
+                serialize_cli=True,
+            ),
+            call_agy_cli_chat(
+                endpoint=ep,
+                messages=(ChatMessage(role="user", content="b"),),
+                json_mode=True,
+                agy_bin=str(fake_bin),
+                subprocess_exec=_slow_exec,
+                serialize_cli=True,
+            ),
+        )
+
+    asyncio.run(_run_pair())
+    assert peak == 1
+
+
+# Verify flush_active_ollama_model skips GPU lock when no Ollama model was ever loaded.
+def test_pr54_flush_active_ollama_model_skips_gpu_lock_when_idle(tmp_path: Path) -> None:
+    """Confirm pure agy runs with `_last_ollama_target is None` never acquire `gpu_lock`."""
+    from src.adapters.agent_runtime.transport import DefaultStudioChatTransport
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "idle.lock", recorder=rec)
+    transport = DefaultStudioChatTransport(gpu_lock=lock)
+    asyncio.run(transport.flush_active_ollama_model())
+    assert len(rec.events) == 0

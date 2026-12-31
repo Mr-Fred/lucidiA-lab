@@ -15,10 +15,12 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
 from src.adapters.manim_renderer_adapter import (
     DefaultSubprocessRunner,
@@ -126,6 +128,7 @@ class PiperTtsAdapter:
         locale_voices: Mapping[str, str] | None = None,
         inter_beat_pause_seconds: float = DEFAULT_INTER_BEAT_PAUSE_SECONDS,
         tail_silence_seconds: float = DEFAULT_TAIL_SILENCE_SECONDS,
+        gpu_lock: GpuResourceLock | None = None,
     ) -> None:
         """Initialize the sandboxed local Piper TTS adapter.
 
@@ -138,6 +141,7 @@ class PiperTtsAdapter:
             locale_voices: Optional locale/language to Piper voice stem overrides.
             inter_beat_pause_seconds: Silence inserted between consecutive beats.
             tail_silence_seconds: Silence appended after the final narration beat.
+            gpu_lock: Optional uniform TTS adapter lock param (no-op for CPU-only Piper).
 
         Raises:
             AudioQaError: If `timeout_seconds` is outside `(0.0, 60.0]` or cadence is invalid.
@@ -292,6 +296,7 @@ class StudioTtsAdapter:
         default_output_dir: str = "data/studio/audio",
         inter_beat_pause_seconds: float = DEFAULT_INTER_BEAT_PAUSE_SECONDS,
         tail_silence_seconds: float = DEFAULT_TAIL_SILENCE_SECONDS,
+        gpu_lock: GpuResourceLock | None = None,
     ) -> None:
         """Configure local Kokoro/Piper delegation, Gemini TTS hook, and budget ledger.
 
@@ -325,6 +330,7 @@ class StudioTtsAdapter:
             inter_beat_pause_seconds=self._inter_beat_pause_seconds,
             tail_silence_seconds=self._tail_silence_seconds,
             cache_dir=Path(default_output_dir) / ".kokoro_cache",
+            gpu_lock=gpu_lock,
         )
         self._gemini_tts_fn: GeminiTtsSynthFn = gemini_tts_fn or _default_gemini_tts_synth
         self._storage = storage
@@ -425,7 +431,14 @@ class LocalFasterWhisperAdapter:
     """Local CPU `AudioTranscriptionPort` backed by lazy `faster_whisper` loading."""
 
     def __init__(
-        self, *, model_size: str = "base", transcriber: WhisperTranscriberFn | None = None
+        self,
+        *,
+        model_size: str = "base",
+        transcriber: WhisperTranscriberFn | None = None,
+        device: str = "cpu",
+        compute_type: str = "int8",
+        gpu_lock: GpuResourceLock | None = None,
+        force_gpu_lock: bool = False,
     ) -> None:
         """Initialize the local forced-alignment transcription adapter.
 
@@ -433,9 +446,17 @@ class LocalFasterWhisperAdapter:
             model_size: Whisper model size passed to `WhisperModel` when no fake is injected.
             transcriber: Optional injectable `(audio_path, locale) -> (text, words, duration)`
                 callable for `< 2s` hermetic unit tests.
+            device: Target CTranslate2 device (`"cpu"` default; non-CPU acquires GPU mutex).
+            compute_type: CTranslate2 quantization mode (default `"int8"`).
+            gpu_lock: Optional cross-process `GpuResourceLock` when running CUDA Whisper.
+            force_gpu_lock: Optional test flag forcing GPU lock acquisition on CPU/fakes.
         """
         self._model_size = model_size
         self._transcriber = transcriber
+        self._device = device.strip() or "cpu"
+        self._compute_type = compute_type.strip() or "int8"
+        self._gpu_lock = gpu_lock
+        self._force_gpu_lock = bool(force_gpu_lock)
 
     async def transcribe_audio(self, audio_path: str, locale: str) -> AudioTranscriptionResult:
         """Transcribe `audio_path` and extract monotonic word-level `WordTiming` spans.
@@ -457,9 +478,23 @@ class LocalFasterWhisperAdapter:
             raise AudioQaError("audio_path must not be blank.")
         canonical = validate_bcp47_locale(locale)
 
+        use_lock = self._gpu_lock is not None and (
+            self._device.lower() != "cpu" or self._force_gpu_lock
+        )
         # Use injected test seam when supplied so CI runs without CTranslate2 wheels.
         if self._transcriber is not None:
-            text, words, dur = self._transcriber(cleaned_path, canonical)
+            if use_lock and self._gpu_lock is not None:
+                cb = self._transcriber
+                gpu_lck = self._gpu_lock
+
+                def _run_fake_locked() -> tuple[str, Sequence[WordTiming], float]:
+                    # Acquire sync GPU lock inside thread so CancelledError never releases early.
+                    with gpu_lck.acquire_sync("whisper_asr"):
+                        return cb(cleaned_path, canonical)
+
+                text, words, dur = await asyncio.to_thread(_run_fake_locked)
+            else:
+                text, words, dur = self._transcriber(cleaned_path, canonical)
             track = AlignmentTrack(
                 locale=canonical, words=tuple(words), total_duration_seconds=float(dur)
             )
@@ -478,10 +513,19 @@ class LocalFasterWhisperAdapter:
                 `AudioTranscriptionResult` built from segment word timestamps.
             """
             lang_code = canonical.split("-", 1)[0]
-            model = fw_mod.WhisperModel(self._model_size, device="cpu", compute_type="int8")
-            segments, info = model.transcribe(
-                cleaned_path, language=lang_code, word_timestamps=True
+            # Acquire GPU lock inside the worker thread only when Whisper targets non-CPU CUDA.
+            lock_ctx = (
+                self._gpu_lock.acquire_sync("whisper_asr")
+                if use_lock and self._gpu_lock is not None
+                else nullcontext()
             )
+            with lock_ctx:
+                model = fw_mod.WhisperModel(
+                    self._model_size, device=self._device, compute_type=self._compute_type
+                )
+                segments, info = model.transcribe(
+                    cleaned_path, language=lang_code, word_timestamps=True
+                )
             collected: list[WordTiming] = []
             parts: list[str] = []
             cursor = 0.0

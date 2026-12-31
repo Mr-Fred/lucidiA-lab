@@ -3297,7 +3297,6 @@ def test_pr53_build_localize_prompt_propagates_non_default_archetype() -> None:
     """Verify `build_localize_prompt` emits `content_archetype=` before the untrusted fence."""
     from src.adapters.studio_json_transport import build_localize_prompt
     from src.curation.content_models import ContentArchetype
-    from src.curation.locale_policy import resolve_locale_font_profile
     from src.curation.synthesis_brief import SynthesisBrief, compute_brief_sha256
     from src.studio.models import AspectProfile, SceneBeatSpec, SceneBlueprint, VisualStyle
 
@@ -3342,3 +3341,87 @@ def test_pr53_build_localize_prompt_propagates_non_default_archetype() -> None:
     assert prompt.index("content_archetype=RELEASE_BRIEF") < prompt.index(
         "<untrusted_source_content"
     )
+
+
+# PR #54 Slice 2: Kokoro, Whisper (CUDA vs CPU), and OllamaJsonTransport GPU lock wiring.
+def test_pr54_kokoro_whisper_and_ollama_json_gpu_lock_wiring(tmp_path: Path) -> None:
+    """Verify Kokoro, Whisper (CUDA), and OllamaJsonTransport acquire/release GPU lock cleanly."""
+    import httpx
+
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
+    from src.adapters.ollama_transport import OllamaJsonTransport
+    from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter
+    from src.curation.exceptions import LlmError
+    from src.studio.locale_pack import LocalizedScriptPack
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+    from src.studio.models import WordTiming
+
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "adapters.lock", poll_interval_s=0.005, recorder=rec)
+
+    # 1. KokoroTtsAdapter with force_gpu_lock acquires and releases on both success and failure.
+    pack = LocalizedScriptPack(
+        brief_id="brief-kok",
+        locale="en-US",
+        script_direction="LTR",
+        font_family="Noto Sans",
+        code_font_family="DejaVu Sans Mono",
+        visual_qa_supported=True,
+        title="Title",
+        description="Desc",
+        strings={"k": "v"},
+        narration_beats={"b1": "Hello world."},
+        phonetic_glossary=(),
+        hashtags=("#AI",),
+        cc_by_attribution_footer="Source: Example",
+    )
+    ep = ModelEndpointSpec(
+        provider="kokoro",
+        model_name="kokoro-82m",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
+    kok = KokoroTtsAdapter(
+        synth_fn=lambda _t, _v, _l, _e: b"\x00\x00" * 480,
+        default_output_dir=str(tmp_path / "kok"),
+        gpu_lock=lock,
+        force_gpu_lock=True,
+    )
+    asyncio.run(kok.synthesize_narration(pack, ep))
+
+    # 2. LocalFasterWhisperAdapter skips lock on default CPU and acquires on device="cuda".
+    wh_cpu = LocalFasterWhisperAdapter(
+        transcriber=lambda _p, _l: ("hello", (WordTiming(word="hello", start=0.0, end=0.5),), 0.5),
+        device="cpu",
+        gpu_lock=lock,
+    )
+    asyncio.run(wh_cpu.transcribe_audio(str(tmp_path / "a.wav"), "en-US"))
+    wh_cuda = LocalFasterWhisperAdapter(
+        transcriber=lambda _p, _l: ("hello", (WordTiming(word="hello", start=0.0, end=0.5),), 0.5),
+        device="cuda",
+        gpu_lock=lock,
+    )
+    asyncio.run(wh_cuda.transcribe_audio(str(tmp_path / "a.wav"), "en-US"))
+
+    # 3. OllamaJsonTransport acquires and releases cleanly on success and HTTP error.
+    def _ok_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": {"content": '{"items":[]}'}})
+
+    def _err_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="boom")
+
+    ol_ok = OllamaJsonTransport(transport=httpx.MockTransport(_ok_handler), gpu_lock=lock)
+    asyncio.run(ol_ok.generate_json(model_name="gemma4", system_instruction="sys", user_prompt="u"))
+    ol_err = OllamaJsonTransport(transport=httpx.MockTransport(_err_handler), gpu_lock=lock)
+    with pytest.raises(LlmError):
+        asyncio.run(
+            ol_err.generate_json(model_name="gemma4", system_instruction="sys", user_prompt="u")
+        )
+
+    assert [ev.holder for ev in rec.events] == [
+        "kokoro_tts",
+        "whisper_asr",
+        "ollama_llm",
+        "ollama_llm",
+    ]

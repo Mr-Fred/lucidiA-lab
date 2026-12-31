@@ -110,6 +110,31 @@ async def save_artifact_file(
     )
 
 
+# Write French-first Gate 2 Markdown review sheets for all localized packs.
+def write_stage_a_review_sheets(
+    run: gs.StudioRunState,
+    blueprint: models.SceneBlueprint,
+    packs: Mapping[str, locale_pack.LocalizedScriptPack],
+) -> dict[str, str]:
+    """Persist Gate 2 review Markdown sheets atomically in French-first order.
+
+    Args:
+        run: Active `StudioRunState` providing `reviews_dir`, `revision`, and notes.
+        blueprint: Synthesized `SceneBlueprint`.
+        packs: Mapping of BCP-47 locale to `LocalizedScriptPack`.
+
+    Returns:
+        Mapping of BCP-47 locale to written review sheet file path.
+    """
+    notes_md = gs.render_review_notes(run.revision, run.human_notes)
+    reviews_dir = Path(run.reviews_dir)
+    paths: dict[str, str] = {}
+    for loc, pack in packs.items():
+        md = locale_pack.render_hitl_gate2_review_markdown(pack, blueprint) + notes_md
+        paths[loc] = str(gs.write_gate2_review_sheet(reviews_dir, run.brief.brief_id, loc, md))
+    return paths
+
+
 async def snapshot_stage_a(
     store: studio_port.ArtifactStorePort | None,
     run: gs.StudioRunState,
@@ -339,4 +364,5 @@ __all__ = [
     "snapshot_scene_coder",
     "snapshot_stage_a",
     "snapshot_stage_b",
+    "write_stage_a_review_sheets",
 ]

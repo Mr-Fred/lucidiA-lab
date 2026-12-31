@@ -16,6 +16,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from src.adapters._batch_manifest import BATCH_CLI_FLAGS
 from src.adapters.agy_triage_transport import build_triage_adapter_from_cli
 from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.fakes.fake_ports import FakeBatchTriageLlm
@@ -78,6 +79,8 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     ("--enable-broll", {"action": "store_true"}),
     ("--enable-sfx", {"action": "store_true"}),
     ("--media-worker-url", {"default": None}),
+    ("--concurrency", {"choices": ("auto", "1", "2"), "default": "auto"}),
+    ("--gpu-lock-path", {"default": None}),
 ]
 
 # Per-command flags as data: (flag, argparse kwargs); every command also gets --db.
@@ -153,6 +156,7 @@ _FLAGS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("--artifacts-dir", {"default": "data/studio/artifacts"}),
         *_STUDIO_COMMON_FLAGS,
     ],
+    "studio-batch": [*BATCH_CLI_FLAGS, *_STUDIO_COMMON_FLAGS],
     "studio-bench": [
         ("--models", {"required": True}),
         ("--profile", {"default": "local_ollama_gpu_v1"}),
@@ -277,7 +281,7 @@ async def _triage(args: argparse.Namespace, repo: SqliteRepository) -> None:
 
 
 # Dispatch parsed CLI subcommand using the caller-owned SQLite repository.
-async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
+async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> int:
     """Route one parsed subcommand to its handler using the shared repository.
 
     Args:
@@ -303,6 +307,11 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
             await run_studio_resume(args, repo)
         else:
             await run_studio_smoke(args, repo)
+    elif args.command == "studio-batch":
+        # Import batch runner lazily so Context A stays free of Studio/ADK deps.
+        from src.adapters.batch_runner import run_studio_batch
+
+        return await run_studio_batch(args, repo)
     elif args.command == "studio-bench":
         # Import bench harness lazily so Context A commands load zero Studio/agent deps.
         from src.adapters.studio_model_bench import run_studio_bench
@@ -315,7 +324,7 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
         pipe = CurationPipeline(storage=repo, llm=FakeBatchTriageLlm())
         if args.command == "digest":
             print(pipe.export_gate1_digest(Path(args.out), limit=args.limit))
-            return
+            return 0
         brief, path = pipe.approve_and_export_brief(
             args.item_id,
             Path(args.briefs_dir),
@@ -327,6 +336,7 @@ async def _dispatch(args: argparse.Namespace, repo: SqliteRepository) -> None:
             preserved_tech_terms=_csv(args.terms),
         )
         print(f"{brief.brief_id} -> {path}")
+    return 0
 
 
 async def run_async_cli(argv: Sequence[str] | None = None) -> int:
@@ -343,12 +353,11 @@ async def run_async_cli(argv: Sequence[str] | None = None) -> int:
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     try:
         with SqliteRepository(args.db) as repo:
-            await _dispatch(args, repo)
+            return await _dispatch(args, repo)
     except (LucidiaError, ValueError, KeyError) as err:
         # Fail closed with a clear message and no traceback.
         logger.error("lucidia_tool %s failed: %s", args.command, err)
         return 1
-    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

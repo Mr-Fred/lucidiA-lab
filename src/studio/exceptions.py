@@ -52,6 +52,11 @@ class RenderError(StudioError):
     """Raised when scene compilation or media rendering fails."""
 
 
+# Cross-process GPU VRAM mutex acquisition timeout error.
+class GpuLockTimeoutError(StudioError):
+    """Raised when acquiring the cross-process GPU VRAM lock exceeds `timeout_s`."""
+
+
 # Micro-agent clarification request surfaced cleanly to ADK Workflow hitl_clarify.
 class ClarificationRequestedError(StudioError):
     """Raised when a Stage A agent requests clarification before proceeding."""
@@ -102,6 +107,7 @@ class HumanEscalationError(StudioError):
 __all__ = [
     "AudioQaError",
     "ClarificationRequestedError",
+    "GpuLockTimeoutError",
     "HumanEscalationError",
     "ModelRoutingError",
     "PixelQaError",

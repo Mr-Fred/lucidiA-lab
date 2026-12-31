@@ -966,3 +966,137 @@ def test_pr51_resolve_remotion_gl_auto_and_explicit() -> None:
     # Confirm studio-draft defaults --remotion-gl to "auto".
     parsed = lucidia_tool.build_parser().parse_args(["studio-draft", "brief.json"])
     assert parsed.remotion_gl == "auto"
+
+
+# PR #54 Slice 2: RemotionRendererAdapter locks GPU GL (angle/egl) and skips CPU swangle + cancel.
+def test_pr54_remotion_gpu_lock_gl_policy_and_cancel_killpg(tmp_path: Path) -> None:
+    """Verify GPU GL acquires `remotion_gl`, CPU `swangle` skips lock, and cancel reaps child."""
+    import sys
+
+    from src.adapters.gpu_resource_lock import GpuLockEvent, GpuLockRecorder, GpuResourceLock
+    from src.adapters.manim_renderer_adapter import DefaultSubprocessRunner, SubprocessResult
+    from src.adapters.remotion_renderer_adapter import RemotionRendererAdapter
+    from src.studio.models import (
+        AlignmentTrack,
+        AspectProfile,
+        SceneBeatSpec,
+        SceneBlueprint,
+        VisualStyle,
+        WordTiming,
+    )
+
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "remotion.lock", poll_interval_s=0.005, recorder=rec)
+    bp = SceneBlueprint(
+        scene_id="gpu_gl_test",
+        brief_id="brief-gl",
+        visual_style=VisualStyle.REMOTION_MOTION,
+        aspect_profile=AspectProfile.LANDSCAPE_16X9,
+        target_duration_seconds=5.0,
+        beats=(
+            SceneBeatSpec(
+                beat_id="b1_intro_hook",
+                string_keys=("intro_title", "hook_label"),
+                visual_intent="Intro title card.",
+                visual_archetype="callout",
+                camera_action="focus_zoom",
+            ),
+        ),
+    )
+    pack = LocalizedScriptPack(
+        brief_id="brief-gl",
+        locale="en-US",
+        script_direction="LTR",
+        font_family="Noto Sans",
+        code_font_family="DejaVu Sans Mono",
+        visual_qa_supported=True,
+        title="Title",
+        description="Desc",
+        strings={"intro_title": "Title", "hook_label": "Sub"},
+        narration_beats={"b1_intro_hook": "Hello world."},
+        phonetic_glossary=(),
+        hashtags=("#AI",),
+        cc_by_attribution_footer="Source: Example",
+    )
+    align = AlignmentTrack(
+        locale="en-US",
+        words=(WordTiming(word="Hello", start=0.0, end=0.5),),
+        total_duration_seconds=2.0,
+    )
+    audio = tmp_path / "narr.wav"
+    audio.write_bytes(b"RIFF" + b"\x00" * 40)
+
+    class _FailFastRunner:
+        """Minimal stub returning rc=1 right after render starts so only render lock is tested."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del argv, cwd, env, timeout_seconds, input_text
+            return SubprocessResult(returncode=1, stdout="", stderr="simulated render stop")
+
+    src = "export const LucidiaScene = () => null;"
+    # CPU swangle must NOT acquire gpu_lock.
+    adp_cpu = RemotionRendererAdapter(
+        runner=_FailFastRunner(),
+        default_output_dir=str(tmp_path / "cpu_out"),
+        gl_backend="swangle",
+        gpu_lock=lock,
+    )
+    with pytest.raises(RenderError):
+        asyncio.run(
+            adp_cpu.render_scene(
+                source_code=src,
+                blueprint=bp,
+                script_pack=pack,
+                alignment=align,
+                audio_path=str(audio),
+            )
+        )
+    assert len(rec.events) == 0
+
+    # GPU angle & egl MUST acquire and release `remotion_gl` cleanly even on error.
+    for gl_mode in ("angle", "egl"):
+        adp_gpu = RemotionRendererAdapter(
+            runner=_FailFastRunner(),
+            default_output_dir=str(tmp_path / f"gpu_{gl_mode}"),
+            gl_backend=gl_mode,
+            gpu_lock=lock,
+        )
+        with pytest.raises(RenderError):
+            asyncio.run(
+                adp_gpu.render_scene(
+                    source_code=src,
+                    blueprint=bp,
+                    script_pack=pack,
+                    alignment=align,
+                    audio_path=str(audio),
+                )
+            )
+    recorded: tuple[GpuLockEvent, ...] = rec.events
+    holders = [item.holder for item in recorded]
+    assert holders == ["remotion_gl", "remotion_gl"]
+
+    # Cancel safety: cancelling DefaultSubprocessRunner reaps child before exiting.
+    async def _test_cancel() -> None:
+        runner = DefaultSubprocessRunner()
+        task = asyncio.create_task(
+            runner.run(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=tmp_path,
+                env={},
+                timeout_seconds=10.0,
+            )
+        )
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_test_cancel())

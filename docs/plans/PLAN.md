@@ -1,53 +1,66 @@
-# Execution Plan: PR #53 — Content Archetypes (Context A -> B) & Modular Editorial Voice Playbooks
+# Execution Plan: PR #54 — Safe Pipeline Concurrency, GPU VRAM Mutex & `studio-batch` CLI
 
-- **Design Document:** `0019-pr53-content-archetypes-and-editorial-playbooks.md`
+- **Design Document:** `0020-pr54-safe-pipeline-concurrency-and-batch-run.md`
 - **Tier:** `full`
-- **Total Slices:** 4
-- **Total Est. LOC:** 700
-- **Max Slice LOC:** 220
+- **Total Slices:** 6
+- **Total Est. LOC:** 1450
+- **Max Slice LOC:** 340
 
 ## Slice Summary
 
 | ID | Slice | Layer | Files / Scope | Verification Command | Est. LOC |
 | --- | --- | --- | --- | --- | --- |
-| S1 | Slice 1a | Pure Curation Domain & Brief Hashing | `src/curation/content_models.py`, `src/curation/triage_scoring.py`, `src/curation/synthesis_brief.py`, `src/studio/episode_models.py`, `src/adapters/studio_cli_runner.py`, `src/curation/test_curation.py`, `src/studio/test_episode_models.py` | `.venv/bin/pytest -q src/curation/test_curation.py src/studio/test_episode_models.py` | 185 |
-| S2 | Slice 1b | Triage Transport, SQLite Migration & CLI | `src/adapters/agy_triage_transport.py`, `src/adapters/gemini_triage_adapter.py`, `src/adapters/sqlite_schema.py`, `src/adapters/sqlite_repository.py`, `src/application/curation_pipeline.py`, `lucidia_tool.py`, `src/adapters/test_agy_triage_transport.py`, `src/adapters/test_adapters.py`, `src/application/test_pipelines.py` | `.venv/bin/pytest -q src/adapters/test_agy_triage_transport.py src/adapters/test_adapters.py src/application/test_pipelines.py` | 210 |
-| S3 | Slice 2 | Context B Playbooks & Prompt Propagation | `blueprint_architect/.../references/editorial_playbooks.md`, `locale_translator/.../references/editorial_playbooks.md`, both `SKILL.md` files, `blueprint_architect/{prompt.md,schemas.py,agent.py}`, `locale_translator/prompt.md`, `src/adapters/studio_json_transport.py`, `episode_planner/{prompt.md,schemas.py}`, `src/adapters/agents/test_studio_agents.py`, `src/adapters/agents/test_episode_planner.py`, `src/adapters/test_studio_adapters.py` | `.venv/bin/pytest -q src/adapters/agents/test_studio_agents.py src/adapters/agents/test_episode_planner.py src/adapters/test_studio_adapters.py` | 220 |
-| S4 | Slice 3 | Docs, Wiki, Scorecard Receipts & Gate Sweep | `docs/designs/0019-pr53-content-archetypes-and-editorial-playbooks.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md` | `.venv/bin/pytest -q` | 85 |
+| S1 | Slice 1 | Cross-Process GPU VRAM Mutex | `src/studio/exceptions.py`, `src/adapters/gpu_resource_lock.py`, `src/adapters/test_gpu_resource_lock.py` | `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py` | 330 |
+| S2 | Slice 2 | Adapter GPU Lock Wiring | `src/adapters/colab_media_worker_server.py`, `src/adapters/kokoro_tts_adapter.py`, `src/adapters/studio_audio_adapter.py`, `src/adapters/ollama_transport.py`, `src/adapters/agent_runtime/transport.py`, `src/adapters/remotion_renderer_adapter.py`, `src/adapters/studio_cli_runner.py`, `src/adapters/test_media_worker_adapters.py`, `src/adapters/test_remotion_renderer.py`, `src/adapters/test_studio_adapters.py`, `src/adapters/agent_runtime/test_agent_runtime.py` | `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py src/adapters/test_media_worker_adapters.py src/adapters/test_remotion_renderer.py src/adapters/test_studio_adapters.py src/adapters/agent_runtime/test_agent_runtime.py` | 280 |
+| S3 | Slice 3 | Safe Pipeline Overlap & Shared Locks | `src/studio/graph_steps.py`, `src/adapters/media_rag_store.py`, `src/adapters/episode_orchestrator.py`, `src/studio/test_studio_graph.py`, `src/adapters/test_media_rag_store.py`, `src/adapters/test_episode_orchestrator.py`, `src/adapters/test_adapters.py` | `.venv/bin/pytest -q src/studio/test_studio_graph.py src/adapters/test_media_rag_store.py src/adapters/test_episode_orchestrator.py src/adapters/test_adapters.py` | 300 |
+| S4 | Slice 4a | Crash-Safe `studio-batch` Core | `src/adapters/batch_runner.py`, `src/adapters/test_batch_runner.py` | `.venv/bin/pytest -q src/adapters/test_batch_runner.py` | 340 |
+| S5 | Slice 4b | `studio-batch` CLI Wiring & Parity | `lucidia_tool.py`, `src/application/test_pipelines.py`, `src/adapters/test_antipatterns.py` | `.venv/bin/pytest -q src/adapters/test_batch_runner.py src/adapters/test_antipatterns.py src/application/test_pipelines.py` | 110 |
+| S6 | Slice 5 | Docs, Wiki & Full Gate Sweep | `docs/designs/0020-pr54-safe-pipeline-concurrency-and-batch-run.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md` | `.venv/bin/pytest -q` | 90 |
 
 ## Execution Checklist
 
-### S1: Slice 1a (Pure Curation Domain & Brief Hashing, ~185 LOC)
-- [x] Implement scoped files: `src/curation/content_models.py`, `src/curation/triage_scoring.py`, `src/curation/synthesis_brief.py`, `src/studio/episode_models.py`, `src/adapters/studio_cli_runner.py`, `src/curation/test_curation.py`, `src/studio/test_episode_models.py`
+### S1: Slice 1 (Cross-Process GPU VRAM Mutex, ~330 LOC)
+- [x] Implement scoped files: `src/studio/exceptions.py`, `src/adapters/gpu_resource_lock.py`, `src/adapters/test_gpu_resource_lock.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/curation/test_curation.py src/studio/test_episode_models.py`
+- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py`
 
-### S2: Slice 1b (Triage Transport, SQLite Migration & CLI, ~210 LOC)
-- [x] Implement scoped files: `src/adapters/agy_triage_transport.py`, `src/adapters/gemini_triage_adapter.py`, `src/adapters/sqlite_schema.py`, `src/adapters/sqlite_repository.py`, `src/application/curation_pipeline.py`, `lucidia_tool.py`, `src/adapters/test_agy_triage_transport.py`, `src/adapters/test_adapters.py`, `src/application/test_pipelines.py`
+### S2: Slice 2 (Adapter GPU Lock Wiring, ~280 LOC)
+- [x] Implement scoped files: `src/adapters/colab_media_worker_server.py`, `src/adapters/kokoro_tts_adapter.py`, `src/adapters/studio_audio_adapter.py`, `src/adapters/ollama_transport.py`, `src/adapters/agent_runtime/transport.py`, `src/adapters/remotion_renderer_adapter.py`, `src/adapters/studio_cli_runner.py`, `src/adapters/test_media_worker_adapters.py`, `src/adapters/test_remotion_renderer.py`, `src/adapters/test_studio_adapters.py`, `src/adapters/agent_runtime/test_agent_runtime.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_agy_triage_transport.py src/adapters/test_adapters.py src/application/test_pipelines.py`
+- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py src/adapters/test_media_worker_adapters.py src/adapters/test_remotion_renderer.py src/adapters/test_studio_adapters.py src/adapters/agent_runtime/test_agent_runtime.py`
 
-### S3: Slice 2 (Context B Playbooks & Prompt Propagation, ~220 LOC)
-- [x] Implement scoped files: `blueprint_architect/.../references/editorial_playbooks.md`, `locale_translator/.../references/editorial_playbooks.md`, both `SKILL.md` files, `blueprint_architect/{prompt.md,schemas.py,agent.py}`, `locale_translator/prompt.md`, `src/adapters/studio_json_transport.py`, `episode_planner/{prompt.md,schemas.py}`, `src/adapters/agents/test_studio_agents.py`, `src/adapters/agents/test_episode_planner.py`, `src/adapters/test_studio_adapters.py`
+### S3: Slice 3 (Safe Pipeline Overlap & Shared Locks, ~300 LOC)
+- [x] Implement scoped files: `src/studio/graph_steps.py`, `src/adapters/media_rag_store.py`, `src/adapters/episode_orchestrator.py`, `src/studio/test_studio_graph.py`, `src/adapters/test_media_rag_store.py`, `src/adapters/test_episode_orchestrator.py`, `src/adapters/test_adapters.py`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
-- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/agents/test_studio_agents.py src/adapters/agents/test_episode_planner.py src/adapters/test_studio_adapters.py`
+- [x] Verify command passes: `.venv/bin/pytest -q src/studio/test_studio_graph.py src/adapters/test_media_rag_store.py src/adapters/test_episode_orchestrator.py src/adapters/test_adapters.py`
 
-### S4: Slice 3 (Docs, Wiki, Scorecard Receipts & Gate Sweep, ~85 LOC)
-- [x] Implement scoped files: `docs/designs/0019-pr53-content-archetypes-and-editorial-playbooks.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md`
+### S4: Slice 4a (Crash-Safe `studio-batch` Core, ~340 LOC)
+- [x] Implement scoped files: `src/adapters/batch_runner.py`, `src/adapters/test_batch_runner.py`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_batch_runner.py`
+
+### S5: Slice 4b (`studio-batch` CLI Wiring & Parity, ~110 LOC)
+- [x] Implement scoped files: `lucidia_tool.py`, `src/application/test_pipelines.py`, `src/adapters/test_antipatterns.py`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `.venv/bin/pytest -q src/adapters/test_batch_runner.py src/adapters/test_antipatterns.py src/application/test_pipelines.py`
+
+### S6: Slice 5 (Docs, Wiki & Full Gate Sweep, ~90 LOC)
+- [x] Implement scoped files: `docs/designs/0020-pr54-safe-pipeline-concurrency-and-batch-run.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md`
 - [x] Add paired hermetic tests and keep diff within slice LOC budget
 - [x] Verify command passes: `.venv/bin/pytest -q`
 
 ## Acceptance Rubric
 
-- [x] **R1:** R1 — `ContentArchetype` (4 values) + `normalize_content_archetype` fallback (omitted/`None`/blank/int/dict/lowercase/unknown), `evaluate_triage_item` propagation, `SynthesisBrief` legacy JSON verify + round-trip + tamper/escalation/downgrade fail-closed, `build_synthesis_brief(content_archetype=None)` inheriting `evaluation.recommended_archetype`, `build_chapter_synthesis_brief` & `build_smoke_brief` non-default/PR53 hashing, and `render_gate1_digest_markdown` displaying `Archetype:` — `.venv/bin/pytest -q src/curation/test_curation.py src/studio/test_episode_models.py`
-- [x] **R2:** R2 — `TRIAGE_BATCH_JSON_SCHEMA` (`properties`, `required`, 4 enum values) + `_build_system_instruction` (4 definitions + IPI fence), idempotent `BEGIN IMMEDIATE` SQLite migration on pre-PR-#53 DB opened twice (`ON CONFLICT` update, non-default round-trip, corrupt/NULL hydration warning, `EC-09`), and `approve --archetype` (`auto`, case-insensitive explicit override, invalid exit-2) — `.venv/bin/pytest -q src/adapters/test_agy_triage_transport.py src/adapters/test_adapters.py src/application/test_pipelines.py`
-- [x] **R3:** R3 — Byte-identical mirrored `editorial_playbooks.md` (linked in both `SKILL.md` files, zero topic leakage across refs/`SKILL.md`/prompts), `content_archetype=` emitted before `<untrusted_source_content>` for non-default archetype across `blueprint_architect`/`locale_translator`/`episode_planner`, `episode_planner/prompt.md <= 25` lines & zero `{var}` across all 3 prompts, and prompt contracts enforcing 4 archetypes, `<= 2` acronyms, show-specs/speak-story, journalistic attribution, and banned clichés — `.venv/bin/pytest -q src/adapters/agents/test_studio_agents.py src/adapters/agents/test_episode_planner.py src/adapters/test_studio_adapters.py`
-- [x] **R4:** R4 — Full offline hermetic test suite passes with zero regressions (`lucidia_tool.py <= 350`, `>= 5.0%` comments, modified `.py <= 700` LOC) — `.venv/bin/pytest -q`
-- [x] **R5:** R5a — Ruff lint passes cleanly across the entire repository — `.venv/bin/ruff check .`
-- [x] **R6:** R5b — Ruff formatting check passes cleanly across the entire repository — `.venv/bin/ruff format --check .`
-- [x] **R7:** R6 — Strict mypy type-checking passes across `src`, `lucidia_manim_kit`, and `lucidia_tool.py` — `.venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py`
-- [x] **R8:** R7 — Remotion kit TypeScript typecheck passes cleanly (zero diff) — `npm --prefix lucidia_remotion_kit run typecheck`
-- [x] **R9:** R8a — Harness architecture checks pass cleanly in strict mode — `hb arch-check --strict .`
-- [x] **R10:** R8b — Code wiki verification passes cleanly — `hb wiki --check .`
-- [x] **R11:** R9a — Zero diff against `origin/main` on all 6 protected paths — `git diff --exit-code origin/main -- src/studio/static_guard.py src/studio/graph.py src/studio/model_routing.py src/studio/remotion_linter.py lucidia_remotion_kit lucidia_manim_kit`
-- [x] **R12:** R9b — Zero untracked or modified entries under all 6 protected paths — `.venv/bin/python -c "import subprocess, sys; out = subprocess.check_output(['git', 'status', '--porcelain', '--', 'src/studio/static_guard.py', 'src/studio/graph.py', 'src/studio/model_routing.py', 'src/studio/remotion_linter.py', 'lucidia_remotion_kit', 'lucidia_manim_kit'], text=True); sys.exit(1 if out.strip() else 0)"`
+- [x] **R1:** R1 — `GpuResourceLock` enforces `0` overlapping monotonic intervals across multi-thread, multi-coroutine (same event loop, no deadlock), and real multi-process contention; honors `timeout_s` over combined wait; raises `GpuLockTimeoutError` with active holder/PID without truncating owner JSON (corrupt JSON degrades cleanly); releases on exception; rejects `/content/drive` & symlinks (`O_NOFOLLOW` / FIFO) while allowing `/content/drive_other`; writes cross-process `.events.jsonl` and checks half-open intervals — `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py`
+- [x] **R2:** R2 — `colab_media_worker_server.py` acquires `flux_worker` around dispatch while `GET /health` stays responsive and `media_worker_http_adapter.py` never imports/acquires `GpuResourceLock` (verified via loopback + AST); `DefaultStudioChatTransport` model switch + `flush_active_ollama_model()` have zero self-deadlock; `RemotionRendererAdapter` locks GPU GL (`angle`/`egl`/`vulkan`) with cancel-safe killpg and skips `swangle`/`swiftshader`; Kokoro, Whisper (CUDA), and `OllamaJsonTransport` acquire/release cleanly (cancel-safe in threads) — `.venv/bin/pytest -q src/adapters/test_gpu_resource_lock.py src/adapters/test_media_worker_adapters.py src/adapters/test_remotion_renderer.py src/adapters/test_studio_adapters.py src/adapters/agent_runtime/test_agent_runtime.py`
+- [x] **R3:** R3 — `graph_steps.stage_a` overlaps 2+ locales in French-first order, rejects invalid `max_llm_concurrency`, and propagates bare `BudgetExceededError` over `ClarificationRequestedError` (no `ExceptionGroup`); two distinct `MediaRagStore(shared_store)` instances preserve exact `reuse_count` (`5+2+1==8`) and 6-tuple entries with 0 edits to `studio_media_enricher.py`; `EpisodeOrchestrator.run(chapter_concurrency=2)` overlaps chapters, handles resume quota (`ch_01`+`ch_03` -> `ch_02` gets `0`), preserves sibling checkpoints, assembles `1..N`, writes atomic `concurrency_audit.json` (`gpu_overlap_violations == 0`, cross-process `flux_worker` merged), and `SqliteRepository` enforces `busy_timeout=5000` — `.venv/bin/pytest -q src/studio/test_studio_graph.py src/adapters/test_media_rag_store.py src/adapters/test_episode_orchestrator.py src/adapters/test_adapters.py`
+- [x] **R4:** R4 — `studio-batch` routes `--format auto` (`SHORT_ONLY`/`DUAL_FUNNEL`/`--also-short`), honors `--auto-approve-gate2` default `False` (exit `0`, records `session_id`/`interrupt_id`), sanitizes traversal `brief_id`, rejects symlinks/`>2 MiB`/mismatched-SHA dupes/poisoned Drive manifests/Drive FUSE lock paths (exit `1`), halts on `BudgetExceededError`, isolates failures (exit `2`) vs `--stop-on-error` (exit `1`), enforces `--max-briefs` and global `peak_active_workers <= 2`, crash-resumes episode vs short independently, writes atomic `batch_manifest.json` + `concurrency_audit.json`, and keeps `lucidia_tool.py <= 350` non-empty lines — `.venv/bin/pytest -q src/adapters/test_batch_runner.py src/adapters/test_antipatterns.py src/application/test_pipelines.py`
+- [x] **R5:** R5 — Full offline hermetic test suite passes with zero regressions (`studio_media_enricher.py <= 700` LOC, `>= 5.0%` comment density, `suppressions <= 6`) — `.venv/bin/pytest -q`
+- [x] **R6:** R6a — Ruff lint passes cleanly across the entire repository — `.venv/bin/ruff check .`
+- [x] **R7:** R6b — Ruff formatting check passes cleanly across the entire repository — `.venv/bin/ruff format --check .`
+- [x] **R8:** R7 — Strict mypy type-checking passes across `src`, `lucidia_manim_kit`, and `lucidia_tool.py` — `.venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py`
+- [x] **R9:** R8 — Remotion kit TypeScript typecheck passes cleanly (zero diff) — `npm --prefix lucidia_remotion_kit run typecheck`
+- [x] **R10:** R9a — Harness architecture checks pass cleanly in strict mode — `hb arch-check --strict .`
+- [x] **R11:** R9b — Code wiki verification passes cleanly — `hb wiki --check .`
+- [x] **R12:** R10a — Zero diff against `origin/main` on all 7 protected paths (`static_guard.py`, `graph.py`, `model_routing.py`, `remotion_linter.py`, `src/curation`, `lucidia_remotion_kit`, `lucidia_manim_kit`) — `git diff --exit-code origin/main -- src/studio/static_guard.py src/studio/graph.py src/studio/model_routing.py src/studio/remotion_linter.py src/curation lucidia_remotion_kit lucidia_manim_kit`
+- [x] **R13:** R10b — Zero untracked or modified entries under all 7 protected paths — `python3 -c "import subprocess, sys; out = subprocess.check_output(['git', 'status', '--porcelain', '--', 'src/studio/static_guard.py', 'src/studio/graph.py', 'src/studio/model_routing.py', 'src/studio/remotion_linter.py', 'src/curation', 'lucidia_remotion_kit', 'lucidia_manim_kit'], text=True); sys.exit(1 if out.strip() else 0)"`

@@ -7,13 +7,15 @@ construction, and bounded Stage B/Stage C rescue routing over `StudioRunState`.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from src.studio import exceptions
+from src.curation.exceptions import BudgetExceededError
+from src.studio import exceptions, locale_pack
 from src.studio import graph_state as gs
 
 # Shared prefix distinguishing operator guidance from automated compiler/Gate diagnostics.
@@ -377,6 +379,66 @@ async def resolve_rescue_route(
     return "abort"
 
 
+# Validate bounded Stage A locale parallelism (`1..4`, rejecting bool).
+def validate_llm_concurrency(value: int) -> int:
+    """Validate `max_llm_concurrency` is a non-bool integer in `[1, 4]`."""
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 4):
+        raise ValueError(f"max_llm_concurrency must be an integer in [1, 4], got {value!r}.")
+    return value
+
+
+# Execute Stage A localization across locales concurrently with strict error precedence.
+async def localize_locales_bounded(
+    ordered: tuple[str, ...],
+    max_concurrency: int,
+    localize_one: Callable[[str], Awaitable[locale_pack.LocalizedScriptPack]],
+) -> dict[str, locale_pack.LocalizedScriptPack]:
+    """Run `localize_one` across `ordered` locales under a bounded semaphore.
+
+    Cancels sibling tasks on first failure without wrapping in `ExceptionGroup`,
+    preserving strict precedence (`BudgetExceededError` > `HumanEscalationError` /
+    `ClarificationRequestedError` > other errors) and French-first output ordering.
+    """
+    if len(ordered) <= 1:
+        return {loc: await localize_one(loc) for loc in ordered}
+    sem = asyncio.Semaphore(max_concurrency)
+
+    async def _one(loc: str) -> tuple[str, locale_pack.LocalizedScriptPack]:
+        async with sem:
+            return loc, await localize_one(loc)
+
+    tasks = [asyncio.create_task(_one(loc)) for loc in ordered]
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        if any(not tk.cancelled() and tk.exception() is not None for tk in done):
+            for p_task in pending:
+                p_task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except BaseException:
+        for tk in tasks:
+            if not tk.done():
+                tk.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    errs = [
+        r
+        for r in results
+        if isinstance(r, BaseException) and not isinstance(r, asyncio.CancelledError)
+    ]
+    if errs:
+        for exc in errs:
+            if isinstance(exc, BudgetExceededError):
+                raise exc
+        for exc in errs:
+            if isinstance(
+                exc, (exceptions.HumanEscalationError, exceptions.ClarificationRequestedError)
+            ):
+                raise exc
+        raise errs[0]
+    by_loc = {k: v for item in results if isinstance(item, tuple) for k, v in (item,)}
+    return {loc: by_loc[loc] for loc in ordered}
+
+
 # Explicit alphabetically sorted exports required by Ruff RUF022.
 __all__ = [
     "HUMAN_GUIDANCE_PREFIX",
@@ -385,7 +447,9 @@ __all__ = [
     "build_graph_result",
     "build_interrupt_spec",
     "finalize_run_state",
+    "localize_locales_bounded",
     "normalize_feedback_item",
     "require_state",
     "resolve_rescue_route",
+    "validate_llm_concurrency",
 ]

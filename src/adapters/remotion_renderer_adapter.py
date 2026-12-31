@@ -16,6 +16,7 @@ import math
 import re
 import shutil
 from collections.abc import Mapping
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from src.adapters.ffmpeg_media_finalizer import (
     probe_wav_duration_seconds,
 )
 from src.adapters.ffmpeg_postprod import AudioPostProdConfig, VideoDeliveryConfig
+from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.adapters.manim_renderer_adapter import (
     DefaultSubprocessRunner,
     ManimRendererAdapter,
@@ -44,6 +46,8 @@ _logger = logging.getLogger(__name__)
 _MAX_SUBPROCESS_TIMEOUT_SECONDS = 60.0
 _MAX_PROMOTION_TIMEOUT_SECONDS = 600.0
 _DEFAULT_PROMOTION_TIMEOUT_SECONDS = 480.0
+# GPU-backed Chromium GL backends requiring cross-process VRAM serialization.
+_GPU_GL_BACKENDS: frozenset[str] = frozenset({"angle", "angle-egl", "egl", "vulkan"})
 _ALLOWED_GL_BACKENDS: frozenset[str] = frozenset(
     {"", "angle", "angle-egl", "egl", "swangle", "swiftshader", "vulkan"}
 )
@@ -223,6 +227,7 @@ class RemotionRendererAdapter:
         delivery_config: VideoDeliveryConfig | None = None,
         skip_final_master: bool = False,
         episode_progress_range: tuple[float, float] | None = None,
+        gpu_lock: GpuResourceLock | None = None,
     ) -> None:
         """Initialize the sandboxed Remotion + FFmpeg renderer adapter.
 
@@ -268,6 +273,7 @@ class RemotionRendererAdapter:
                 f"{sorted(_ALLOWED_GL_BACKENDS)}."
             )
         self._runner: SubprocessRunner = runner or DefaultSubprocessRunner()
+        self._gpu_lock = gpu_lock
         self._default_output_dir = default_output_dir
         self._preview_quality = preview_quality
         self._timeout_seconds = float(timeout_seconds)
@@ -447,9 +453,13 @@ class RemotionRendererAdapter:
         render_cwd = self._kit_dir if self._kit_dir.is_dir() else work_dir
         render_timeout = self._timeout_seconds if use_preview else self._promotion_timeout_seconds
         env = build_scrubbed_env()
-        render_res = await self._runner.run(
-            argv, cwd=render_cwd, env=env, timeout_seconds=render_timeout
-        )
+        # Acquire GPU lock ONLY for hardware GL backends; CPU swangle/swiftshader run lock-free.
+        async with AsyncExitStack() as stack:
+            if self._gpu_lock is not None and self._gl_backend in _GPU_GL_BACKENDS:
+                await stack.enter_async_context(self._gpu_lock.acquire_async("remotion_gl"))
+            render_res = await self._runner.run(
+                argv, cwd=render_cwd, env=env, timeout_seconds=render_timeout
+            )
         if render_res.returncode != 0:
             detail = _summarize_remotion_stderr(render_res.stderr or render_res.stdout)
             raise RenderError(f"Remotion render failed (rc={render_res.returncode}): {detail}")

@@ -408,3 +408,13 @@ def test_fake_media_worker_ports_magic_bytes_queues_and_modality_guards(tmp_path
             )
 
     asyncio.run(_run())
+
+
+# Verify local GPU profiles tolerate cross-process GPU mutex queueing during concurrent renders.
+def test_pr54_local_worker_profiles_allow_gpu_lock_queue_wait() -> None:
+    """Confirm local GPU worker image endpoints have >= 420s HTTP read timeout."""
+    for pid in ("local_t4_v2", "local_l4_v2", "local_a100_v2"):
+        prof = get_media_worker_profile(pid)
+        assert prof.image_endpoint.timeout_seconds >= 420.0
+        assert prof.video_endpoint.timeout_seconds >= 480.0
+        assert prof.sfx_endpoint.timeout_seconds >= 300.0

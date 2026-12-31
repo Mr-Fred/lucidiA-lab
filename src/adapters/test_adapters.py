@@ -3437,3 +3437,15 @@ def test_pr53_sqlite_idempotent_archetype_migration_and_hydration(
         fake.get_latest_evaluations_by_item_ids(["item-new"])["item-new"].recommended_archetype
         is ContentArchetype.BENCHMARK_BREAKDOWN
     )
+
+
+# PR #54 Slice 3: verify SqliteRepository sets PRAGMA busy_timeout=5000 for concurrency safety.
+def test_pr54_sqlite_repository_busy_timeout_5000(tmp_path: Path) -> None:
+    """Confirm `SqliteRepository` enables WAL and `busy_timeout >= 5000` ms on open."""
+    from src.adapters.sqlite_repository import SqliteRepository
+
+    with SqliteRepository(tmp_path / "busy.db") as repo:
+        timeout_ms = int(repo._conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+        mode = str(repo._conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+        assert timeout_ms == 5000
+        assert mode == "wal"

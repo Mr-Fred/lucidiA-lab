@@ -13,6 +13,7 @@ import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -25,6 +26,7 @@ from src.adapters.agent_runtime._agy_cli_chat import (
 )
 from src.adapters.agent_runtime._gemini_chat import call_gemini_chat
 from src.adapters.agent_runtime._openai_compat_chat import call_openai_compat_chat
+from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.adapters.ollama_transport import DEFAULT_OLLAMA_BASE_URL, OllamaJsonTransport
 from src.studio.exceptions import ModelRoutingError, StudioError
 from src.studio.model_routing import ModelEndpointSpec
@@ -235,6 +237,7 @@ class DefaultStudioChatTransport:
         openai_allowed_hosts: AbstractSet[str] | None = None,
         agy_bin: str | None = None,
         agy_subprocess_exec: Callable[..., Any] | None = None,
+        gpu_lock: GpuResourceLock | None = None,
     ) -> None:
         """Configure optional Gemini, Ollama, and OpenAI-compatible transport overrides.
 
@@ -255,31 +258,12 @@ class DefaultStudioChatTransport:
         self._agy_bin = agy_bin
         self._agy_subprocess_exec = agy_subprocess_exec
         # Track active (normalized_base_url, model_name) to flush VRAM on switches only.
+        self._gpu_lock = gpu_lock
         self._last_ollama_target: tuple[str, str] | None = None
 
-    async def unload_ollama_model(
-        self, model_name: str, *, base_url: str = DEFAULT_OLLAMA_BASE_URL
-    ) -> None:
-        """Evict a loaded Ollama model from VRAM via `POST /api/generate` with `keep_alive=0`.
-
-        Args:
-            model_name: Ollama model tag to unload; blank names are ignored.
-            base_url: Loopback Ollama server URL hosting the model.
-
-        Raises:
-            UrlPolicyError: If `base_url` fails loopback SSRF validation.
-        """
-        cleaned_model = model_name.strip()
-        if not cleaned_model:
-            return
-        norm_base_url = _normalize_ollama_url(base_url)
-        # Validate loopback-only host policy before sending any unload request.
-        OllamaJsonTransport(
-            base_url=norm_base_url,
-            timeout_seconds=10.0,
-            transport=self._ollama_http_transport,
-        )
-        # Clear cached target before HTTP call so subsequent switches never duplicate unloads.
+    async def _unload_ollama_model_unlocked(self, cleaned_model: str, norm_base_url: str) -> None:
+        """Execute loopback Ollama unload assuming caller already holds `gpu_lock`."""
+        # Clear cached target inside lock so concurrent switches never duplicate unloads.
         if self._last_ollama_target == (norm_base_url, cleaned_model):
             self._last_ollama_target = None
         unload_url = f"{norm_base_url}/api/generate"
@@ -305,11 +289,44 @@ class DefaultStudioChatTransport:
             # Never abort the pipeline if the model is already evicted or unload hiccups.
             _logger.warning("Ollama VRAM unload failed for %s: %s", cleaned_model, err)
 
+    async def unload_ollama_model(
+        self, model_name: str, *, base_url: str = DEFAULT_OLLAMA_BASE_URL
+    ) -> None:
+        """Evict a loaded Ollama model from VRAM via `POST /api/generate` with `keep_alive=0`.
+
+        Args:
+            model_name: Ollama model tag to unload; blank names are ignored.
+            base_url: Loopback Ollama server URL hosting the model.
+
+        Raises:
+            UrlPolicyError: If `base_url` fails loopback SSRF validation.
+        """
+        cleaned_model = model_name.strip()
+        if not cleaned_model:
+            return
+        norm_base_url = _normalize_ollama_url(base_url)
+        # Validate loopback-only host policy before acquiring GPU lock or sending requests.
+        OllamaJsonTransport(
+            base_url=norm_base_url,
+            timeout_seconds=10.0,
+            transport=self._ollama_http_transport,
+        )
+        async with AsyncExitStack() as stack:
+            if self._gpu_lock is not None:
+                await stack.enter_async_context(self._gpu_lock.acquire_async("ollama_llm"))
+            await self._unload_ollama_model_unlocked(cleaned_model, norm_base_url)
+
     async def flush_active_ollama_model(self) -> None:
         """Unload the most recently used loopback Ollama model if one is cached."""
-        if self._last_ollama_target is not None:
-            prev_url, prev_model = self._last_ollama_target
-            await self.unload_ollama_model(prev_model, base_url=prev_url)
+        # Skip GPU lock acquisition completely on pure agy/Gemini runs with no active Ollama model.
+        if self._last_ollama_target is None:
+            return
+        async with AsyncExitStack() as stack:
+            if self._gpu_lock is not None:
+                await stack.enter_async_context(self._gpu_lock.acquire_async("ollama_llm"))
+            if self._last_ollama_target is not None:
+                prev_url, prev_model = self._last_ollama_target
+                await self._unload_ollama_model_unlocked(prev_model, prev_url)
 
     async def chat(
         self,
@@ -414,13 +431,7 @@ class DefaultStudioChatTransport:
             timeout_seconds=timeout,
             transport=self._ollama_http_transport,
         )
-        # Flush the previously active Ollama model when switching (base_url, model_name).
         current_target = (norm_base_url, endpoint.model_name)
-        if self._last_ollama_target is not None and self._last_ollama_target != current_target:
-            prev_url, prev_model = self._last_ollama_target
-            await self.unload_ollama_model(prev_model, base_url=prev_url)
-        # Record target before POST so retries/consecutive turns never trigger unloads.
-        self._last_ollama_target = current_target
         options: dict[str, object] = {
             "temperature": endpoint.temperature,
             "num_predict": _DEFAULT_OLLAMA_NUM_PREDICT,
@@ -460,11 +471,24 @@ class DefaultStudioChatTransport:
 
         chat_url = f"{norm_base_url}/api/chat"
         try:
-            async with httpx.AsyncClient(
-                transport=self._ollama_http_transport,
-                timeout=timeout,
-                follow_redirects=False,
-            ) as client:
+            # Acquire GPU lock once around switch-unload + chat POST (zero self-deadlock).
+            async with AsyncExitStack() as stack:
+                if self._gpu_lock is not None:
+                    await stack.enter_async_context(self._gpu_lock.acquire_async("ollama_llm"))
+                if (
+                    self._last_ollama_target is not None
+                    and self._last_ollama_target != current_target
+                ):
+                    prev_url, prev_model = self._last_ollama_target
+                    await self._unload_ollama_model_unlocked(prev_model, prev_url)
+                self._last_ollama_target = current_target
+                client = await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        transport=self._ollama_http_transport,
+                        timeout=timeout,
+                        follow_redirects=False,
+                    )
+                )
                 resp = await client.post(chat_url, json=payload)
                 # Fall back once without think=false if Ollama model rejects HTTP 400.
                 if resp.status_code == 400 and "think" in resp.text.lower():
