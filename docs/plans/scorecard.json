@@ -18,9 +18,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_daily_ops.py",
       "est_loc": 320,
       "status": "passed",
-      "evidence": "exit=0 duration=4139ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
+      "evidence": "exit=0 duration=5447ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
       "exit_code": 0,
-      "duration_ms": 4139,
+      "duration_ms": 5447,
       "output_digest": "sha256:94e8d3ddad7c463be4325f05b9fb7ed26f446220b3f7b56eb29291e05509c95b"
     },
     {
@@ -31,9 +31,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_daily_ops.py",
       "est_loc": 260,
       "status": "passed",
-      "evidence": "exit=0 duration=3452ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
+      "evidence": "exit=0 duration=5661ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
       "exit_code": 0,
-      "duration_ms": 3452,
+      "duration_ms": 5661,
       "output_digest": "sha256:94e8d3ddad7c463be4325f05b9fb7ed26f446220b3f7b56eb29291e05509c95b"
     },
     {
@@ -44,9 +44,9 @@
       "verification_command": ".venv/bin/pytest -q src/adapters/test_colab_notebook.py src/adapters/test_colab_batch_notebook.py",
       "est_loc": 340,
       "status": "passed",
-      "evidence": "exit=0 duration=998ms sha256=bdcde2cf6803 | .........                                                                [100%]",
+      "evidence": "exit=0 duration=1584ms sha256=bdcde2cf6803 | .........                                                                [100%]",
       "exit_code": 0,
-      "duration_ms": 998,
+      "duration_ms": 1584,
       "output_digest": "sha256:bdcde2cf680398c4d41b23b4622196d1aeffdff3a11958a818e3ec25ecd33921"
     },
     {
@@ -57,9 +57,9 @@
       "verification_command": ".venv/bin/pytest -q",
       "est_loc": 180,
       "status": "passed",
-      "evidence": "exit=0 duration=61763ms sha256=e58481fa51dd | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=59193ms sha256=e58481fa51dd | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "exit_code": 0,
-      "duration_ms": 61763,
+      "duration_ms": 59193,
       "output_digest": "sha256:e58481fa51dd5ab5e7513b08051fd1bf6c7d26babcf6dd17f515f692d60f6a80"
     }
   ],
@@ -68,90 +68,90 @@
       "id": "R1",
       "criterion": "R1 \u2014 `scripts/context_a_nightly.py` enforces non-blocking `fcntl.flock` (`O_NOFOLLOW`, never unlinked, second runner exits `0` without calling `discover`), rejects `/content/drive` + symlinks + Desktop Drive paths for `--db`/`--lock-path`, rejects unmounted `--drive-root` and negative `--target-queue-size`, runs `discover -> triage -> digest` via `shell=False` with flags validated against `lucidia_tool.build_parser()`, kills timed-out stage process groups, scrubs expanded secret patterns (`<= 4096` chars), halts before `digest` on `triage` failure writing `\"status\": \"FAILED\"` (exit `1`), refuses `dry_run=True`/partial/mismatched-SHA/tampered-brief archives, moves verified `APPROVED` briefs into `approved_briefs/completed/`, and deterministically drips valid non-duplicate sorted briefs from `backlog_briefs/` (`EXDEV`-safe, collision-safe, corrupt-skipping) \u2014 `.venv/bin/pytest -q src/adapters/test_daily_ops.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=4965ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
+      "evidence": "exit=0 duration=5098ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_daily_ops.py",
       "exit_code": 0,
-      "duration_ms": 4965,
+      "duration_ms": 5098,
       "output_digest": "sha256:94e8d3ddad7c463be4325f05b9fb7ed26f446220b3f7b56eb29291e05509c95b"
     },
     {
       "id": "R2",
       "criterion": "R2 \u2014 Both `notebooks/colab_gpu_studio_runbook.ipynb` and `notebooks/colab_studio_batch_runner.ipynb` pass nbformat 4.5, Python 3.12 AST, zero `shell=True`, expanded secret-literal scan, zero `google.adk`/`src.curation` imports, Drive-free `--db`/`--gpu-lock-path`/`--output-dir`/`--checkpoint-dir`, and exact `lucidia_tool.build_parser()` CLI validation; batch notebook has 6 code cells, installs `diffusers`/`accelerate`, aligns Ollama model pulls with `--profile auto`, runs `studio-batch` with `--auto-approve-gate2` and `--drive-checkpoint-dir`, mirrors outputs via traversal-safe slug + `<kind>` separation, and AST-verifies `try...finally` worker cleanup without unread `PIPE` \u2014 `.venv/bin/pytest -q src/adapters/test_colab_notebook.py src/adapters/test_colab_batch_notebook.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=1512ms sha256=bdcde2cf6803 | .........                                                                [100%]",
+      "evidence": "exit=0 duration=1615ms sha256=bdcde2cf6803 | .........                                                                [100%]",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_colab_notebook.py src/adapters/test_colab_batch_notebook.py",
       "exit_code": 0,
-      "duration_ms": 1512,
+      "duration_ms": 1615,
       "output_digest": "sha256:bdcde2cf680398c4d41b23b4622196d1aeffdff3a11958a818e3ec25ecd33921"
     },
     {
       "id": "R3",
       "criterion": "R3 \u2014 `docs/ops/DAILY_OPS_RUNBOOK.md` contains valid `systemd` (`Persistent=true`, `OnCalendar=`, explicit `PATH`), `crontab`, and `fr-FR` `lucidia_tool.py approve` commands validated against `build_parser()`, and end-to-end Desktop dry-run smoke promotes 2 `fr-FR` briefs and archives on `APPROVED` manifest \u2014 `.venv/bin/pytest -q src/adapters/test_daily_ops.py -k \"runbook or dry_run_smoke\"`",
       "status": "passed",
-      "evidence": "exit=0 duration=3253ms sha256=fd146e65dc29 | ..                                                                       [100%]",
+      "evidence": "exit=0 duration=4060ms sha256=fd146e65dc29 | ..                                                                       [100%]",
       "verification_command": ".venv/bin/pytest -q src/adapters/test_daily_ops.py -k \"runbook or dry_run_smoke\"",
       "exit_code": 0,
-      "duration_ms": 3253,
+      "duration_ms": 4060,
       "output_digest": "sha256:fd146e65dc2942a4e4560e73131ccb1b826148245e345d4dcee5ce7a2b7b2b07"
     },
     {
       "id": "R4",
       "criterion": "R4 \u2014 Full test suite passes with zero regressions \u2014 `.venv/bin/pytest -q`",
       "status": "passed",
-      "evidence": "exit=0 duration=38801ms sha256=e58481fa51dd | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "evidence": "exit=0 duration=40150ms sha256=e58481fa51dd | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "verification_command": ".venv/bin/pytest -q",
       "exit_code": 0,
-      "duration_ms": 38801,
+      "duration_ms": 40150,
       "output_digest": "sha256:e58481fa51dd5ab5e7513b08051fd1bf6c7d26babcf6dd17f515f692d60f6a80"
     },
     {
       "id": "R5",
       "criterion": "R5 \u2014 Ruff lint and formatting pass cleanly \u2014 `.venv/bin/ruff check .`",
       "status": "passed",
-      "evidence": "exit=0 duration=14ms sha256=c4de69366b8c | All checks passed!",
+      "evidence": "exit=0 duration=12ms sha256=c4de69366b8c | All checks passed!",
       "verification_command": ".venv/bin/ruff check .",
       "exit_code": 0,
-      "duration_ms": 14,
+      "duration_ms": 12,
       "output_digest": "sha256:c4de69366b8cf02cb80189450d76bba42168fa63213ee37f8276c32c2d4f789f"
     },
     {
       "id": "R6",
       "criterion": "R6 \u2014 Strict mypy typecheck passes across `src`, `lucidia_manim_kit`, `lucidia_tool.py`, and `scripts/context_a_nightly.py` with zero new suppressions \u2014 `.venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py scripts/context_a_nightly.py`",
       "status": "passed",
-      "evidence": "exit=0 duration=3384ms sha256=d4b473f8e778 | Success: no issues found in 168 source files",
+      "evidence": "exit=0 duration=610ms sha256=d4b473f8e778 | Success: no issues found in 168 source files",
       "verification_command": ".venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py scripts/context_a_nightly.py",
       "exit_code": 0,
-      "duration_ms": 3384,
+      "duration_ms": 610,
       "output_digest": "sha256:d4b473f8e77832c578ce875c9caf2f2a227d2ea8c940786fdf02e3075cfe39b3"
     },
     {
       "id": "R7",
       "criterion": "R7 \u2014 Remotion TypeScript kit typecheck passes \u2014 `npm --prefix lucidia_remotion_kit run typecheck`",
       "status": "passed",
-      "evidence": "exit=0 duration=8000ms sha256=e3b16cc533bf | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit",
+      "evidence": "exit=0 duration=6338ms sha256=e3b16cc533bf | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit",
       "verification_command": "npm --prefix lucidia_remotion_kit run typecheck",
       "exit_code": 0,
-      "duration_ms": 8000,
+      "duration_ms": 6338,
       "output_digest": "sha256:e3b16cc533bff87318feac7026217602db3668f5b6675a5ac57bba1ea52cc0f4"
     },
     {
       "id": "R8",
       "criterion": "R8 \u2014 Harness architecture, wiki, and context checks pass cleanly \u2014 `hb arch-check --strict .`",
       "status": "passed",
-      "evidence": "exit=0 duration=3178ms sha256=007e7d64c5c2 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2407 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1629 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
+      "evidence": "exit=0 duration=5288ms sha256=007e7d64c5c2 | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2407 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1629 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
       "verification_command": "hb arch-check --strict .",
       "exit_code": 0,
-      "duration_ms": 3178,
+      "duration_ms": 5288,
       "output_digest": "sha256:007e7d64c5c2e6b603173e16c0fe1d20d040383e35c383c5f8e8e0e48e2244e0"
     },
     {
       "id": "R9",
       "criterion": "R9 \u2014 Living Code Wiki stays synced after all edits \u2014 `hb wiki --check .`",
       "status": "passed",
-      "evidence": "exit=0 duration=1912ms sha256=d0f198e9454f | Wiki Check (docs/CODE_WIKI.md): PASS | up to date | displayed=935, indexed=2244",
+      "evidence": "exit=0 duration=1946ms sha256=d0f198e9454f | Wiki Check (docs/CODE_WIKI.md): PASS | up to date | displayed=935, indexed=2244",
       "verification_command": "hb wiki --check .",
       "exit_code": 0,
-      "duration_ms": 1912,
+      "duration_ms": 1946,
       "output_digest": "sha256:d0f198e9454f08f55a6823f14145a8f02cab9a82e088d9aca8f92e105192eeaa"
     },
     {
@@ -165,13 +165,13 @@
       "output_digest": "sha256:6ec8c2b32e040388a7af59ab51b8004b88e0b5fd7963a52c373ce3476afa949b"
     }
   ],
-  "last_verified_at": "2026-12-31T04:35:05Z",
+  "last_verified_at": "2026-12-31T04:41:53Z",
   "verification_summary": {
     "passed": true,
     "executed": 14,
     "passed_count": 14,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2026-12-31T04:35:05Z"
+    "verified_at": "2026-12-31T04:41:53Z"
   }
 }

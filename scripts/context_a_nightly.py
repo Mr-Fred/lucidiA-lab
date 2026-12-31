@@ -103,6 +103,9 @@ def validate_local_runtime_path(
     # Reuse validate_gpu_lock_path for blank/NUL and /content/drive symlink checks.
     resolved = validate_gpu_lock_path(raw_path)
     abs_raw = Path(os.path.abspath(str(raw_path).strip()))
+    # Reject leaf symlinks before returning so callers never strip symlinks ahead of O_NOFOLLOW.
+    if abs_raw.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {raw_path}")
     resolved_drive = drive_root.resolve() if drive_root is not None else None
     for cand in (abs_raw, resolved):
         parts = cand.parts
@@ -121,7 +124,7 @@ def validate_local_runtime_path(
             raise ValueError(f"{label} must stay on local disk, not Google Drive: {raw_path}")
         if resolved_drive is not None and cand.is_relative_to(resolved_drive):
             raise ValueError(f"{label} must not reside inside --drive-root ({resolved_drive}).")
-    return resolved
+    return abs_raw
 
 
 # Atomically write UTF-8 text via sibling temp file, fsync, and os.replace.
@@ -298,6 +301,7 @@ def archive_completed_briefs(drive_root: Path) -> int:
         if _SHA256_RE.fullmatch(first_sha) and all(
             j.status == "APPROVED"
             and bool(j.output_paths)
+            and all(str(p).strip() for p in j.output_paths)
             and hmac.compare_digest(j.brief_sha256, first_sha)
             for j in jobs
         ):
@@ -511,7 +515,16 @@ def run_nightly(
                 )
             return 0
     except (OSError, ValueError) as err:
-        _logger.error("Nightly runner aborted: %s", scrub_secrets(str(err)))
+        scrubbed_err = scrub_secrets(str(err))
+        _logger.error("Nightly runner aborted: %s", scrubbed_err)
+        # Best-effort FAILED status write so prior OK status does not remain stale.
+        with suppress(OSError, ValueError):
+            _write_status(
+                drive_root,
+                _status_body(
+                    "FAILED", local_digest, failed_stage="housekeeping", error_summary=scrubbed_err
+                ),
+            )
         return 1
 
 

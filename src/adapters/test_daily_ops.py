@@ -261,6 +261,24 @@ def test_nightly_security_guards_and_shell_false_ast(tmp_path: Path) -> None:
         nightly.atomic_write_safe(link, "overwrite")
     assert target.read_text(encoding="utf-8") == "keep"
 
+    # Reject symlink --lock-path and --db without truncating or overwriting target files.
+    victim_lock = tmp_path / "victim_lock.json"
+    victim_lock.write_text('{"important":"keep_me"}\n', encoding="utf-8")
+    sym_lock = tmp_path / "sym.lock"
+    sym_lock.symlink_to(victim_lock)
+    with pytest.raises(ValueError, match="symlink"), nightly.nightly_lock(sym_lock):
+        pass
+    assert victim_lock.read_text(encoding="utf-8") == '{"important":"keep_me"}\n'
+    assert nightly.run_nightly(["--db", str(tmp_path / "ok.db"), "--lock-path", str(sym_lock)]) == 1
+    assert victim_lock.read_text(encoding="utf-8") == '{"important":"keep_me"}\n'
+
+    victim_db = tmp_path / "victim.db"
+    victim_db.write_text("db-bytes", encoding="utf-8")
+    sym_db = tmp_path / "sym.db"
+    sym_db.symlink_to(victim_db)
+    assert nightly.run_nightly(["--db", str(sym_db), "--lock-path", str(tmp_path / "ok.lock")]) == 1
+    assert victim_db.read_text(encoding="utf-8") == "db-bytes"
+
     # Verify scripts/context_a_nightly.py never sets shell=True in AST.
     tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(_SCRIPT_PATH))
     for node in ast.walk(tree):

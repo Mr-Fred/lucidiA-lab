@@ -19,7 +19,7 @@ from src.adapters.test_colab_notebook import (
     _load_notebook,
     _subparser_option_strings,
 )
-from src.studio.model_routing import list_profile_ollama_models
+from src.studio.model_routing import NodeRole, get_model_routing_profile
 
 
 # Verify Cell 1 config keys, CUDA check, and strict Drive-FUSE locality guards.
@@ -56,10 +56,54 @@ def test_batch_notebook_cell2_bootstrap_and_ollama_alignment() -> None:
     assert ".[studio,media,kokoro]" in cell2
     assert '"diffusers"' in cell2 and '"accelerate"' in cell2
     assert "127.0.0.1:11434" in cell2
-    assert "qwen3-vl:8b-instruct" in cell2
-    # Local fallback tags must stay synced with local_ollama_gpu_v1 routing profile.
-    for fallback_tag in list_profile_ollama_models("local_ollama_gpu_v1"):
-        assert fallback_tag in cell2, f"Cell 2 missing fallback Ollama tag: {fallback_tag}"
+    # AST-extract exact Ollama model tag literals pulled in Cell 2 (no substring false positives).
+    cell2_tree = ast.parse(cell2)
+    pulled_tags: set[str] = set()
+    for node in ast.walk(cell2_tree):
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "ollama_models_to_pull" for t in node.targets
+            )
+            and isinstance(node.value, ast.List)
+        ):
+            pulled_tags.update(
+                elt.value
+                for elt in node.value.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "extend"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "ollama_models_to_pull"
+            and node.args
+            and isinstance(node.args[0], ast.List)
+        ):
+            pulled_tags.update(
+                elt.value
+                for elt in node.args[0].elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            )
+    # Collect exact Context B Ollama tags from hybrid_agy_v1 vision + local_ollama_gpu_v1 fallback.
+    hybrid_vision = get_model_routing_profile("hybrid_agy_v1").resolve(
+        NodeRole.VISION_CRITIC_GATE_B
+    )
+    fallback_prof = get_model_routing_profile("local_ollama_gpu_v1")
+    studio_roles = (
+        NodeRole.BLUEPRINT_ARCHITECT,
+        NodeRole.LOCALE_TRANSLATOR,
+        NodeRole.SCENE_CODER_INITIAL,
+        NodeRole.SCENE_CODER_ESCALATION,
+        NodeRole.VISION_CRITIC_GATE_B,
+    )
+    # Every Context B role tag used by --profile auto must be pulled explicitly.
+    expected_tags = {hybrid_vision.model_name} | {
+        fallback_prof.resolve(role).model_name for role in studio_roles
+    }
+    assert pulled_tags == expected_tags, f"Cell 2 pulled tags {pulled_tags} != {expected_tags}"
+    # Forbid shell-out primitives across every code cell in the batch notebook.
     for idx, src in enumerate(cells, start=1):
         assert "os.system" not in src, f"Cell {idx} uses forbidden os.system"
         assert '"-c"' not in src, f"Cell {idx} uses forbidden shell -c invocation"
