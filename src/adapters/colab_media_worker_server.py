@@ -493,7 +493,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--gpu-lock-path", default=None)
     args = parser.parse_args()
-    # Share cross-process GPU VRAM mutex with main-process Kokoro/Ollama/Remotion workers.
+    # Share cross-process GPU VRAM mutex with Chatterbox/Ollama/Remotion workers.
     worker_gpu_lock = GpuResourceLock.from_env(lock_path=args.gpu_lock_path)
     srv = build_worker_server(
         profile_id=args.profile,

@@ -79,7 +79,6 @@ class ModelEndpointSpec(BaseModel):
         "ollama",
         "openai_compat",
         "piper",
-        "kokoro",
         "chatterbox",
         "agy_sdk",
         "agy_cli",
@@ -229,7 +228,7 @@ class ModelRoutingProfile(BaseModel):
 # Helper constructing validated endpoint presets without repeating boilerplate.
 def _ep(
     provider: Literal[
-        "none", "gemini", "ollama", "openai_compat", "piper", "kokoro", "chatterbox", "agy_sdk"
+        "none", "gemini", "ollama", "openai_compat", "piper", "chatterbox", "agy_sdk"
     ],
     model_name: str,
     tier: ModelTier,
@@ -322,7 +321,7 @@ def _with_ollama_num_ctx(
     }
 
 
-# Shared zero-cost deterministic gate and local Piper / Kokoro TTS endpoints.
+# Shared zero-cost deterministic gate and local Piper / Chatterbox TTS endpoints.
 _NONE_GATE = _ep("none", "none", ModelTier.ZERO_LLM, zero_cost_local=True)
 _PIPER_DRAFT = _ep("piper", "fr_FR-siwis-medium", ModelTier.TTS_NARRATION, zero_cost_local=True)
 _CHATTERBOX_FINAL = _ep(

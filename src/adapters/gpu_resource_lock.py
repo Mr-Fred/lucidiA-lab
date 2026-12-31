@@ -3,7 +3,7 @@
 Combines a process-local non-blocking `threading.Lock` (keyed by resolved lock
 path) with OS-backed `fcntl.flock(LOCK_EX | LOCK_NB)` so concurrent threads,
 asyncio coroutines, and OS processes (e.g., `colab_media_worker_server.py`
-FLUX worker + main-process Kokoro/Ollama/Remotion-GPU) never contend on CUDA
+FLUX worker + isolated Chatterbox/Ollama/Remotion-GPU) never contend on CUDA
 VRAM simultaneously.
 """
 

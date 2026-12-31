@@ -607,7 +607,7 @@ def test_chatterbox_failure_scrubbing_lock_release_and_validation(
     assert resolve_tts_provider(None, env={"LUCIDIA_TTS_PROVIDER": "chatterbox"}) == "chatterbox"
     assert resolve_tts_provider("piper", env={"LUCIDIA_TTS_PROVIDER": "chatterbox"}) == "piper"
     with pytest.raises(ModelRoutingError):
-        resolve_tts_provider("kokoro", env={})
+        resolve_tts_provider("legacy_tts", env={})
     assert (
         is_chatterbox_runtime_available(spec_finder=lambda _: None, gpu_probe=lambda: True) is False
     )

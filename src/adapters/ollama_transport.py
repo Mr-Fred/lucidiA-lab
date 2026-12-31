@@ -177,7 +177,7 @@ class OllamaJsonTransport:
             "options": {"temperature": 0.1},
         }
         try:
-            # Serialize local Ollama GPU inference against FLUX/Kokoro when gpu_lock is wired.
+            # Serialize local Ollama GPU inference against FLUX/Chatterbox when gpu_lock is wired.
             async with AsyncExitStack() as stack:
                 if self._gpu_lock is not None:
                     await stack.enter_async_context(self._gpu_lock.acquire_async("ollama_llm"))
