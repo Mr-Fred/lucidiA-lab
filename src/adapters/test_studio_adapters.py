@@ -3234,3 +3234,8 @@ def test_pr57_studio_tts_chatterbox_routing_and_cli_provider_flag(
         ["studio-batch", "--briefs-dir", str(tmp_path), "--tts-provider", "chatterbox"]
     )
     assert batch_parsed.tts_provider == "chatterbox"
+
+    # Eager VOICE_REF validation fails fast in _build_studio_orchestrator before Stage A/B run.
+    monkeypatch.setenv("LUCIDIA_CHATTERBOX_VOICE_REF", str(tmp_path / "missing_voice_ref.wav"))
+    with pytest.raises(AudioQaError, match="VOICE_REF"):
+        scr._build_studio_orchestrator(args_cb, storage)  # type: ignore[arg-type]

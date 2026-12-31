@@ -61,6 +61,7 @@ def test_batch_notebook_cell2_bootstrap_and_ollama_alignment() -> None:
     cell2 = cells[1]
     assert ".[studio,media,chatterbox]" in cell2
     assert ".[studio,media]" in cell2
+    assert 'TTS_PROVIDER in {"chatterbox", "auto"}' in cell2
     assert '"diffusers"' in cell2 and '"accelerate"' in cell2
     assert "127.0.0.1:11434" in cell2
     # AST-extract exact Ollama model tag literals pulled in Cell 2 (no substring false positives).
@@ -203,6 +204,9 @@ def test_batch_notebook_cell5_cli_and_cell6_mirror_cleanup() -> None:
         "HF_TOKEN",
     ):
         assert cb_env in cell5, f"Cell 5 missing Chatterbox env var {cb_env!r}"
+    assert "src_ref.is_symlink()" in cell5
+    assert "dst_ref.is_symlink()" in cell5
+    assert "25 * 1024 * 1024" in cell5
 
     # AST-verify Cell 6 wraps mirroring in try...finally that calls _stop_flux_worker().
     tree6 = ast.parse(cell6)

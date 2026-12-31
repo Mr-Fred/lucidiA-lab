@@ -8,13 +8,13 @@ clause-level punctuation pauses and OS process exit reclaims 100% of CUDA VRAM.
 from __future__ import annotations
 
 import argparse
+import array
 import importlib
 import inspect
 import json
 import os
 import re
 import stat
-import struct
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -43,8 +43,10 @@ _SAFETENSORS_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.safetensors$")
 
 # Linear-time non-splitting span matchers (URLs, spaced acronyms, abbreviations, numbers).
 _PROTECT_SPAN_RE = re.compile(
-    r"https?://\S+"
-    r"|(?<!\w)(?:P\u00e9|[A-Z])\.(?: (?:P\u00e9|[A-Z0-9])\.?){1,8}"
+    r"https?://\S+(?<![.!?,;:])"
+    r"|(?<!\w)(?:P\u00e9|[A-Z])\.(?: (?:P\u00e9|[A-Z0-9])"
+    r"(?:\.(?! (?!P\u00e9(?![A-Za-z\u00c0-\u024f]))[A-Z\u00c0-\u00de][a-z\u00e0-\u00ff]))?"
+    r"(?![A-Za-z0-9\u00c0-\u024f])){1,8}"
     r"|(?<!\w)(?:e\.g\.|i\.e\.|etc\.|Dr\.|Mr\.|Mrs\.|Ms\.|Mme\.|Mlle\.|St\.)(?!\w)"
     r"|(?<!\w)M\.(?= [A-Z])"
     r"|\d{1,12}[.,:]\d{1,12}(?:[.,:]\d{1,12})?"
@@ -207,22 +209,24 @@ def split_text_for_pauses(
     # End-of-beat pause is handled by wav_stitcher; final clause gets 0 ms.
     raw_clauses[-1] = (raw_clauses[-1][0], 0)
 
-    # Merge tiny (< 3-word) fragments forward (or backward at beat end), keeping right pause.
+    # Merge tiny (< 3-word) fragments in O(N) time, preserving right-hand pause.
     merged: list[tuple[str, int]] = []
-    pending = ""
+    pending_parts: list[str] = []
+    pending_words = 0
     for clause, pause_ms in raw_clauses:
-        candidate = f"{pending} {clause}".strip() if pending else clause
-        if _count_real_words(candidate) < 3:
-            pending = candidate
-        else:
-            merged.append((candidate, pause_ms))
-            pending = ""
-    if pending:
+        pending_parts.append(clause)
+        pending_words += _count_real_words(clause)
+        if pending_words >= 3:
+            merged.append((" ".join(pending_parts), pause_ms))
+            pending_parts.clear()
+            pending_words = 0
+    if pending_parts:
+        tail_merged = " ".join(pending_parts)
         if merged:
             prev_text, _ = merged[-1]
-            merged[-1] = (f"{prev_text} {pending}".strip(), 0)
+            merged[-1] = (f"{prev_text} {tail_merged}".strip(), 0)
         else:
-            merged.append((pending, 0))
+            merged.append((tail_merged, 0))
     merged[-1] = (merged[-1][0], 0)
 
     # Restore all masked spans verbatim while preserving clause pause assignments.
@@ -287,10 +291,13 @@ def trim_trailing_silence(
 # Encode mono float samples into signed 16-bit little-endian PCM bytes.
 def _floats_to_pcm16(samples: Sequence[float]) -> bytes:
     """Clamp float samples into `[-1.0, 1.0]` and pack as mono PCM16 bytes."""
-    int_samples = [
-        max(-32767, min(32767, round(max(-1.0, min(1.0, s)) * 32767.0))) for s in samples
-    ]
-    return struct.pack(f"<{len(int_samples)}h", *int_samples)
+    pcm = array.array(
+        "h",
+        (max(-32767, min(32767, round(max(-1.0, min(1.0, s)) * 32767.0))) for s in samples),
+    )
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    return pcm.tobytes()
 
 
 # Re-validate regular non-symlink voice reference file inside the worker process.
@@ -309,10 +316,10 @@ def validate_regular_voice_ref(raw_path: str) -> Path:
     """
     if "\x00" in raw_path or not raw_path.strip():
         raise ValueError("voice_ref_path must be a non-blank filesystem path.")
-    candidate = Path(raw_path.strip())
-    # Reject symlinked leaf or ancestor components before opening.
-    if candidate.is_symlink():
-        raise ValueError(f"voice_ref_path must not be a symlink: {candidate}")
+    candidate = Path(os.path.abspath(raw_path.strip()))
+    # Reject symlinked leaf or ancestor directory components before opening.
+    if candidate.is_symlink() or any(parent.is_symlink() for parent in candidate.parents):
+        raise ValueError(f"voice_ref_path must not traverse a symlink: {candidate}")
     try:
         fd = os.open(str(candidate), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as err:

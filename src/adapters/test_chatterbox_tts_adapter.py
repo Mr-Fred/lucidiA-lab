@@ -636,3 +636,134 @@ def test_chatterbox_failure_scrubbing_lock_release_and_validation(
         allowed_env_keys=CHATTERBOX_PASSTHROUGH_ENV_KEYS,
         max_timeout_override=600.0,
     )
+
+
+# PR #57 ratchet: confirm legacy TTS adapter, extra, and references stay fully removed.
+def test_pr57_zero_legacy_tts_references_remain() -> None:
+    """Verify legacy TTS adapter is deleted and zero stray references remain in code/notebooks."""
+    repo_root = Path(__file__).resolve().parents[2]
+    legacy = "kok" + "oro"
+    assert not (repo_root / "src" / "adapters" / f"{legacy}_tts_adapter.py").exists()
+    bad: list[str] = []
+    for base in ("src", "scripts", "notebooks"):
+        for cand in sorted((repo_root / base).rglob("*")):
+            if (
+                cand.is_file()
+                and cand.suffix in {".py", ".ipynb", ".md"}
+                and legacy in cand.read_text(encoding="utf-8").lower()
+            ):
+                bad.append(str(cand.relative_to(repo_root)))
+    for root_file in ("pyproject.toml", "lucidia_tool.py"):
+        if legacy in (repo_root / root_file).read_text(encoding="utf-8").lower():
+            bad.append(root_file)
+    assert bad == [], f"Leftover legacy TTS references found: {bad}"
+
+
+# PR #57 ZTV ratchets: M2 acronyms, L4 URLs, M3 ancestor symlinks, M4 O(N), M6 en-US.
+def test_pr57_ztv_ratchet_acronyms_ancestor_symlink_perf_and_english_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard against M2-M6 and L1/L2/L4/L5 regressions deterministically."""
+    import asyncio
+    import time
+    from collections.abc import Mapping, Sequence
+
+    from src.adapters.chatterbox_tts_adapter import (
+        ChatterboxTtsAdapter,
+        normalize_chatterbox_french_acronyms,
+        scrub_chatterbox_error,
+    )
+    from src.adapters.manim_renderer_adapter import SubprocessResult
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    # M2 + L4: Spaced acronyms and URLs never swallow sentence-ending periods or next capitals.
+    assert split_text_for_pauses("On lance M. C. Pé. Ensuite on continue la démonstration.") == [
+        ("On lance M. C. Pé.", 320),
+        ("Ensuite on continue la démonstration.", 0),
+    ]
+    assert split_text_for_pauses("On lance A. Pé. I. Puis on valide tout ensemble ici.") == [
+        ("On lance A. Pé. I.", 320),
+        ("Puis on valide tout ensemble ici.", 0),
+    ]
+    assert split_text_for_pauses("M. L. Aujourd'hui on lance le pipeline complet pour tester.") == [
+        ("M. L. Aujourd'hui on lance le pipeline complet pour tester.", 0),
+    ]
+    assert split_text_for_pauses(
+        "Consultez le guide https://example.org/a. Ensuite on continue la suite."
+    ) == [
+        ("Consultez le guide https://example.org/a.", 320),
+        ("Ensuite on continue la suite.", 0),
+    ]
+
+    # M3: Ancestor symlink directory is rejected fail-closed by validate_regular_voice_ref.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    real_file = real_dir / "voice.wav"
+    real_file.write_bytes(_make_mono_wav(0.2))
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        validate_regular_voice_ref(str(link_dir / "voice.wav"))
+
+    # M4: Fragment merging scales linearly O(N) on pathological short-clause inputs.
+    t0 = time.monotonic()
+    res_big = split_text_for_pauses("a" + " .)" * 2000 + "b")
+    assert len(res_big) >= 1
+    assert (time.monotonic() - t0) < 0.25
+
+    # L1, L2, L5: Eager pause bounds, secret= scrubbing, and ellipsis collapse.
+    with pytest.raises(AudioQaError, match="pause_colon_ms"):
+        ChatterboxTtsAdapter(pause_colon_ms=True)
+    with pytest.raises(AudioQaError, match="pause_sentence_ms"):
+        ChatterboxTtsAdapter(pause_sentence_ms=-1)
+    assert "topsecret99" not in scrub_chatterbox_error("err secret=topsecret99")
+    assert normalize_chatterbox_french_acronyms("API... puis fin.", locale="fr-FR") == (
+        "A. Pé. I... puis fin."
+    )
+
+    # M6: en-US worker_text applies normalize_tts_technical_tokens matching AlignmentTrack.words.
+    monkeypatch.delenv("LUCIDIA_CHATTERBOX_VOICE_REF", raising=False)
+    captured_worker_text: list[str] = []
+
+    class _EnRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, env, timeout_seconds, input_text
+            cmd = list(argv)
+            m_path = Path(cmd[cmd.index("--manifest") + 1])
+            data = json.loads(m_path.read_text(encoding="utf-8"))
+            for beat in data["beats"]:
+                captured_worker_text.append(beat["text"])
+                Path(beat["output_wav"]).write_bytes(_make_mono_wav(0.5))
+            Path(data["receipt_path"]).write_text(
+                json.dumps({"ok": True, "sample_rate": 24000, "beats_written": len(data["beats"])}),
+                encoding="utf-8",
+            )
+            return SubprocessResult(0, "", "")
+
+    en_pack = _make_script_pack(
+        locale="en-US",
+        beats={"b1": "GLM-5.3 runs on 2xPP8 GPUs."},
+    )
+    en_ep = ModelEndpointSpec(
+        provider="chatterbox",
+        model_name="chatterbox-french-v1",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
+    en_adapter = ChatterboxTtsAdapter(
+        subprocess_runner=_EnRunner(),
+        default_output_dir=tmp_path / "en_out",
+        atempo=1.0,
+    )
+    en_res = asyncio.run(en_adapter.synthesize_narration(en_pack, en_ep))
+    expected_en = "GLM-5 point 3 runs on 2 times PP8 GPUs."
+    assert captured_worker_text == [expected_en]
+    assert " ".join(w.word for w in en_res.alignment.words) == expected_en

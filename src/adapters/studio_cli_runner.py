@@ -24,6 +24,7 @@ from src.adapters.budget_guard import MonthlyBudgetGuard
 from src.adapters.chatterbox_tts_adapter import (
     is_chatterbox_runtime_available,
     resolve_tts_provider,
+    validate_chatterbox_voice_ref_env,
 )
 from src.adapters.fakes.fake_studio_ports import (
     FakeArtifactStorePort,
@@ -399,6 +400,8 @@ def _build_studio_orchestrator(
             "Explicit --tts-provider chatterbox requested, but chatterbox/CUDA is unavailable."
         )
     routing = apply_tts_provider_override(routing, tts_provider, chatterbox_available=cb_ready)
+    if routing.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "chatterbox":
+        validate_chatterbox_voice_ref_env()
     # Wire concrete Phase 2 adapters, active framework backend, and MonthlyBudgetGuard.
     budget_guard = MonthlyBudgetGuard(repo)
     allow_soft = bool(args.allow_soft_override)

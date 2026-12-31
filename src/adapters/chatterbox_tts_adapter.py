@@ -96,7 +96,7 @@ _SECRET_SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
     (
         re.compile(
-            r"(?i)((?:HF_TOKEN|HUGGINGFACE_HUB_TOKEN|Authorization|api[_-]?key|token)"
+            r"(?i)((?:HF_TOKEN|HUGGINGFACE_HUB_TOKEN|Authorization|api[_-]?key|token|secret)"
             r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}{]{4,})"
         ),
         r"\1[REDACTED]",
@@ -131,7 +131,8 @@ def normalize_chatterbox_french_acronyms(text: str, *, locale: str = "fr-FR") ->
         parts.append(match.group(0))
         last = match.end()
     parts.append(_FR_ACRONYM_RE.sub(lambda m: _FR_ACRONYM_MAP[m.group(0)], normalized[last:]))
-    return re.sub(r"(?<!\.)\.\.(?!\.)", ".", "".join(parts))
+    joined = re.sub(r"(?<!\.)\.{4}(?!\.)", "...", "".join(parts))
+    return re.sub(r"(?<!\.)\.\.(?!\.)", ".", joined)
 
 
 # Apply glossary overrides with strict precedence over default French acronym rules.
@@ -178,6 +179,19 @@ def scrub_chatterbox_error(
     if max_chars > 3 and len(cleaned) > max_chars:
         return cleaned[: max_chars - 3] + "..."
     return cleaned[:max_chars]
+
+
+# Eagerly validate LUCIDIA_CHATTERBOX_VOICE_REF before Stage A/B spend tokens or GPU time.
+def validate_chatterbox_voice_ref_env(env: Mapping[str, str] | None = None) -> str | None:
+    """Validate `LUCIDIA_CHATTERBOX_VOICE_REF` fail-closed when set in environment."""
+    source = os.environ if env is None else env
+    raw = source.get("LUCIDIA_CHATTERBOX_VOICE_REF")
+    if raw is None or raw == "":
+        return None
+    try:
+        return str(validate_regular_voice_ref(raw))
+    except ValueError as err:
+        raise AudioQaError(f"Invalid Chatterbox VOICE_REF: {err}") from err
 
 
 # Resolve CLI `--tts-provider` or `LUCIDIA_TTS_PROVIDER` env override fail-closed.
@@ -406,9 +420,16 @@ class ChatterboxTtsAdapter:
         )
         self._timeout_seconds = float(timeout_seconds)
         self._device: Literal["auto", "cuda", "cpu"] = device
-        self._pause_sentence_ms = int(pause_sentence_ms)
-        self._pause_colon_ms = int(pause_colon_ms)
-        self._pause_comma_ms = int(pause_comma_ms)
+        for pname, pval in (
+            ("pause_sentence_ms", pause_sentence_ms),
+            ("pause_colon_ms", pause_colon_ms),
+            ("pause_comma_ms", pause_comma_ms),
+        ):
+            if isinstance(pval, bool) or not isinstance(pval, int) or not (0 <= pval <= 5000):
+                raise AudioQaError(f"{pname} must be an integer in [0, 5000], got {pval!r}.")
+        self._pause_sentence_ms = pause_sentence_ms
+        self._pause_colon_ms = pause_colon_ms
+        self._pause_comma_ms = pause_comma_ms
         self._ffmpeg_bin = ffmpeg_bin
 
     # Resolve optional Metropolitan fr-FR VOICE_REF fail-closed before locking VRAM.
@@ -472,13 +493,16 @@ class ChatterboxTtsAdapter:
         raw_map = {
             bid: raw.strip() for bid, raw in script_pack.narration_beats.items() if raw.strip()
         }
+        is_fr = locale.strip().lower().startswith("fr")
         prepared_beats = [
             (
                 beat_id,
                 align_text,
                 _apply_french_acronyms_after_glossary(
                     raw_map[beat_id], script_pack.phonetic_glossary, locale=locale
-                ),
+                )
+                if is_fr
+                else align_text,
             )
             for beat_id, align_text in alignment_beats
         ]
@@ -591,7 +615,10 @@ class ChatterboxTtsAdapter:
                             timeout_seconds=min(60.0, self._timeout_seconds),
                         )
                     except RenderError as err:
-                        raise AudioQaError(f"FFmpeg atempo failed for {beat_id!r}: {err}") from err
+                        safe_err = scrub_chatterbox_error(str(err), secrets=secrets)
+                        raise AudioQaError(
+                            f"FFmpeg atempo failed for {beat_id!r}: {safe_err}"
+                        ) from err
                     if ff_res.returncode != 0:
                         safe_ff = scrub_chatterbox_error(ff_res.stderr, secrets=secrets)
                         raise AudioQaError(
@@ -624,4 +651,5 @@ __all__ = [
     "normalize_chatterbox_french_acronyms",
     "resolve_tts_provider",
     "scrub_chatterbox_error",
+    "validate_chatterbox_voice_ref_env",
 ]
