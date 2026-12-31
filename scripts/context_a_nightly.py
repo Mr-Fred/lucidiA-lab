@@ -2,8 +2,8 @@
 
 Executes `discover -> triage -> digest` via `lucidia_tool.py` (`shell=False`),
 prevents concurrent DB contention via `fcntl.flock`, scrubs secret tokens from
-status output, supports completed-brief archiving and evergreen backlog drip,
-and atomically mirrors `gate1_digest.md` + `nightly_status.json` to Drive.
+status output, archives `APPROVED` briefs into `approved_briefs/completed/`,
+auto-drips evergreen `backlog_briefs/`, and atomically mirrors `inbox/`.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hmac
 import json
 import logging
 import math
@@ -28,13 +29,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from src.adapters._batch_manifest import utc_now_iso
+from pydantic import ValidationError
+
+from src.adapters._batch_manifest import BatchManifest, read_regular_json_text, utc_now_iso
 from src.adapters.gpu_resource_lock import validate_gpu_lock_path
+from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
 
 _logger = logging.getLogger("context_a_nightly")
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_LOCK_FILENAME = "lucidia_context_a_nightly.lock"
 _MAX_ERROR_CHARS = 4096
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Compiled secret patterns redacted before logging or persisting status JSON.
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -85,11 +90,9 @@ def scrub_secrets(text: str, *, max_chars: int = _MAX_ERROR_CHARS) -> str:
     for pattern, repl in _SECRET_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     cleaned = cleaned.strip()
-    return (
-        cleaned[: max_chars - 3] + "..."
-        if max_chars > 3 and len(cleaned) > max_chars
-        else cleaned[:max_chars]
-    )
+    if max_chars > 3 and len(cleaned) > max_chars:
+        return cleaned[: max_chars - 3] + "..."
+    return cleaned[:max_chars]
 
 
 # Enforce local-disk locality for SQLite DB and fcntl.flock paths fail-closed.
@@ -219,6 +222,131 @@ def _default_stage_runner(
         )
 
 
+# Scan non-recursive *.json SynthesisBrief files safely, skipping corrupt entries.
+def _iter_verified_briefs(directory: Path) -> list[tuple[Path, SynthesisBrief]]:
+    """Return sorted `(path, brief)` pairs for SHA-verified briefs inside `directory`."""
+    if not os.path.lexists(directory):
+        return []
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"Brief queue directory must be a non-symlink dir: {directory}")
+    verified: list[tuple[Path, SynthesisBrief]] = []
+    for cand in sorted(
+        (p for p in directory.iterdir() if p.suffix == ".json"), key=lambda p: p.name
+    ):
+        try:
+            raw = read_regular_json_text(cand, label="brief JSON")
+            brief = SynthesisBrief.model_validate_json(raw)
+        except (OSError, ValueError, ValidationError) as err:
+            _logger.warning("Skipping invalid brief JSON %s: %s", cand.name, err)
+            continue
+        if not verify_brief_integrity(brief):
+            _logger.warning("Skipping brief with SHA-256 mismatch: %s", cand.name)
+            continue
+        verified.append((cand, brief))
+    return verified
+
+
+# Move one verified brief file collision-safely with cross-device EXDEV fallback.
+def _move_brief_safe(src: Path, dest_dir: Path, brief_sha256: str) -> Path:
+    """Move `src` into `dest_dir` without clobbering existing files or following symlinks."""
+    if dest_dir.is_symlink():
+        raise ValueError(f"Refusing to move brief into symlink directory: {dest_dir}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    # Disambiguate colliding filenames using the brief's immutable SHA prefix.
+    if os.path.lexists(dest):
+        dest = dest_dir / f"{src.stem}_{brief_sha256[:8]}{src.suffix}"
+    if dest.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink destination: {dest}")
+    try:
+        os.replace(src, dest)
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+        # Cross-device fallback: atomic write + fsync at destination before unlinking source.
+        raw_text = read_regular_json_text(src, label="brief JSON")
+        atomic_write_safe(dest, raw_text)
+        src.unlink()
+    return dest
+
+
+# Archive verified APPROVED briefs from approved_briefs/ into approved_briefs/completed/.
+def archive_completed_briefs(drive_root: Path) -> int:
+    """Move briefs marked `APPROVED` (with matching SHA, non-dry-run) to `completed/`."""
+    manifest_path = drive_root / "batch_checkpoints" / "batch_manifest.json"
+    if not os.path.lexists(manifest_path):
+        return 0
+    try:
+        manifest = BatchManifest.model_validate_json(
+            read_regular_json_text(manifest_path, label="batch_manifest.json")
+        )
+    except (OSError, ValueError, ValidationError) as err:
+        _logger.warning("Ignoring corrupt/invalid batch_manifest.json (%s): %s", manifest_path, err)
+        return 0
+    # Never archive real briefs based on a dry-run batch manifest.
+    if manifest.dry_run:
+        _logger.warning("Skipping archive-completed: batch_manifest.json has dry_run=True.")
+        return 0
+
+    grouped: dict[str, list[Any]] = {}
+    for job in manifest.jobs:
+        grouped.setdefault(job.brief_id, []).append(job)
+    approved_sha_by_id: dict[str, str] = {}
+    for brief_id, jobs in grouped.items():
+        # Require >= 1 job and every sibling job (e.g. episode + short) APPROVED with same SHA.
+        first_sha = jobs[0].brief_sha256
+        if _SHA256_RE.fullmatch(first_sha) and all(
+            j.status == "APPROVED"
+            and bool(j.output_paths)
+            and hmac.compare_digest(j.brief_sha256, first_sha)
+            for j in jobs
+        ):
+            approved_sha_by_id[brief_id] = first_sha
+    if not approved_sha_by_id:
+        return 0
+
+    approved_dir = drive_root / "approved_briefs"
+    completed_dir = approved_dir / "completed"
+    archived = 0
+    for path, brief in _iter_verified_briefs(approved_dir):
+        expected_sha = approved_sha_by_id.get(brief.brief_id)
+        if expected_sha is not None and hmac.compare_digest(expected_sha, brief.brief_sha256):
+            _move_brief_safe(path, completed_dir, brief.brief_sha256)
+            archived += 1
+    return archived
+
+
+# Auto-drip sorted evergreen briefs from backlog_briefs/ into approved_briefs/.
+def promote_backlog_briefs(
+    drive_root: Path, backlog_dir: Path, target_queue_size: int
+) -> tuple[int, int]:
+    """Promote sorted non-duplicate evergreen briefs up to `target_queue_size`."""
+    if target_queue_size < 0:
+        raise ValueError(f"target_queue_size must be >= 0, got {target_queue_size}")
+    approved_dir = drive_root / "approved_briefs"
+    completed_dir = approved_dir / "completed"
+    pending_entries = _iter_verified_briefs(approved_dir)
+    pending = len(pending_entries)
+    if target_queue_size == 0 or pending >= target_queue_size or not os.path.lexists(backlog_dir):
+        return 0, pending
+
+    # Track brief_ids across approved_briefs/, completed/, and newly promoted entries.
+    seen_ids = {b.brief_id for _, b in pending_entries}
+    seen_ids.update(b.brief_id for _, b in _iter_verified_briefs(completed_dir))
+    promoted = 0
+    for cand_path, brief in _iter_verified_briefs(backlog_dir):
+        if pending >= target_queue_size:
+            break
+        if brief.brief_id in seen_ids:
+            _logger.info("Skipping duplicate backlog brief %s (%s)", brief.brief_id, cand_path.name)
+            continue
+        _move_brief_safe(cand_path, approved_dir, brief.brief_sha256)
+        seen_ids.add(brief.brief_id)
+        promoted += 1
+        pending += 1
+    return promoted, pending
+
+
 # Build the canonical sequential argv vectors for discover, triage, and digest.
 def build_stage_commands(
     args: argparse.Namespace, *, db_path: Path, local_digest_path: Path
@@ -277,7 +405,6 @@ def run_nightly(
     """Run Desktop Context A nightly curation, housekeeping, and Drive inbox sync."""
     args = build_parser().parse_args(argv)
     t_start, run_date_utc = time.monotonic(), utc_now_iso()
-    # Fail closed on invalid numeric limits or unmounted Drive mountpoint before work.
     if (
         args.digest_limit <= 0
         or args.target_queue_size < 0
@@ -312,7 +439,7 @@ def run_nightly(
     exits: dict[str, int | None] = {"discover": None, "triage": None, "digest": None}
 
     def _status_body(status: str, digest_p: Path, **extra: Any) -> dict[str, Any]:
-        # Keep status JSON schema uniform across OK and FAILED outcomes.
+        # Keep status JSON keys uniform across OK and FAILED outcomes.
         body: dict[str, Any] = {
             "run_date_utc": run_date_utc,
             "status": status,
@@ -332,10 +459,10 @@ def run_nightly(
         with nightly_lock(lock_path) as locked:
             if not locked:
                 _logger.info(
-                    "Context A nightly runner already running (lock=%s); exiting 0.", lock_path
+                    "Context A nightly runner already running (lock=%s); exit 0.", lock_path
                 )
                 return 0
-            # Run discover -> triage -> digest sequentially, stopping on first non-zero exit.
+            # Run discover -> triage -> digest sequentially, halting on first non-zero exit.
             for stage, cmd in build_stage_commands(
                 args, db_path=db_path, local_digest_path=local_digest
             ):
@@ -363,8 +490,25 @@ def run_nightly(
                         ),
                     )
                     return 1
+                # Archive APPROVED briefs first so freed slots can be topped up from backlog.
+                archived = archive_completed_briefs(drive_root) if args.archive_completed else 0
+                backlog_dir = (
+                    Path(args.backlog_dir) if args.backlog_dir else drive_root / "backlog_briefs"
+                )
+                promoted, pending = promote_backlog_briefs(
+                    drive_root, backlog_dir, args.target_queue_size
+                )
                 mirrored = _mirror_digest(local_digest, drive_root)
-                _write_status(drive_root, _status_body("OK", mirrored))
+                _write_status(
+                    drive_root,
+                    _status_body(
+                        "OK",
+                        mirrored,
+                        archived_completed_briefs=archived,
+                        promoted_from_backlog=promoted,
+                        pending_approved_briefs=pending,
+                    ),
+                )
             return 0
     except (OSError, ValueError) as err:
         _logger.error("Nightly runner aborted: %s", scrub_secrets(str(err)))

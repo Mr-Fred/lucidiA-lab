@@ -276,3 +276,284 @@ def test_default_stage_runner_enforces_timeout(tmp_path: Path) -> None:
     )
     assert res.returncode == 124
     assert "timed out" in res.stderr.lower()
+
+
+# Build a SHA-256-verified SynthesisBrief fixture for nightly queue tests.
+def _make_verified_brief(brief_id: str, *, locales: tuple[str, ...] = ("fr-FR",)) -> Any:
+    """Create a real `SynthesisBrief` with valid canonical `brief_sha256`."""
+    from src.curation.content_models import ContentItem, ContentState, VideoFormat
+    from src.curation.synthesis_brief import build_synthesis_brief
+    from src.curation.triage_scoring import TriageEvaluation, TriageScores
+
+    item = ContentItem(
+        item_id=f"item-{brief_id}",
+        source_id="src-daily",
+        canonical_url=f"https://example.org/{brief_id}",
+        source_locale="en-US",
+        title=f"Topic {brief_id}",
+        lifecycle_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        latest_content_sha256="a" * 64,
+        simhash_64="0" * 16,
+        attribution_text="Example Org (CC-BY-4.0)",
+        discovered_at="2026-12-31T00:00:00Z",
+        updated_at="2026-12-31T00:00:00Z",
+    )
+    ev = TriageEvaluation(
+        eval_id=f"eval-{brief_id}",
+        item_id=item.item_id,
+        revision_id=f"rev-{brief_id}",
+        audience_profile_id="francophone_africa_v1",
+        scores=TriageScores(
+            conceptual_depth=85,
+            visual_explainability=85,
+            learner_relevance=85,
+            language_gap=85,
+            hook_strength=85,
+        ),
+        weighted_score=85.0,
+        recommended_format=VideoFormat.DUAL_FUNNEL,
+        next_state=ContentState.APPROVED_FOR_SYNTHESIS,
+        learner_angles_by_locale={"fr-FR": f"Angle {brief_id}"},
+        rationale="Evergreen visual explainer.",
+        model_name="agy-flash",
+        evaluated_at="2026-12-31T00:00:00Z",
+    )
+    return build_synthesis_brief(
+        brief_id=brief_id,
+        primary_item=item,
+        evaluation=ev,
+        clustered_items=(),
+        target_locales=locales,
+        target_format=VideoFormat.DUAL_FUNNEL,
+        merged_source_markdown=f"Technical explainer notes for {brief_id}.",
+        preserved_tech_terms=("KV-Cache",),
+    )
+
+
+# Persist a strict BatchManifest JSON under <drive_root>/batch_checkpoints/.
+def _write_manifest(
+    drive_root: Path,
+    jobs: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> None:
+    """Write a schema-valid `batch_manifest.json` fixture to `drive_root`."""
+    ckpt = drive_root / "batch_checkpoints"
+    ckpt.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": "1.0",
+        "format_mode": "auto",
+        "concurrency_mode": "auto",
+        "max_workers": 2,
+        "auto_approve_gate2": True,
+        "dry_run": dry_run,
+        "total_jobs": len(jobs),
+        "approved_count": sum(1 for j in jobs if j["status"] == "APPROVED"),
+        "awaiting_gate2_count": sum(1 for j in jobs if j["status"] == "AWAITING_GATE2"),
+        "failed_count": sum(1 for j in jobs if j["status"] == "FAILED"),
+        "pending_count": sum(1 for j in jobs if j["status"] == "PENDING"),
+        "skipped_resumed": 0,
+        "updated_at_utc": "2026-12-31T01:00:00Z",
+        "jobs": jobs,
+    }
+    (ckpt / "batch_manifest.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+# Verify --archive-completed moves APPROVED + matching SHA briefs and rejects unsafe cases.
+def test_archive_completed_briefs_sha_status_and_dry_run_guards(tmp_path: Path) -> None:
+    """Only non-dry-run fully APPROVED briefs with matching SHA move to completed/."""
+    drive_root = tmp_path / "drive"
+    approved_dir = drive_root / "approved_briefs"
+    approved_dir.mkdir(parents=True)
+
+    b_ok = _make_verified_brief("brief-ok")
+    b_fail = _make_verified_brief("brief-fail")
+    b_sha = _make_verified_brief("brief-sha")
+    b_partial = _make_verified_brief("brief-partial")
+    for name, b in (
+        ("01_brief-ok.json", b_ok),
+        ("brief-fail.json", b_fail),
+        ("brief-sha.json", b_sha),
+        ("brief-partial.json", b_partial),
+    ):
+        (approved_dir / name).write_text(b.model_dump_json(indent=2), encoding="utf-8")
+
+    jobs = [
+        {
+            "job_id": "brief-ok:episode",
+            "brief_id": "brief-ok",
+            "brief_sha256": b_ok.brief_sha256,
+            "kind": "episode",
+            "status": "APPROVED",
+            "output_paths": ["/content/lucidia_work/batch_out/ok.mp4"],
+            "updated_at_utc": "2026-12-31T01:00:00Z",
+        },
+        {
+            "job_id": "brief-fail:episode",
+            "brief_id": "brief-fail",
+            "brief_sha256": b_fail.brief_sha256,
+            "kind": "episode",
+            "status": "FAILED",
+            "output_paths": [],
+            "updated_at_utc": "2026-12-31T01:00:00Z",
+        },
+        {
+            "job_id": "brief-sha:episode",
+            "brief_id": "brief-sha",
+            "brief_sha256": "0" * 64,
+            "kind": "episode",
+            "status": "APPROVED",
+            "output_paths": ["/content/lucidia_work/batch_out/sha.mp4"],
+            "updated_at_utc": "2026-12-31T01:00:00Z",
+        },
+        {
+            "job_id": "brief-partial:episode",
+            "brief_id": "brief-partial",
+            "brief_sha256": b_partial.brief_sha256,
+            "kind": "episode",
+            "status": "APPROVED",
+            "output_paths": ["/content/lucidia_work/batch_out/p.mp4"],
+            "updated_at_utc": "2026-12-31T01:00:00Z",
+        },
+        {
+            "job_id": "brief-partial:short",
+            "brief_id": "brief-partial",
+            "brief_sha256": b_partial.brief_sha256,
+            "kind": "short",
+            "status": "FAILED",
+            "output_paths": [],
+            "updated_at_utc": "2026-12-31T01:00:00Z",
+        },
+    ]
+
+    # Dry-run manifest must never archive real briefs.
+    _write_manifest(drive_root, jobs, dry_run=True)
+    assert nightly.archive_completed_briefs(drive_root) == 0
+    assert (approved_dir / "01_brief-ok.json").exists()
+
+    # Non-dry-run manifest archives only brief-ok (even with priority filename prefix).
+    _write_manifest(drive_root, jobs, dry_run=False)
+    assert nightly.archive_completed_briefs(drive_root) == 1
+    assert not (approved_dir / "01_brief-ok.json").exists()
+    assert (approved_dir / "completed" / "01_brief-ok.json").exists()
+    assert (approved_dir / "brief-fail.json").exists()
+    assert (approved_dir / "brief-sha.json").exists()
+    assert (approved_dir / "brief-partial.json").exists()
+
+
+# Verify evergreen backlog auto-drip sorting, queue cap, dedupe, and corrupt file resilience.
+def test_promote_backlog_briefs_drip_dedupe_and_corrupt_skip(tmp_path: Path) -> None:
+    """Backlog drip respects target size, sorted order, dedupe, and skips corrupt JSONs."""
+    drive_root = tmp_path / "drive"
+    approved_dir = drive_root / "approved_briefs"
+    completed_dir = approved_dir / "completed"
+    backlog_dir = drive_root / "backlog_briefs"
+    for d in (approved_dir, completed_dir, backlog_dir):
+        d.mkdir(parents=True)
+
+    b_existing = _make_verified_brief("brief-existing")
+    b_done = _make_verified_brief("brief-done")
+    b_next1 = _make_verified_brief("brief-next1")
+    b_next2 = _make_verified_brief("brief-next2")
+
+    (approved_dir / "brief-existing.json").write_text(
+        b_existing.model_dump_json(), encoding="utf-8"
+    )
+    (completed_dir / "brief-done.json").write_text(b_done.model_dump_json(), encoding="utf-8")
+
+    # Seed corrupt, tampered-SHA, duplicate-approved, duplicate-completed, and 2 valid briefs.
+    (backlog_dir / "00_corrupt.json").write_text("{not valid json", encoding="utf-8")
+    tampered = json.loads(b_next2.model_dump_json())
+    tampered["merged_source_markdown"] = "tampered content"
+    (backlog_dir / "01_tampered.json").write_text(json.dumps(tampered), encoding="utf-8")
+    (backlog_dir / "02_dup_approved.json").write_text(
+        b_existing.model_dump_json(), encoding="utf-8"
+    )
+    (backlog_dir / "03_dup_completed.json").write_text(b_done.model_dump_json(), encoding="utf-8")
+    (backlog_dir / "04_first_valid.json").write_text(b_next1.model_dump_json(), encoding="utf-8")
+    (backlog_dir / "05_second_valid.json").write_text(b_next2.model_dump_json(), encoding="utf-8")
+
+    # 1 existing pending + target 2 -> promotes exactly 1 sorted valid brief (04_first_valid).
+    promoted, pending = nightly.promote_backlog_briefs(drive_root, backlog_dir, 2)
+    assert (promoted, pending) == (1, 2)
+    assert (approved_dir / "04_first_valid.json").exists()
+    assert not (backlog_dir / "04_first_valid.json").exists()
+    assert (backlog_dir / "05_second_valid.json").exists()
+
+    # Already meeting target_queue_size=2 -> promotes 0.
+    assert nightly.promote_backlog_briefs(drive_root, backlog_dir, 2) == (0, 2)
+
+
+# Verify cross-device EXDEV fallback and archive-before-drip ordering inside run_nightly.
+def test_nightly_archive_before_backlog_drip_and_exdev_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_nightly archives completed briefs first, then drips from backlog even across EXDEV."""
+    drive_root = tmp_path / "drive"
+    approved_dir = drive_root / "approved_briefs"
+    backlog_dir = drive_root / "backlog_briefs"
+    approved_dir.mkdir(parents=True)
+    backlog_dir.mkdir(parents=True)
+
+    b_old = _make_verified_brief("brief-old")
+    b_new = _make_verified_brief("brief-new")
+    (approved_dir / "brief-old.json").write_text(b_old.model_dump_json(), encoding="utf-8")
+    (backlog_dir / "01_brief-new.json").write_text(b_new.model_dump_json(), encoding="utf-8")
+    _write_manifest(
+        drive_root,
+        [
+            {
+                "job_id": "brief-old:episode",
+                "brief_id": "brief-old",
+                "brief_sha256": b_old.brief_sha256,
+                "kind": "episode",
+                "status": "APPROVED",
+                "output_paths": ["/content/lucidia_work/batch_out/old.mp4"],
+                "updated_at_utc": "2026-12-31T01:00:00Z",
+            }
+        ],
+    )
+
+    # Force EXDEV on os.replace for brief moves to exercise copy+fsync+unlink fallback.
+    real_replace = os.replace
+
+    def _exdev_on_backlog(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if "01_brief-new.json" in str(src) and ".tmp-" not in str(src):
+            raise OSError(18, "Invalid cross-device link")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _exdev_on_backlog)
+
+    def _ok_runner(
+        argv: Sequence[str], _cwd: Path, _timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        if "digest" in argv:
+            out_file = Path(argv[argv.index("--out") + 1])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text("# Digest\n", encoding="utf-8")
+        return subprocess.CompletedProcess(list(argv), 0, "ok\n", "")
+
+    rc = nightly.run_nightly(
+        [
+            "--db",
+            str(tmp_path / "lucidia.db"),
+            "--drive-root",
+            str(drive_root),
+            "--archive-completed",
+            "--target-queue-size",
+            "1",
+            "--lock-path",
+            str(tmp_path / "nightly.lock"),
+        ],
+        runner=_ok_runner,
+    )
+    assert rc == 0
+    assert (approved_dir / "completed" / "brief-old.json").exists()
+    assert (approved_dir / "01_brief-new.json").exists()
+    assert not (backlog_dir / "01_brief-new.json").exists()
+
+    status = json.loads((drive_root / "inbox" / "nightly_status.json").read_text(encoding="utf-8"))
+    assert status["status"] == "OK"
+    assert status["archived_completed_briefs"] == 1
+    assert status["promoted_from_backlog"] == 1
+    assert status["pending_approved_briefs"] == 1
