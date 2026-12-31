@@ -703,3 +703,53 @@ def test_nightly_dry_run_smoke_end_to_end(tmp_path: Path) -> None:
     assert status2["pending_approved_briefs"] == 0
     assert (drive_root / "approved_briefs" / "completed" / "01_brief-fr-01.json").is_file()
     assert (drive_root / "approved_briefs" / "completed" / "02_brief-fr-02.json").is_file()
+
+
+# PR #57: Verify --batch-size default 2, custom 4, invalid bounds (0/-1/11/bool), and HF scrub.
+def test_nightly_triage_batch_size_forwarding_and_validation(tmp_path: Path) -> None:
+    """Forward --batch-size 2 by default, respect 4, reject 0/-1/11, and scrub HF hub tokens."""
+    db_path = tmp_path / "local" / "lucidia.db"
+    digest_path = tmp_path / "local" / "gate1_digest.md"
+
+    default_args = nightly.build_parser().parse_args([])
+    stages_default = dict(
+        nightly.build_stage_commands(default_args, db_path=db_path, local_digest_path=digest_path)
+    )
+    triage_default = stages_default["triage"]
+    assert triage_default[triage_default.index("--batch-size") + 1] == "2"
+
+    custom_args = nightly.build_parser().parse_args(["--batch-size", "4"])
+    stages_custom = dict(
+        nightly.build_stage_commands(custom_args, db_path=db_path, local_digest_path=digest_path)
+    )
+    triage_custom = stages_custom["triage"]
+    assert triage_custom[triage_custom.index("--batch-size") + 1] == "4"
+
+    # Reject out-of-range and boolean batch sizes in both build_stage_commands and run_nightly.
+    for bad_val in (0, -1, 11, True):
+        bad_ns = nightly.build_parser().parse_args([])
+        bad_ns.batch_size = bad_val
+        with pytest.raises(ValueError, match="batch-size"):
+            nightly.build_stage_commands(bad_ns, db_path=db_path, local_digest_path=digest_path)
+    for bad_cli in ("0", "-1", "11"):
+        assert (
+            nightly.run_nightly(
+                [
+                    "--db",
+                    str(db_path),
+                    "--lock-path",
+                    str(tmp_path / "nightly.lock"),
+                    "--batch-size",
+                    bad_cli,
+                ]
+            )
+            == 1
+        )
+
+    # Confirm underscore/hyphen hf_ tokens and HUGGINGFACE_HUB_TOKEN values are redacted.
+    scrubbed = nightly.scrub_secrets(
+        "err hf_fine_grained-12345 HUGGINGFACE_HUB_TOKEN=hubSecret99999"
+    )
+    assert "hf_fine_grained-12345" not in scrubbed
+    assert "hubSecret99999" not in scrubbed
+    assert "[REDACTED]" in scrubbed
