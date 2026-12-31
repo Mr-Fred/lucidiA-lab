@@ -21,6 +21,10 @@ from pydantic import ValidationError
 from src.adapters.agent_runtime import AgyCliUnavailableError, DefaultStudioChatTransport
 from src.adapters.agent_runtime._agy_cli_chat import resolve_agy_bin
 from src.adapters.budget_guard import MonthlyBudgetGuard
+from src.adapters.chatterbox_tts_adapter import (
+    is_chatterbox_runtime_available,
+    resolve_tts_provider,
+)
 from src.adapters.fakes.fake_studio_ports import (
     FakeArtifactStorePort,
     FakeAudioTranscriptionPort,
@@ -58,7 +62,7 @@ from src.curation.synthesis_brief import (
     verify_brief_integrity,
 )
 from src.ports.studio_port import ArtifactStorePort, AudioTranscriptionResult
-from src.studio.exceptions import StudioError
+from src.studio.exceptions import AudioQaError, StudioError
 from src.studio.graph_state import (
     expected_narration,
     hitl_kind_for_interrupt,
@@ -67,6 +71,7 @@ from src.studio.graph_state import (
 from src.studio.model_routing import (
     ModelRoutingProfile,
     NodeRole,
+    apply_tts_provider_override,
     get_model_routing_profile,
 )
 from src.studio.models import AlignmentTrack, AspectProfile, VisualStyle, WordTiming
@@ -386,6 +391,14 @@ def _build_studio_orchestrator(
             session_service=session_service,
             artifact_store=dry_store,
         )
+    # Resolve TTS provider strictly on live runs so CPU dry-run stays decoupled from CUDA.
+    tts_provider = resolve_tts_provider(getattr(args, "tts_provider", None))
+    cb_ready = is_chatterbox_runtime_available()
+    if tts_provider == "chatterbox" and not cb_ready:
+        raise AudioQaError(
+            "Explicit --tts-provider chatterbox requested, but chatterbox/CUDA is unavailable."
+        )
+    routing = apply_tts_provider_override(routing, tts_provider, chatterbox_available=cb_ready)
     # Wire concrete Phase 2 adapters, active framework backend, and MonthlyBudgetGuard.
     budget_guard = MonthlyBudgetGuard(repo)
     allow_soft = bool(args.allow_soft_override)

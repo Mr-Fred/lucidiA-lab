@@ -53,11 +53,17 @@ from src.ports.studio_port import (
     SceneCoderPort,
     ScriptSynthesisPort,
     TtsPort,
+    TtsSynthesisResult,
     VisionCriticPort,
 )
 from src.studio.exceptions import AudioQaError, RenderError, StaticGuardError, StudioError
 from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
-from src.studio.model_routing import NodeRole, get_model_routing_profile
+from src.studio.model_routing import (
+    ModelEndpointSpec,
+    ModelTier,
+    NodeRole,
+    get_model_routing_profile,
+)
 from src.studio.models import (
     AlignmentTrack,
     AspectProfile,
@@ -2181,8 +2187,12 @@ def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
             assert "studio_audio_adapter" not in (stmt.module or "")
 
     assert isinstance(KokoroTtsAdapter(), TtsPort)
-    kokoro_ep = get_model_routing_profile("local_a100_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
-    assert kokoro_ep.provider == "kokoro"
+    kokoro_ep = ModelEndpointSpec(
+        provider="kokoro",
+        model_name="kokoro-82m",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
 
     # 1. Synthesize multi-beat en-US (af_heart) and fr-FR (ff_siwis) in insertion order.
     synth_calls: list[tuple[str, str, str]] = []
@@ -2500,7 +2510,12 @@ def test_kokoro_tts_sha256_beat_cache_reuses_unchanged_beats(tmp_path: Path) -> 
         inter_beat_pause_seconds=0.1,
         tail_silence_seconds=0.1,
     )
-    ep = get_model_routing_profile("local_l4_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    ep = ModelEndpointSpec(
+        provider="kokoro",
+        model_name="kokoro-82m",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
     pack_v1 = _pack_with_beats({"b1": "One", "b2": "Two", "b3": "Three"})
     res_v1 = asyncio.run(kokoro.synthesize_narration(pack_v1, ep))
     assert len(synth_calls) == 3
@@ -2632,7 +2647,12 @@ def test_kokoro_corrupt_cache_regenerates_without_piper_and_cli_preview_flag_wir
         inter_beat_pause_seconds=0.1,
         tail_silence_seconds=0.1,
     )
-    ep = get_model_routing_profile("local_l4_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    ep = ModelEndpointSpec(
+        provider="kokoro",
+        model_name="kokoro-82m",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
     with caplog.at_level("WARNING", logger="src.adapters.kokoro_tts_adapter"):
         res1 = asyncio.run(kokoro.synthesize_narration(pack, ep))
     assert kokoro_calls == ["Corrupt beat"]
@@ -3425,3 +3445,93 @@ def test_pr54_kokoro_whisper_and_ollama_json_gpu_lock_wiring(tmp_path: Path) -> 
         "ollama_llm",
         "ollama_llm",
     ]
+
+
+# PR #57: Verify StudioTtsAdapter Chatterbox dispatch and CLI --tts-provider wiring.
+def test_pr57_studio_tts_chatterbox_routing_and_cli_provider_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Route chatterbox via StudioTtsAdapter ($0.00) and verify CLI --tts-provider modes."""
+    import lucidia_tool
+    from src.adapters import studio_cli_runner as scr
+    from src.adapters.chatterbox_tts_adapter import ChatterboxTtsAdapter
+    from src.studio.exceptions import AudioQaError
+
+    # 1. StudioTtsAdapter dispatches provider="chatterbox" at $0.00 and logs budget usage.
+    cb_calls: list[str] = []
+
+    class _FakeCbAdapter:
+        async def synthesize_narration(
+            self,
+            script_pack: LocalizedScriptPack,
+            endpoint: ModelEndpointSpec,
+            *,
+            output_dir: str | None = None,
+        ) -> Any:
+            del output_dir
+            cb_calls.append(f"{script_pack.locale}:{endpoint.model_name}")
+            wav = tmp_path / "cb.wav"
+            wav.write_bytes(_make_wav_bytes(1.0, 24000))
+            return TtsSynthesisResult(
+                str(wav),
+                AlignmentTrack(
+                    locale=script_pack.locale,
+                    words=(WordTiming(word="Bonjour", start=0.0, end=1.0),),
+                    total_duration_seconds=1.0,
+                ),
+            )
+
+    storage = FakeStorage()
+    studio_tts = StudioTtsAdapter(
+        chatterbox_adapter=_FakeCbAdapter(),
+        storage=storage,
+        billing_month_fn=lambda: "2026-12",
+        default_output_dir=str(tmp_path / "aud"),
+    )
+    cb_ep = get_model_routing_profile("hybrid_agy_v1").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    assert cb_ep.provider == "chatterbox"
+    res = asyncio.run(studio_tts.synthesize_narration(_make_pack("fr-FR"), cb_ep))
+    assert cb_calls == ["fr-FR:chatterbox-french-v1"]
+    assert res.alignment.total_duration_seconds == 1.0
+    assert storage.budget_entries[-1].provider == "chatterbox"
+    assert storage.budget_entries[-1].estimated_usd == 0.0
+    default_tts = StudioTtsAdapter(default_output_dir=str(tmp_path / "aud_def"))
+    assert isinstance(default_tts._chatterbox, ChatterboxTtsAdapter)
+
+    # 2. CLI --tts-provider wiring: auto downgrades on CPU, explicit chatterbox fails closed.
+    parser = lucidia_tool.build_parser()
+    monkeypatch.delenv("LUCIDIA_TTS_PROVIDER", raising=False)
+    monkeypatch.setattr(scr, "is_chatterbox_runtime_available", lambda: False)
+
+    args_auto = parser.parse_args(["studio-smoke", "--profile", "hybrid_agy_v1"])
+    orch_auto = scr._build_studio_orchestrator(args_auto, storage)  # type: ignore[arg-type]
+    assert orch_auto._steps._routing.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "piper"
+
+    args_cb = parser.parse_args(
+        ["studio-smoke", "--profile", "hybrid_agy_v1", "--tts-provider", "chatterbox"]
+    )
+    with pytest.raises(AudioQaError, match="chatterbox"):
+        scr._build_studio_orchestrator(args_cb, storage)  # type: ignore[arg-type]
+
+    # Dry-run stays decoupled from CUDA even with explicit --tts-provider chatterbox.
+    args_dry = parser.parse_args(
+        [
+            "studio-smoke",
+            "--profile",
+            "hybrid_agy_v1",
+            "--tts-provider",
+            "chatterbox",
+            "--dry-run-studio",
+        ]
+    )
+    orch_dry = scr._build_studio_orchestrator(args_dry, storage)  # type: ignore[arg-type]
+    assert orch_dry is not None
+
+    # When Chatterbox runtime is available, auto keeps Chatterbox and batch parser accepts flag.
+    monkeypatch.setattr(scr, "is_chatterbox_runtime_available", lambda: True)
+    orch_gpu = scr._build_studio_orchestrator(args_auto, storage)  # type: ignore[arg-type]
+    assert orch_gpu._steps._routing.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "chatterbox"
+    batch_parsed = parser.parse_args(
+        ["studio-batch", "--briefs-dir", str(tmp_path), "--tts-provider", "chatterbox"]
+    )
+    assert batch_parsed.tts_provider == "chatterbox"

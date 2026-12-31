@@ -81,6 +81,7 @@ _STUDIO_COMMON_FLAGS: list[tuple[str, dict[str, Any]]] = [
     ("--media-worker-url", {"default": None}),
     ("--concurrency", {"choices": ("auto", "1", "2"), "default": "auto"}),
     ("--gpu-lock-path", {"default": None}),
+    ("--tts-provider", {"choices": ("auto", "chatterbox", "piper"), "default": None}),
 ]
 
 # Per-command flags as data: (flag, argparse kwargs); every command also gets --db.

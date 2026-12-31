@@ -441,7 +441,7 @@ def test_chatterbox_adapter_batching_lock_atempo_and_env_isolation(
             raise AssertionError(f"Unexpected command: {cmd}")
 
     ep = ModelEndpointSpec(
-        provider="piper",
+        provider="chatterbox",
         model_name="chatterbox-french-v1",
         tier=ModelTier.TTS_NARRATION,
         zero_cost_local=True,
@@ -551,7 +551,7 @@ def test_chatterbox_failure_scrubbing_lock_release_and_validation(
             )
 
     ep = ModelEndpointSpec(
-        provider="piper",
+        provider="chatterbox",
         model_name="chatterbox-french-v1",
         tier=ModelTier.TTS_NARRATION,
         zero_cost_local=True,

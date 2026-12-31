@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.adapters.chatterbox_tts_adapter import ChatterboxTtsAdapter
 from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
 from src.adapters.manim_renderer_adapter import (
@@ -290,6 +291,7 @@ class StudioTtsAdapter:
         *,
         piper_adapter: PiperTtsAdapter | None = None,
         kokoro_adapter: TtsPort | None = None,
+        chatterbox_adapter: TtsPort | None = None,
         gemini_tts_fn: GeminiTtsSynthFn | None = None,
         storage: StoragePort | None = None,
         billing_month_fn: Callable[[], str] | None = None,
@@ -330,6 +332,12 @@ class StudioTtsAdapter:
             inter_beat_pause_seconds=self._inter_beat_pause_seconds,
             tail_silence_seconds=self._tail_silence_seconds,
             cache_dir=Path(default_output_dir) / ".kokoro_cache",
+            gpu_lock=gpu_lock,
+        )
+        self._chatterbox: TtsPort = chatterbox_adapter or ChatterboxTtsAdapter(
+            default_output_dir=default_output_dir,
+            inter_beat_pause_seconds=self._inter_beat_pause_seconds,
+            tail_silence_seconds=self._tail_silence_seconds,
             gpu_lock=gpu_lock,
         )
         self._gemini_tts_fn: GeminiTtsSynthFn = gemini_tts_fn or _default_gemini_tts_synth
@@ -384,6 +392,12 @@ class StudioTtsAdapter:
         beats = compose_beat_texts(script_pack)
         char_count = sum(len(text) for _, text in beats)
         # Route local Kokoro/Piper TTS at $0.00 or per-beat cloud Gemini TTS.
+        if endpoint.provider == "chatterbox":
+            result = await self._chatterbox.synthesize_narration(
+                script_pack, endpoint, output_dir=output_dir
+            )
+            self._record_tts_usage(endpoint, char_count)
+            return result
         if endpoint.provider == "kokoro":
             result = await self._kokoro.synthesize_narration(
                 script_pack, endpoint, output_dir=output_dir
