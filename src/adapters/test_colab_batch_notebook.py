@@ -39,6 +39,12 @@ def test_batch_notebook_cell1_config_gpu_and_locality() -> None:
         'DEFAULT_LOCALE = "fr-FR"',
         'PALETTE = "editorial_light"',
         'STYLE = "REMOTION_MOTION"',
+        "TTS_PROVIDER",
+        "CHATTERBOX_CFG_WEIGHT = 0.40",
+        "CHATTERBOX_EXAGGERATION = 0.40",
+        "CHATTERBOX_ATEMPO = 0.92",
+        "CHATTERBOX_VOICE_REF",
+        'userdata.get("HF_TOKEN")',
         "torch.cuda.is_available()",
         'LUCIDIA_GPU_LOCK_PATH = "/tmp/lucidia_gpu_vram.lock"',
         'WORK_DIR = Path("/content/lucidia_work")',
@@ -53,7 +59,8 @@ def test_batch_notebook_cell2_bootstrap_and_ollama_alignment() -> None:
     """Cell 2 installs media/FLUX deps without `bash -c` and pulls profile-aligned Ollama models."""
     cells = _code_cell_sources(_load_notebook(_BATCH_NOTEBOOK_PATH))
     cell2 = cells[1]
-    assert ".[studio,media,kokoro]" in cell2
+    assert ".[studio,media,chatterbox]" in cell2
+    assert ".[studio,media]" in cell2
     assert '"diffusers"' in cell2 and '"accelerate"' in cell2
     assert "127.0.0.1:11434" in cell2
     # AST-extract exact Ollama model tag literals pulled in Cell 2 (no substring false positives).
@@ -171,6 +178,7 @@ def test_batch_notebook_cell5_cli_and_cell6_mirror_cleanup() -> None:
         "--media-rag",
         "--remotion-gl",
         "--media-worker-url",
+        "--tts-provider",
     }
     assert required_flags <= set(base_flags)
 
@@ -186,6 +194,15 @@ def test_batch_notebook_cell5_cli_and_cell6_mirror_cleanup() -> None:
     assert {"--max-briefs", "--also-short"} <= all_flag_literals
     assert all_flag_literals <= allowed
     assert "BATCH_EXIT_CODE not in (0, 2)" in cell5
+    for cb_env in (
+        "LUCIDIA_TTS_PROVIDER",
+        "LUCIDIA_CHATTERBOX_CFG_WEIGHT",
+        "LUCIDIA_CHATTERBOX_EXAGGERATION",
+        "LUCIDIA_CHATTERBOX_ATEMPO",
+        "LUCIDIA_CHATTERBOX_VOICE_REF",
+        "HF_TOKEN",
+    ):
+        assert cb_env in cell5, f"Cell 5 missing Chatterbox env var {cb_env!r}"
 
     # AST-verify Cell 6 wraps mirroring in try...finally that calls _stop_flux_worker().
     tree6 = ast.parse(cell6)

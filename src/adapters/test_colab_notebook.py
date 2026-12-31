@@ -277,6 +277,7 @@ def test_colab_notebook_nbformat_ast_and_security_invariants(
             assert 'LUCIDIA_GPU_LOCK_PATH = "/content/drive' not in src
         for legacy in ("studio-render", "--checkpoint-out", "CHECKPOINT_PATH"):
             assert legacy not in src, f"Cell {idx} still references legacy {legacy!r}"
+        assert "kok" + "oro" not in src.lower(), f"Cell {idx} still references legacy TTS"
 
 
 # Validate every CLI subcommand and flag used in notebook cells against `lucidia_tool`.
@@ -359,7 +360,9 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         "manim",
         "piper",
         "espeak-ng",
-        "kokoro",
+        "chatterbox",
+        "safetensors",
+        "huggingface_hub",
         "latex",
         "dvisvgm",
         "Noto Sans",
@@ -418,14 +421,14 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
         )
     assert "--aspect" in code_cells[6], "Cell 7 must pass --aspect"
 
-    # Cell 2 (index 1) pins Python 3.12 venv packages, Kokoro/espeak-ng, and pkg cleanup.
+    # Cell 2 (index 1) pins Python 3.12 venv packages, Chatterbox/espeak-ng, and pkg cleanup.
     setup_cell = code_cells[1]
     assert "--configure" in setup_cell
     assert "python3.12-dev" in setup_cell
     assert "python3.12-venv" in setup_cell
     assert 'shutil.which("python3.12") or sys.executable' in setup_cell
     assert "espeak-ng" in setup_cell
-    assert ".[dev,studio,media,kokoro]" in setup_cell
+    assert ".[dev,studio,media,chatterbox]" in setup_cell
     assert "spacy-curated-transformers" in setup_cell
     assert "curated-transformers" in setup_cell
 
