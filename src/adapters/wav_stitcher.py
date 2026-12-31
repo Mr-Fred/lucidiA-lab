@@ -239,6 +239,8 @@ def atomic_write_bytes(path: Path, root: Path, payload: bytes) -> Path:
     # Keep only safe regular files within allowed root boundaries.
     if not payload:
         raise AudioQaError("Audio synthesis returned empty audio bytes.")
+    if path.is_symlink():
+        raise AudioQaError(f"Refusing to write audio artifact through symlink: {path}")
     base, target = root.resolve(), path.resolve()
     if not target.is_relative_to(base):
         raise AudioQaError(f"Audio output path {target} escapes output_dir {base}.")
