@@ -557,3 +557,120 @@ def test_nightly_archive_before_backlog_drip_and_exdev_fallback(
     assert status["archived_completed_briefs"] == 1
     assert status["promoted_from_backlog"] == 1
     assert status["pending_approved_briefs"] == 1
+
+
+# Verify DAILY_OPS_RUNBOOK.md scheduler templates and fr-FR approve CLI flags.
+def test_daily_ops_runbook_templates_and_cli_parity() -> None:
+    """Runbook includes systemd Persistent=true, crontab, and parser-verified approve commands."""
+    runbook_path = Path(__file__).resolve().parents[2] / "docs" / "ops" / "DAILY_OPS_RUNBOOK.md"
+    text = runbook_path.read_text(encoding="utf-8")
+    for required in (
+        "Persistent=true",
+        "OnCalendar=*-*-* 02:00:00",
+        'Environment="PATH=',
+        "0 2 * * *",
+        "--archive-completed",
+        "--target-queue-size 2",
+        "--locales fr-FR",
+        "--format DUAL_FUNNEL",
+        "--archetype auto",
+        "approved_briefs",
+        "backlog_briefs",
+        "notebooks/colab_studio_batch_runner.ipynb",
+    ):
+        assert required in text, f"Runbook missing required snippet: {required!r}"
+
+    # Validate approve flags shown in the runbook against lucidia_tool.build_parser().
+    allowed_approve = _allowed_flags_by_subcommand()["approve"]
+    for flag in ("--briefs-dir", "--locales", "--format", "--archetype"):
+        assert flag in allowed_approve
+
+
+# End-to-end Desktop dry-run smoke exercising real triage --dry-run-llm and digest subprocesses.
+def test_nightly_dry_run_smoke_end_to_end(tmp_path: Path) -> None:
+    """Dry-run smoke promotes 2 fr-FR briefs, mirrors digest/status, and archives APPROVED."""
+    drive_root = tmp_path / "drive"
+    backlog_dir = drive_root / "backlog_briefs"
+    backlog_dir.mkdir(parents=True)
+    db_path = tmp_path / "local" / "lucidia.db"
+    lock_path = tmp_path / "lucidia_context_a_nightly.lock"
+
+    b1 = _make_verified_brief("brief-fr-01", locales=("fr-FR",))
+    b2 = _make_verified_brief("brief-fr-02", locales=("fr-FR",))
+    (backlog_dir / "01_brief-fr-01.json").write_text(b1.model_dump_json(indent=2), encoding="utf-8")
+    (backlog_dir / "02_brief-fr-02.json").write_text(b2.model_dump_json(indent=2), encoding="utf-8")
+
+    # Stub only `discover` (zero sockets) while executing real `triage --dry-run-llm` & `digest`.
+    def _hermetic_smoke_runner(
+        argv: Sequence[str], cwd: Path, timeout_s: float
+    ) -> subprocess.CompletedProcess[str]:
+        if len(argv) >= 3 and argv[2] == "discover":
+            return subprocess.CompletedProcess(list(argv), 0, "discovered=0 (hermetic)\n", "")
+        return nightly._default_stage_runner(argv, cwd, timeout_s)
+
+    rc = nightly.run_nightly(
+        [
+            "--db",
+            str(db_path),
+            "--drive-root",
+            str(drive_root),
+            "--dry-run-llm",
+            "--target-queue-size",
+            "2",
+            "--lock-path",
+            str(lock_path),
+        ],
+        runner=_hermetic_smoke_runner,
+    )
+    assert rc == 0
+    assert (drive_root / "inbox" / "gate1_digest.md").is_file()
+    status = json.loads((drive_root / "inbox" / "nightly_status.json").read_text(encoding="utf-8"))
+    assert status["status"] == "OK"
+    assert status["promoted_from_backlog"] == 2
+    assert status["pending_approved_briefs"] == 2
+    assert (drive_root / "approved_briefs" / "01_brief-fr-01.json").is_file()
+    assert (drive_root / "approved_briefs" / "02_brief-fr-02.json").is_file()
+
+    # Simulate completed Colab batch manifest and confirm --archive-completed moves both briefs.
+    _write_manifest(
+        drive_root,
+        [
+            {
+                "job_id": "brief-fr-01:episode",
+                "brief_id": "brief-fr-01",
+                "brief_sha256": b1.brief_sha256,
+                "kind": "episode",
+                "status": "APPROVED",
+                "output_paths": ["/content/lucidia_work/batch_out/b1.mp4"],
+                "updated_at_utc": "2026-12-31T02:00:00Z",
+            },
+            {
+                "job_id": "brief-fr-02:episode",
+                "brief_id": "brief-fr-02",
+                "brief_sha256": b2.brief_sha256,
+                "kind": "episode",
+                "status": "APPROVED",
+                "output_paths": ["/content/lucidia_work/batch_out/b2.mp4"],
+                "updated_at_utc": "2026-12-31T02:00:00Z",
+            },
+        ],
+    )
+    rc2 = nightly.run_nightly(
+        [
+            "--db",
+            str(db_path),
+            "--drive-root",
+            str(drive_root),
+            "--dry-run-llm",
+            "--archive-completed",
+            "--lock-path",
+            str(lock_path),
+        ],
+        runner=_hermetic_smoke_runner,
+    )
+    assert rc2 == 0
+    status2 = json.loads((drive_root / "inbox" / "nightly_status.json").read_text(encoding="utf-8"))
+    assert status2["archived_completed_briefs"] == 2
+    assert status2["pending_approved_briefs"] == 0
+    assert (drive_root / "approved_briefs" / "completed" / "01_brief-fr-01.json").is_file()
+    assert (drive_root / "approved_briefs" / "completed" / "02_brief-fr-02.json").is_file()
