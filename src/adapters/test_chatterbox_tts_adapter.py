@@ -294,3 +294,345 @@ def test_worker_single_load_batching_and_locale_checkpoint_routing(
     events.clear()
     _, _, lang_es = _load_chatterbox_model(manifest.model_copy(update={"locale": "es-ES"}))
     assert lang_es == "es" and events == ["_ChatterboxMultilingualTTS:cpu"]
+
+
+# Build a minimal valid mono PCM16 RIFF WAV payload of `duration_s` seconds.
+def _make_mono_wav(duration_s: float, *, sample_rate: int = 24000) -> bytes:
+    """Create valid mono 16-bit PCM RIFF WAV bytes for hermetic TTS tests."""
+    import io
+
+    nframes = max(1, round(duration_s * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x01\x00" * nframes)
+    return buf.getvalue()
+
+
+# Build a valid LocalizedScriptPack fixture for Chatterbox adapter tests.
+def _make_script_pack(
+    locale: str = "fr-FR",
+    beats: dict[str, str] | None = None,
+    glossary: tuple[Any, ...] = (),
+) -> Any:
+    """Construct a valid `LocalizedScriptPack` for Chatterbox unit tests."""
+    from src.studio.locale_pack import LocalizedScriptPack
+
+    return LocalizedScriptPack(
+        brief_id="brief-cb-57",
+        locale=locale,
+        script_direction="LTR",
+        font_family="Noto Sans",
+        code_font_family="DejaVu Sans Mono",
+        visual_qa_supported=True,
+        strings={"title": "Demo"},
+        narration_beats=beats
+        or {
+            "b1_hook": "ML et MCP sur HTTP et API.",
+            "b2_body": "ADK avec LLM et SQL.",
+            "b3_list": "TCP, UDP et NLP sur HTTPS.",
+            "b4_outro": "Validation finale propre.",
+        },
+        phonetic_glossary=glossary,
+        title="Demo",
+        description="Test Chatterbox adapter",
+        hashtags=("#AI",),
+        cc_by_attribution_footer="Source: Example (CC-BY-4.0)",
+    )
+
+
+# Verify French acronym normalization, URL safety, glossary precedence, and English no-op.
+def test_normalize_chatterbox_french_acronyms_and_glossary_precedence() -> None:
+    """Normalize French ML/trailing-P acronyms only, keeping ADK/LLM/SQL and en-US intact."""
+    from src.adapters.chatterbox_tts_adapter import (
+        _apply_french_acronyms_after_glossary,
+        normalize_chatterbox_french_acronyms,
+    )
+    from src.studio.locale_pack import PhoneticEntry
+
+    fr = (
+        "ML Kit utilise MCP, HTTP, HTTPS, TCP, UDP, NLP et API "
+        "avec ADK, LLM, SQL, RAG, SDK, CLI, GPU, CPU sur https://api.dev/MCP/ML."
+    )
+    out = normalize_chatterbox_french_acronyms(fr, locale="fr-FR")
+    assert "M. L. Kit utilise M. C. P\u00e9, H. T. T. P\u00e9, H. T. T. P\u00e9 S" in out
+    assert "T. C. P\u00e9, U. D. P\u00e9, N. L. P\u00e9 et A. P\u00e9. I." in out
+    assert "ADK, LLM, SQL, RAG, SDK, CLI, GPU, CPU" in out
+    assert "https://api.dev/MCP/ML." in out
+    # English locale stays completely untouched.
+    assert normalize_chatterbox_french_acronyms("ML MCP HTTP API", locale="en-US") == (
+        "ML MCP HTTP API"
+    )
+    # Explicit glossary override (even verbatim MCP -> "MCP") beats default normalization.
+    override = _apply_french_acronyms_after_glossary(
+        "On garde MCP tel quel mais ML change.",
+        (PhoneticEntry(term="MCP", display="MCP", tts_hint="MCP"),),
+        locale="fr-FR",
+    )
+    assert override == "On garde MCP tel quel mais M. L. change."
+
+
+# Verify single-load 4-beat batching, FFmpeg atempo=0.92 vs 1.0, env isolation, and lock order.
+def test_chatterbox_adapter_batching_lock_atempo_and_env_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invoke worker once for 4 beats, honor GPU lock, pace via FFmpeg, and isolate secrets."""
+    import asyncio
+    from collections.abc import Mapping, Sequence
+
+    from src.adapters.chatterbox_tts_adapter import ChatterboxTtsAdapter
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+    from src.adapters.manim_renderer_adapter import SubprocessResult
+    from src.ports.studio_port import TtsPort
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    monkeypatch.setenv("HF_TOKEN", "hf_liveUnitToken999999")
+    monkeypatch.setenv("HUGGINGFACE_HUB_TOKEN", "hf_hubUnitToken888888")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDoNotForwardToWorker")
+    monkeypatch.delenv("LUCIDIA_CHATTERBOX_VOICE_REF", raising=False)
+
+    recorder = GpuLockRecorder()
+    gpu_lock = GpuResourceLock(tmp_path / "cb.lock", poll_interval_s=0.005, recorder=recorder)
+    events: list[str] = []
+    worker_calls: list[tuple[list[str], dict[str, str], Path]] = []
+    ffmpeg_calls: list[tuple[list[str], dict[str, str]]] = []
+    manifest_seen: list[dict[str, Any]] = []
+
+    class _FakeRunner:
+        """Fake SubprocessRunner simulating Chatterbox worker and FFmpeg atempo."""
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del timeout_seconds, input_text
+            cmd = list(argv)
+            if "src.adapters._chatterbox_tts_worker" in cmd:
+                # Confirm GPU lock is currently held while worker runs.
+                assert gpu_lock._thread_lock.locked()
+                events.append("worker_run")
+                worker_calls.append((cmd, dict(env), cwd))
+                m_path = Path(cmd[cmd.index("--manifest") + 1])
+                data = json.loads(m_path.read_text(encoding="utf-8"))
+                manifest_seen.append(data)
+                for beat in data["beats"]:
+                    Path(beat["output_wav"]).write_bytes(_make_mono_wav(1.0))
+                Path(data["receipt_path"]).write_text(
+                    json.dumps(
+                        {"ok": True, "sample_rate": 24000, "beats_written": len(data["beats"])}
+                    ),
+                    encoding="utf-8",
+                )
+                # Pollute stdout with PyTorch/CUDA warning noise to prove receipt.json immunity.
+                return SubprocessResult(0, 'UserWarning: cuda noisy banner\n{"ok": true}\n', "")
+            if cmd[0] == "ffmpeg":
+                # GPU lock must already be released before FFmpeg post-pacing runs.
+                assert not gpu_lock._thread_lock.locked()
+                ffmpeg_calls.append((cmd, dict(env)))
+                Path(cmd[-1]).write_bytes(_make_mono_wav(1.087))
+                return SubprocessResult(0, "", "")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+    ep = ModelEndpointSpec(
+        provider="piper",
+        model_name="chatterbox-french-v1",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
+    adapter = ChatterboxTtsAdapter(
+        subprocess_runner=_FakeRunner(),
+        gpu_lock=gpu_lock,
+        default_output_dir=tmp_path / "audio_out",
+        atempo=0.92,
+    )
+    assert isinstance(adapter, TtsPort)
+    pack = _make_script_pack()
+    res = asyncio.run(adapter.synthesize_narration(pack, ep))
+
+    # Single-load batching: 1 worker call for 4 beats, 4 FFmpeg atempo=0.92 calls.
+    assert len(worker_calls) == 1
+    assert len(ffmpeg_calls) == 4
+    assert [ev.holder for ev in recorder.events] == ["chatterbox_tts"]
+    assert not gpu_lock._thread_lock.locked()
+
+    # Worker env gets HF_TOKEN but NEVER GEMINI_API_KEY; FFmpeg env NEVER gets HF_TOKEN.
+    _, w_env, w_cwd = worker_calls[0]
+    assert w_cwd == Path(__file__).resolve().parents[2]
+    assert w_env["HF_TOKEN"] == "hf_liveUnitToken999999"
+    assert "GEMINI_API_KEY" not in w_env
+    for ff_cmd, ff_env in ffmpeg_calls:
+        assert "-nostdin" in ff_cmd
+        assert ff_cmd[ff_cmd.index("-af") + 1] == "atempo=0.92"
+        assert "HF_TOKEN" not in ff_env
+        assert "HUGGINGFACE_HUB_TOKEN" not in ff_env
+
+    # Worker received normalized French acronyms while AlignmentTrack keeps clean tokens.
+    beat_texts = [b["text"] for b in manifest_seen[0]["beats"]]
+    assert beat_texts[0] == "M. L. et M. C. P\u00e9 sur H. T. T. P\u00e9 et A. P\u00e9. I."
+    assert beat_texts[1] == "ADK avec LLM et SQL."
+    align_words = [w.word for w in res.alignment.words]
+    assert "ML" in align_words and "MCP" in align_words
+    assert [s.beat_id for s in res.alignment.beat_spans] == [
+        "b1_hook",
+        "b2_body",
+        "b3_list",
+        "b4_outro",
+    ]
+    # 4 * 1.087 + 3 * 0.45 + 0.40 = 6.098s (exact alignment against paced WAVs).
+    assert res.alignment.total_duration_seconds == pytest.approx(6.098, abs=0.01)
+
+    # atempo=1.0 bypasses FFmpeg completely.
+    ffmpeg_calls.clear()
+    adapter_1x = ChatterboxTtsAdapter(
+        subprocess_runner=_FakeRunner(),
+        gpu_lock=gpu_lock,
+        default_output_dir=tmp_path / "audio_1x",
+        atempo=1.0,
+    )
+    res_1x = asyncio.run(adapter_1x.synthesize_narration(pack, ep))
+    assert ffmpeg_calls == []
+    assert res_1x.alignment.total_duration_seconds == pytest.approx(5.75, abs=0.01)
+
+
+# Verify secret scrubbing on worker failure, lock release on error, and invalid VOICE_REF/config.
+def test_chatterbox_failure_scrubbing_lock_release_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scrub HF secrets on crash, release GPU lock, reject bad VOICE_REF & out-of-range params."""
+    import asyncio
+    from collections.abc import Mapping, Sequence
+
+    from src.adapters.chatterbox_tts_adapter import (
+        CHATTERBOX_PASSTHROUGH_ENV_KEYS,
+        ChatterboxTtsAdapter,
+        is_chatterbox_runtime_available,
+        resolve_tts_provider,
+    )
+    from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
+    from src.adapters.manim_renderer_adapter import (
+        DefaultSubprocessRunner,
+        SubprocessResult,
+        _validate_subprocess_args,
+        build_scrubbed_env,
+    )
+    from src.studio.exceptions import ModelRoutingError, RenderError
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    monkeypatch.setenv("HF_TOKEN", "hf_secretToken123456")
+    monkeypatch.setenv("HUGGINGFACE_HUB_TOKEN", "hubSecretToken987654")
+    rec = GpuLockRecorder()
+    lock = GpuResourceLock(tmp_path / "fail.lock", poll_interval_s=0.005, recorder=rec)
+    calls = 0
+
+    class _FailingRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            nonlocal calls
+            del argv, cwd, env, timeout_seconds, input_text
+            calls += 1
+            return SubprocessResult(
+                1,
+                "stdout leak Bearer liveBearerTok123",
+                "RuntimeError with hf_secretToken123456 and hubSecretToken987654",
+            )
+
+    ep = ModelEndpointSpec(
+        provider="piper",
+        model_name="chatterbox-french-v1",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
+    pack = _make_script_pack()
+
+    # 1. Missing or symlink VOICE_REF fails closed BEFORE acquiring GPU lock or launching worker.
+    bad_missing = ChatterboxTtsAdapter(
+        subprocess_runner=_FailingRunner(),
+        gpu_lock=lock,
+        voice_ref_path=tmp_path / "does_not_exist.wav",
+    )
+    with pytest.raises(AudioQaError, match="VOICE_REF"):
+        asyncio.run(bad_missing.synthesize_narration(pack, ep))
+    assert calls == 0 and len(list(rec.events)) == 0
+
+    real_wav = tmp_path / "real_ref.wav"
+    real_wav.write_bytes(_make_mono_wav(0.5))
+    sym_wav = tmp_path / "sym_ref.wav"
+    sym_wav.symlink_to(real_wav)
+    bad_sym = ChatterboxTtsAdapter(
+        subprocess_runner=_FailingRunner(),
+        gpu_lock=lock,
+        voice_ref_path=sym_wav,
+    )
+    with pytest.raises(AudioQaError, match="symlink"):
+        asyncio.run(bad_sym.synthesize_narration(pack, ep))
+    assert calls == 0 and len(list(rec.events)) == 0
+
+    # 2. Worker failure redacts all secrets across stdout/stderr and always releases GPU lock.
+    monkeypatch.delenv("LUCIDIA_CHATTERBOX_VOICE_REF", raising=False)
+    failing = ChatterboxTtsAdapter(subprocess_runner=_FailingRunner(), gpu_lock=lock)
+    with pytest.raises(AudioQaError) as exc_info:
+        asyncio.run(failing.synthesize_narration(pack, ep))
+    msg = str(exc_info.value)
+    assert "hf_secretToken123456" not in msg
+    assert "hubSecretToken987654" not in msg
+    assert "liveBearerTok123" not in msg
+    assert "[REDACTED]" in msg
+    assert [ev.holder for ev in rec.events] == ["chatterbox_tts"]
+    assert not lock._thread_lock.locked()
+
+    # 3. Parameter bounds, resolve_tts_provider, availability probe, and env allowlist isolation.
+    with pytest.raises(AudioQaError):
+        ChatterboxTtsAdapter(atempo=0.5)
+    with pytest.raises(AudioQaError):
+        ChatterboxTtsAdapter(atempo=1.5)
+    with pytest.raises(AudioQaError):
+        ChatterboxTtsAdapter(cfg_weight=float("nan"))
+    with pytest.raises(AudioQaError):
+        ChatterboxTtsAdapter(timeout_seconds=601.0)
+    assert resolve_tts_provider(None, env={}) == "auto"
+    assert resolve_tts_provider(None, env={"LUCIDIA_TTS_PROVIDER": "chatterbox"}) == "chatterbox"
+    assert resolve_tts_provider("piper", env={"LUCIDIA_TTS_PROVIDER": "chatterbox"}) == "piper"
+    with pytest.raises(ModelRoutingError):
+        resolve_tts_provider("kokoro", env={})
+    assert (
+        is_chatterbox_runtime_available(spec_finder=lambda _: None, gpu_probe=lambda: True) is False
+    )
+    assert (
+        is_chatterbox_runtime_available(spec_finder=lambda _: object(), gpu_probe=lambda: False)
+        is False
+    )
+    assert (
+        is_chatterbox_runtime_available(spec_finder=lambda _: object(), gpu_probe=lambda: True)
+        is True
+    )
+
+    # Default runner forbids HF_TOKEN; Chatterbox allowlist permits it up to 600s.
+    with pytest.raises(RenderError, match="Unscrubbed"):
+        _validate_subprocess_args(["ffmpeg"], {**build_scrubbed_env(), "HF_TOKEN": "hf_x"}, 30.0)
+    assert isinstance(
+        DefaultSubprocessRunner(
+            allowed_env_keys=CHATTERBOX_PASSTHROUGH_ENV_KEYS, max_timeout_seconds=600.0
+        ),
+        DefaultSubprocessRunner,
+    )
+    _validate_subprocess_args(
+        ["python", "-m", "worker"],
+        {**build_scrubbed_env(), "HF_TOKEN": "hf_x"},
+        600.0,
+        allowed_env_keys=CHATTERBOX_PASSTHROUGH_ENV_KEYS,
+        max_timeout_override=600.0,
+    )
