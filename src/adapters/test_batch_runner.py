@@ -471,7 +471,10 @@ def test_batch_runner_max_briefs_and_flat_concurrency_with_gpu_audit(tmp_path: P
     assert [j.status for j in res_cap.manifest.jobs] == ["APPROVED", "PENDING", "PENDING"]
 
     # Flat concurrency=2 overlaps shorts while GPU mutex serializes VRAM with 0 violations.
-    gpu_lock = GpuResourceLock(tmp_path / "gpu.lock", recorder=GpuLockRecorder())
+    # Use a 5ms poll interval and 150ms non-GPU overlap so CI I/O jitter cannot mask speedup.
+    gpu_lock = GpuResourceLock(
+        tmp_path / "gpu.lock", poll_interval_s=0.005, recorder=GpuLockRecorder()
+    )
     active = 0
     observed_peak = 0
 
@@ -481,7 +484,7 @@ def test_batch_runner_max_briefs_and_flat_concurrency_with_gpu_audit(tmp_path: P
         active += 1
         observed_peak = max(observed_peak, active)
         try:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.15)
             async with gpu_lock.acquire_async(f"short:{job.brief.brief_id}"):
                 await asyncio.sleep(0.015)
             mp4 = out_d / "out.mp4"

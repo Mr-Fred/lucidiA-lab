@@ -15,6 +15,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import lucidia_tool
 from src.adapters.sqlite_schema import SCHEMA_SQL
 from src.curation.content_models import ContentState, VideoFormat
@@ -22,24 +24,33 @@ from src.curation.content_models import ContentState, VideoFormat
 _NOTEBOOK_PATH = (
     Path(__file__).resolve().parents[2] / "notebooks" / "colab_gpu_studio_runbook.ipynb"
 )
-# Subcommands invoked by the notebook that must match `lucidia_tool.build_parser()`.
+_BATCH_NOTEBOOK_PATH = (
+    Path(__file__).resolve().parents[2] / "notebooks" / "colab_studio_batch_runner.ipynb"
+)
+# Subcommands invoked by each notebook that must match `lucidia_tool.build_parser()`.
 _EXPECTED_SUBCOMMANDS: frozenset[str] = frozenset(
     {"discover", "triage", "approve", "studio-draft", "studio-resume", "studio-smoke"}
 )
+_BATCH_EXPECTED_SUBCOMMANDS: frozenset[str] = frozenset({"studio-batch"})
 # Secret literal prefixes forbidden inside tracked notebook source cells.
 _SECRET_LITERAL_RE = re.compile(
-    r"(AIza[0-9A-Za-z_-]{10,}|ghp_[0-9A-Za-z]{10,}|github_pat_|sk-[A-Za-z0-9]{16,})"
+    r"(?:AIza[0-9A-Za-z_-]{10,}|ghp_[0-9A-Za-z]{10,}|github_pat_|hf_[0-9A-Za-z]{10,}"
+    r"|ya29\.[0-9A-Za-z._-]{10,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}"
+    r"|Bearer\s+[A-Za-z0-9._~+/=-]{12,})"
 )
 
 
 # Load and parse the Colab notebook JSON from disk once per helper call.
-def _load_notebook() -> dict[str, Any]:
-    """Load the tracked Colab runbook notebook JSON payload.
+def _load_notebook(path: Path = _NOTEBOOK_PATH) -> dict[str, Any]:
+    """Load a tracked Colab notebook JSON payload from `path`.
+
+    Args:
+        path: Path to the `.ipynb` file (defaults to interactive runbook).
 
     Returns:
         Parsed notebook mapping.
     """
-    return dict(json.loads(_NOTEBOOK_PATH.read_text(encoding="utf-8")))
+    return dict(json.loads(path.read_text(encoding="utf-8")))
 
 
 # Extract normalized source text strings for all code cells in notebook order.
@@ -179,14 +190,23 @@ def _schema_identifiers(schema_sql: str) -> set[str]:
 
 
 # Validate nbformat structure, AST syntax, and security/quarantine guardrails.
-def test_colab_notebook_nbformat_ast_and_security_invariants() -> None:
+@pytest.mark.parametrize(
+    ("notebook_path", "expected_code_cells"),
+    [
+        pytest.param(_NOTEBOOK_PATH, 11, id="interactive-runbook"),
+        pytest.param(_BATCH_NOTEBOOK_PATH, 6, id="unattended-batch"),
+    ],
+)
+def test_colab_notebook_nbformat_ast_and_security_invariants(
+    notebook_path: Path, expected_code_cells: int
+) -> None:
     """Verify nbformat 4.x structure, valid Python 3.12 AST, and security invariants.
 
-    Asserts clean GPU metadata, >= 11 code cells, zero `shell=True`, zero hardcoded
+    Asserts clean GPU metadata, expected code cell count, zero `shell=True`, zero hardcoded
     credentials, zero `google.adk` / mutating `src.curation` imports, and zero direct
-    `/content/drive` SQLite `--db` paths.
+    `/content/drive` SQLite `--db` or `LUCIDIA_GPU_LOCK_PATH` paths.
     """
-    notebook = _load_notebook()
+    notebook = _load_notebook(notebook_path)
     assert notebook["nbformat"] == 4
     assert int(notebook["nbformat_minor"]) >= 5
     metadata = notebook["metadata"]
@@ -194,9 +214,9 @@ def test_colab_notebook_nbformat_ast_and_security_invariants() -> None:
     assert metadata["kernelspec"]["name"] == "python3"
 
     code_cells = _code_cell_sources(notebook)
-    assert len(code_cells) == 11
+    assert len(code_cells) == expected_code_cells
     md_text = "\n".join(_markdown_cell_sources(notebook))
-    for num in range(1, 12):
+    for num in range(1, expected_code_cells + 1):
         assert f"## Cell {num} —" in md_text, f"Missing Markdown section header for Cell {num}"
 
     forbidden_prefixes = ("src.curation", "google." + "adk")
@@ -234,28 +254,47 @@ def test_colab_notebook_nbformat_ast_and_security_invariants() -> None:
                     f"Cell {idx} imports from forbidden module: {node.module}"
                 )
 
-        # Ensure SQLite WAL DB flags never point directly at Google Drive FUSE mounts.
+        # Ensure SQLite WAL DB and flock lock flags never point at Google Drive FUSE mounts.
         if "--db" in src:
-            assert "/content/drive" not in src or "DB_PATH" in src, (
-                f"Cell {idx} may pass Google Drive path to --db"
-            )
-            assert 'DB_PATH = DATA_DIR / "lucidia.db"' in code_cells[0]
+            assert (
+                "/content/drive" not in src or "DB_PATH" in src or "/content/lucidia_work" in src
+            ), f"Cell {idx} may pass Google Drive path to --db"
+            if notebook_path == _NOTEBOOK_PATH:
+                assert 'DB_PATH = DATA_DIR / "lucidia.db"' in code_cells[0]
+            else:
+                assert 'LOCAL_DB_PATH = WORK_DIR / "lucidia_batch.db"' in code_cells[0]
+                assert "/content/drive" not in (
+                    src.split("--db", 1)[1].splitlines()[1]
+                    if len(src.split("--db", 1)[1].splitlines()) > 1
+                    else ""
+                )
         if "--session-db" in src:
             assert "/content/drive" not in src or "ADK_SESSION_DB" in src, (
                 f"Cell {idx} may pass Google Drive path to --session-db"
             )
             assert 'ADK_SESSION_DB = DATA_DIR / "adk_sessions.db"' in code_cells[0]
+        if "LUCIDIA_GPU_LOCK_PATH" in src:
+            assert 'LUCIDIA_GPU_LOCK_PATH = "/content/drive' not in src
         for legacy in ("studio-render", "--checkpoint-out", "CHECKPOINT_PATH"):
             assert legacy not in src, f"Cell {idx} still references legacy {legacy!r}"
 
 
 # Validate every CLI subcommand and flag used in notebook cells against `lucidia_tool`.
-def test_colab_notebook_cli_flags_match_lucidia_tool_parser() -> None:
+@pytest.mark.parametrize(
+    ("notebook_path", "expected_subcommands"),
+    [
+        pytest.param(_NOTEBOOK_PATH, _EXPECTED_SUBCOMMANDS, id="interactive-runbook"),
+        pytest.param(_BATCH_NOTEBOOK_PATH, _BATCH_EXPECTED_SUBCOMMANDS, id="unattended-batch"),
+    ],
+)
+def test_colab_notebook_cli_flags_match_lucidia_tool_parser(
+    notebook_path: Path, expected_subcommands: frozenset[str]
+) -> None:
     """Assert every `lucidia_tool.py` subcommand and `--flag` exists on `build_parser()`.
 
     Prevents CLI drift when `lucidia_tool.py` flags or subcommands evolve.
     """
-    notebook = _load_notebook()
+    notebook = _load_notebook(notebook_path)
     code_cells = _code_cell_sources(notebook)
     trees: list[ast.AST] = [ast.parse(src) for src in code_cells]
     cli_calls = _extract_lucidia_cli_calls(trees)
@@ -272,8 +311,8 @@ def test_colab_notebook_cli_flags_match_lucidia_tool_parser() -> None:
                 f"Flag {flag!r} not valid for {subcommand!r}; allowed={sorted(allowed)}"
             )
 
-    assert _EXPECTED_SUBCOMMANDS.issubset(seen_commands), (
-        f"Missing expected CLI subcommands: {sorted(_EXPECTED_SUBCOMMANDS - seen_commands)}"
+    assert expected_subcommands.issubset(seen_commands), (
+        f"Missing expected CLI subcommands: {sorted(expected_subcommands - seen_commands)}"
     )
 
 
