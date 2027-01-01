@@ -10,14 +10,12 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import hmac
 import json
 import logging
 import math
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
@@ -32,6 +30,13 @@ from typing import Any
 from pydantic import ValidationError
 
 from src.adapters._batch_manifest import BatchManifest, read_regular_json_text, utc_now_iso
+from src.adapters._os_compat import (
+    open_regular_fd,
+    popen_isolation_kwargs,
+    terminate_process_group,
+    try_lock_file_nb,
+    unlock_file,
+)
 from src.adapters.gpu_resource_lock import validate_gpu_lock_path
 from src.curation.synthesis_brief import SynthesisBrief, verify_brief_integrity
 
@@ -161,12 +166,12 @@ def atomic_write_safe(dest: Path, content: str) -> Path:
 # Non-blocking OS file lock preventing concurrent nightly runs on data/lucidia.db.
 @contextmanager
 def nightly_lock(lock_path: Path) -> Iterator[bool]:
-    """Acquire non-blocking exclusive `fcntl.flock` without unlinking on release."""
+    """Acquire non-blocking exclusive OS lock without unlinking on release."""
     safe_path = validate_local_runtime_path(lock_path, label="nightly lock")
     safe_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        # O_NOFOLLOW | O_NONBLOCK prevents symlink traversal and FIFO hangs.
-        fd = os.open(str(safe_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        # Reject leaf symlinks and FIFO hangs via cross-platform non-blocking open.
+        fd = open_regular_fd(safe_path, os.O_RDWR | os.O_CREAT, 0o600, nonblock=True)
     except OSError as err:
         raise ValueError(f"Cannot open nightly lock {safe_path}: {err}") from err
     acquired = False
@@ -174,13 +179,12 @@ def nightly_lock(lock_path: Path) -> Iterator[bool]:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"Nightly lock path must be a regular file: {safe_path}")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
+            acquired = try_lock_file_nb(fd)
         except OSError as err:
-            if err.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                yield False
-                return
-            raise ValueError(f"Nightly lock flock failed on {safe_path}: {err}") from err
+            raise ValueError(f"Nightly lock failed on {safe_path}: {err}") from err
+        if not acquired:
+            yield False
+            return
         # Persist owner diagnostics only after acquiring the exclusive lock.
         owner = json.dumps({"pid": os.getpid(), "started_at_utc": utc_now_iso()}) + "\n"
         os.ftruncate(fd, 0)
@@ -190,7 +194,7 @@ def nightly_lock(lock_path: Path) -> Iterator[bool]:
     finally:
         if acquired:
             with suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                unlock_file(fd)
         # Keep the inode intact so concurrent waiters serialize on the same file.
         with suppress(OSError):
             os.close(fd)
@@ -208,17 +212,14 @@ def _default_stage_runner(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        **popen_isolation_kwargs(),
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
         return subprocess.CompletedProcess(list(argv), int(proc.returncode or 0), stdout, stderr)
     except subprocess.TimeoutExpired:
         # Kill entire session so Playwright/agy children cannot linger on SQLite.
-        with suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        with suppress(OSError):
-            proc.kill()
+        terminate_process_group(proc)
         out_t, err_t = proc.communicate()
         msg = f"Stage timed out after {timeout_s:.1f}s"
         return subprocess.CompletedProcess(
@@ -398,13 +399,15 @@ def build_stage_commands(
     ]
 
 
-# Atomically persist nightly_status.json inside <drive-root>/inbox/.
-def _write_status(drive_root: Path | None, payload: dict[str, Any]) -> None:
-    """Write `nightly_status.json` atomically when `drive_root` is configured."""
+# Atomically persist nightly_status.json locally and optionally inside <drive-root>/inbox/.
+def _write_status(
+    local_digest_path: Path, drive_root: Path | None, payload: dict[str, Any]
+) -> None:
+    """Write `nightly_status.json` locally and to Drive `inbox/` when configured."""
+    raw = json.dumps(payload, indent=2) + "\n"
+    atomic_write_safe(local_digest_path.parent / "nightly_status.json", raw)
     if drive_root is not None:
-        atomic_write_safe(
-            drive_root / "inbox" / "nightly_status.json", json.dumps(payload, indent=2) + "\n"
-        )
+        atomic_write_safe(drive_root / "inbox" / "nightly_status.json", raw)
 
 
 # Mirror gate1_digest.md atomically to Drive inbox/ and UTC dated archive/.
@@ -497,6 +500,7 @@ def run_nightly(
                     err_txt = scrub_secrets(proc.stderr or proc.stdout or "")
                     _logger.error("Stage %s failed (exit=%d): %s", stage, proc.returncode, err_txt)
                     _write_status(
+                        local_digest,
                         drive_root,
                         _status_body(
                             "FAILED", local_digest, failed_stage=stage, error_summary=err_txt
@@ -508,6 +512,7 @@ def run_nightly(
                     msg = f"Expected local digest missing: {local_digest}"
                     _logger.error("%s", msg)
                     _write_status(
+                        local_digest,
                         drive_root,
                         _status_body(
                             "FAILED", local_digest, failed_stage="digest_mirror", error_summary=msg
@@ -524,6 +529,7 @@ def run_nightly(
                 )
                 mirrored = _mirror_digest(local_digest, drive_root)
                 _write_status(
+                    local_digest,
                     drive_root,
                     _status_body(
                         "OK",
@@ -533,6 +539,8 @@ def run_nightly(
                         pending_approved_briefs=pending,
                     ),
                 )
+            else:
+                _write_status(local_digest, None, _status_body("OK", local_digest))
             return 0
     except (OSError, ValueError) as err:
         scrubbed_err = scrub_secrets(str(err))
@@ -540,6 +548,7 @@ def run_nightly(
         # Best-effort FAILED status write so prior OK status does not remain stale.
         with suppress(OSError, ValueError):
             _write_status(
+                local_digest,
                 drive_root,
                 _status_body(
                     "FAILED", local_digest, failed_stage="housekeeping", error_summary=scrubbed_err
