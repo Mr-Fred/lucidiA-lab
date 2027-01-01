@@ -45,6 +45,7 @@ def test_batch_notebook_cell1_config_gpu_and_locality() -> None:
         "CHATTERBOX_ATEMPO = 0.92",
         "CHATTERBOX_VOICE_REF",
         'userdata.get("HF_TOKEN")',
+        'userdata.get("HF_ACCESS_TOKEN")',
         "torch.cuda.is_available()",
         'LUCIDIA_GPU_LOCK_PATH = "/tmp/lucidia_gpu_vram.lock"',
         'WORK_DIR = Path("/content/lucidia_work")',
@@ -62,7 +63,7 @@ def test_batch_notebook_cell2_bootstrap_and_ollama_alignment() -> None:
     assert ".[studio,media,chatterbox]" in cell2
     assert ".[studio,media]" in cell2
     assert 'TTS_PROVIDER in {"chatterbox", "auto"}' in cell2
-    assert '"diffusers"' in cell2 and '"accelerate"' in cell2
+    assert '"--upgrade"' in cell2 and '"diffusers"' in cell2 and '"accelerate"' in cell2
     assert "127.0.0.1:11434" in cell2
     # AST-extract exact Ollama model tag literals pulled in Cell 2 (no substring false positives).
     cell2_tree = ast.parse(cell2)
@@ -123,7 +124,7 @@ def test_batch_notebook_cell3_worker_and_cell4_preflight() -> None:
     cells = _code_cell_sources(_load_notebook(_BATCH_NOTEBOOK_PATH))
     cell3, cell4 = cells[2], cells[3]
     assert "src.adapters.colab_media_worker_server" in cell3
-    assert '"local_l4_v2"' in cell3
+    assert '"local_l4_v2"' in cell3 and '"local_t4_v2"' in cell3
     assert '"127.0.0.1"' in cell3 and '"8090"' in cell3
     assert "http://127.0.0.1:8090/health" in cell3
     assert "atexit.register(_stop_flux_worker)" in cell3
@@ -178,6 +179,7 @@ def test_batch_notebook_cell5_cli_and_cell6_mirror_cleanup() -> None:
         "--keyframes",
         "--media-rag",
         "--remotion-gl",
+        "--media-worker-profile",
         "--media-worker-url",
         "--tts-provider",
     }
