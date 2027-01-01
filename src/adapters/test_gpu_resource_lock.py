@@ -87,16 +87,23 @@ def test_gpu_lock_rejects_symlink_and_fifo_targets_fail_closed(tmp_path: Path) -
     with pytest.raises(OSError), lock.acquire_sync("tester", timeout_s=0.2):
         pass
 
-    # Named FIFO must be rejected as non-regular without blocking forever.
-    fifo_path = tmp_path / "pipe.lock"
-    os.mkfifo(fifo_path)
-    fifo_lock = GpuResourceLock(fifo_path, poll_interval_s=0.01)
-    # Open read-write non-blocking check: O_RDWR on FIFO succeeds immediately then fails S_ISREG.
-    with (
-        pytest.raises(ValueError, match="not a regular file"),
-        fifo_lock.acquire_sync("tester", timeout_s=0.2),
-    ):
-        pass
+    # Named FIFO (POSIX) or directory (Windows) must fail closed without hanging.
+    if sys.platform != "win32" and hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "pipe.lock"
+        os.mkfifo(fifo_path)
+        fifo_lock = GpuResourceLock(fifo_path, poll_interval_s=0.01)
+        # O_RDWR on FIFO opens immediately then fails S_ISREG without blocking.
+        with (
+            pytest.raises(ValueError, match="not a regular file"),
+            fifo_lock.acquire_sync("tester", timeout_s=0.2),
+        ):
+            pass
+    else:
+        dir_path = tmp_path / "dir.lock"
+        dir_path.mkdir()
+        dir_lock = GpuResourceLock(dir_path, poll_interval_s=0.01)
+        with pytest.raises((OSError, ValueError)), dir_lock.acquire_sync("tester", timeout_s=0.2):
+            pass
 
 
 # 3. Multi-thread and same-loop async coroutine mutual exclusion (0 deadlock).
@@ -291,9 +298,7 @@ def test_gpu_overlap_interval_math_and_audit_writer(tmp_path: Path) -> None:
 
 # Verify FIFO lock/events paths fail or degrade immediately via O_NONBLOCK (no hang).
 def test_pr54_fifo_nonblocking_and_events_tail_read(tmp_path: Path) -> None:
-    """Confirm O_NONBLOCK rejects FIFOs immediately and tail-read keeps newest events."""
-    import os
-
+    """Confirm non-regular targets fail/degrade non-blocking and tail-read keeps newest events."""
     from src.adapters.gpu_resource_lock import (
         _MAX_EVENTS_FILE_BYTES,
         GpuLockEvent,
@@ -301,26 +306,48 @@ def test_pr54_fifo_nonblocking_and_events_tail_read(tmp_path: Path) -> None:
         read_gpu_lock_events,
     )
 
-    fifo_lock = tmp_path / "pipe.lock"
-    os.mkfifo(fifo_lock)
-    lock_fifo = GpuResourceLock(fifo_lock, poll_interval_s=0.005)
-    t0 = time.monotonic()
-    assert lock_fifo._read_owner_metadata() in {"unknown", "unreadable"}
-    assert (time.monotonic() - t0) < 0.5
+    if sys.platform != "win32" and hasattr(os, "mkfifo"):
+        fifo_lock = tmp_path / "pipe.lock"
+        os.mkfifo(fifo_lock)
+        lock_fifo = GpuResourceLock(fifo_lock, poll_interval_s=0.005)
+        t0 = time.monotonic()
+        assert lock_fifo._read_owner_metadata() in {"unknown", "unreadable"}
+        assert (time.monotonic() - t0) < 0.5
 
-    reg_lock = tmp_path / "real.lock"
-    fifo_ev = events_log_path_for(reg_lock)
-    os.mkfifo(fifo_ev)
-    t1 = time.monotonic()
-    assert read_gpu_lock_events(reg_lock) == ()
-    assert (time.monotonic() - t1) < 0.5
+        reg_lock = tmp_path / "real.lock"
+        fifo_ev = events_log_path_for(reg_lock)
+        os.mkfifo(fifo_ev)
+        t1 = time.monotonic()
+        assert read_gpu_lock_events(reg_lock) == ()
+        assert (time.monotonic() - t1) < 0.5
 
-    # Append event to readerless FIFO must fail non-blocking (ENXIO) without hanging.
-    lock_reg = GpuResourceLock(reg_lock, poll_interval_s=0.005)
-    t2 = time.monotonic()
-    with lock_reg.acquire_sync("fifo_append_test"):
-        pass
-    assert (time.monotonic() - t2) < 0.5
+        # Append event to readerless FIFO must fail non-blocking (ENXIO) without hanging.
+        lock_reg = GpuResourceLock(reg_lock, poll_interval_s=0.005)
+        t2 = time.monotonic()
+        with lock_reg.acquire_sync("fifo_append_test"):
+            pass
+        assert (time.monotonic() - t2) < 0.5
+    else:
+        # On Windows without POSIX FIFOs, directories must fail/degrade without hanging.
+        dir_lock_path = tmp_path / "dir_pipe.lock"
+        dir_lock_path.mkdir()
+        lock_dir = GpuResourceLock(dir_lock_path, poll_interval_s=0.005)
+        t0 = time.monotonic()
+        assert lock_dir._read_owner_metadata() in {"unknown", "unreadable"}
+        assert (time.monotonic() - t0) < 0.5
+
+        reg_lock = tmp_path / "real.lock"
+        dir_ev = events_log_path_for(reg_lock)
+        dir_ev.mkdir()
+        t1 = time.monotonic()
+        assert read_gpu_lock_events(reg_lock) == ()
+        assert (time.monotonic() - t1) < 0.5
+
+        lock_reg = GpuResourceLock(reg_lock, poll_interval_s=0.005)
+        t2 = time.monotonic()
+        with lock_reg.acquire_sync("dir_append_test"):
+            pass
+        assert (time.monotonic() - t2) < 0.5
 
     # Tail-read retains the newest event even when the JSONL log exceeds 4 MiB.
     big_lock = tmp_path / "big.lock"

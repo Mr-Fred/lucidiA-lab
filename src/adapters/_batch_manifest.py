@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from src.adapters._os_compat import open_regular_fd
 from src.adapters.ffmpeg_media_finalizer import atomic_write_text
 from src.adapters.gpu_resource_lock import ConcurrencyAudit
 from src.curation.content_models import VideoFormat
@@ -92,7 +93,7 @@ def safe_brief_slug(brief_id: str, root: Path) -> Path:
 def read_regular_json_text(path: Path, *, label: str) -> str:
     """Read a regular non-symlink file capped at `_MAX_JSON_BYTES`."""
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_regular_fd(path, os.O_RDONLY, nonblock=True)
     except OSError as err:
         raise ValueError(f"Rejected {label} {path}: {err}") from err
     try:

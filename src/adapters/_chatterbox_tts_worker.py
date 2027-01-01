@@ -23,6 +23,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, field_validator
 
 from src.adapters._batch_manifest import read_regular_json_text
+from src.adapters._os_compat import open_regular_fd
 from src.adapters.ffmpeg_media_finalizer import atomic_write_text
 from src.adapters.wav_stitcher import atomic_write_bytes, pcm16_to_wav_bytes
 
@@ -321,7 +322,7 @@ def validate_regular_voice_ref(raw_path: str) -> Path:
     if candidate.is_symlink() or any(parent.is_symlink() for parent in candidate.parents):
         raise ValueError(f"voice_ref_path must not traverse a symlink: {candidate}")
     try:
-        fd = os.open(str(candidate), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_regular_fd(candidate, os.O_RDONLY, nonblock=True)
     except OSError as err:
         raise ValueError(f"Cannot open voice_ref_path {candidate}: {err}") from err
     try:

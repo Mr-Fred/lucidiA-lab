@@ -551,18 +551,29 @@ def test_pr54_fifo_brief_rejected_instantly_and_dry_run_validates_fuse_lock(
     """Confirm FIFO brief fails non-blocking and dry-run-studio rejects Drive FUSE lock paths."""
     import argparse
     import os
+    import sys
     import time
 
     from src.adapters.studio_cli_runner import resolve_studio_gpu_lock
 
-    bdir = tmp_path / "fifo_briefs"
-    bdir.mkdir()
-    fifo = bdir / "pipe.json"
-    os.mkfifo(fifo)
-    t0 = time.monotonic()
-    with pytest.raises(ValueError, match=r"non-regular|Rejected"):
-        discover_batch_briefs(briefs_dir=bdir)
-    assert (time.monotonic() - t0) < 0.5
+    if sys.platform != "win32" and hasattr(os, "mkfifo"):
+        bdir = tmp_path / "fifo_briefs"
+        bdir.mkdir()
+        fifo = bdir / "pipe.json"
+        os.mkfifo(fifo)
+        t0 = time.monotonic()
+        with pytest.raises(ValueError, match=r"non-regular|Rejected"):
+            discover_batch_briefs(briefs_dir=bdir)
+        assert (time.monotonic() - t0) < 0.5
+    else:
+        # On Windows without POSIX FIFOs, a directory matching *.json fails closed immediately.
+        bdir = tmp_path / "dir_briefs"
+        bdir.mkdir()
+        (bdir / "not_a_file.json").mkdir()
+        t0 = time.monotonic()
+        with pytest.raises(ValueError, match=r"non-regular|Rejected"):
+            discover_batch_briefs(briefs_dir=bdir)
+        assert (time.monotonic() - t0) < 0.5
 
     # Explicit Drive FUSE --gpu-lock-path must fail closed even in --dry-run-studio mode.
     ns = argparse.Namespace(dry_run_studio=True, gpu_lock_path="/content/drive/MyDrive/x.lock")

@@ -35,6 +35,7 @@ from src.adapters._chatterbox_tts_worker import (
     WorkerReceipt,
     validate_regular_voice_ref,
 )
+from src.adapters._os_compat import open_regular_fd
 from src.adapters.gpu_resource_lock import GpuResourceLock
 from src.adapters.manim_renderer_adapter import (
     SAFE_SUBPROCESS_ENV_KEYS,
@@ -320,8 +321,8 @@ def _read_regular_wav_bytes(path: Path, *, label: str) -> bytes:
     if path.is_symlink():
         raise AudioQaError(f"Refusing symlink {label}: {path}")
     try:
-        # Open with O_NOFOLLOW | O_NONBLOCK to prevent symlink traversal and FIFO hangs.
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        # Open via OS-safe non-symlink non-blocking FD to block symlinks and FIFO hangs.
+        fd = open_regular_fd(path, os.O_RDONLY, nonblock=True)
     except OSError as err:
         raise AudioQaError(f"Missing or unreadable {label} {path}: {err}") from err
     try:
@@ -545,9 +546,7 @@ class ChatterboxTtsAdapter:
                 pause_comma_ms=self._pause_comma_ms,
             )
             # Persist manifest strictly inside private 0700 tempdir with 0600 mode.
-            fd = os.open(
-                str(manifest_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
-            )
+            fd = open_regular_fd(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 os.write(fd, (manifest.model_dump_json() + "\n").encode("utf-8"))
             finally:
