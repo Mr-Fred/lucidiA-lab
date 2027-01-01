@@ -8,7 +8,7 @@ On-demand quickstart for humans and coding agents. Authoritative spec: [`docs/AR
 - `harness-builder` CLI (`hb`):
 
 ```bash
-uv tool install --force "harness-builder>=2.0.1"
+uv tool install --force "harness-builder>=2.1.0"
 hb install-plugin
 export PATH="$HOME/.local/bin:$PATH"
 ```

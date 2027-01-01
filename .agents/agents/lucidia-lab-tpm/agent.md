@@ -4,10 +4,13 @@ description: "Technical Project Manager orchestrator for lucidiA-lab."
 subagent: true
 mainAgent: true
 model: inherit
-commandExecutionPolicy: sandbox
+commandExecutionPolicy: auto
 inheritMcp: true
 tools:
   - read_file
+  - write_file
+  - edit_file
+  - define_subagent
   - run_command
   - invoke_subagent
   - manage_subagents
@@ -28,4 +31,4 @@ tools:
 - Route deliverables through `zero-trust-verifier` with live execution feedback before sign-off.
 
 ## Custom Project Subagents
-- _None configured yet._
+- `@implementer` (component — Slice Implementer): Implements scoped code slices with paired hermetic tests. [owns: `src/**`, `tests/**`]

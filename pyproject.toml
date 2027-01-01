@@ -31,7 +31,7 @@ chatterbox = [
 ]
 dev = [
     "google-adk>=2.0,<3.0",
-    "harness-builder>=2.0.1,<3.0",
+    "harness-builder>=2.1.0,<3.0",
     "mypy>=1.10",
     "pytest>=8.0",
     "ruff>=0.6",
