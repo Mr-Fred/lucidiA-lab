@@ -367,10 +367,9 @@ def _load_chatterbox_model(manifest: WorkerManifest) -> tuple[Any, int, str | No
     # Guard resemble-perth against setuptools>=82 removing pkg_resources.
     try:
         perth_mod: Any = importlib.import_module("perth")
-        if getattr(perth_mod, "PerthImplicitWatermarker", None) is None and hasattr(
-            perth_mod, "DummyWatermarker"
-        ):
-            perth_mod.PerthImplicitWatermarker = perth_mod.DummyWatermarker
+        dummy_wm = getattr(perth_mod, "DummyWatermarker", None)
+        if getattr(perth_mod, "PerthImplicitWatermarker", None) is None and callable(dummy_wm):
+            perth_mod.PerthImplicitWatermarker = dummy_wm
     except ImportError:
         pass
     torch_mod: Any = importlib.import_module("torch")

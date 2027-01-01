@@ -903,3 +903,23 @@ def test_pr57_live_t4_ratchets_env_passthrough_perth_shim_and_tail_scrub(
     assert len(scrubbed) == 120
     assert "RuntimeError: real root cause" in scrubbed
     assert "hf_secretTail999999" not in scrubbed
+    assert scrub_chatterbox_error("Error: 1234567890", max_chars=0) == ""
+    assert scrub_chatterbox_error("Error: 1234567890", max_chars=-5) == ""
+    assert scrub_chatterbox_error("abcdef", max_chars=3) == "def"
+    assert scrub_chatterbox_error("abcdef", max_chars=4) == "...f"
+
+    # 4. DefaultSubprocessRunner rejects LD_LIBRARY_PATH/HOME unless Chatterbox allowlist used.
+    from src.adapters.chatterbox_tts_adapter import CHATTERBOX_PASSTHROUGH_ENV_KEYS
+    from src.adapters.manim_renderer_adapter import _validate_subprocess_args, build_scrubbed_env
+    from src.studio.exceptions import RenderError
+
+    gpu_env = {**build_scrubbed_env(), "LD_LIBRARY_PATH": "/usr/lib64-nvidia", "HOME": "/root"}
+    with pytest.raises(RenderError, match="Unscrubbed"):
+        _validate_subprocess_args(["ffmpeg"], gpu_env, 30.0)
+    _validate_subprocess_args(
+        ["python", "-m", "worker"],
+        gpu_env,
+        600.0,
+        allowed_env_keys=CHATTERBOX_PASSTHROUGH_ENV_KEYS,
+        max_timeout_override=600.0,
+    )

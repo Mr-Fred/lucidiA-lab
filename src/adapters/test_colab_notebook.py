@@ -429,7 +429,10 @@ def test_colab_notebook_sql_identifiers_and_preflight_gate() -> None:
     assert 'shutil.which("python3.12") or sys.executable' in setup_cell
     assert "espeak-ng" in setup_cell
     assert ".[dev,studio,media,chatterbox]" in setup_cell
+    assert '"--upgrade", "diffusers", "accelerate"' in setup_cell
     assert "spacy-curated-transformers" in setup_cell
+    assert "HF_ACCESS_TOKEN" in code_cells[2]
+    assert "TTS_STUDIO_ENV" in code_cells[2] and "TTS_STUDIO_ENV" in code_cells[8]
     assert "curated-transformers" in setup_cell
 
     # Cell 4 (index 3) configures 3-tier VRAM auto-selection and legacy T4 fallback aliases.

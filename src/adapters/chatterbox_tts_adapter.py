@@ -184,6 +184,8 @@ def scrub_chatterbox_error(
     for pattern, repl in _SECRET_SCRUB_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     cleaned = cleaned.strip()
+    if max_chars <= 0:
+        return ""
     if max_chars > 3 and len(cleaned) > max_chars:
         return "..." + cleaned[-(max_chars - 3) :]
     return cleaned[-max_chars:]
