@@ -68,7 +68,15 @@ _MAX_BEAT_WAV_BYTES = 128 * 1024 * 1024
 
 # Explicit pass-through env allowlist scoped strictly to the Chatterbox worker child.
 _CHATTERBOX_PASSTHROUGH_KEYS: frozenset[str] = frozenset(
-    {"HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_HOME", "TORCH_HOME", "CUDA_VISIBLE_DEVICES"}
+    {
+        "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "HF_HOME",
+        "TORCH_HOME",
+        "CUDA_VISIBLE_DEVICES",
+        "LD_LIBRARY_PATH",
+        "HOME",
+    }
 )
 CHATTERBOX_PASSTHROUGH_ENV_KEYS: frozenset[str] = (
     SAFE_SUBPROCESS_ENV_KEYS
@@ -77,16 +85,16 @@ CHATTERBOX_PASSTHROUGH_ENV_KEYS: frozenset[str] = (
 )
 
 _URL_SPAN_RE = re.compile(r"https?://\S+")
-# Exact French-only tech acronyms prone to English "P" bleed or misreading in Chatterbox.
+# Space-separated French letter forms avoid "M." -> "Monsieur" expansion in Chatterbox French.
 _FR_ACRONYM_MAP: dict[str, str] = {
-    "ML": "M. L.",
-    "MCP": "M. C. P\u00e9",
-    "HTTPS": "H. T. T. P\u00e9 S",
-    "HTTP": "H. T. T. P\u00e9",
-    "TCP": "T. C. P\u00e9",
-    "UDP": "U. D. P\u00e9",
-    "NLP": "N. L. P\u00e9",
-    "API": "A. P\u00e9. I.",
+    "ML": "M L",
+    "MCP": "M C P\u00e9",
+    "HTTPS": "H T T P\u00e9 S",
+    "HTTP": "H T T P\u00e9",
+    "TCP": "T C P\u00e9",
+    "UDP": "U D P\u00e9",
+    "NLP": "N L P\u00e9",
+    "API": "A P\u00e9 I",
 }
 _FR_ACRONYM_RE = re.compile(r"\b(?:HTTPS|HTTP|MCP|TCP|UDP|NLP|API|ML)\b")
 # Compiled regexes redacting HF tokens, Bearer headers, and URL credentials.
@@ -177,8 +185,8 @@ def scrub_chatterbox_error(
         cleaned = pattern.sub(repl, cleaned)
     cleaned = cleaned.strip()
     if max_chars > 3 and len(cleaned) > max_chars:
-        return cleaned[: max_chars - 3] + "..."
-    return cleaned[:max_chars]
+        return "..." + cleaned[-(max_chars - 3) :]
+    return cleaned[-max_chars:]
 
 
 # Eagerly validate LUCIDIA_CHATTERBOX_VOICE_REF before Stage A/B spend tokens or GPU time.

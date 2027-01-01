@@ -364,6 +364,15 @@ def _load_chatterbox_model(manifest: WorkerManifest) -> tuple[Any, int, str | No
     Raises:
         RuntimeError: If required ML packages or checkpoints cannot be loaded.
     """
+    # Guard resemble-perth against setuptools>=82 removing pkg_resources.
+    try:
+        perth_mod: Any = importlib.import_module("perth")
+        if getattr(perth_mod, "PerthImplicitWatermarker", None) is None and hasattr(
+            perth_mod, "DummyWatermarker"
+        ):
+            perth_mod.PerthImplicitWatermarker = perth_mod.DummyWatermarker
+    except ImportError:
+        pass
     torch_mod: Any = importlib.import_module("torch")
     device = manifest.device
     if device == "auto":

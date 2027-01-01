@@ -357,8 +357,8 @@ def test_normalize_chatterbox_french_acronyms_and_glossary_precedence() -> None:
         "avec ADK, LLM, SQL, RAG, SDK, CLI, GPU, CPU sur https://api.dev/MCP/ML."
     )
     out = normalize_chatterbox_french_acronyms(fr, locale="fr-FR")
-    assert "M. L. Kit utilise M. C. P\u00e9, H. T. T. P\u00e9, H. T. T. P\u00e9 S" in out
-    assert "T. C. P\u00e9, U. D. P\u00e9, N. L. P\u00e9 et A. P\u00e9. I." in out
+    assert "M L Kit utilise M C P\u00e9, H T T P\u00e9, H T T P\u00e9 S" in out
+    assert "T C P\u00e9, U D P\u00e9, N L P\u00e9 et A P\u00e9 I" in out
     assert "ADK, LLM, SQL, RAG, SDK, CLI, GPU, CPU" in out
     assert "https://api.dev/MCP/ML." in out
     # English locale stays completely untouched.
@@ -371,7 +371,7 @@ def test_normalize_chatterbox_french_acronyms_and_glossary_precedence() -> None:
         (PhoneticEntry(term="MCP", display="MCP", tts_hint="MCP"),),
         locale="fr-FR",
     )
-    assert override == "On garde MCP tel quel mais M. L. change."
+    assert override == "On garde MCP tel quel mais M L change."
 
 
 # Verify single-load 4-beat batching, FFmpeg atempo=0.92 vs 1.0, env isolation, and lock order.
@@ -475,7 +475,7 @@ def test_chatterbox_adapter_batching_lock_atempo_and_env_isolation(
 
     # Worker received normalized French acronyms while AlignmentTrack keeps clean tokens.
     beat_texts = [b["text"] for b in manifest_seen[0]["beats"]]
-    assert beat_texts[0] == "M. L. et M. C. P\u00e9 sur H. T. T. P\u00e9 et A. P\u00e9. I."
+    assert beat_texts[0] == "M L et M C P\u00e9 sur H T T P\u00e9 et A P\u00e9 I."
     assert beat_texts[1] == "ADK avec LLM et SQL."
     align_words = [w.word for w in res.alignment.words]
     assert "ML" in align_words and "MCP" in align_words
@@ -718,7 +718,7 @@ def test_pr57_ztv_ratchet_acronyms_ancestor_symlink_perf_and_english_parity(
         ChatterboxTtsAdapter(pause_sentence_ms=-1)
     assert "topsecret99" not in scrub_chatterbox_error("err secret=topsecret99")
     assert normalize_chatterbox_french_acronyms("API... puis fin.", locale="fr-FR") == (
-        "A. Pé. I... puis fin."
+        "A Pé I... puis fin."
     )
 
     # M6: en-US worker_text applies normalize_tts_technical_tokens matching AlignmentTrack.words.
@@ -767,3 +767,139 @@ def test_pr57_ztv_ratchet_acronyms_ancestor_symlink_perf_and_english_parity(
     expected_en = "GLM-5 point 3 runs on 2 times PP8 GPUs."
     assert captured_worker_text == [expected_en]
     assert " ".join(w.word for w in en_res.alignment.words) == expected_en
+
+
+# Verify live-T4 ratchets: LD_LIBRARY_PATH/HOME pass-through, perth shim, and tail error scrub.
+def test_pr57_live_t4_ratchets_env_passthrough_perth_shim_and_tail_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard live-T4 operational invariants: CUDA/cache env, perth shim, and tail tracebacks."""
+    import asyncio
+    from collections.abc import Mapping, Sequence
+
+    from src.adapters.chatterbox_tts_adapter import (
+        ChatterboxTtsAdapter,
+        scrub_chatterbox_error,
+    )
+    from src.adapters.manim_renderer_adapter import SubprocessResult
+    from src.studio.model_routing import ModelEndpointSpec, ModelTier
+
+    # 1. Worker receives LD_LIBRARY_PATH and HOME (for Colab CUDA & HF cache); FFmpeg does not.
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib64-nvidia")
+    monkeypatch.setenv("HOME", "/root")
+    monkeypatch.delenv("LUCIDIA_CHATTERBOX_VOICE_REF", raising=False)
+    seen_worker_env: dict[str, str] = {}
+    seen_ffmpeg_env: dict[str, str] = {}
+
+    class _EnvProbeRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str],
+            timeout_seconds: float,
+            input_text: str | None = None,
+        ) -> SubprocessResult:
+            del cwd, timeout_seconds, input_text
+            cmd = list(argv)
+            if "src.adapters._chatterbox_tts_worker" in cmd:
+                seen_worker_env.update(env)
+                m_path = Path(cmd[cmd.index("--manifest") + 1])
+                data = json.loads(m_path.read_text(encoding="utf-8"))
+                for beat in data["beats"]:
+                    Path(beat["output_wav"]).write_bytes(_make_mono_wav(0.5))
+                Path(data["receipt_path"]).write_text(
+                    json.dumps(
+                        {"ok": True, "sample_rate": 24000, "beats_written": len(data["beats"])}
+                    ),
+                    encoding="utf-8",
+                )
+                return SubprocessResult(0, "", "")
+            if cmd[0] == "ffmpeg":
+                seen_ffmpeg_env.update(env)
+                Path(cmd[-1]).write_bytes(_make_mono_wav(0.54))
+                return SubprocessResult(0, "", "")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    ep = ModelEndpointSpec(
+        provider="chatterbox",
+        model_name="chatterbox-french-v1",
+        tier=ModelTier.TTS_NARRATION,
+        zero_cost_local=True,
+    )
+    adapter = ChatterboxTtsAdapter(
+        subprocess_runner=_EnvProbeRunner(),
+        default_output_dir=tmp_path / "env_out",
+        atempo=0.92,
+    )
+    asyncio.run(adapter.synthesize_narration(_make_script_pack(beats={"b1": "Bonjour."}), ep))
+    assert seen_worker_env["LD_LIBRARY_PATH"] == "/usr/lib64-nvidia"
+    assert seen_worker_env["HOME"] == "/root"
+    assert "LD_LIBRARY_PATH" not in seen_ffmpeg_env
+    assert "HOME" not in seen_ffmpeg_env
+
+    # 2. _load_chatterbox_model shims perth.PerthImplicitWatermarker -> DummyWatermarker when None.
+    class _DummyWM:
+        pass
+
+    fake_perth = types.ModuleType("perth")
+    fake_perth.__dict__["PerthImplicitWatermarker"] = None
+    fake_perth.__dict__["DummyWatermarker"] = _DummyWM
+    fake_torch = types.ModuleType("torch")
+    fake_torch.__dict__["cuda"] = types.SimpleNamespace(is_available=lambda: False)
+
+    class _FakeT3:
+        def load_state_dict(self, weights: Any, *, strict: bool = False) -> None:
+            del weights, strict
+
+    class _FakeCB:
+        @classmethod
+        def from_pretrained(cls, *, device: str) -> Any:
+            del device
+            # Mirror ChatterboxTTS.__init__ instantiating PerthImplicitWatermarker().
+            assert fake_perth.__dict__["PerthImplicitWatermarker"] is _DummyWM
+            return types.SimpleNamespace(sr=24000, t3=_FakeT3())
+
+    fake_cb = types.ModuleType("chatterbox")
+    fake_cb_tts = types.ModuleType("chatterbox.tts")
+    fake_cb_tts.__dict__["ChatterboxTTS"] = _FakeCB
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.__dict__["hf_hub_download"] = lambda *, repo_id, filename: f"/c/{repo_id}/{filename}"
+    fake_st = types.ModuleType("safetensors")
+    fake_st_torch = types.ModuleType("safetensors.torch")
+    fake_st_torch.__dict__["load_file"] = lambda path, *, device: {"w": 1}
+
+    for mod_name, mod_obj in (
+        ("perth", fake_perth),
+        ("torch", fake_torch),
+        ("chatterbox", fake_cb),
+        ("chatterbox.tts", fake_cb_tts),
+        ("huggingface_hub", fake_hf),
+        ("safetensors", fake_st),
+        ("safetensors.torch", fake_st_torch),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+    importlib.invalidate_caches()
+
+    work_dir = tmp_path / "perth_work"
+    work_dir.mkdir()
+    manifest = WorkerManifest(
+        allowed_output_dir=str(work_dir),
+        receipt_path=str(work_dir / "receipt.json"),
+        locale="fr-FR",
+        beats=[WorkerBeatSpec(beat_id="b1", text="Test.", output_wav=str(work_dir / "b1.wav"))],
+    )
+    _, sr_loaded, _ = _load_chatterbox_model(manifest)
+    assert sr_loaded == 24000
+    assert fake_perth.__dict__["PerthImplicitWatermarker"] is _DummyWM
+
+    # 3. scrub_chatterbox_error preserves traceback tail while scrubbing tokens.
+    noisy = ("FutureWarning: loud deprecation banner\n" * 80) + (
+        "RuntimeError: real root cause with hf_secretTail999999"
+    )
+    scrubbed = scrub_chatterbox_error(noisy, secrets=("hf_secretTail999999",), max_chars=120)
+    assert scrubbed.startswith("...")
+    assert len(scrubbed) == 120
+    assert "RuntimeError: real root cause" in scrubbed
+    assert "hf_secretTail999999" not in scrubbed
