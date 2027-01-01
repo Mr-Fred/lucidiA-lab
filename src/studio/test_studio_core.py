@@ -1141,8 +1141,8 @@ def test_p2_ec13_model_routing_profiles_and_attempt3_escalation() -> None:
         assert all(v2_profile.resolve(r).temperature == 0.2 for r in gen_roles)
         assert v2_profile.resolve(NodeRole.TTS_NARRATOR_DRAFT).provider == "piper"
         final_ep = v2_profile.resolve(NodeRole.TTS_NARRATOR_FINAL)
-        assert final_ep.provider == "kokoro"
-        assert final_ep.model_name == "kokoro-82m"
+        assert final_ep.provider == "chatterbox"
+        assert final_ep.model_name == "chatterbox-french-v1"
         assert final_ep.zero_cost_local is True
 
     # Verify exact v2 model assignments, tiers, and Attempt-3 escalation tags.
@@ -2772,3 +2772,61 @@ def test_pr52_beat_media_cue_media_mode_validation() -> None:
         BeatMediaCue.model_validate({"kind": "keyframe", "prompt": "Prism", "media_mode": "video"})
     with pytest.raises(ValidationError):
         BeatMediaCue.model_validate({"media_mode": "none", "unexpected": True})
+
+
+# PR #57: Verify pure apply_tts_provider_override preserves cloud/piper and handles auto/explicit.
+def test_pr57_apply_tts_provider_override_routing_matrix() -> None:
+    """Verify auto/chatterbox/piper TTS provider overrides without mutating base profiles."""
+    from src.studio.exceptions import ModelRoutingError
+    from src.studio.model_routing import (
+        NodeRole,
+        apply_tts_provider_override,
+        get_model_routing_profile,
+    )
+
+    hybrid = get_model_routing_profile("hybrid_agy_v1")
+    cloud = get_model_routing_profile("cloud_gemini_v1")
+    local_ol = get_model_routing_profile("local_ollama_gpu_v1")
+    assert hybrid.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "chatterbox"
+
+    # auto with Chatterbox available keeps Chatterbox; unavailable downgrades to Piper.
+    assert (
+        apply_tts_provider_override(hybrid, "auto", chatterbox_available=True)
+        .resolve(NodeRole.TTS_NARRATOR_FINAL)
+        .provider
+        == "chatterbox"
+    )
+    assert (
+        apply_tts_provider_override(hybrid, "auto", chatterbox_available=False)
+        .resolve(NodeRole.TTS_NARRATOR_FINAL)
+        .provider
+        == "piper"
+    )
+    # auto preserves cloud Gemini and local Ollama Piper routes unconditionally.
+    assert (
+        apply_tts_provider_override(cloud, "auto", chatterbox_available=False)
+        .resolve(NodeRole.TTS_NARRATOR_FINAL)
+        .provider
+        == "gemini"
+    )
+    assert (
+        apply_tts_provider_override(local_ol, "auto", chatterbox_available=True)
+        .resolve(NodeRole.TTS_NARRATOR_FINAL)
+        .provider
+        == "piper"
+    )
+    # Explicit overrides switch TTS_NARRATOR_FINAL cleanly; invalid strings fail closed.
+    assert (
+        apply_tts_provider_override(local_ol, "chatterbox", chatterbox_available=True)
+        .resolve(NodeRole.TTS_NARRATOR_FINAL)
+        .provider
+        == "chatterbox"
+    )
+    assert (
+        apply_tts_provider_override(hybrid, "piper", chatterbox_available=True)
+        .resolve(NodeRole.TTS_NARRATOR_FINAL)
+        .provider
+        == "piper"
+    )
+    with pytest.raises(ModelRoutingError):
+        apply_tts_provider_override(hybrid, "invalid_tts", chatterbox_available=True)

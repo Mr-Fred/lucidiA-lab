@@ -2,7 +2,7 @@
 
 On-demand dependency reference derived from [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 
-- **Detected Runtime (`pyproject.toml` & `lucidia_remotion_kit/package.json`):** `pydantic`, `httpx`, `playwright`, `google-genai`; optional `studio` (`google-adk`), `media` (`av`, `manim`, `faster-whisper`, `piper-tts`), `kokoro` (`kokoro`, `soundfile`); TypeScript (`remotion`, `react`).
+- **Detected Runtime (`pyproject.toml` & `lucidia_remotion_kit/package.json`):** `pydantic`, `httpx`, `playwright`, `google-genai`; optional `studio` (`google-adk`), `media` (`av`, `manim`, `faster-whisper`, `piper-tts`), `chatterbox` (`chatterbox-tts`, `safetensors`, `huggingface_hub`); TypeScript (`remotion`, `react`).
 - **Detected Dev:** `python 3.12`, `node 20`, `uv`, `pytest`, `ruff`, `mypy`, `harness-builder>=2.0.1` (`hb`).
 
 ## Encouraged

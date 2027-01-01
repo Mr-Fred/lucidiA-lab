@@ -1,6 +1,6 @@
 """Pure WAV stitching, atomic path safety, and phonetic helpers (`src.adapters.wav_stitcher`).
 
-Shared by `kokoro_tts_adapter.py` and `studio_audio_adapter.py` with zero circular
+Shared by `chatterbox_tts_adapter.py` and `studio_audio_adapter.py` with zero circular
 imports so per-beat TTS synthesis, `0.45s` inter-beat pause cadence, `0.40s` tail
 silence, and monotonic `AlignmentTrack` construction share one clean implementation.
 """
@@ -62,7 +62,7 @@ _TTS_VERSION_RE = re.compile(
 )
 
 
-# Normalize English technical decimal versions and multipliers for Kokoro TTS speech clarity.
+# Normalize English technical decimal versions and multipliers for local TTS speech clarity.
 def normalize_tts_technical_tokens(text: str, *, locale: str = "en-US") -> str:
     """Expand English model decimals (`GLM-5.3`) and multipliers (`2xPP8`) for TTS clarity.
 
@@ -239,6 +239,8 @@ def atomic_write_bytes(path: Path, root: Path, payload: bytes) -> Path:
     # Keep only safe regular files within allowed root boundaries.
     if not payload:
         raise AudioQaError("Audio synthesis returned empty audio bytes.")
+    if path.is_symlink():
+        raise AudioQaError(f"Refusing to write audio artifact through symlink: {path}")
     base, target = root.resolve(), path.resolve()
     if not target.is_relative_to(base):
         raise AudioQaError(f"Audio output path {target} escapes output_dir {base}.")

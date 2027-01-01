@@ -196,11 +196,11 @@ def test_gpu_lock_multiprocess_contention_timeout_and_exception_release(tmp_path
         assert holder_ready.wait(timeout=2.0)
         with (
             pytest.raises(GpuLockTimeoutError) as exc_info,
-            lock.acquire_sync("kokoro_tts", timeout_s=0.06),
+            lock.acquire_sync("chatterbox_tts", timeout_s=0.06),
         ):
             pass
         msg = str(exc_info.value)
-        assert "kokoro_tts" in msg and "flux_worker" in msg and str(os.getpid()) in msg
+        assert "chatterbox_tts" in msg and "flux_worker" in msg and str(os.getpid()) in msg
         # Active owner JSON must still be intact (never truncated by contending waiter).
         owner_data = json.loads(lock_path.read_text(encoding="utf-8"))
         assert owner_data["holder"] == "flux_worker"

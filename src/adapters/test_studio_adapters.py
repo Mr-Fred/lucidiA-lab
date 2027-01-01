@@ -53,11 +53,16 @@ from src.ports.studio_port import (
     SceneCoderPort,
     ScriptSynthesisPort,
     TtsPort,
+    TtsSynthesisResult,
     VisionCriticPort,
 )
 from src.studio.exceptions import AudioQaError, RenderError, StaticGuardError, StudioError
 from src.studio.locale_pack import LocalizedScriptPack, PhoneticEntry
-from src.studio.model_routing import NodeRole, get_model_routing_profile
+from src.studio.model_routing import (
+    ModelEndpointSpec,
+    NodeRole,
+    get_model_routing_profile,
+)
 from src.studio.models import (
     AlignmentTrack,
     AspectProfile,
@@ -2165,36 +2170,9 @@ def test_wav_stitcher_multibeat_cadence_and_validation() -> None:
         stitch_beat_wavs([("b1", "hi", wav1)], locale="en-US", tail_silence_seconds=True)
 
 
-# Verify KokoroTtsAdapter voices, lazy KPipeline, Piper fallback, and StudioTtsAdapter routing.
-def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify Kokoro-82M `en-US`/`fr-FR` synthesis, Piper fallback, and multi-beat routing."""
-    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
-
-    # Confirm kokoro_tts_adapter.py has zero top-level imports of studio_audio_adapter.
-    kokoro_tree = ast.parse(Path("src/adapters/kokoro_tts_adapter.py").read_text(encoding="utf-8"))
-    for stmt in kokoro_tree.body:
-        if isinstance(stmt, ast.Import):
-            assert all("studio_audio_adapter" not in a.name for a in stmt.names)
-        elif isinstance(stmt, ast.ImportFrom):
-            assert "studio_audio_adapter" not in (stmt.module or "")
-
-    assert isinstance(KokoroTtsAdapter(), TtsPort)
-    kokoro_ep = get_model_routing_profile("local_a100_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
-    assert kokoro_ep.provider == "kokoro"
-
-    # 1. Synthesize multi-beat en-US (af_heart) and fr-FR (ff_siwis) in insertion order.
-    synth_calls: list[tuple[str, str, str]] = []
-
-    async def _fake_kokoro_synth(spoken: str, voice: str, locale: str, endpoint: Any) -> bytes:
-        del endpoint
-        synth_calls.append((spoken, voice, locale))
-        return _make_wav_bytes(1.0, sample_rate=24000)
-
-    kokoro = KokoroTtsAdapter(
-        synth_fn=_fake_kokoro_synth, default_output_dir=str(tmp_path / "kokoro")
-    )
+# Verify StudioTtsAdapter preserves multi-beat Gemini cadence and logs character cost.
+def test_studio_tts_gemini_multi_beat_cadence_and_budget_logging(tmp_path: Path) -> None:
+    """Confirm `StudioTtsAdapter` stitches multi-beat cloud Gemini TTS and logs usage."""
     en_base = _make_pack("en-US")
     en_pack = en_base.model_copy(
         update={
@@ -2204,103 +2182,6 @@ def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
             }
         }
     )
-    en_res = asyncio.run(kokoro.synthesize_narration(en_pack, kokoro_ep))
-    assert synth_calls == [
-        ("ké vi cache cuts latency.", "af_heart", "en-US"),
-        ("web jé pé u runs locally.", "af_heart", "en-US"),
-    ]
-    assert en_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
-    assert [(s.beat_id, s.start_seconds, s.end_seconds) for s in en_res.alignment.beat_spans] == [
-        ("z_hook", 0.0, 1.0),
-        ("a_body", 1.45, 2.45),
-    ]
-
-    synth_calls.clear()
-    fr_pack = _make_pack("fr-FR")
-    fr_res = asyncio.run(kokoro.synthesize_narration(fr_pack, kokoro_ep))
-    assert synth_calls == [("Le ké vi cache accélère web jé pé u.", "ff_siwis", "fr-FR")]
-    assert fr_res.alignment.total_duration_seconds == pytest.approx(1.40, abs=1e-4)
-
-    # 2. Lazy importlib.import_module("kokoro") works with KPipeline float audio output.
-    pipeline_calls: list[tuple[str, str, str]] = []
-
-    class _FakeKPipeline:
-        """Stub `kokoro.KPipeline` yielding mono 24 kHz float32 audio chunks."""
-
-        def __init__(self, *, lang_code: str) -> None:
-            self._lang_code = lang_code
-
-        def __call__(self, text: str, *, voice: str) -> list[tuple[str, str, list[float]]]:
-            pipeline_calls.append((self._lang_code, voice, text))
-            return [(text, "", [0.1, -0.1] * 12000)]
-
-    fake_kokoro_mod = types.ModuleType("kokoro")
-    fake_kokoro_mod.KPipeline = _FakeKPipeline  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "kokoro", fake_kokoro_mod)
-    lazy_kokoro = KokoroTtsAdapter(default_output_dir=str(tmp_path / "lazy_kokoro"))
-    lazy_res = asyncio.run(lazy_kokoro.synthesize_narration(fr_pack, kokoro_ep))
-    assert pipeline_calls == [("f", "ff_siwis", "Le ké vi cache accélère web jé pé u.")]
-    assert lazy_res.alignment.total_duration_seconds == pytest.approx(1.40, abs=1e-4)
-
-    # 3. Unsupported locale (ar-MA) and missing/failing kokoro fall back transparently to Piper.
-    piper_cmds: list[list[str]] = []
-
-    class _FallbackPiperRunner:
-        """Fake SubprocessRunner recording Piper fallback invocations."""
-
-        async def run(
-            self,
-            argv: Sequence[str],
-            *,
-            cwd: Path,
-            env: Mapping[str, str],
-            timeout_seconds: float,
-            input_text: str | None = None,
-        ) -> SubprocessResult:
-            del cwd, env, timeout_seconds, input_text
-            cmd = list(argv)
-            piper_cmds.append(cmd)
-            Path(cmd[cmd.index("--output_file") + 1]).write_bytes(_make_wav_bytes(1.2, 22050))
-            return SubprocessResult(0, "", "")
-
-    piper_fb = PiperTtsAdapter(
-        runner=_FallbackPiperRunner(), default_output_dir=str(tmp_path / "piper_fb")
-    )
-    fb_kokoro = KokoroTtsAdapter(
-        piper_fallback=piper_fb, default_output_dir=str(tmp_path / "piper_fb")
-    )
-    ar_pack = _make_pack("ar-MA")
-    ar_res = asyncio.run(fb_kokoro.synthesize_narration(ar_pack, kokoro_ep))
-    assert len(piper_cmds) == 1
-    assert "ar_JO-kareem-medium.onnx" in piper_cmds[0][piper_cmds[0].index("--model") + 1]
-    assert ar_res.alignment.total_duration_seconds == pytest.approx(1.60, abs=1e-4)
-
-    # Missing kokoro module (ImportError) triggers Piper fallback cleanly.
-    monkeypatch.setitem(sys.modules, "kokoro", None)
-    en_fb_res = asyncio.run(fb_kokoro.synthesize_narration(en_pack, kokoro_ep))
-    assert len(piper_cmds) == 3  # 2 beats synthesized via Piper fallback
-    assert en_fb_res.alignment.total_duration_seconds == pytest.approx(3.25, abs=1e-4)
-
-    # OSError / RuntimeError / AttributeError during weight load/inference triggers Piper fallback.
-    for err_cls in (OSError, RuntimeError, AttributeError):
-        piper_cmds.clear()
-
-        def _broken_synth(
-            spoken: str, voice: str, locale: str, endpoint: Any, _exc: type[Exception] = err_cls
-        ) -> bytes:
-            del spoken, voice, locale, endpoint
-            raise _exc("weights unavailable")
-
-        err_kokoro = KokoroTtsAdapter(
-            piper_fallback=piper_fb,
-            synth_fn=_broken_synth,
-            default_output_dir=str(tmp_path / "piper_fb"),
-        )
-        err_res = asyncio.run(err_kokoro.synthesize_narration(fr_pack, kokoro_ep))
-        assert len(piper_cmds) == 1
-        assert err_res.alignment.total_duration_seconds == pytest.approx(1.60, abs=1e-4)
-
-    # 4. StudioTtsAdapter routes kokoro at $0.00 and preserves multi-beat Gemini cadence.
     storage = FakeStorage()
 
     async def _multi_gemini(spoken: str, endpoint: Any) -> bytes:
@@ -2308,17 +2189,11 @@ def test_kokoro_tts_adapter_voices_cadence_and_piper_fallback(
         return _make_wav_bytes(1.0, sample_rate=24000)
 
     studio_tts = StudioTtsAdapter(
-        kokoro_adapter=kokoro,
         gemini_tts_fn=_multi_gemini,
         storage=storage,
         billing_month_fn=lambda: "2026-12",
         default_output_dir=str(tmp_path / "studio_tts"),
     )
-    k_res = asyncio.run(studio_tts.synthesize_narration(en_pack, kokoro_ep))
-    assert k_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
-    assert storage.budget_entries[-1].provider == "kokoro"
-    assert storage.budget_entries[-1].estimated_usd == 0.0
-
     gem_ep = get_model_routing_profile("cloud_gemini_v1").resolve(NodeRole.TTS_NARRATOR_FINAL)
     g_res = asyncio.run(studio_tts.synthesize_narration(en_pack, gem_ep))
     assert g_res.alignment.total_duration_seconds == pytest.approx(2.85, abs=1e-4)
@@ -2464,56 +2339,6 @@ def test_gemini_tts_bounded_concurrency_preserves_canonical_beat_order(tmp_path:
         assert (span.end_seconds - span.start_seconds) == pytest.approx(expected_dur, abs=0.05)
 
 
-# Verify SHA-256 per-beat Kokoro WAV caching skips unchanged beats on repeat runs.
-def test_kokoro_tts_sha256_beat_cache_reuses_unchanged_beats(tmp_path: Path) -> None:
-    """Confirm `KokoroTtsAdapter(..., cache_dir=...)` caches unchanged beats by SHA-256."""
-    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
-
-    synth_calls: list[str] = []
-
-    def _counting_synth(spoken: str, voice: str, locale: str, endpoint: Any) -> bytes:
-        del voice, locale, endpoint
-        synth_calls.append(spoken)
-        return _make_wav_bytes(0.6, sample_rate=24000)
-
-    def _pack_with_beats(beats: dict[str, str]) -> LocalizedScriptPack:
-        return LocalizedScriptPack(
-            brief_id="brief-cache",
-            locale="en-US",
-            script_direction="LTR",
-            font_family="Noto Sans",
-            code_font_family="DejaVu Sans Mono",
-            visual_qa_supported=True,
-            strings={"title": "Cache"},
-            narration_beats=beats,
-            phonetic_glossary=(),
-            title="Cache",
-            description="Test Kokoro SHA-256 beat cache",
-            hashtags=(),
-            cc_by_attribution_footer="Source CC-BY-4.0",
-        )
-
-    kokoro = KokoroTtsAdapter(
-        synth_fn=_counting_synth,
-        cache_dir=tmp_path / "wav_cache",
-        default_output_dir=str(tmp_path / "kokoro_out"),
-        inter_beat_pause_seconds=0.1,
-        tail_silence_seconds=0.1,
-    )
-    ep = get_model_routing_profile("local_l4_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
-    pack_v1 = _pack_with_beats({"b1": "One", "b2": "Two", "b3": "Three"})
-    res_v1 = asyncio.run(kokoro.synthesize_narration(pack_v1, ep))
-    assert len(synth_calls) == 3
-    assert res_v1.alignment.total_duration_seconds == pytest.approx(2.1, abs=0.05)
-
-    # Modify only beat b2: b1 and b3 must hit the SHA-256 cache cleanly.
-    pack_v2 = _pack_with_beats({"b1": "One", "b2": "Two updated", "b3": "Three"})
-    res_v2 = asyncio.run(kokoro.synthesize_narration(pack_v2, ep))
-    assert synth_calls == ["One", "Two", "Three", "Two updated"]
-    assert res_v2.alignment.total_duration_seconds == pytest.approx(2.1, abs=0.05)
-    assert Path(res_v2.audio_path).is_file()
-
-
 # Verify optional -qm (720p30) preview flag on 16:9 and 9:16 plus invalid-flag rejection.
 def test_manim_renderer_optional_qm_preview_flag(tmp_path: Path) -> None:
     """Validate `-qm` maps to `720p30` (16:9) and `1280p30` (9:16) with <= 60s timeout."""
@@ -2576,90 +2401,18 @@ def test_manim_renderer_optional_qm_preview_flag(tmp_path: Path) -> None:
     assert "1280p30" in (res_916.artifact.preview_path or "")
 
 
-# Verify corrupt >44-byte RIFF cache files regenerate via Kokoro (not Piper) and default cache_dir.
-def test_kokoro_corrupt_cache_regenerates_without_piper_and_cli_preview_flag_wiring(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Confirm corrupt WAV cache regenerates via Kokoro and `--preview-quality` wires flags."""
+# Verify CLI `--preview-quality` defaults to `low` (`-ql`) and forwards `medium` (`-qm`).
+def test_cli_preview_quality_flag_wiring() -> None:
+    """Confirm `--preview-quality` maps `low`/`medium` onto `ManimRendererAdapter` flags."""
     import lucidia_tool
-    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter, _beat_cache_path
-    from src.adapters.studio_cli_runner import _build_studio_orchestrator
-
-    cache_root = (tmp_path / "corrupt_cache").resolve()
-    cache_root.mkdir(parents=True)
-    # Seed a truncated >44-byte RIFF header masquerading as a valid cached WAV.
-    corrupt_path = _beat_cache_path(cache_root, "en-US", "af_heart", "Corrupt beat")
-    corrupt_path.write_bytes(b"RIFF" + b"\x00" * 60)
-
-    kokoro_calls: list[str] = []
-    piper_calls: list[str] = []
-
-    class _NoCallPiper:
-        """Fail-loud Piper fallback stub ensuring corrupt cache stays on Kokoro."""
-
-        async def synthesize_narration(
-            self, script_pack: LocalizedScriptPack, endpoint: Any, *, output_dir: str | None = None
-        ) -> Any:
-            del script_pack, endpoint, output_dir
-            piper_calls.append("called")
-            raise AssertionError("Piper fallback must NOT run for a corrupt Kokoro cache file.")
-
-    def _synth(spoken: str, voice: str, locale: str, endpoint: Any) -> bytes:
-        del voice, locale, endpoint
-        kokoro_calls.append(spoken)
-        return _make_wav_bytes(0.5, sample_rate=24000)
-
-    pack = LocalizedScriptPack(
-        brief_id="brief-corrupt",
-        locale="en-US",
-        script_direction="LTR",
-        font_family="Noto Sans",
-        code_font_family="DejaVu Sans Mono",
-        visual_qa_supported=True,
-        strings={"title": "Corrupt"},
-        narration_beats={"b1": "Corrupt beat"},
-        phonetic_glossary=(),
-        title="Corrupt",
-        description="Test corrupt cache recovery",
-        hashtags=(),
-        cc_by_attribution_footer="Source CC-BY-4.0",
-    )
-    kokoro = KokoroTtsAdapter(
-        piper_fallback=_NoCallPiper(),
-        synth_fn=_synth,
-        cache_dir=cache_root,
-        default_output_dir=str(tmp_path / "k_out"),
-        inter_beat_pause_seconds=0.1,
-        tail_silence_seconds=0.1,
-    )
-    ep = get_model_routing_profile("local_l4_v2").resolve(NodeRole.TTS_NARRATOR_FINAL)
-    with caplog.at_level("WARNING", logger="src.adapters.kokoro_tts_adapter"):
-        res1 = asyncio.run(kokoro.synthesize_narration(pack, ep))
-    assert kokoro_calls == ["Corrupt beat"]
-    assert piper_calls == []
-    assert any(
-        "corrupt" in r.getMessage().lower() or "unreadable" in r.getMessage().lower()
-        for r in caplog.records
-    )
-    assert Path(res1.audio_path).is_file()
-    # Second call hits the freshly overwritten valid WAV cache without synthesizing again.
-    asyncio.run(kokoro.synthesize_narration(pack, ep))
-    assert kokoro_calls == ["Corrupt beat"]
-
-    # StudioTtsAdapter enables default `.kokoro_cache` while keeping direct Kokoro opt-in.
-    default_dir = tmp_path / "aud_default"
-    studio_tts = StudioTtsAdapter(default_output_dir=str(default_dir))
-    assert isinstance(studio_tts._kokoro, KokoroTtsAdapter)
-    assert studio_tts._kokoro._cache_dir == (default_dir / ".kokoro_cache").resolve()
-
-    # CLI `--preview-quality` defaults to `low` (`-ql`) and forwards `medium` (`-qm`).
-    parser = lucidia_tool.build_parser()
-    repo = FakeStorage()
     from src.adapters.remotion_renderer_adapter import (
         RemotionRendererAdapter,
         StyleDispatchRendererAdapter,
     )
+    from src.adapters.studio_cli_runner import _build_studio_orchestrator
 
+    parser = lucidia_tool.build_parser()
+    repo = FakeStorage()
     for cli_args, expected_flag in (
         (["studio-smoke", "--profile", "local_l4_v2"], "-ql"),
         (["studio-smoke", "--profile", "local_l4_v2", "--preview-quality", "medium"], "-qm"),
@@ -3343,54 +3096,21 @@ def test_pr53_build_localize_prompt_propagates_non_default_archetype() -> None:
     )
 
 
-# PR #54 Slice 2: Kokoro, Whisper (CUDA vs CPU), and OllamaJsonTransport GPU lock wiring.
-def test_pr54_kokoro_whisper_and_ollama_json_gpu_lock_wiring(tmp_path: Path) -> None:
-    """Verify Kokoro, Whisper (CUDA), and OllamaJsonTransport acquire/release GPU lock cleanly."""
+# PR #54 Slice 2: Whisper (CUDA vs CPU) and OllamaJsonTransport GPU lock wiring.
+def test_pr54_whisper_and_ollama_json_gpu_lock_wiring(tmp_path: Path) -> None:
+    """Verify Whisper (CUDA vs CPU) and OllamaJsonTransport acquire/release GPU lock cleanly."""
     import httpx
 
     from src.adapters.gpu_resource_lock import GpuLockRecorder, GpuResourceLock
-    from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
     from src.adapters.ollama_transport import OllamaJsonTransport
     from src.adapters.studio_audio_adapter import LocalFasterWhisperAdapter
     from src.curation.exceptions import LlmError
-    from src.studio.locale_pack import LocalizedScriptPack
-    from src.studio.model_routing import ModelEndpointSpec, ModelTier
     from src.studio.models import WordTiming
 
     rec = GpuLockRecorder()
     lock = GpuResourceLock(tmp_path / "adapters.lock", poll_interval_s=0.005, recorder=rec)
 
-    # 1. KokoroTtsAdapter with force_gpu_lock acquires and releases on both success and failure.
-    pack = LocalizedScriptPack(
-        brief_id="brief-kok",
-        locale="en-US",
-        script_direction="LTR",
-        font_family="Noto Sans",
-        code_font_family="DejaVu Sans Mono",
-        visual_qa_supported=True,
-        title="Title",
-        description="Desc",
-        strings={"k": "v"},
-        narration_beats={"b1": "Hello world."},
-        phonetic_glossary=(),
-        hashtags=("#AI",),
-        cc_by_attribution_footer="Source: Example",
-    )
-    ep = ModelEndpointSpec(
-        provider="kokoro",
-        model_name="kokoro-82m",
-        tier=ModelTier.TTS_NARRATION,
-        zero_cost_local=True,
-    )
-    kok = KokoroTtsAdapter(
-        synth_fn=lambda _t, _v, _l, _e: b"\x00\x00" * 480,
-        default_output_dir=str(tmp_path / "kok"),
-        gpu_lock=lock,
-        force_gpu_lock=True,
-    )
-    asyncio.run(kok.synthesize_narration(pack, ep))
-
-    # 2. LocalFasterWhisperAdapter skips lock on default CPU and acquires on device="cuda".
+    # 1. LocalFasterWhisperAdapter skips lock on default CPU and acquires on device="cuda".
     wh_cpu = LocalFasterWhisperAdapter(
         transcriber=lambda _p, _l: ("hello", (WordTiming(word="hello", start=0.0, end=0.5),), 0.5),
         device="cpu",
@@ -3404,7 +3124,7 @@ def test_pr54_kokoro_whisper_and_ollama_json_gpu_lock_wiring(tmp_path: Path) -> 
     )
     asyncio.run(wh_cuda.transcribe_audio(str(tmp_path / "a.wav"), "en-US"))
 
-    # 3. OllamaJsonTransport acquires and releases cleanly on success and HTTP error.
+    # 2. OllamaJsonTransport acquires and releases cleanly on success and HTTP error.
     def _ok_handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"message": {"content": '{"items":[]}'}})
 
@@ -3420,8 +3140,102 @@ def test_pr54_kokoro_whisper_and_ollama_json_gpu_lock_wiring(tmp_path: Path) -> 
         )
 
     assert [ev.holder for ev in rec.events] == [
-        "kokoro_tts",
         "whisper_asr",
         "ollama_llm",
         "ollama_llm",
     ]
+
+
+# PR #57: Verify StudioTtsAdapter Chatterbox dispatch and CLI --tts-provider wiring.
+def test_pr57_studio_tts_chatterbox_routing_and_cli_provider_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Route chatterbox via StudioTtsAdapter ($0.00) and verify CLI --tts-provider modes."""
+    import lucidia_tool
+    from src.adapters import studio_cli_runner as scr
+    from src.adapters.chatterbox_tts_adapter import ChatterboxTtsAdapter
+    from src.studio.exceptions import AudioQaError
+
+    # 1. StudioTtsAdapter dispatches provider="chatterbox" at $0.00 and logs budget usage.
+    cb_calls: list[str] = []
+
+    class _FakeCbAdapter:
+        async def synthesize_narration(
+            self,
+            script_pack: LocalizedScriptPack,
+            endpoint: ModelEndpointSpec,
+            *,
+            output_dir: str | None = None,
+        ) -> Any:
+            del output_dir
+            cb_calls.append(f"{script_pack.locale}:{endpoint.model_name}")
+            wav = tmp_path / "cb.wav"
+            wav.write_bytes(_make_wav_bytes(1.0, 24000))
+            return TtsSynthesisResult(
+                str(wav),
+                AlignmentTrack(
+                    locale=script_pack.locale,
+                    words=(WordTiming(word="Bonjour", start=0.0, end=1.0),),
+                    total_duration_seconds=1.0,
+                ),
+            )
+
+    storage = FakeStorage()
+    studio_tts = StudioTtsAdapter(
+        chatterbox_adapter=_FakeCbAdapter(),
+        storage=storage,
+        billing_month_fn=lambda: "2026-12",
+        default_output_dir=str(tmp_path / "aud"),
+    )
+    cb_ep = get_model_routing_profile("hybrid_agy_v1").resolve(NodeRole.TTS_NARRATOR_FINAL)
+    assert cb_ep.provider == "chatterbox"
+    res = asyncio.run(studio_tts.synthesize_narration(_make_pack("fr-FR"), cb_ep))
+    assert cb_calls == ["fr-FR:chatterbox-french-v1"]
+    assert res.alignment.total_duration_seconds == 1.0
+    assert storage.budget_entries[-1].provider == "chatterbox"
+    assert storage.budget_entries[-1].estimated_usd == 0.0
+    default_tts = StudioTtsAdapter(default_output_dir=str(tmp_path / "aud_def"))
+    assert isinstance(default_tts._chatterbox, ChatterboxTtsAdapter)
+
+    # 2. CLI --tts-provider wiring: auto downgrades on CPU, explicit chatterbox fails closed.
+    parser = lucidia_tool.build_parser()
+    monkeypatch.delenv("LUCIDIA_TTS_PROVIDER", raising=False)
+    monkeypatch.setattr(scr, "is_chatterbox_runtime_available", lambda: False)
+
+    args_auto = parser.parse_args(["studio-smoke", "--profile", "hybrid_agy_v1"])
+    orch_auto = scr._build_studio_orchestrator(args_auto, storage)  # type: ignore[arg-type]
+    assert orch_auto._steps._routing.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "piper"
+
+    args_cb = parser.parse_args(
+        ["studio-smoke", "--profile", "hybrid_agy_v1", "--tts-provider", "chatterbox"]
+    )
+    with pytest.raises(AudioQaError, match="chatterbox"):
+        scr._build_studio_orchestrator(args_cb, storage)  # type: ignore[arg-type]
+
+    # Dry-run stays decoupled from CUDA even with explicit --tts-provider chatterbox.
+    args_dry = parser.parse_args(
+        [
+            "studio-smoke",
+            "--profile",
+            "hybrid_agy_v1",
+            "--tts-provider",
+            "chatterbox",
+            "--dry-run-studio",
+        ]
+    )
+    orch_dry = scr._build_studio_orchestrator(args_dry, storage)  # type: ignore[arg-type]
+    assert orch_dry is not None
+
+    # When Chatterbox runtime is available, auto keeps Chatterbox and batch parser accepts flag.
+    monkeypatch.setattr(scr, "is_chatterbox_runtime_available", lambda: True)
+    orch_gpu = scr._build_studio_orchestrator(args_auto, storage)  # type: ignore[arg-type]
+    assert orch_gpu._steps._routing.resolve(NodeRole.TTS_NARRATOR_FINAL).provider == "chatterbox"
+    batch_parsed = parser.parse_args(
+        ["studio-batch", "--briefs-dir", str(tmp_path), "--tts-provider", "chatterbox"]
+    )
+    assert batch_parsed.tts_provider == "chatterbox"
+
+    # Eager VOICE_REF validation fails fast in _build_studio_orchestrator before Stage A/B run.
+    monkeypatch.setenv("LUCIDIA_CHATTERBOX_VOICE_REF", str(tmp_path / "missing_voice_ref.wav"))
+    with pytest.raises(AudioQaError, match="VOICE_REF"):
+        scr._build_studio_orchestrator(args_cb, storage)  # type: ignore[arg-type]

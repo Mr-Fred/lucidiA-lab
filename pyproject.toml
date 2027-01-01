@@ -24,9 +24,10 @@ media = [
     "faster-whisper>=1.1,<2.0",
     "piper-tts>=1.2,<2.0",
 ]
-kokoro = [
-    "kokoro>=0.9.4",
-    "soundfile>=0.12",
+chatterbox = [
+    "chatterbox-tts>=0.1.4",
+    "safetensors>=0.4.3",
+    "huggingface_hub>=0.25.0",
 ]
 dev = [
     "google-adk>=2.0,<3.0",

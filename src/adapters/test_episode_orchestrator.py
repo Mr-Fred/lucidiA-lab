@@ -593,7 +593,7 @@ def test_pr54_episode_orchestrator_concurrency_quota_and_cross_process_audit(
                     ).returncode
                     == 0
                 )
-            async with lock.acquire_async("kokoro_tts", timeout_s=5.0):
+            async with lock.acquire_async("chatterbox_tts", timeout_s=5.0):
                 await asyncio.sleep(0.01)
             ch_dir.mkdir(parents=True, exist_ok=True)
             v = ch_dir / f"v_{ch.chapter_index}.mp4"
@@ -661,7 +661,7 @@ def test_pr54_episode_orchestrator_concurrency_quota_and_cross_process_audit(
     audit = json.loads((out_dir / "concurrency_audit.json").read_text(encoding="utf-8"))
     assert audit["peak_active_workers"] == 2
     assert audit["gpu_overlap_violations"] == 0
-    # Cross-process flux_worker (1) + 4 main-process kokoro_tts = 5 total acquisitions merged!
+    # Cross-process flux_worker (1) + 4 main-process chatterbox_tts = 5 total acquisitions merged!
     assert audit["gpu_lock_acquisitions"] == 5
     assert audit["overlap_speedup_ratio"] >= 1.0
 

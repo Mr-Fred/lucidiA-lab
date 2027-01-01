@@ -123,7 +123,12 @@ def build_scrubbed_env(extra_pythonpath: str | None = None) -> dict[str, str]:
 
 # Enforce non-empty argv, bounded timeout (<= 60s, or <= 300s for final renders), and safe env.
 def _validate_subprocess_args(
-    argv: Sequence[str], env: Mapping[str, str], timeout_seconds: float
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout_seconds: float,
+    *,
+    allowed_env_keys: frozenset[str] = SAFE_SUBPROCESS_ENV_KEYS,
+    max_timeout_override: float | None = None,
 ) -> tuple[list[str], dict[str, str], float]:
     """Validate explicit `argv`, scrubbed `env`, and bounded timeout before spawn.
 
@@ -149,13 +154,25 @@ def _validate_subprocess_args(
         and any("remotion" in Path(str(a)).name.lower() for a in argv[:3])
         and not any(str(a).startswith("--scale") for a in argv[1:])
     )
-    max_timeout = (
-        _MAX_REMOTION_PROMOTION_TIMEOUT_SECONDS
-        if is_remotion_final
-        else _MAX_PROMOTION_TIMEOUT_SECONDS
-        if is_manim_qh
-        else _MAX_SUBPROCESS_TIMEOUT_SECONDS
-    )
+    # Honor explicit bounded timeout overrides (<= 600s) for specialized workers.
+    if max_timeout_override is not None:
+        if (
+            isinstance(max_timeout_override, bool)
+            or not math.isfinite(max_timeout_override)
+            or not (0.0 < max_timeout_override <= _MAX_REMOTION_PROMOTION_TIMEOUT_SECONDS)
+        ):
+            raise RenderError(
+                f"max_timeout_seconds must be in (0, 600], got {max_timeout_override!r}."
+            )
+        max_timeout = float(max_timeout_override)
+    else:
+        max_timeout = (
+            _MAX_REMOTION_PROMOTION_TIMEOUT_SECONDS
+            if is_remotion_final
+            else _MAX_PROMOTION_TIMEOUT_SECONDS
+            if is_manim_qh
+            else _MAX_SUBPROCESS_TIMEOUT_SECONDS
+        )
     # Guard against bool, NaN/inf, and out-of-range timeouts before spawning.
     if (
         isinstance(timeout_seconds, bool)
@@ -167,7 +184,7 @@ def _validate_subprocess_args(
             f"Subprocess timeout must be in (0, {max_timeout}], got {timeout_seconds!r}."
         )
     # Reject any non-allowlisted environment variable before launching child processes.
-    disallowed = set(env.keys()) - SAFE_SUBPROCESS_ENV_KEYS
+    disallowed = set(env.keys()) - allowed_env_keys
     if disallowed:
         raise RenderError(
             f"Unscrubbed environment keys forbidden in subprocess: {sorted(disallowed)}"
@@ -178,6 +195,17 @@ def _validate_subprocess_args(
 # Production SubprocessRunner invoking subprocess.run(..., shell=False).
 class DefaultSubprocessRunner:
     """Production `SubprocessRunner` invoking `subprocess.run(..., shell=False)`."""
+
+    def __init__(
+        self,
+        *,
+        allowed_env_keys: frozenset[str] = SAFE_SUBPROCESS_ENV_KEYS,
+        max_timeout_seconds: float | None = None,
+    ) -> None:
+        """Configure optional strict env allowlist and bounded timeout override."""
+        # Preserve SAFE_SUBPROCESS_ENV_KEYS by default unless explicitly parameterized.
+        self._allowed_env_keys = allowed_env_keys
+        self._max_timeout_seconds = max_timeout_seconds
 
     async def run(
         self,
@@ -203,7 +231,13 @@ class DefaultSubprocessRunner:
         Raises:
             RenderError: If pre-spawn checks fail, process times out, or OS error occurs.
         """
-        cmd, clean_env, timeout = _validate_subprocess_args(argv, env, timeout_seconds)
+        cmd, clean_env, timeout = _validate_subprocess_args(
+            argv,
+            env,
+            timeout_seconds,
+            allowed_env_keys=self._allowed_env_keys,
+            max_timeout_override=self._max_timeout_seconds,
+        )
 
         proc_holder: list[subprocess.Popen[str]] = []
         cancelled = False
@@ -252,8 +286,11 @@ class DefaultSubprocessRunner:
             if proc_holder:
                 with contextlib.suppress(OSError):
                     os.killpg(proc_holder[0].pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(task, timeout=2.0)
+            # Wait up to 5s for killed process group to exit so VRAM lock never leaks.
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except Exception as reap_err:
+                _logger.error("Subprocess %s reap incomplete after cancel: %s", cmd[0], reap_err)
             raise
         except (subprocess.TimeoutExpired, OSError) as err:
             _logger.warning("Subprocess %s failed: %s", cmd[0], err)

@@ -74,7 +74,14 @@ class ModelEndpointSpec(BaseModel):
     model_config = _STRICT_CONFIG
 
     provider: Literal[
-        "none", "gemini", "ollama", "openai_compat", "piper", "kokoro", "agy_sdk", "agy_cli"
+        "none",
+        "gemini",
+        "ollama",
+        "openai_compat",
+        "piper",
+        "chatterbox",
+        "agy_sdk",
+        "agy_cli",
     ]
     model_name: str
     tier: ModelTier
@@ -220,7 +227,9 @@ class ModelRoutingProfile(BaseModel):
 
 # Helper constructing validated endpoint presets without repeating boilerplate.
 def _ep(
-    provider: Literal["none", "gemini", "ollama", "openai_compat", "piper", "kokoro", "agy_sdk"],
+    provider: Literal[
+        "none", "gemini", "ollama", "openai_compat", "piper", "chatterbox", "agy_sdk"
+    ],
     model_name: str,
     tier: ModelTier,
     *,
@@ -312,10 +321,12 @@ def _with_ollama_num_ctx(
     }
 
 
-# Shared zero-cost deterministic gate and local Piper / Kokoro TTS endpoints.
+# Shared zero-cost deterministic gate and local Piper / Chatterbox TTS endpoints.
 _NONE_GATE = _ep("none", "none", ModelTier.ZERO_LLM, zero_cost_local=True)
 _PIPER_DRAFT = _ep("piper", "fr_FR-siwis-medium", ModelTier.TTS_NARRATION, zero_cost_local=True)
-_KOKORO_FINAL = _ep("kokoro", "kokoro-82m", ModelTier.TTS_NARRATION, zero_cost_local=True)
+_CHATTERBOX_FINAL = _ep(
+    "chatterbox", "chatterbox-french-v1", ModelTier.TTS_NARRATION, zero_cost_local=True
+)
 # Shared Gemini cloud endpoints across fast, frontier, heavy, and TTS tiers.
 _GEMINI_HEAVY = _ep(
     "gemini", "gemini-3.8-flash", ModelTier.HEAVY_REASONING_VISION, zero_cost_local=False
@@ -399,7 +410,7 @@ _HYBRID_AGY_BASE_ROUTES: dict[NodeRole, ModelEndpointSpec] = {
         fallback=_L4_FB_GEMMA_GEN,
     ),
     NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-    NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+    NodeRole.TTS_NARRATOR_FINAL: _CHATTERBOX_FINAL,
     NodeRole.SCENE_CODER_INITIAL: _agy_ep(
         "claude-sonnet-5-5-medium",
         ModelTier.HEAVY_REASONING_VISION,
@@ -466,7 +477,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
             NodeRole.BLUEPRINT_ARCHITECT: _V2_QWEN38_27B_GEN,
             NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_31B_GEN,
             NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-            NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+            NodeRole.TTS_NARRATOR_FINAL: _CHATTERBOX_FINAL,
             NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
             # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 31B for cross-family repair.
             NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_31B_GEN,
@@ -483,7 +494,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
             NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_26B_GEN,
             NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_26B_GEN,
             NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-            NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+            NodeRole.TTS_NARRATOR_FINAL: _CHATTERBOX_FINAL,
             NodeRole.SCENE_CODER_INITIAL: _V2_QWEN3_CODER_30B,
             # Escalate Attempt >= 3 from Qwen3-Coder 30B to Gemma4 26B without extra disk pulls.
             NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_26B_GEN,
@@ -500,7 +511,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
             NodeRole.BLUEPRINT_ARCHITECT: _V2_GEMMA4_12B_GEN,
             NodeRole.LOCALE_TRANSLATOR: _V2_GEMMA4_12B_GEN,
             NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-            NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+            NodeRole.TTS_NARRATOR_FINAL: _CHATTERBOX_FINAL,
             NodeRole.SCENE_CODER_INITIAL: _V2_GEMMA4_12B_GEN,
             # Escalate Attempt >= 3 on T4 with heavier tier and 240s extended repair timeout.
             NodeRole.SCENE_CODER_ESCALATION: _V2_GEMMA4_12B_ESCALATION,
@@ -540,7 +551,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
             temperature=0.2,
         ),
         NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+        NodeRole.TTS_NARRATOR_FINAL: _CHATTERBOX_FINAL,
         NodeRole.SCENE_CODER_INITIAL: _oai_ep(
             "Qwen/Qwen3-Coder-30B-A3B-Instruct",
             ModelTier.HEAVY_REASONING_VISION,
@@ -600,7 +611,7 @@ _BUILT_IN_PROFILES: dict[str, dict[NodeRole, ModelEndpointSpec]] = {
             timeout_seconds=120.0,
         ),
         NodeRole.TTS_NARRATOR_DRAFT: _PIPER_DRAFT,
-        NodeRole.TTS_NARRATOR_FINAL: _KOKORO_FINAL,
+        NodeRole.TTS_NARRATOR_FINAL: _CHATTERBOX_FINAL,
         NodeRole.SCENE_CODER_INITIAL: _oai_ep(
             "Qwen/Qwen3-Coder-30B-A3B-Instruct",
             ModelTier.HEAVY_REASONING_VISION,
@@ -725,12 +736,52 @@ def context_length_for_profile(profile_id: str) -> int:
     return _DEFAULT_CONTEXT_LENGTH
 
 
+# Apply explicit or auto TTS provider override while keeping model_routing 100% pure.
+def apply_tts_provider_override(
+    profile: ModelRoutingProfile,
+    provider: str,
+    *,
+    chatterbox_available: bool,
+) -> ModelRoutingProfile:
+    """Return a `ModelRoutingProfile` with `TTS_NARRATOR_FINAL` adjusted for `provider`.
+
+    Args:
+        profile: Base resolved `ModelRoutingProfile`.
+        provider: Desired provider mode (`"auto"`, `"chatterbox"`, or `"piper"`).
+        chatterbox_available: Whether local Chatterbox + CUDA runtime is available.
+
+    Returns:
+        Updated immutable `ModelRoutingProfile` (or `profile` unchanged when no-op).
+
+    Raises:
+        ModelRoutingError: If `provider` is outside `{"auto", "chatterbox", "piper"}`.
+    """
+    token = provider.strip().lower()
+    if token not in {"auto", "chatterbox", "piper"}:
+        raise ModelRoutingError(
+            f"Unsupported TTS provider {provider!r}; expected one of: auto, chatterbox, piper."
+        )
+    current = profile.resolve(NodeRole.TTS_NARRATOR_FINAL)
+    # In auto mode, downgrade only Chatterbox routes when GPU/package is unavailable.
+    if token == "auto":
+        if current.provider == "chatterbox" and not chatterbox_available:
+            updated = dict(profile.routes)
+            updated[NodeRole.TTS_NARRATOR_FINAL] = _PIPER_DRAFT
+            return ModelRoutingProfile(profile_id=profile.profile_id, routes=updated)
+        return profile
+    target = _CHATTERBOX_FINAL if token == "chatterbox" else _PIPER_DRAFT
+    updated = dict(profile.routes)
+    updated[NodeRole.TTS_NARRATOR_FINAL] = target
+    return ModelRoutingProfile(profile_id=profile.profile_id, routes=updated)
+
+
 # Explicit sorted exports required by Ruff RUF022.
 __all__ = [
     "ModelEndpointSpec",
     "ModelRoutingProfile",
     "ModelTier",
     "NodeRole",
+    "apply_tts_provider_override",
     "context_length_for_profile",
     "get_model_routing_profile",
     "list_profile_ollama_models",

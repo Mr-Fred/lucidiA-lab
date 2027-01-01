@@ -46,7 +46,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?:AIza[0-9A-Za-z_-]{10,}|ghp_[0-9A-Za-z]{10,}|github_pat_[0-9A-Za-z_]{10,}"
-            r"|hf_[0-9A-Za-z]{10,}|ya29\.[0-9A-Za-z._-]{10,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}"
+            r"|hf_[0-9A-Za-z_-]{8,}|ya29\.[0-9A-Za-z._-]{10,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}"
             r"|xox[bpars]-[0-9A-Za-z-]{10,})"
         ),
         "[REDACTED]",
@@ -55,7 +55,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
     (
         re.compile(
-            r"(?i)((?:GOOGLE_API_KEY|GEMINI_API_KEY|HF_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY"
+            r"(?i)((?:GOOGLE_API_KEY|GEMINI_API_KEY|HF_TOKEN|HUGGINGFACE_HUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY"
             r"|api_key|api-key|token|secret)[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}{]{6,})"
         ),
         r"\1[REDACTED]",
@@ -73,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--drive-root", default=None)
     p.add_argument("--sources", default="")
     p.add_argument("--llm-backend", choices=("auto", "agy", "ollama", "gemini"), default="auto")
+    p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--digest-limit", type=int, default=50)
     p.add_argument("--dry-run-llm", action="store_true")
     p.add_argument("--archive-completed", action="store_true")
@@ -356,8 +357,25 @@ def build_stage_commands(
     args: argparse.Namespace, *, db_path: Path, local_digest_path: Path
 ) -> list[tuple[str, list[str]]]:
     """Return ordered `(stage_name, argv)` pairs for `discover -> triage -> digest`."""
+    batch_size = getattr(args, "batch_size", 2)
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or not (1 <= batch_size <= 10)
+    ):
+        raise ValueError(f"--batch-size must be an integer in [1, 10], got {batch_size!r}.")
     py, db_s = sys.executable, str(db_path)
-    triage = [py, "lucidia_tool.py", "triage", "--db", db_s, "--llm-backend", str(args.llm_backend)]
+    triage = [
+        py,
+        "lucidia_tool.py",
+        "triage",
+        "--db",
+        db_s,
+        "--llm-backend",
+        str(args.llm_backend),
+        "--batch-size",
+        str(batch_size),
+    ]
     if args.dry_run_llm:
         triage.append("--dry-run-llm")
     return [
@@ -410,7 +428,9 @@ def run_nightly(
     args = build_parser().parse_args(argv)
     t_start, run_date_utc = time.monotonic(), utc_now_iso()
     if (
-        args.digest_limit <= 0
+        isinstance(args.batch_size, bool)
+        or not (1 <= args.batch_size <= 10)
+        or args.digest_limit <= 0
         or args.target_queue_size < 0
         or not math.isfinite(args.timeout_seconds)
         or args.timeout_seconds <= 0.0

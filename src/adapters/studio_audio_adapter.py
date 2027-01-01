@@ -1,7 +1,7 @@
 """Concrete Studio TTS & Whisper ASR adapters (`src.adapters.studio_audio_adapter`).
 
 Implements `TtsPort` (`PiperTtsAdapter` via scrubbed `shell=False` subprocess +
-`StudioTtsAdapter` routing `"kokoro"`, `"piper"`, or lazy `google.genai` TTS
+`StudioTtsAdapter` routing `"chatterbox"`, `"piper"`, or lazy `google.genai` TTS
 with per-beat stitching, phonetic glossary substitution, and budget logging)
 and `AudioTranscriptionPort` (`LocalFasterWhisperAdapter`).
 """
@@ -20,8 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.adapters.chatterbox_tts_adapter import ChatterboxTtsAdapter
 from src.adapters.gpu_resource_lock import GpuResourceLock
-from src.adapters.kokoro_tts_adapter import KokoroTtsAdapter
 from src.adapters.manim_renderer_adapter import (
     DefaultSubprocessRunner,
     SubprocessRunner,
@@ -281,15 +281,15 @@ async def _default_gemini_tts_synth(spoken_text: str, endpoint: ModelEndpointSpe
     raise AudioQaError(f"Gemini TTS {endpoint.model_name} returned no audio bytes.")
 
 
-# Unified TtsPort adapter routing Kokoro, Piper, or cloud Gemini TTS with budget logging.
+# Unified TtsPort adapter routing Chatterbox, Piper, or cloud Gemini TTS with budget logging.
 class StudioTtsAdapter:
-    """Unified `TtsPort` routing `"kokoro"`, `"piper"`, or `"gemini"` with ledger."""
+    """Unified `TtsPort` routing `"chatterbox"`, `"piper"`, or `"gemini"` with ledger."""
 
     def __init__(
         self,
         *,
         piper_adapter: PiperTtsAdapter | None = None,
-        kokoro_adapter: TtsPort | None = None,
+        chatterbox_adapter: TtsPort | None = None,
         gemini_tts_fn: GeminiTtsSynthFn | None = None,
         storage: StoragePort | None = None,
         billing_month_fn: Callable[[], str] | None = None,
@@ -298,11 +298,11 @@ class StudioTtsAdapter:
         tail_silence_seconds: float = DEFAULT_TAIL_SILENCE_SECONDS,
         gpu_lock: GpuResourceLock | None = None,
     ) -> None:
-        """Configure local Kokoro/Piper delegation, Gemini TTS hook, and budget ledger.
+        """Configure local Chatterbox/Piper delegation, Gemini TTS hook, and budget ledger.
 
         Args:
             piper_adapter: Optional `PiperTtsAdapter` instance for local TTS/fallback.
-            kokoro_adapter: Optional `KokoroTtsAdapter` (or `TtsPort`) for final TTS.
+            chatterbox_adapter: Optional `ChatterboxTtsAdapter` (or `TtsPort`) for final TTS.
             gemini_tts_fn: Optional injectable async TTS synthesis callback.
             storage: Optional `StoragePort` receiving `BudgetUsageEntry` rows.
             billing_month_fn: Optional callable returning `YYYY-MM` billing period.
@@ -324,12 +324,10 @@ class StudioTtsAdapter:
             inter_beat_pause_seconds=self._inter_beat_pause_seconds,
             tail_silence_seconds=self._tail_silence_seconds,
         )
-        self._kokoro: TtsPort = kokoro_adapter or KokoroTtsAdapter(
-            piper_fallback=self._piper,
+        self._chatterbox: TtsPort = chatterbox_adapter or ChatterboxTtsAdapter(
             default_output_dir=default_output_dir,
             inter_beat_pause_seconds=self._inter_beat_pause_seconds,
             tail_silence_seconds=self._tail_silence_seconds,
-            cache_dir=Path(default_output_dir) / ".kokoro_cache",
             gpu_lock=gpu_lock,
         )
         self._gemini_tts_fn: GeminiTtsSynthFn = gemini_tts_fn or _default_gemini_tts_synth
@@ -346,7 +344,7 @@ class StudioTtsAdapter:
         """
         if self._storage is None:
             return
-        # Record local Kokoro/Piper usage at USD 0.0 or Gemini usage by character count.
+        # Record local Chatterbox/Piper usage at USD 0.0 or Gemini usage by character count.
         usd = 0.0 if endpoint.zero_cost_local else round(char_count * _GEMINI_TTS_USD_PER_CHAR, 6)
         now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         entry = BudgetUsageEntry(
@@ -371,7 +369,7 @@ class StudioTtsAdapter:
 
         Args:
             script_pack: Validated `LocalizedScriptPack` with narration beats.
-            endpoint: Resolved `ModelEndpointSpec` (`"kokoro"`, `"piper"`, or `"gemini"`).
+            endpoint: Resolved `ModelEndpointSpec` (`"chatterbox"`, `"piper"`, or `"gemini"`).
             output_dir: Optional directory prefix for output `.wav` files.
 
         Returns:
@@ -383,9 +381,9 @@ class StudioTtsAdapter:
         """
         beats = compose_beat_texts(script_pack)
         char_count = sum(len(text) for _, text in beats)
-        # Route local Kokoro/Piper TTS at $0.00 or per-beat cloud Gemini TTS.
-        if endpoint.provider == "kokoro":
-            result = await self._kokoro.synthesize_narration(
+        # Route local Chatterbox/Piper TTS at $0.00 or per-beat cloud Gemini TTS.
+        if endpoint.provider == "chatterbox":
+            result = await self._chatterbox.synthesize_narration(
                 script_pack, endpoint, output_dir=output_dir
             )
             self._record_tts_usage(endpoint, char_count)
