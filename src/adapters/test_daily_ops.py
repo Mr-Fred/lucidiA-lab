@@ -1,7 +1,7 @@
 """Hermetic tests for Desktop Context A nightly ops runner (`scripts/context_a_nightly.py`).
 
 Covers stage ordering (`discover -> triage -> digest`), `lucidia_tool.build_parser()`
-flag parity, `shell=False` AST enforcement, non-blocking `fcntl.flock` overlap
+flag parity, `shell=False` AST enforcement, non-blocking cross-platform OS overlap
 guards, local-disk FUSE/Drive rejection, secret scrubbing, and atomic Drive inbox sync.
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import fcntl
 import json
 import os
 import subprocess
@@ -23,6 +22,7 @@ import pytest
 
 import lucidia_tool
 from scripts import context_a_nightly as nightly
+from src.adapters._os_compat import open_regular_fd, try_lock_file_nb, unlock_file
 
 _SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "context_a_nightly.py"
 
@@ -129,14 +129,15 @@ def test_nightly_overlap_lock_skips_when_already_held(tmp_path: Path) -> None:
         calls.append(list(argv))
         return subprocess.CompletedProcess(list(argv), 0, "", "")
 
-    # Hold an exclusive flock from this test process before invoking run_nightly.
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    # Hold an exclusive OS lock from this test process before invoking run_nightly.
+    db_path = tmp_path / "lucidia.db"
+    fd = open_regular_fd(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert try_lock_file_nb(fd) is True
         rc = nightly.run_nightly(
             [
                 "--db",
-                str(tmp_path / "lucidia.db"),
+                str(db_path),
                 "--drive-root",
                 str(drive_root),
                 "--lock-path",
@@ -145,14 +146,15 @@ def test_nightly_overlap_lock_skips_when_already_held(tmp_path: Path) -> None:
             runner=_never_called,
         )
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        unlock_file(fd)
         os.close(fd)
 
     assert rc == 0
     assert calls == []
-    # Lock file must not be unlinked and inbox status must not be clobbered.
+    # Lock file must not be unlinked and neither Drive nor local status may be written.
     assert lock_path.exists()
     assert not (drive_root / "inbox" / "nightly_status.json").exists()
+    assert not (db_path.parent / "digests" / "nightly_status.json").exists()
 
 
 # Verify non-zero triage failure stops before digest, scrubs secrets, and writes FAILED status.
@@ -753,3 +755,72 @@ def test_nightly_triage_batch_size_forwarding_and_validation(tmp_path: Path) -> 
     assert "hf_fine_grained-12345" not in scrubbed
     assert "hubSecret99999" not in scrubbed
     assert "[REDACTED]" in scrubbed
+
+
+# Verify local-only nightly_status.json (no --drive-root) and Windows scheduler scripts.
+def test_nightly_local_status_without_drive_root_and_windows_scripts(tmp_path: Path) -> None:
+    """Emit local nightly_status.json on OK/FAILED without Drive and validate PS1 wrappers."""
+    db_ok = tmp_path / "ok_run" / "lucidia.db"
+    local_digest = db_ok.parent / "digests" / "gate1_digest.md"
+
+    def _ok_runner(
+        argv: Sequence[str], _cwd: Path, _timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        if "digest" in argv:
+            out_file = Path(argv[argv.index("--out") + 1])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text("# Local Digest\n", encoding="utf-8")
+        return subprocess.CompletedProcess(list(argv), 0, "ok\n", "")
+
+    rc_ok = nightly.run_nightly(
+        ["--db", str(db_ok), "--lock-path", str(tmp_path / "local_ok.lock")],
+        runner=_ok_runner,
+    )
+    assert rc_ok == 0
+    status_ok: dict[str, Any] = json.loads(
+        (db_ok.parent / "digests" / "nightly_status.json").read_text(encoding="utf-8")
+    )
+    assert status_ok["status"] == "OK"
+    assert status_ok["digest_path"] == str(local_digest)
+    assert isinstance(status_ok["wall_seconds"], float)
+
+    # Confirm triage failure without --drive-root still writes scrubbed local FAILED status.
+    db_fail = tmp_path / "fail_run" / "lucidia.db"
+
+    def _fail_triage(
+        argv: Sequence[str], _cwd: Path, _timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        if argv[2] == "triage":
+            return subprocess.CompletedProcess(
+                list(argv), 1, "", "Auth failure AIzaSyD9876543210wxyz"
+            )
+        return subprocess.CompletedProcess(list(argv), 0, "ok\n", "")
+
+    rc_fail = nightly.run_nightly(
+        ["--db", str(db_fail), "--lock-path", str(tmp_path / "local_fail.lock")],
+        runner=_fail_triage,
+    )
+    assert rc_fail == 1
+    status_fail: dict[str, Any] = json.loads(
+        (db_fail.parent / "digests" / "nightly_status.json").read_text(encoding="utf-8")
+    )
+    assert status_fail["status"] == "FAILED"
+    assert status_fail["failed_stage"] == "triage"
+    assert "AIzaSyD9876543210wxyz" not in status_fail["error_summary"]
+    assert "[REDACTED]" in status_fail["error_summary"]
+
+    # Verify Windows PowerShell nightly runner & Task Scheduler registration scripts.
+    scripts_dir = _SCRIPT_PATH.parent
+    runner_ps1 = scripts_dir / "run_windows_nightly.ps1"
+    register_ps1 = scripts_dir / "register_windows_nightly_task.ps1"
+    assert runner_ps1.is_file()
+    assert register_ps1.is_file()
+
+    runner_text = runner_ps1.read_text(encoding="utf-8")
+    register_text = register_ps1.read_text(encoding="utf-8")
+    for token in (r"agy\bin", "context_a_nightly.py", "--llm-backend", "--batch-size"):
+        assert token in runner_text, f"Missing required runner token: {token!r}"
+    for token in ("-StartWhenAvailable", "-MultipleInstances IgnoreNew"):
+        assert token in register_text, f"Missing required register token: {token!r}"
+    assert "invoke-expression" not in runner_text.lower()
+    assert "invoke-expression" not in register_text.lower()

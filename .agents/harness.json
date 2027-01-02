@@ -52,8 +52,22 @@
     "design_dir": "docs/designs",
     "plan_dir": "docs/plans"
   },
+  "custom_agents": [
+    {
+      "name": "implementer",
+      "kind": "component",
+      "role": "Slice Implementer",
+      "description": "Implements scoped code slices with paired hermetic tests.",
+      "owns_globs": [
+        "src/**",
+        "tests/**"
+      ],
+      "readonly": false
+    }
+  ],
   "managed_artifacts": [
-    ".agents/agents/lucidia-lab-tpm/agent.md"
+    ".agents/agents/lucidia-lab-tpm/agent.md",
+    ".agents/agents/implementer/agent.md"
   ],
   "architecture": {
     "runtime_dir": "src/adapters/agent_runtime",

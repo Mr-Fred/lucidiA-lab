@@ -10,7 +10,6 @@ VRAM simultaneously.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import math
@@ -27,6 +26,13 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from src.adapters._os_compat import (
+    is_drive_fuse_path,
+    open_regular_fd,
+    pread_bounded,
+    try_lock_file_nb,
+    unlock_file,
+)
 from src.adapters.ffmpeg_media_finalizer import atomic_write_text
 from src.studio.exceptions import GpuLockTimeoutError
 
@@ -90,21 +96,13 @@ def validate_gpu_lock_path(raw_path: str | Path) -> Path:
     text = str(raw_path).strip()
     if not text or "\x00" in text:
         raise ValueError(f"Invalid GPU lock path: {raw_path!r}.")
-    # Normalize lexical path without following symlinks first to catch raw /content/drive paths.
-    abs_raw = Path(os.path.abspath(text))
-    if abs_raw.is_relative_to(_DRIVE_FUSE_ROOT):
+    # Reject direct or symlinked /content/drive paths across POSIX and Windows.
+    if is_drive_fuse_path(text):
         raise ValueError(
             f"GPU lock path {raw_path!r} must not reside under Google Drive FUSE "
             f"({_DRIVE_FUSE_ROOT}); flock is unreliable on FUSE mounts."
         )
-    # Also resolve symlinks so `/tmp/link -> /content/drive/...` fails closed.
-    resolved = abs_raw.resolve()
-    if resolved.is_relative_to(_DRIVE_FUSE_ROOT):
-        raise ValueError(
-            f"GPU lock path {raw_path!r} resolves under Google Drive FUSE "
-            f"({resolved}); flock is unreliable on FUSE mounts."
-        )
-    return resolved
+    return Path(os.path.abspath(text)).resolve()
 
 
 # Resolve explicit override, env var, or local tempdir default lock file.
@@ -275,7 +273,7 @@ def read_gpu_lock_events(lock_path: Path, *, since_mono_ns: int = 0) -> tuple[Gp
     """
     log_path = events_log_path_for(lock_path)
     try:
-        fd = os.open(str(log_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_regular_fd(log_path, os.O_RDONLY, nonblock=True)
     except OSError:
         return ()
     try:
@@ -438,17 +436,15 @@ class GpuResourceLock:
         fd: int | None = None
         try:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-            # Open with O_NOFOLLOW (never O_TRUNC before flock) to prevent symlink & owner clobber.
-            fd = os.open(
-                str(self._lock_path),
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            # Open non-symlink without O_TRUNC before lock to prevent owner clobber.
+            fd = open_regular_fd(
+                self._lock_path,
+                os.O_RDWR | os.O_CREAT,
                 0o600,
             )
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError(f"GPU lock path is not a regular file: {self._lock_path}")
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not try_lock_file_nb(fd):
                 os.close(fd)
                 fd = None
                 self._thread_lock.release()
@@ -475,22 +471,22 @@ class GpuResourceLock:
         except BaseException:
             if fd is not None:
                 with suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    unlock_file(fd)
                 os.close(fd)
             self._thread_lock.release()
             raise
 
-    # Inspect active lock owner JSON via bounded pread without clobbering.
+    # Inspect active lock owner JSON via bounded positional read without clobbering.
     def _read_owner_metadata(self) -> str:
         """Read active owner JSON bounded to `_MAX_OWNER_BYTES` without mutating the lock."""
         try:
-            fd = os.open(str(self._lock_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = open_regular_fd(self._lock_path, os.O_RDONLY, nonblock=True)
         except OSError:
             return "unknown"
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return "unknown"
-            raw = os.pread(fd, _MAX_OWNER_BYTES, 0).decode("utf-8", errors="replace").strip()
+            raw = pread_bounded(fd, _MAX_OWNER_BYTES, 0).decode("utf-8", errors="replace").strip()
             if not raw:
                 return "unknown"
             parsed = json.loads(raw)
@@ -508,10 +504,11 @@ class GpuResourceLock:
         log_path = events_log_path_for(self._lock_path)
         line = (event.model_dump_json() + "\n").encode("utf-8")
         try:
-            efd = os.open(
-                str(log_path),
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+            efd = open_regular_fd(
+                log_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
                 0o600,
+                nonblock=True,
             )
             try:
                 if stat.S_ISREG(os.fstat(efd).st_mode):
@@ -542,7 +539,7 @@ class GpuResourceLock:
                 self._recorder.record(event)
         finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                unlock_file(fd)
             except OSError as err:
                 _logger.warning("GPU lock unlock failed for %s: %s", lease.holder, err)
             finally:

@@ -45,6 +45,7 @@ from src.studio.models import AspectProfile
 _PORTS_DIR = Path(__file__).resolve().parent
 _ORIG_SOCKET = socket.socket
 _ORIG_SOCKETPAIR = socket.socketpair
+_ORIG_CONNECT = socket.socket.connect
 _FORBIDDEN_IMPORTS = frozenset(
     {
         "httpx",
@@ -88,19 +89,71 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
             in_self_pipe = False
 
     # Fail immediately on any real socket creation outside asyncio self-pipes.
-    def _blocked_socket(*args: Any, **kwargs: Any) -> socket.socket:
-        """Block outbound network socket creation."""
-        if in_self_pipe:
-            return _ORIG_SOCKET(*args, **kwargs)
-        raise AssertionError("Real socket creation forbidden in hermetic tests.")
+    class _GuardedSocket(_ORIG_SOCKET):
+        """Socket subclass blocking direct construction outside event-loop `socketpair`."""
 
-    # Fail immediately on outbound socket connect calls.
-    def _blocked_connect(*args: Any, **kwargs: Any) -> None:
-        """Block outbound network connects."""
+        def __new__(
+            cls,
+            family: int = socket.AF_INET,
+            type_: int = socket.SOCK_STREAM,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> _GuardedSocket:
+            """Allocate a socket strictly while `_guarded_socketpair` is active.
+
+            Args:
+                family: Socket address family.
+                type_: Socket type constant.
+                proto: Protocol number.
+                fileno: Optional pre-existing file descriptor from `socketpair`.
+
+            Returns:
+                Self-pipe socket created strictly during `_guarded_socketpair`.
+
+            Raises:
+                AssertionError: On any direct socket construction attempt.
+            """
+            # Allow socket allocation solely inside `_guarded_socketpair`.
+            if (
+                sys.platform == "win32"
+                and in_self_pipe
+                and family in {socket.AF_INET, socket.AF_INET6}
+            ):
+                return super().__new__(cls)
+            if (
+                sys.platform != "win32"
+                and in_self_pipe
+                and family == getattr(socket, "AF_UNIX", None)
+                and fileno is not None
+            ):
+                return super().__new__(cls)
+            raise AssertionError("Real socket creation forbidden in hermetic tests.")
+
+    # Fail immediately on outbound socket connect calls outside Windows self-pipe setup.
+    def _blocked_connect(self: socket.socket, address: Any) -> None:
+        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup.
+
+        Args:
+            self: Socket instance on which `connect` was invoked.
+            address: Target address tuple or filesystem socket path.
+
+        Raises:
+            AssertionError: On any non-loopback or non-self-pipe connect attempt.
+        """
+        # Allow loopback self-pipe connects on Windows; block all external targets.
+        if (
+            sys.platform == "win32"
+            and in_self_pipe
+            and isinstance(address, tuple)
+            and len(address) >= 2
+            and address[0] in {"127.0.0.1", "::1"}
+        ):
+            _ORIG_CONNECT(self, address)
+            return
         raise AssertionError("Real socket connect forbidden in hermetic tests.")
 
     monkeypatch.setattr(_ORIG_SOCKET, "connect", _blocked_connect)
-    monkeypatch.setattr(socket, "socket", _blocked_socket)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
     monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
 
 

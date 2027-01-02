@@ -18,7 +18,6 @@ import logging
 import math
 import os
 import re
-import signal
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -27,6 +26,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from lucidia_manim_kit.layout import srt_from_alignment
+from src.adapters._os_compat import popen_isolation_kwargs, terminate_process_group
 from src.adapters.ffmpeg_frame_telemetry import resolve_manim_aspect_args, summarize_manim_stderr
 from src.adapters.ffmpeg_media_finalizer import (
     atomic_write_text as _atomic_write_text,
@@ -260,18 +260,16 @@ class DefaultSubprocessRunner:
                 stderr=subprocess.PIPE,
                 shell=False,
                 text=True,
-                start_new_session=True,
+                **popen_isolation_kwargs(),
             )
             proc_holder.append(proc)
             if cancelled:
-                with contextlib.suppress(OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                terminate_process_group(proc)
             try:
                 stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
             except subprocess.TimeoutExpired:
                 # Reap entire child process group so grandchild browsers never leak CPU/RAM.
-                with contextlib.suppress(OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                terminate_process_group(proc)
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.communicate(timeout=2.0)
                 raise
@@ -284,8 +282,7 @@ class DefaultSubprocessRunner:
             # Reap child process group before returning so GPU locks never release early.
             cancelled = True
             if proc_holder:
-                with contextlib.suppress(OSError):
-                    os.killpg(proc_holder[0].pid, signal.SIGKILL)
+                terminate_process_group(proc_holder[0])
             # Wait up to 5s for killed process group to exit so VRAM lock never leaks.
             try:
                 await asyncio.wait_for(task, timeout=5.0)
@@ -308,9 +305,15 @@ def _resolve_venv_bin(executable: str) -> str:
         Full path to the active interpreter's sibling binary if present, else `executable`.
     """
     if os.sep not in executable and (os.altsep is None or os.altsep not in executable):
-        sibling = Path(sys.executable).parent / executable
+        bin_dir = Path(sys.executable).parent
+        sibling = bin_dir / executable
         if sibling.is_file():
             return str(sibling)
+        # On Windows virtualenvs, console scripts live in Scripts/<name>.exe.
+        if sys.platform == "win32" and not Path(executable).suffix:
+            sibling_exe = bin_dir / f"{executable}.exe"
+            if sibling_exe.is_file():
+                return str(sibling_exe)
     return executable
 
 

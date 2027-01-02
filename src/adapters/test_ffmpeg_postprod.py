@@ -383,7 +383,7 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
     )
     assert len(recorded) == 4
     assert "-ql" in recorded[0]
-    assert "480p15/KvCacheScene.mp4" in (res_ql.artifact.preview_path or "")
+    assert "480p15/KvCacheScene.mp4" in Path(res_ql.artifact.preview_path or "").as_posix()
     assert "loudnorm=I=-14:TP=-1.5:LRA=11" in recorded[2][recorded[2].index("-af") + 1]
     assert recorded[2][recorded[2].index("-ar") + 1] == "48000"
 
@@ -397,7 +397,7 @@ def test_manim_renderer_two_pass_mp4_selection_and_bgm_postprod(tmp_path: Path) 
     )
     assert len(recorded) == 4
     assert "-qh" in recorded[0]
-    assert "1080p60/KvCacheScene.mp4" in (res_qh.artifact.preview_path or "")
+    assert "1080p60/KvCacheScene.mp4" in Path(res_qh.artifact.preview_path or "").as_posix()
     assert "partial_movie_files" not in (res_qh.artifact.preview_path or "")
 
     # B. With BGM/SFX configured: runs dedicated postprocess_audio pass (5 subprocesses).

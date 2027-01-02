@@ -10,6 +10,7 @@ Thin project config governed by `harness-builder`.
 - **Loop:** `tpm-griller-ztv` (TPM -> Socratic Griller -> Zero-Trust Spec/Git Gate -> Adaptive 1-Agent or Parallel Swarm -> Execution-Grounded Zero-Trust Audit)
 - **Architecture:** `hexagonal`
 - **Project TPM:** `@lucidia-lab-tpm`
+- **Custom Agents:** `@implementer` (component)
 
 ## On-Demand Reference
 - `.agents/PROJECT_STRUCTURE.md` — architecture map
