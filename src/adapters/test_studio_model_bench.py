@@ -65,19 +65,71 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
         finally:
             in_self_pipe = False
 
-    def _blocked_socket(*args: Any, **kwargs: Any) -> socket.socket:
-        """Allow only internal asyncio self-pipe sockets."""
-        if in_self_pipe:
-            return _ORIG_SOCKET(*args, **kwargs)
-        raise AssertionError("Real socket creation is forbidden.")
+    class _GuardedSocket(_ORIG_SOCKET):
+        """Socket subclass blocking direct construction outside event-loop `socketpair`."""
 
-    def _blocked_connect(*args: Any, **kwargs: Any) -> None:
-        """Fail closed on outbound socket connections."""
+        def __new__(
+            cls,
+            family: int = socket.AF_INET,
+            type_: int = socket.SOCK_STREAM,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> _GuardedSocket:
+            """Allocate a socket strictly while `_guarded_socketpair` is active.
+
+            Args:
+                family: Socket address family.
+                type_: Socket type constant.
+                proto: Protocol number.
+                fileno: Optional pre-existing file descriptor from `socketpair`.
+
+            Returns:
+                Self-pipe socket created strictly during `_guarded_socketpair`.
+
+            Raises:
+                AssertionError: On any direct socket construction attempt.
+            """
+            # Allow socket allocation solely inside `_guarded_socketpair`.
+            if (
+                sys.platform == "win32"
+                and in_self_pipe
+                and family in {socket.AF_INET, socket.AF_INET6}
+            ):
+                return super().__new__(cls)
+            if (
+                sys.platform != "win32"
+                and in_self_pipe
+                and family == getattr(socket, "AF_UNIX", None)
+                and fileno is not None
+            ):
+                return super().__new__(cls)
+            raise AssertionError("Real socket creation is forbidden.")
+
+    def _blocked_connect(self: socket.socket, address: Any) -> None:
+        """Allow loopback `connect()` solely inside Windows `socketpair` self-pipe setup.
+
+        Args:
+            self: Socket instance on which `connect` was invoked.
+            address: Target address tuple or filesystem socket path.
+
+        Raises:
+            AssertionError: On any non-loopback or non-self-pipe connect attempt.
+        """
+        # Allow loopback self-pipe connects on Windows; block all external targets.
+        if (
+            sys.platform == "win32"
+            and in_self_pipe
+            and isinstance(address, tuple)
+            and len(address) >= 2
+            and address[0] in {"127.0.0.1", "::1"}
+        ):
+            _ORIG_CONNECT(self, address)
+            return
         raise AssertionError("Real socket connect is forbidden.")
 
     # Patch socket.socket.connect on _ORIG_SOCKET before swapping socket.socket itself.
     monkeypatch.setattr(_ORIG_SOCKET, "connect", _blocked_connect)
-    monkeypatch.setattr(socket, "socket", _blocked_socket)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
     monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
 
 

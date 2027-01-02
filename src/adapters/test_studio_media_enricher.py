@@ -125,28 +125,45 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
             in_self_pipe = False
 
     # Fail closed on direct socket allocation outside self-pipe creation.
-    def _blocked_socket(*args: Any, **kwargs: Any) -> socket.socket:
-        """Fail closed on socket creation outside event-loop self-pipe setup.
+    class _GuardedSocket(_ORIG_SOCKET):
+        """Socket subclass blocking direct construction outside event-loop `socketpair`."""
 
-        Args:
-            *args: Positional args forwarded to `socket.socket`.
-            **kwargs: Keyword args forwarded to `socket.socket`.
+        def __new__(
+            cls,
+            family: int = socket.AF_INET,
+            type_: int = socket.SOCK_STREAM,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> _GuardedSocket:
+            """Allocate a socket strictly while `_guarded_socketpair` is active.
 
-        Returns:
-            Local self-pipe socket when authorized.
-        """
-        family = args[0] if args else kwargs.get("family", socket.AF_INET)
-        fileno = args[3] if len(args) > 3 else kwargs.get("fileno")
-        if in_self_pipe and (
-            (sys.platform == "win32" and family in {socket.AF_INET, socket.AF_INET6})
-            or (
+            Args:
+                family: Socket address family.
+                type_: Socket type constant.
+                proto: Protocol number.
+                fileno: Optional pre-existing file descriptor from `socketpair`.
+
+            Returns:
+                Self-pipe socket created strictly during `_guarded_socketpair`.
+
+            Raises:
+                AssertionError: On any direct socket construction attempt.
+            """
+            # Allow socket allocation solely inside `_guarded_socketpair`.
+            if (
+                sys.platform == "win32"
+                and in_self_pipe
+                and family in {socket.AF_INET, socket.AF_INET6}
+            ):
+                return super().__new__(cls)
+            if (
                 sys.platform != "win32"
+                and in_self_pipe
                 and family == getattr(socket, "AF_UNIX", None)
                 and fileno is not None
-            )
-        ):
-            return _ORIG_SOCKET(*args, **kwargs)
-        raise AssertionError("Real sockets are forbidden in hermetic tests.")
+            ):
+                return super().__new__(cls)
+            raise AssertionError("Real sockets are forbidden in hermetic tests.")
 
     # Reject DNS and TCP connection helpers unconditionally during hermetic runs.
     def _blocked_net(*args: Any, **kwargs: Any) -> Any:
@@ -163,7 +180,7 @@ def _block_real_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # Install strict network guards before each test executes.
     monkeypatch.setattr(socket, "socketpair", _guarded_socketpair)
-    monkeypatch.setattr(socket, "socket", _blocked_socket)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
     monkeypatch.setattr(socket, "getaddrinfo", _blocked_net)
     monkeypatch.setattr(socket, "create_connection", _blocked_net)
 
