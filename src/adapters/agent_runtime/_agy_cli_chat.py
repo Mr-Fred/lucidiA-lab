@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 # Fallback standard Colab installation path when `agy` is absent from PATH.
 _DEFAULT_AGY_BIN_PATH = "/usr/local/bin/agy"
+# Switch to stream-json stdin on Windows well below CreateProcessW's 32,767-char argv limit.
+_WIN_ARGV_PROMPT_MAX_CHARS = 24_000
 # Match fenced JSON code blocks when `--json-schema` is omitted.
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
 # Scrub accidental token-like substrings before surfacing CLI stderr diagnostics.
@@ -141,7 +143,7 @@ async def _reap_process(proc: Any) -> None:
         await proc.wait()
 
 
-# Build verified `shell=False` argv ensuring all options precede `-p <prompt>`.
+# Build verified `shell=False` argv for `-p <prompt>` or `stream-json` stdin delivery.
 def build_agy_cli_argv(
     *,
     agy_bin: str,
@@ -149,8 +151,9 @@ def build_agy_cli_argv(
     prompt_text: str,
     schema_path: Path | None = None,
     allow_fs_read: bool = False,
+    use_stream_json: bool = False,
 ) -> list[str]:
-    """Build exact `agy` CLI argv with verified flag ordering (`-p` strictly last)."""
+    """Build exact `agy` CLI argv for `-p` or `stream-json` stdin delivery."""
     # Go `time.Duration` requires an explicit unit suffix (`s`) on `--print-timeout`.
     timeout_s = max(1, int(endpoint.timeout_seconds))
     argv = [
@@ -158,18 +161,21 @@ def build_agy_cli_argv(
         "--model",
         endpoint.model_name,
         "--disable-slash-commands",
-        "--output-format",
-        "json",
-        "--print-timeout",
-        f"{timeout_s}s",
     ]
+    if use_stream_json:
+        # Stream NDJSON prompt on stdin to stay below Win32 CreateProcessW argv limits.
+        argv.extend(["--input-format", "stream-json", "--output-format", "stream-json"])
+    else:
+        argv.extend(["--output-format", "json"])
+    argv.extend(["--print-timeout", f"{timeout_s}s"])
     if schema_path is not None:
         argv.extend(["--json-schema", str(schema_path)])
     if allow_fs_read:
         # Scope read-only plan mode strictly to the ephemeral staged-image temp cwd.
         argv.extend(["--mode", "plan"])
-    # Verified agy quirk: `-p` consumes its immediately following argument as prompt.
-    argv.extend(["-p", prompt_text])
+    if not use_stream_json:
+        # Verified agy quirk: `-p` consumes its immediately following argument as prompt.
+        argv.extend(["-p", prompt_text])
     return argv
 
 
@@ -233,28 +239,44 @@ def _build_prompt_text(
     return "\n\n".join(sections)
 
 
-# Decode `agy --output-format json` stdout into its top-level payload dictionary.
+# Unwrap `stream-json` `{"event": "result", "result": {...}}` envelopes when present.
+def _unwrap_result_envelope(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Return inner `result` dict for `stream-json` result events, else `parsed`."""
+    inner = parsed.get("result")
+    if parsed.get("event") == "result" and isinstance(inner, dict):
+        return dict(inner)
+    return parsed
+
+
+# Decode `agy --output-format json` or `stream-json` stdout into its payload dictionary.
 def _parse_agy_stdout_json(stdout_text: str) -> dict[str, Any]:
-    """Parse stdout JSON envelope emitted by `agy --output-format json`."""
+    """Parse stdout JSON or `stream-json` NDJSON envelope emitted by `agy`."""
     cleaned = stdout_text.strip()
     if not cleaned:
         raise AgyCliUnavailableError("agy CLI returned empty stdout.")
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
-            return parsed
+            return _unwrap_result_envelope(parsed)
     except json.JSONDecodeError:
         pass
-    # Tolerate leading diagnostic lines by scanning JSON objects from the last line up.
+    # Scan NDJSON lines from bottom up, preferring the final `event=="result"` wrapper.
+    fallback: dict[str, Any] | None = None
     for line in reversed(cleaned.splitlines()):
         cand = line.strip()
         if cand.startswith("{") and cand.endswith("}"):
             try:
                 parsed = json.loads(cand)
-                if isinstance(parsed, dict):
-                    return parsed
             except json.JSONDecodeError:
                 continue
+            if not isinstance(parsed, dict):
+                continue
+            if parsed.get("event") == "result" and isinstance(parsed.get("result"), dict):
+                return _unwrap_result_envelope(parsed)
+            if fallback is None:
+                fallback = parsed
+    if fallback is not None:
+        return _unwrap_result_envelope(fallback)
     raise AgyCliUnavailableError(f"agy CLI emitted non-JSON stdout: {cleaned[:200]!r}")
 
 
@@ -419,8 +441,11 @@ async def call_agy_cli_chat(
     """Invoke unmodified `agy` in headless mode inside an ephemeral scratch directory."""
     exe = resolve_agy_bin(agy_bin)
     exec_fn = subprocess_exec or asyncio.create_subprocess_exec
-    # Ephemeral temp cwd isolates staged PNGs/schemas and cleans up deterministically.
-    with tempfile.TemporaryDirectory(prefix="lucidia_agy_") as tmp_dir:
+    # Ephemeral temp cwd isolates staged PNGs/schemas; ignore Windows handle release races.
+    with tempfile.TemporaryDirectory(
+        prefix="lucidia_agy_",
+        ignore_cleanup_errors=sys.platform == "win32",
+    ) as tmp_dir:
         tmp_root = Path(tmp_dir)
         staged_images: list[str] = []
         for msg in messages:
@@ -435,12 +460,15 @@ async def call_agy_cli_chat(
             schema_obj = _TOOL_ENVELOPE_SCHEMA if tools else dict(json_schema or {})
             schema_path.write_text(json.dumps(schema_obj, ensure_ascii=False), encoding="utf-8")
         prompt_text = _build_prompt_text(messages, tools, staged_images, json_mode=json_mode)
+        # Deliver oversized Windows prompts over stream-json stdin to avoid Win32 argv limits.
+        use_stream_json = sys.platform == "win32" and len(prompt_text) > _WIN_ARGV_PROMPT_MAX_CHARS
         argv = build_agy_cli_argv(
             agy_bin=exe,
             endpoint=endpoint,
             prompt_text=prompt_text,
             schema_path=schema_path,
             allow_fs_read=bool(staged_images),
+            use_stream_json=use_stream_json,
         )
         exec_kwargs: dict[str, Any] = {
             "cwd": tmp_dir,
@@ -448,6 +476,14 @@ async def call_agy_cli_chat(
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
         }
+        stdin_bytes: bytes | None = None
+        if use_stream_json:
+            exec_kwargs["stdin"] = asyncio.subprocess.PIPE
+            user_event = {
+                "event": "user",
+                "message": {"role": "user", "content": prompt_text},
+            }
+            stdin_bytes = (json.dumps(user_event, ensure_ascii=False) + "\n").encode("utf-8")
         # Start an isolated POSIX process group for real subprocesses to reap descendants.
         if subprocess_exec is None and os.name == "posix":
             exec_kwargs["start_new_session"] = True
@@ -464,9 +500,12 @@ async def call_agy_cli_chat(
                 except OSError as err:
                     raise AgyCliUnavailableError(f"Failed launching agy CLI: {err}") from err
                 try:
-                    stdout_b, stderr_b = await asyncio.wait_for(
-                        proc.communicate(), timeout=wall_timeout
+                    comm_coro = (
+                        proc.communicate(input=stdin_bytes)
+                        if stdin_bytes is not None
+                        else proc.communicate()
                     )
+                    stdout_b, stderr_b = await asyncio.wait_for(comm_coro, timeout=wall_timeout)
                 except TimeoutError as err:
                     # Always kill and reap timed-out process groups so Colab never leaks orphans.
                     await _reap_process(proc)

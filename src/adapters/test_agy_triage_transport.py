@@ -19,7 +19,13 @@ from typing import Any
 import httpx
 import pytest
 
-from src.adapters.agent_runtime._agy_cli_chat import AgyCliUnavailableError, resolve_agy_bin
+from src.adapters.agent_runtime._agy_cli_chat import (
+    AgyCliUnavailableError,
+    build_agy_cli_argv,
+    call_agy_cli_chat,
+    resolve_agy_bin,
+)
+from src.adapters.agent_runtime.transport import ChatMessage, ChatResponse
 from src.adapters.agy_triage_transport import (
     DEFAULT_AGY_TRIAGE_MODEL,
     TRIAGE_BATCH_JSON_SCHEMA,
@@ -40,6 +46,7 @@ from src.curation.content_models import ContentItem, ContentRevision, ContentSta
 from src.curation.exceptions import LlmError, SchemaValidationError, UrlPolicyError
 from src.curation.locale_policy import get_audience_profile
 from src.curation.triage_scoring import parse_llm_triage_batch
+from src.studio.model_routing import ModelEndpointSpec, ModelTier
 
 
 # Build a schema-valid batch response dictionary shared across transport unit tests.
@@ -579,3 +586,148 @@ def test_pr53_triage_schema_and_system_instruction_content_archetypes() -> None:
     legacy_payload["items"][0].pop("content_archetype")
     parsed = parse_llm_triage_batch(json.dumps(legacy_payload))
     assert parsed.items[0].content_archetype is ContentArchetype.CONCEPT_EXPLAINER
+
+
+# 8. Verify Windows long-prompt `stream-json` stdin delivery and NDJSON result unwrapping.
+def test_agy_cli_windows_long_prompt_uses_stream_json_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Windows long prompts switch to `stream-json` stdin while short prompts keep `-p`."""
+    fake_bin = tmp_path / "agy"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(fake_bin, 0o755)
+    endpoint = ModelEndpointSpec(
+        provider="agy_cli",
+        model_name=DEFAULT_AGY_TRIAGE_MODEL,
+        tier=ModelTier.LITE_FAST,
+        zero_cost_local=True,
+        timeout_seconds=60.0,
+    )
+
+    # 1. `build_agy_cli_argv(..., use_stream_json=True)` sets stream-json I/O and omits `-p`.
+    schema_file = tmp_path / "schema.json"
+    stream_argv = build_agy_cli_argv(
+        agy_bin=str(fake_bin),
+        endpoint=endpoint,
+        prompt_text="ignored on argv",
+        schema_path=schema_file,
+        allow_fs_read=True,
+        use_stream_json=True,
+    )
+    assert stream_argv[stream_argv.index("--input-format") + 1] == "stream-json"
+    assert stream_argv[stream_argv.index("--output-format") + 1] == "stream-json"
+    assert stream_argv[stream_argv.index("--json-schema") + 1] == str(schema_file)
+    assert stream_argv[stream_argv.index("--mode") + 1] == "plan"
+    assert "-p" not in stream_argv
+
+    # 2. On win32, prompts > 24,000 chars use PIPE stdin NDJSON and unwrap final result event.
+    monkeypatch.setattr(sys, "platform", "win32")
+    long_body = "W" * 24_500
+    long_payload = _valid_batch_payload("item-win-long")
+    ndjson_stdout = (
+        "\n".join(
+            [
+                json.dumps({"event": "init", "session_id": "sess-1"}),
+                json.dumps({"event": "step_update", "step": 1, "status": "running"}),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "structured_output": long_payload,
+                            "usage": {"input_tokens": 1200, "output_tokens": 210},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    # Minimal stream-capable subprocess double capturing `communicate(input=...)` bytes.
+    class _StreamProc:
+        """Async subprocess double recording `stdin` bytes passed to `communicate`."""
+
+        def __init__(self, stdout: bytes) -> None:
+            self._stdout = stdout
+            self.returncode = 0
+            self.pid = 0
+            self.stdin_input: bytes | None = None
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            self.stdin_input = input
+            return self._stdout, b""
+
+    long_captured: dict[str, Any] = {}
+    stream_proc = _StreamProc(ndjson_stdout)
+
+    async def _exec_stream(*argv: str, **kwargs: Any) -> _StreamProc:
+        long_captured["argv"] = list(argv)
+        long_captured["stdin"] = kwargs["stdin"]
+        return stream_proc
+
+    long_resp = asyncio.run(
+        call_agy_cli_chat(
+            endpoint=endpoint,
+            messages=(
+                ChatMessage(role="system", content="Return strict JSON."),
+                ChatMessage(role="user", content=long_body),
+            ),
+            json_mode=True,
+            json_schema=TRIAGE_BATCH_JSON_SCHEMA,
+            agy_bin=str(fake_bin),
+            subprocess_exec=_exec_stream,
+        )
+    )
+    long_argv = long_captured["argv"]
+    assert isinstance(long_resp, ChatResponse)
+    assert long_captured["stdin"] == asyncio.subprocess.PIPE
+    assert "-p" not in long_argv
+    assert long_argv[long_argv.index("--input-format") + 1] == "stream-json"
+    assert long_argv[long_argv.index("--output-format") + 1] == "stream-json"
+    assert "--json-schema" in long_argv
+    assert stream_proc.stdin_input is not None
+    assert stream_proc.stdin_input.endswith(b"\n")
+    stdin_lines = stream_proc.stdin_input.decode("utf-8").splitlines()
+    assert len(stdin_lines) == 1
+    stdin_event = json.loads(stdin_lines[0])
+    assert stdin_event["event"] == "user"
+    assert stdin_event["message"]["role"] == "user"
+    assert long_body in stdin_event["message"]["content"]
+    assert json.loads(long_resp.text) == long_payload
+    assert (long_resp.input_tokens, long_resp.output_tokens) == (1200, 210)
+    assert long_resp.raw_stop_reason == "structured_output"
+
+    # 3. Short prompts on win32 continue using `-p <prompt>` and DEVNULL stdin.
+    short_captured: dict[str, Any] = {}
+    short_payload = _valid_batch_payload("item-win-short")
+
+    async def _exec_short(*argv: str, **kwargs: Any) -> _FakeProc:
+        short_captured["argv"] = list(argv)
+        short_captured["stdin"] = kwargs["stdin"]
+        out = json.dumps(
+            {
+                "status": "SUCCESS",
+                "structured_output": short_payload,
+                "usage": {"input_tokens": 64, "output_tokens": 32},
+            }
+        ).encode("utf-8")
+        return _FakeProc(stdout=out, returncode=0)
+
+    short_resp = asyncio.run(
+        call_agy_cli_chat(
+            endpoint=endpoint,
+            messages=(ChatMessage(role="user", content="short prompt"),),
+            json_mode=True,
+            json_schema=TRIAGE_BATCH_JSON_SCHEMA,
+            agy_bin=str(fake_bin),
+            subprocess_exec=_exec_short,
+        )
+    )
+    short_argv = short_captured["argv"]
+    assert short_captured["stdin"] == asyncio.subprocess.DEVNULL
+    assert "--input-format" not in short_argv
+    assert short_argv[short_argv.index("--output-format") + 1] == "json"
+    assert short_argv[-2] == "-p"
+    assert "short prompt" in short_argv[-1]
+    assert json.loads(short_resp.text) == short_payload
