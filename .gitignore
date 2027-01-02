@@ -1,5 +1,6 @@
 # Runtime artifacts & local SQLite WAL databases
 data/
+logs/
 *.db
 *.db-shm
 *.db-wal

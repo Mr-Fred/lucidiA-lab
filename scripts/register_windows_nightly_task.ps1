@@ -12,7 +12,7 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($TaskName)) {
     throw "Invalid -TaskName: value must not be empty."
 }
-if (-not ($At -match '^(?:[01]\d|2[0-3]):[0-5]\d$')) {
+if (-not ($At -match '^(?:[01]\d|2[0-3]):[0-5]\d\z')) {
     throw "Invalid -At time '$At'. Expected 24-hour HH:MM (00:00-23:59)."
 }
 

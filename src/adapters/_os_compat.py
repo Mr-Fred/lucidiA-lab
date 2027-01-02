@@ -133,6 +133,9 @@ def terminate_process_group(proc: subprocess.Popen[Any]) -> None:
     Args:
         proc: `subprocess.Popen` handle created with `popen_isolation_kwargs()`.
     """
+    # Avoid signaling a reused PID if the child process has already exited.
+    if proc.poll() is not None:
+        return
     if sys.platform == "win32":
         # Reap the full Windows process tree (`shell=False`) before direct kill fallback.
         cmd = ["taskkill", "/F", "/T", "/PID", str(proc.pid)]
@@ -159,8 +162,12 @@ def _has_drive_fuse_prefix(raw: str) -> bool:
     cleaned = cleaned.removeprefix("//?/")
     if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":":
         cleaned = cleaned[2:]
+    # Collapse leading double slashes so POSIX `normpath` does not preserve `//` root.
+    while cleaned.startswith("//"):
+        cleaned = cleaned[1:]
     norm = posixpath.normpath(cleaned)
-    return norm == _DRIVE_FUSE_PREFIX or norm.startswith(f"{_DRIVE_FUSE_PREFIX}/")
+    candidate = norm.lower() if sys.platform == "win32" else norm
+    return candidate == _DRIVE_FUSE_PREFIX or candidate.startswith(f"{_DRIVE_FUSE_PREFIX}/")
 
 
 # Reject direct or symlinked Google Drive FUSE paths across POSIX and Windows.

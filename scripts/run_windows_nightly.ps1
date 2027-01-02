@@ -44,7 +44,7 @@ if ($DryRunLlm) { $PyArgs += "--dry-run-llm" }
 
 $StartUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 "[$StartUtc] START context_a_nightly (backend=$LlmBackend batch_size=$BatchSize)" *>> $LogFile
-& "$RepoRoot\.venv\Scripts\python.exe" @PyArgs *>> $LogFile
+& "$RepoRoot\.venv\Scripts\python.exe" @PyArgs 2>&1 | ForEach-Object { $_.ToString() } | Out-File -FilePath $LogFile -Append -Encoding utf8
 $ExitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
 $EndUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 "[$EndUtc] END context_a_nightly (exit_code=$ExitCode)" *>> $LogFile

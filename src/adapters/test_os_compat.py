@@ -104,14 +104,20 @@ def test_pread_bounded_offsets_and_eof(tmp_path: Path) -> None:
 
 def test_is_drive_fuse_path_detection_and_sibling_preservation(tmp_path: Path) -> None:
     """Detect `/content/drive` paths/symlinks while preserving `/content/drive_other`."""
-    # Direct, nested, drive-letter-prefixed, and dotdot-normalized Drive paths return True.
+    # Direct, nested, double-slash, drive-letter, and dotdot-normalized Drive paths return True.
     assert is_drive_fuse_path("/content/drive") is True
     assert is_drive_fuse_path("/content/drive/") is True
     assert is_drive_fuse_path("/content/drive/MyDrive/LucidiaLab/gpu.lock") is True
+    assert is_drive_fuse_path("//content/drive/MyDrive/x.lock") is True
     assert is_drive_fuse_path("C:\\content\\drive\\MyDrive\\gpu.lock") is True
     assert is_drive_fuse_path("/content/foo/../drive/gpu.lock") is True
+    if sys.platform == "win32":
+        # Windows paths are case-insensitive and may include extended-length `\\?\` prefixes.
+        assert is_drive_fuse_path(r"C:\Content\Drive\MyDrive\x.lock") is True
+        assert is_drive_fuse_path(r"\\?\C:\Content\Drive\MyDrive\x.lock") is True
     # Sibling prefix `/content/drive_other`, local paths, blanks, and NUL paths return False.
     assert is_drive_fuse_path("/content/drive_other/lucidia.lock") is False
+    assert is_drive_fuse_path("//content/drive_other/x.lock") is False
     assert is_drive_fuse_path("C:\\content\\drive_other\\lucidia.lock") is False
     assert is_drive_fuse_path(tmp_path / "local.lock") is False
     assert is_drive_fuse_path("") is False

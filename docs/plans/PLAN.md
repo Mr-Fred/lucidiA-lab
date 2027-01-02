@@ -17,16 +17,16 @@
 ## Execution Checklist
 
 ### S1: Slice 1 (OS Compat & Adapters, ~320 LOC)
-- [ ] Implement scoped files: `src/adapters/_os_compat.py`, `src/adapters/gpu_resource_lock.py`, `src/adapters/_batch_manifest.py`, `src/adapters/manim_renderer_adapter.py`, `src/adapters/_chatterbox_tts_worker.py`, `src/adapters/chatterbox_tts_adapter.py`, `src/adapters/test_os_compat.py`, `src/adapters/test_gpu_resource_lock.py`, `src/adapters/test_batch_runner.py`
-- [ ] Add paired hermetic tests and keep diff within slice LOC budget
-- [ ] Verify command passes: `.venv/Scripts/python.exe -m pytest -q src/adapters/test_os_compat.py src/adapters/test_gpu_resource_lock.py src/adapters/test_batch_runner.py src/adapters/test_chatterbox_tts_adapter.py src/adapters/test_remotion_renderer.py`
+- [x] Implement scoped files: `src/adapters/_os_compat.py`, `src/adapters/gpu_resource_lock.py`, `src/adapters/_batch_manifest.py`, `src/adapters/manim_renderer_adapter.py`, `src/adapters/_chatterbox_tts_worker.py`, `src/adapters/chatterbox_tts_adapter.py`, `src/adapters/test_os_compat.py`, `src/adapters/test_gpu_resource_lock.py`, `src/adapters/test_batch_runner.py`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `.venv/Scripts/python.exe -m pytest -q src/adapters/test_os_compat.py src/adapters/test_gpu_resource_lock.py src/adapters/test_batch_runner.py src/adapters/test_chatterbox_tts_adapter.py src/adapters/test_remotion_renderer.py`
 
 ### S2: Slice 2 (Windows Nightly Runner & Task Scheduler, ~260 LOC)
-- [ ] Implement scoped files: `scripts/context_a_nightly.py`, `scripts/run_windows_nightly.ps1`, `scripts/register_windows_nightly_task.ps1`, `src/adapters/test_daily_ops.py`
-- [ ] Add paired hermetic tests and keep diff within slice LOC budget
-- [ ] Verify command passes: `.venv/Scripts/python.exe -m pytest -q src/adapters/test_daily_ops.py`
+- [x] Implement scoped files: `scripts/context_a_nightly.py`, `scripts/run_windows_nightly.ps1`, `scripts/register_windows_nightly_task.ps1`, `src/adapters/test_daily_ops.py`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `.venv/Scripts/python.exe -m pytest -q src/adapters/test_daily_ops.py`
 
 ### S3: Slice 3 (Runbook, Plan, Scorecard & Wiki, ~180 LOC)
-- [ ] Implement scoped files: `docs/ops/DAILY_OPS_RUNBOOK.md`, `docs/designs/0023-windows-native-daily-ops.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md`
-- [ ] Add paired hermetic tests and keep diff within slice LOC budget
-- [ ] Verify command passes: `.venv/Scripts/python.exe -m pytest -q`
+- [x] Implement scoped files: `docs/ops/DAILY_OPS_RUNBOOK.md`, `docs/designs/0023-windows-native-daily-ops.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md`
+- [x] Add paired hermetic tests and keep diff within slice LOC budget
+- [x] Verify command passes: `.venv/Scripts/python.exe -m pytest -q`
