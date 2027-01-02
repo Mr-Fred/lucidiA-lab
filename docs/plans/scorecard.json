@@ -1,246 +1,63 @@
 {
   "schema_version": "1.0",
-  "design_doc": "0022-pr57-chatterbox-french-tts-and-nightly-triage.md",
-  "title": "PR #57 \u2014 Subprocess-Isolated Chatterbox TTS, Clause Pauses, T4 VRAM Release & Nightly Triage Fix",
-  "tier": "full",
+  "design_doc": "0023-windows-native-daily-ops.md",
+  "title": "Windows-Native Context A Runtime & Split Daily Ops Loop",
+  "tier": "brief",
   "summary": {
-    "total_slices": 7,
-    "total_est_loc": 1670,
-    "max_slice_loc": 360,
-    "rubric_count": 13
+    "total_slices": 3,
+    "total_est_loc": 760,
+    "max_slice_loc": 320,
+    "rubric_count": 0
   },
   "slices": [
     {
       "id": "S1",
       "name": "Slice 1",
-      "layer": "Worker & Clause Splitter",
-      "files_scope": "`src/adapters/_chatterbox_tts_worker.py`, `src/adapters/wav_stitcher.py`, `src/adapters/test_chatterbox_tts_adapter.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_chatterbox_tts_adapter.py",
-      "est_loc": 310,
+      "layer": "OS Compat & Adapters",
+      "files_scope": "`src/adapters/_os_compat.py`, `src/adapters/gpu_resource_lock.py`, `src/adapters/_batch_manifest.py`, `src/adapters/manim_renderer_adapter.py`, `src/adapters/_chatterbox_tts_worker.py`, `src/adapters/chatterbox_tts_adapter.py`, `src/adapters/test_os_compat.py`, `src/adapters/test_gpu_resource_lock.py`, `src/adapters/test_batch_runner.py`",
+      "verification_command": ".venv/Scripts/python.exe -m pytest -q src/adapters/test_os_compat.py src/adapters/test_gpu_resource_lock.py src/adapters/test_batch_runner.py src/adapters/test_chatterbox_tts_adapter.py src/adapters/test_remotion_renderer.py",
+      "est_loc": 320,
       "status": "passed",
-      "evidence": "exit=0 duration=1028ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
+      "evidence": "exit=0 duration=15812ms sha256=e062dccacb7d | ..........................................                               [100%]",
       "exit_code": 0,
-      "duration_ms": 1028,
-      "output_digest": "sha256:94e8d3ddad7c463be4325f05b9fb7ed26f446220b3f7b56eb29291e05509c95b"
+      "duration_ms": 15812,
+      "output_digest": "sha256:e062dccacb7dfeea790942d0ba1d1099d9d1de8cbaa4690a48e012315fee0fe2"
     },
     {
       "id": "S2",
       "name": "Slice 2",
-      "layer": "Chatterbox Adapter & Parameterized Runner",
-      "files_scope": "`src/adapters/manim_renderer_adapter.py`, `src/adapters/chatterbox_tts_adapter.py`, `src/adapters/test_chatterbox_tts_adapter.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_chatterbox_tts_adapter.py",
-      "est_loc": 360,
+      "layer": "Windows Nightly Runner & Task Scheduler",
+      "files_scope": "`scripts/context_a_nightly.py`, `scripts/run_windows_nightly.ps1`, `scripts/register_windows_nightly_task.ps1`, `src/adapters/test_daily_ops.py`",
+      "verification_command": ".venv/Scripts/python.exe -m pytest -q src/adapters/test_daily_ops.py",
+      "est_loc": 260,
       "status": "passed",
-      "evidence": "exit=0 duration=1016ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
+      "evidence": "exit=0 duration=8345ms sha256=5d6f6e6a89f2 | ............                                                             [100%]",
       "exit_code": 0,
-      "duration_ms": 1016,
-      "output_digest": "sha256:94e8d3ddad7c463be4325f05b9fb7ed26f446220b3f7b56eb29291e05509c95b"
+      "duration_ms": 8345,
+      "output_digest": "sha256:5d6f6e6a89f2e22822a0bd6cda411395c127d122db55c05df9161b0d8aaa25e1"
     },
     {
       "id": "S3",
-      "name": "Slice 3a",
-      "layer": "Routing, Audio Facade & CLI Wiring",
-      "files_scope": "`src/studio/model_routing.py`, `src/adapters/studio_audio_adapter.py`, `src/adapters/studio_cli_runner.py`, `lucidia_tool.py`, `pyproject.toml`, `src/studio/test_studio_core.py`, `src/adapters/test_studio_adapters.py`",
-      "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py src/adapters/test_studio_adapters.py",
-      "est_loc": 320,
+      "name": "Slice 3",
+      "layer": "Runbook, Plan, Scorecard & Wiki",
+      "files_scope": "`docs/ops/DAILY_OPS_RUNBOOK.md`, `docs/designs/0023-windows-native-daily-ops.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md`",
+      "verification_command": ".venv/Scripts/python.exe -m pytest -q",
+      "est_loc": 180,
       "status": "passed",
-      "evidence": "exit=0 duration=6704ms sha256=9b3164ecb0f2 | ..........................................................               [100%]",
+      "evidence": "exit=0 duration=191037ms sha256=d425d5ada198 | ...ive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>\\src\\curation\\test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
       "exit_code": 0,
-      "duration_ms": 6704,
-      "output_digest": "sha256:9b3164ecb0f2b600fbd1c59cb28eca120d63340bd1cec08e6908696b3a713011"
-    },
-    {
-      "id": "S4",
-      "name": "Slice 3b",
-      "layer": "Full Kokoro Removal, Tests & Prompts",
-      "files_scope": "`src/studio/model_routing.py`, `pyproject.toml`, delete `src/adapters/kokoro_tts_adapter.py`, `src/adapters/test_studio_adapters.py`, `src/adapters/test_gpu_resource_lock.py`, `src/adapters/test_episode_orchestrator.py`, `src/adapters/agents/locale_translator/prompt.md`, `src/adapters/agents/locale_translator/skills/locale-translator/references/spoken_narration_craft.md`, comments",
-      "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py src/adapters/test_studio_adapters.py src/adapters/test_gpu_resource_lock.py src/adapters/test_episode_orchestrator.py",
-      "est_loc": 220,
-      "status": "passed",
-      "evidence": "exit=0 duration=15256ms sha256=66ce9518c921 | .......................................................................  [100%]",
-      "exit_code": 0,
-      "duration_ms": 15256,
-      "output_digest": "sha256:66ce9518c921fcf78451fac9b256b523d233e8b4ed89148d1c1d34f2bccebfb7"
-    },
-    {
-      "id": "S5",
-      "name": "Slice 4a",
-      "layer": "Nightly Triage Batch-Size Fix",
-      "files_scope": "`scripts/context_a_nightly.py`, `src/adapters/test_daily_ops.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_daily_ops.py",
-      "est_loc": 60,
-      "status": "passed",
-      "evidence": "exit=0 duration=3501ms sha256=b6fdafe2258a | ...........                                                              [100%]",
-      "exit_code": 0,
-      "duration_ms": 3501,
-      "output_digest": "sha256:b6fdafe2258a0edca0df46c8623b760f63e037ff1a4160b8363fda7050ae2aeb"
-    },
-    {
-      "id": "S6",
-      "name": "Slice 4b",
-      "layer": "Colab Notebooks & CI Drift-Guards",
-      "files_scope": "`notebooks/colab_studio_batch_runner.ipynb`, `notebooks/colab_gpu_studio_runbook.ipynb`, `src/adapters/test_colab_notebook.py`, `src/adapters/test_colab_batch_notebook.py`",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_colab_notebook.py src/adapters/test_colab_batch_notebook.py",
-      "est_loc": 240,
-      "status": "passed",
-      "evidence": "exit=0 duration=1016ms sha256=bdcde2cf6803 | .........                                                                [100%]",
-      "exit_code": 0,
-      "duration_ms": 1016,
-      "output_digest": "sha256:bdcde2cf680398c4d41b23b4622196d1aeffdff3a11958a818e3ec25ecd33921"
-    },
-    {
-      "id": "S7",
-      "name": "Slice 5",
-      "layer": "Docs, Plan, Scorecard & Wiki",
-      "files_scope": "`docs/designs/0022-pr57-chatterbox-french-tts-and-nightly-triage.md`, `docs/plans/PLAN.md`, `docs/plans/scorecard.json`, `docs/CODE_WIKI.md`, `.agents/DEPENDENCIES.md`",
-      "verification_command": ".venv/bin/pytest -q",
-      "est_loc": 160,
-      "status": "passed",
-      "evidence": "exit=0 duration=33884ms sha256=622fcce3a397 | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
-      "exit_code": 0,
-      "duration_ms": 33884,
-      "output_digest": "sha256:622fcce3a3973b71520100fc4a1e48b4ecc48609548e45b34ed45cb4d7e40a4b"
+      "duration_ms": 191037,
+      "output_digest": "sha256:d425d5ada19861c50994998ab1f616322f1a3c9552e93a6a896b5b7d399bfcab"
     }
   ],
-  "rubric": [
-    {
-      "id": "R1",
-      "criterion": "R1 \u2014 `src/adapters/_chatterbox_tts_worker.py` and `src/adapters/chatterbox_tts_adapter.py` pass hermetic unit tests covering single-load 4-beat batching, `split_text_for_pauses` (320/220/140ms pauses, URL/decimal/French-comma/acronym safety, no 1\u20132 word fragments), `WorkerManifest` `extra=\"forbid\"` + traversal/symlink/checkpoint rejection, `receipt.json` verification immune to stdout warning noise, `GpuResourceLock` acquire/release on success and failure, pre-stitch FFmpeg `atempo=0.92` (`shell=False`, scrubbed env without `HF_TOKEN`, bypassed at `1.0`), `GEMINI_API_KEY` absent from worker env, `timeout_seconds`/`atempo`/`cfg_weight`/`exaggeration` bounds, French-only acronym normalization with verbatim glossary override precedence and clean `AlignmentTrack.words`, `hf_...`/`HUGGINGFACE_HUB_TOKEN`/`Bearer` scrubbing across stdout/stderr, and fail-closed rejection of missing/symlink/non-regular `VOICE_REF` before subprocess launch \u2014 `.venv/bin/pytest -q src/adapters/test_chatterbox_tts_adapter.py`",
-      "status": "passed",
-      "evidence": "exit=0 duration=960ms sha256=94e8d3ddad7c | ..........                                                               [100%]",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_chatterbox_tts_adapter.py",
-      "exit_code": 0,
-      "duration_ms": 960,
-      "output_digest": "sha256:94e8d3ddad7c463be4325f05b9fb7ed26f446220b3f7b56eb29291e05509c95b"
-    },
-    {
-      "id": "R2",
-      "criterion": "R2 \u2014 `src/studio/model_routing.py`, `src/adapters/studio_audio_adapter.py`, `src/adapters/studio_cli_runner.py`, and `lucidia_tool.py` route GPU/hybrid final TTS to `\"chatterbox\"`, expose `--tts-provider {auto,chatterbox,piper}` (with `LUCIDIA_TTS_PROVIDER` fallback), preserve `\"gemini\"`/`\"piper\"` profiles under `\"auto\"`, downgrade `\"chatterbox\"` to Piper on CPU-only dev under `\"auto\"`, fail closed with `AudioQaError` on explicit live `\"chatterbox\"` when unavailable while keeping `--dry-run-studio` functional, preserve `--preview-quality` CLI tests, and keep `len(src.studio.__all__) == 43` \u2014 `.venv/bin/pytest -q src/studio/test_studio_core.py src/adapters/test_studio_adapters.py src/adapters/test_gpu_resource_lock.py src/adapters/test_episode_orchestrator.py`",
-      "status": "passed",
-      "evidence": "exit=0 duration=13455ms sha256=66ce9518c921 | .......................................................................  [100%]",
-      "verification_command": ".venv/bin/pytest -q src/studio/test_studio_core.py src/adapters/test_studio_adapters.py src/adapters/test_gpu_resource_lock.py src/adapters/test_episode_orchestrator.py",
-      "exit_code": 0,
-      "duration_ms": 13455,
-      "output_digest": "sha256:66ce9518c921fcf78451fac9b256b523d233e8b4ed89148d1c1d34f2bccebfb7"
-    },
-    {
-      "id": "R3",
-      "criterion": "R3 \u2014 `scripts/context_a_nightly.py` exposes `--batch-size` (default `2`, validated `1 <= v <= 10` and non-bool in both `run_nightly` and `build_stage_commands`), forwards `--batch-size <N>` to `triage`, respects `--batch-size 4`, rejects `0`/`-1`/`11`, and scrubs `hf_...` (incl. `_`/`-`) and `HUGGINGFACE_HUB_TOKEN` \u2014 `.venv/bin/pytest -q src/adapters/test_daily_ops.py`",
-      "status": "passed",
-      "evidence": "exit=0 duration=3502ms sha256=b6fdafe2258a | ...........                                                              [100%]",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_daily_ops.py",
-      "exit_code": 0,
-      "duration_ms": 3502,
-      "output_digest": "sha256:b6fdafe2258a0edca0df46c8623b760f63e037ff1a4160b8363fda7050ae2aeb"
-    },
-    {
-      "id": "R4",
-      "criterion": "R4 \u2014 Both Colab notebooks (`colab_studio_batch_runner.ipynb` and `colab_gpu_studio_runbook.ipynb`) replace `kokoro` with `chatterbox`, preserve `espeak-ng`, wire Chatterbox config/env/`HF_TOKEN` via Colab `userdata.get`/`os.environ.get` with zero secret literals or `shell=True`, keep `--keyframes auto`, and pass all nbformat/AST/CLI drift-guard tests \u2014 `.venv/bin/pytest -q src/adapters/test_colab_notebook.py src/adapters/test_colab_batch_notebook.py`",
-      "status": "passed",
-      "evidence": "exit=0 duration=961ms sha256=bdcde2cf6803 | .........                                                                [100%]",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_colab_notebook.py src/adapters/test_colab_batch_notebook.py",
-      "exit_code": 0,
-      "duration_ms": 961,
-      "output_digest": "sha256:bdcde2cf680398c4d41b23b4622196d1aeffdff3a11958a818e3ec25ecd33921"
-    },
-    {
-      "id": "R5",
-      "criterion": "R5 \u2014 Full repository test suite passes with zero regressions \u2014 `.venv/bin/pytest -q`",
-      "status": "passed",
-      "evidence": "exit=0 duration=32703ms sha256=622fcce3a397 | ...sive buffer zone 351-700) | warnings.warn( | src/curation/test_curation.py::test_purity_non_test_modules_respect_350_logical_loc_cap | <repo>/src/curation/test_curation.py:155: UserWarning: scene_stage_lint.py has 688 logical LOC (cohesive buffer zone 351-700) | warnings.warn( | -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
-      "verification_command": ".venv/bin/pytest -q",
-      "exit_code": 0,
-      "duration_ms": 32703,
-      "output_digest": "sha256:622fcce3a3973b71520100fc4a1e48b4ecc48609548e45b34ed45cb4d7e40a4b"
-    },
-    {
-      "id": "R6",
-      "criterion": "R6 \u2014 Ruff lint passes cleanly with zero errors across the repository \u2014 `.venv/bin/ruff check .`",
-      "status": "passed",
-      "evidence": "exit=0 duration=10ms sha256=c4de69366b8c | All checks passed!",
-      "verification_command": ".venv/bin/ruff check .",
-      "exit_code": 0,
-      "duration_ms": 10,
-      "output_digest": "sha256:c4de69366b8cf02cb80189450d76bba42168fa63213ee37f8276c32c2d4f789f"
-    },
-    {
-      "id": "R7",
-      "criterion": "R7 \u2014 Ruff formatting check passes cleanly across the repository \u2014 `.venv/bin/ruff format --check .`",
-      "status": "passed",
-      "evidence": "exit=0 duration=11ms sha256=80d035545dc1 | 204 files already formatted",
-      "verification_command": ".venv/bin/ruff format --check .",
-      "exit_code": 0,
-      "duration_ms": 11,
-      "output_digest": "sha256:80d035545dc17572e2b8ca182c6627a7480078d4fbd217ee3f2fe232b30d3732"
-    },
-    {
-      "id": "R8",
-      "criterion": "R8 \u2014 Strict mypy passes with zero errors and zero new suppressions across `src`, `lucidia_manim_kit`, `lucidia_tool.py`, and `scripts/context_a_nightly.py` \u2014 `.venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py scripts/context_a_nightly.py`",
-      "status": "passed",
-      "evidence": "exit=0 duration=598ms sha256=5532cd4e1aad | Success: no issues found in 170 source files",
-      "verification_command": ".venv/bin/mypy --strict src lucidia_manim_kit lucidia_tool.py scripts/context_a_nightly.py",
-      "exit_code": 0,
-      "duration_ms": 598,
-      "output_digest": "sha256:5532cd4e1aad70e8f033dcaa8731b37f777ecf9edd17041eed133832fa2573c6"
-    },
-    {
-      "id": "R9",
-      "criterion": "R9 \u2014 Remotion TypeScript kit typecheck passes cleanly \u2014 `npm --prefix lucidia_remotion_kit run typecheck`",
-      "status": "passed",
-      "evidence": "exit=0 duration=2574ms sha256=e3b16cc533bf | > @lucidia-lab/remotion-kit@0.1.0 typecheck | > tsc --noEmit",
-      "verification_command": "npm --prefix lucidia_remotion_kit run typecheck",
-      "exit_code": 0,
-      "duration_ms": 2574,
-      "output_digest": "sha256:e3b16cc533bff87318feac7026217602db3668f5b6675a5ac57bba1ea52cc0f4"
-    },
-    {
-      "id": "R10",
-      "criterion": "R10 \u2014 Harness architecture checks pass strictly (`<= 6` suppressions, `<= 700` LOC checks, layer purity) \u2014 `hb arch-check --strict .`",
-      "status": "passed",
-      "evidence": "exit=0 duration=3117ms sha256=490f95ed503c | ...(700). | [WARNING] src/studio/test_studio_core.py: file_loc_advisory - 2457 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_studio_graph.py: file_loc_advisory - 1629 logical LOC exceeds advisory target (700). | [WARNING] src/studio/test_subagent_harness_core.py: file_loc_advisory - 817 logical LOC exceeds advisory target (700).",
-      "verification_command": "hb arch-check --strict .",
-      "exit_code": 0,
-      "duration_ms": 3117,
-      "output_digest": "sha256:490f95ed503cffd2f30b1ace5c81868934917120e736c8a84790f4fe96ef139c"
-    },
-    {
-      "id": "R11",
-      "criterion": "R11 \u2014 Living Code Wiki stays synced and harness context budget check passes \u2014 `hb wiki --check .`",
-      "status": "passed",
-      "evidence": "exit=0 duration=2005ms sha256=1513a1427867 | Wiki Check (docs/CODE_WIKI.md): PASS | up to date | displayed=950, indexed=2281",
-      "verification_command": "hb wiki --check .",
-      "exit_code": 0,
-      "duration_ms": 2005,
-      "output_digest": "sha256:1513a1427867f3783b2ddf5bab8db568695e7bd84a503be135456da0aa880b56"
-    },
-    {
-      "id": "R12",
-      "criterion": "R12 \u2014 Harness frontmatter/token budget check passes cleanly \u2014 `hb check .`",
-      "status": "passed",
-      "evidence": "exit=0 duration=186ms sha256=d39a7325269e | Check (project): PASS | always_on=1231 tok, scoped=371 tok",
-      "verification_command": "hb check .",
-      "exit_code": 0,
-      "duration_ms": 186,
-      "output_digest": "sha256:d39a7325269e7e0bd11d406ff0e25a90f82269e6348941ea86ef2aee988b0dd2"
-    },
-    {
-      "id": "R13",
-      "criterion": "R13 \u2014 Full Kokoro removal verified: `src/adapters/kokoro_tts_adapter.py` deleted, `[kokoro]` absent from `pyproject.toml`, and zero `kokoro` references remain in `src/`, `scripts/`, `notebooks/`, `pyproject.toml`, or `lucidia_tool.py` \u2014 `.venv/bin/pytest -q src/adapters/test_chatterbox_tts_adapter.py -k zero_legacy_tts`",
-      "status": "passed",
-      "evidence": "exit=0 duration=674ms sha256=920e42254833 | .                                                                        [100%]",
-      "verification_command": ".venv/bin/pytest -q src/adapters/test_chatterbox_tts_adapter.py -k zero_legacy_tts",
-      "exit_code": 0,
-      "duration_ms": 674,
-      "output_digest": "sha256:920e42254833c6284d8f3d10a1fc8816e62ec26d4dbd870aa7769cdecaa4c916"
-    }
-  ],
-  "last_verified_at": "2027-01-01T00:46:52Z",
+  "rubric": [],
+  "last_verified_at": "2027-01-01T10:21:02Z",
   "verification_summary": {
     "passed": true,
-    "executed": 20,
-    "passed_count": 20,
+    "executed": 3,
+    "passed_count": 3,
     "failed_count": 0,
     "skipped_count": 0,
-    "verified_at": "2027-01-01T00:46:52Z"
+    "verified_at": "2027-01-01T10:21:02Z"
   }
 }
