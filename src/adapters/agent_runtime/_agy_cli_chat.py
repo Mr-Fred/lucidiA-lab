@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import sys
 import tempfile
 import uuid
 import weakref
@@ -121,7 +122,8 @@ async def _reap_process(proc: Any) -> None:
     reaped_pg = False
     pid = getattr(proc, "pid", None)
     if (
-        os.name == "posix"
+        sys.platform != "win32"
+        and os.name == "posix"
         and hasattr(os, "killpg")
         and hasattr(os, "getpgid")
         and isinstance(pid, int)

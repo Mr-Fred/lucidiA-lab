@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -285,15 +286,25 @@ def test_agy_triage_transport_timeout_reaps_and_agy_bin_env(
     monkeypatch.setenv("AGY_BIN", str(fake_bin))
     assert resolve_agy_bin() == str(fake_bin)
 
-    non_exec = tmp_path / "agy_noexec"
-    non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
-    os.chmod(non_exec, 0o644)
-    monkeypatch.setenv("AGY_BIN", str(non_exec))
-    with pytest.raises(AgyCliUnavailableError, match="AGY_BIN"):
-        resolve_agy_bin()
-    # Explicit non-executable binary path must also fail closed with X_OK enforcement.
-    with pytest.raises(AgyCliUnavailableError, match="not executable"):
-        resolve_agy_bin(str(non_exec))
+    if sys.platform != "win32":
+        non_exec = tmp_path / "agy_noexec"
+        non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(non_exec, 0o644)
+        monkeypatch.setenv("AGY_BIN", str(non_exec))
+        with pytest.raises(AgyCliUnavailableError, match="AGY_BIN"):
+            resolve_agy_bin()
+        # Explicit non-executable binary path must also fail closed with X_OK enforcement.
+        with pytest.raises(AgyCliUnavailableError, match="not executable"):
+            resolve_agy_bin(str(non_exec))
+    else:
+        # Windows os.access(..., X_OK) is True for any regular file; reject directory paths.
+        non_exec_dir = tmp_path / "agy_dir"
+        non_exec_dir.mkdir()
+        monkeypatch.setenv("AGY_BIN", str(non_exec_dir))
+        with pytest.raises(AgyCliUnavailableError, match="AGY_BIN"):
+            resolve_agy_bin()
+        with pytest.raises(AgyCliUnavailableError, match="not executable"):
+            resolve_agy_bin(str(non_exec_dir))
 
     # Missing AGY_BIN path must also fail closed rather than silently falling back.
     monkeypatch.setenv("AGY_BIN", str(tmp_path / "does_not_exist"))
